@@ -3,6 +3,10 @@
 import contextlib
 import io
 import json
+import os
+import socket
+import subprocess
+import sys
 from dataclasses import dataclass
 
 import polars as pl
@@ -274,23 +278,29 @@ def test_missing_source_folder_is_an_error_and_a_relative_one_works(cli, upstrea
     assert command_succeeded(result), result.output
 
 
-def test_dead_pid_lock_is_auto_cleared_while_live_pid_is_refused(lake: LakeStore):
-    guarded_lake = LakeStore(lake.root_dir, is_lock_holder_alive=lambda info: info.get("pid") == 4242)
-    guarded_lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
+def test_lock_of_an_exited_process_is_cleared_and_a_running_one_is_kept(lake: LakeStore):
+    exited = subprocess.Popen([sys.executable, "-c", "pass"])
+    exited.wait()
+    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path.write_text(
+        json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
+    )
 
-    guarded_lake.lock_path.write_text(json.dumps({"pid": 999999, "started": "2026-01-01T00:00:00Z", "host": "h"}))
-    with guarded_lake.acquire_lock():
-        assert guarded_lake.lock_path.exists()
-    assert not guarded_lake.lock_path.exists()
+    with lake.acquire_lock():  # the lock of the process that exited is gone, and this process holds a new one
+        with pytest.raises(LakeLocked), LakeStore(lake.root_dir).acquire_lock():
+            pass  # this process is running, so its lock stays
+        assert lake.lock_path.exists()
+    assert not lake.lock_path.exists()
 
-    guarded_lake.lock_path.write_text(json.dumps({"pid": 4242, "started": "2026-01-01T00:00:00Z", "host": "h"}))
-    with pytest.raises(LakeLocked), guarded_lake.acquire_lock():
-        pass
-    assert guarded_lake.lock_path.exists()
 
-    guarded_lake.lock_path.write_text("{}")
-    with pytest.raises(LakeLocked), guarded_lake.acquire_lock():
-        pass
+@pytest.mark.skipif(os.name != "nt", reason="a process's start time is recorded on Windows only")
+def test_lock_whose_process_id_went_to_another_program_is_cleared(lake: LakeStore):
+    with lake.acquire_lock():
+        own_lock = json.loads(lake.lock_path.read_text())
+    lake.lock_path.write_text(json.dumps(own_lock | {"process_created_100ns": own_lock["process_created_100ns"] - 1}))
+
+    with lake.acquire_lock():  # the id is this live process's, but the lock names a process that started earlier
+        assert json.loads(lake.lock_path.read_text())["process_created_100ns"] == own_lock["process_created_100ns"]
 
 
 def test_sync_dry_run_succeeds_and_continues_past_single_dataset_failure(make_cli, upstream, lake):

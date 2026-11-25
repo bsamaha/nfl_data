@@ -682,13 +682,10 @@ def test_corrupted_raw_snapshot_is_quarantined_and_refetched(upstream, lake):
     assert list(lake.quarantine_dir.rglob("*.parquet"))
 
 
-def test_clean_state_backup_and_untracked_clean_rejects_detection(upstream, lake):
+def test_verify_reports_a_clean_or_rejects_file_the_lake_did_not_write(upstream, lake):
     catalog = build_catalog(stats=STATS_DATASET_SPEC)
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame(8))
     run_update(catalog, upstream.source, lake)
-    upstream.put("stats_player", STATS_FILENAME, make_stats_frame(10))
-    run_update(catalog, upstream.source, lake)
-    assert (lake.manifest_dir / "clean_state.json.bak").exists()
 
     stray_clean = lake.clean_dir / "stats" / "stray_2025.parquet"
     make_stats_frame().write_parquet(stray_clean)

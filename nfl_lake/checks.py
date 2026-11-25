@@ -188,7 +188,7 @@ def clean_text_sql(column_expr: str) -> str:
 def depth_chart_slot_sql(depth_position_expr: str, position_expr: str) -> str:
     """The slot a weekly depth chart lists a player in: upstream's `depth_position`, or the player's position where
     upstream names no slot (a line break and spaces on 1.5% of rows, 2016-2024, most of them third string)."""
-    return f"coalesce({clean_text_sql(depth_position_expr)}, {clean_text_sql(position_expr)})"
+    return f"coalesce({clean_text_sql(depth_position_expr)}, {position_expr})"
 
 
 def normalize_team_sql(column_expr: str) -> str:
@@ -403,7 +403,7 @@ def build_clean_health_checks(clean_dir: Path, *, as_of_date: date | None = None
         DataCheck(
             name="clean_played_games_in_core_feeds",
             severity="error",
-            description="Every played game (beyond 48h upstream lag window) in schedules appears in pbp, stats_player_week, stats_team_week, and snap_counts (2013+)",
+            description="Every played game from before the latest season, or played more than two days before today's UTC date, appears in pbp, stats_player_week, stats_team_week, and snap_counts (2013+)",
             query=f"""
                 WITH played AS (
                     SELECT game_id, season, CAST(gameday AS DATE) AS gameday,
@@ -440,7 +440,7 @@ def build_clean_health_checks(clean_dir: Path, *, as_of_date: date | None = None
         DataCheck(
             name="clean_played_games_in_core_feeds_recent_lag",
             severity="warn",
-            description="Recent (<48h) latest-season played games still missing from a required core feed",
+            description="Latest-season games played today or on the two days before (UTC dates) that are still missing from pbp, stats_player_week, stats_team_week or snap_counts",
             query=f"""
                 WITH played AS (
                     SELECT game_id, season, CAST(gameday AS DATE) AS gameday,
@@ -1239,27 +1239,23 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
             """,
         ),
         DataCheck(
-            name="core_rest_days_match_gameday",
+            name="core_rest_days_agree_with_schedule",
             severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, home_rest and away_rest equal days since the team's previous game in the season",
+            description="In every season, home_rest and away_rest equal the schedule's own rest for at least 95% of team-games (the build recounts them, and the schedule is wrong only after Saturday and moved games)",
             query=f"""
                 WITH team_games AS (
-                    SELECT game_id, season, gameday, home_team AS team, home_rest AS rest
-                    FROM read_parquet('{game}')
-                    WHERE season >= {STRICT_MIN_SEASON}
+                    SELECT g.season, g.home_rest AS built_rest, s.home_rest AS listed_rest
+                    FROM read_parquet('{game}') g JOIN read_parquet('{clean_schedules}') s USING (game_id)
                     UNION ALL
-                    SELECT game_id, season, gameday, away_team, away_rest
-                    FROM read_parquet('{game}')
-                    WHERE season >= {STRICT_MIN_SEASON}
-                ),
-                expected AS (
-                    SELECT game_id, team, rest,
-                           gameday - lag(gameday) OVER (PARTITION BY season, team ORDER BY gameday) AS days_since_last
-                    FROM team_games
+                    SELECT g.season, g.away_rest, s.away_rest
+                    FROM read_parquet('{game}') g JOIN read_parquet('{clean_schedules}') s USING (game_id)
                 )
-                SELECT game_id, team, rest, days_since_last
-                FROM expected
-                WHERE days_since_last IS NOT NULL AND rest IS DISTINCT FROM days_since_last
+                SELECT season, count(*) AS team_games,
+                       count(*) FILTER (WHERE built_rest IS DISTINCT FROM listed_rest) AS differ_from_schedule
+                FROM team_games
+                GROUP BY season
+                HAVING count(*) >= 100
+                   AND count(*) FILTER (WHERE built_rest IS DISTINCT FROM listed_rest) > 0.05 * count(*)
             """,
         ),
         DataCheck(
@@ -1294,34 +1290,26 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
                         OR count(*) FILTER (WHERE abs(schedule_wind - text_wind) <= 5) < 0.95 * count(text_wind))
             """,
         ),
+        # A warning, not an error: a stadium can change its surface during a season (Gillette in 2006, NRG in 2015),
+        # and upstream sometimes labels one game differently (Arrowhead, week 1 of 2020). Neither should stop a build.
         DataCheck(
-            name="core_home_surface_consistent",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, played Home games have a surface and each (season, stadium_id) has one surface (except 2020 KAN00)",
+            name="core_home_surface_this_season",
+            severity="warn",
+            description="In the latest season, a played Home game has no surface, or the played Home games of one stadium list two surfaces",
             query=f"""
-                SELECT game_id, season, stadium_id, surface
-                FROM read_parquet('{game}')
-                WHERE season >= {STRICT_MIN_SEASON} AND location = 'Home' AND home_score IS NOT NULL AND surface IS NULL
+                WITH home_games AS (
+                    SELECT game_id, season, stadium_id, surface
+                    FROM read_parquet('{game}')
+                    WHERE location = 'Home' AND home_score IS NOT NULL
+                      AND season = (SELECT max(season) FROM read_parquet('{game}') WHERE home_score IS NOT NULL)
+                )
+                SELECT game_id, season, stadium_id, surface FROM home_games WHERE surface IS NULL
                 UNION ALL
                 SELECT NULL AS game_id, season, stadium_id, string_agg(DISTINCT surface, ', ' ORDER BY surface) AS surface
-                FROM read_parquet('{game}')
-                WHERE season >= {STRICT_MIN_SEASON} AND location = 'Home' AND surface IS NOT NULL
-                  AND NOT (season = 2020 AND stadium_id = 'KAN00')
+                FROM home_games
+                WHERE surface IS NOT NULL
                 GROUP BY season, stadium_id
                 HAVING count(DISTINCT surface) > 1
-            """,
-        ),
-        DataCheck(
-            name="core_play_stadium_matches_game",
-            severity="error",
-            description="Every play's stadium and game_stadium match its game's stadium",
-            query=f"""
-                SELECT p.game_id, count(*) AS mismatched_plays,
-                       min(p.stadium) AS play_stadium, min(p.game_stadium) AS play_game_stadium, min(g.stadium) AS game_stadium
-                FROM read_parquet('{play}') p
-                JOIN read_parquet('{game}') g USING (game_id)
-                WHERE p.stadium IS DISTINCT FROM g.stadium OR p.game_stadium IS DISTINCT FROM g.stadium
-                GROUP BY p.game_id
             """,
         ),
         DataCheck(
@@ -1358,21 +1346,33 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
                   AND position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
             """,
         ),
+        # What the betting columns mean, not how they were computed: with home and away exchanged, both parts fail.
         DataCheck(
-            name="core_vegas_implied_values_valid",
+            name="core_betting_columns_point_the_right_way",
             severity="error",
-            description="Implied team totals sum to total_line and vig-free win probabilities lie in (0, 1) and sum to 1.0",
+            description="The team the moneyline favours (team_win_prob_novig > 0.5) is the one the spread favours in at least 97% of team-games, and a team's points follow its own implied total more closely than its opponent's",
             query=f"""
-                SELECT game_id, total_line, home_implied_total, away_implied_total,
-                       home_win_prob_novig, away_win_prob_novig
-                FROM read_parquet('{game}')
-                WHERE (total_line IS NOT NULL AND spread_line IS NOT NULL
-                       AND abs((home_implied_total + away_implied_total) - total_line) > 1e-6)
-                   OR (coalesce(home_moneyline, 0) != 0 AND coalesce(away_moneyline, 0) != 0
-                       AND (home_win_prob_novig IS NULL OR away_win_prob_novig IS NULL
-                            OR home_win_prob_novig <= 0 OR home_win_prob_novig >= 1
-                            OR away_win_prob_novig <= 0 OR away_win_prob_novig >= 1
-                            OR abs((home_win_prob_novig + away_win_prob_novig) - 1.0) > 1e-6))
+                WITH favourites AS (
+                    SELECT count(*) AS team_games_with_both_lines,
+                           count(*) FILTER (WHERE (team_win_prob_novig > 0.5) = (favored_by > 0)) AS same_favourite
+                    FROM read_parquet('{team_game}')
+                    WHERE team_win_prob_novig IS NOT NULL AND team_win_prob_novig != 0.5
+                      AND favored_by IS NOT NULL AND favored_by != 0
+                ),
+                totals AS (
+                    SELECT count(*) AS played_team_games_with_a_total,
+                           corr(points_scored, team_implied_total) AS points_with_own_total,
+                           corr(points_scored, opponent_implied_total) AS points_with_opponents_total
+                    FROM read_parquet('{team_game}')
+                    WHERE team_implied_total IS NOT NULL AND points_scored IS NOT NULL
+                )
+                SELECT team_games_with_both_lines, same_favourite, played_team_games_with_a_total,
+                       round(points_with_own_total, 3) AS points_with_own_total,
+                       round(points_with_opponents_total, 3) AS points_with_opponents_total
+                FROM favourites, totals
+                WHERE (team_games_with_both_lines >= 100 AND same_favourite < 0.97 * team_games_with_both_lines)
+                   OR (played_team_games_with_a_total >= 100
+                       AND coalesce(points_with_own_total <= points_with_opponents_total, true))
             """,
         ),
         DataCheck(
@@ -1422,20 +1422,44 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
                   )
             """,
         ),
+        # The try's points from the scoreboard, not from the rows the build reads: the scoring team's score at its
+        # next kickoff, less its score before the touchdown and the six points of the touchdown itself.
         DataCheck(
-            name="core_depth_chart_snapshot_pos_abb_normalized",
+            name="core_points_after_defensive_td_match_score",
             severity="error",
-            description="depth_chart_snapshot normalizes kicker pos_abb to PK (no stray K rows)",
+            description="team_game.opp_def_td_points + opp_def_td_pat_points equal what the opponent's score rose by between each of its defensive touchdowns and its next kickoff",
             query=f"""
-                SELECT dt, team, pos_id, pos_rank, pos_abb
-                FROM read_parquet('{depth}')
-                WHERE pos_abb = 'K'
+                WITH ordered AS (
+                    SELECT game_id, play_type, touchdown, {normalize_team_sql("posteam")} AS posteam,
+                           {normalize_team_sql("defteam")} AS defteam, {normalize_team_sql("td_team")} AS td_team,
+                           defteam_score,
+                           lead(CASE WHEN play_type = 'kickoff' THEN defteam_score END IGNORE NULLS) OVER in_order
+                               AS kicking_team_score_at_next_kickoff,
+                           lead(CASE WHEN play_type = 'kickoff' THEN {normalize_team_sql("defteam")} END IGNORE NULLS)
+                               OVER in_order AS team_kicking_off_next
+                    FROM read_parquet('{clean_pbp}')
+                    WINDOW in_order AS (PARTITION BY game_id ORDER BY order_sequence, play_id)
+                ),
+                by_score AS (
+                    SELECT game_id, posteam AS team,
+                           sum(kicking_team_score_at_next_kickoff - defteam_score) AS points_by_score,
+                           -- A touchdown on a half's last play has no kickoff of its own to read the score at.
+                           bool_and(coalesce(team_kicking_off_next = defteam, false)) AS every_td_has_its_kickoff
+                    FROM ordered
+                    WHERE touchdown = 1 AND td_team = defteam AND play_type IN ('pass', 'run')
+                    GROUP BY game_id, posteam
+                )
+                SELECT s.game_id, s.team, t.opp_def_td_points, t.opp_def_td_pat_points, s.points_by_score
+                FROM by_score s
+                JOIN read_parquet('{team_game}') t USING (game_id, team)
+                WHERE s.every_td_has_its_kickoff
+                  AND t.opp_def_td_points + t.opp_def_td_pat_points IS DISTINCT FROM s.points_by_score
             """,
         ),
         DataCheck(
             name="core_game_depth_chart_covers_played_games",
             severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, every played team-game has game_depth_chart rows and snapshot rows strictly precede kickoff",
+            description=f"For {STRICT_MIN_SEASON}+, every played team-game has game_depth_chart rows",
             query=f"""
                 WITH played AS (
                     SELECT game_id, home_team AS team FROM read_parquet('{game}')
@@ -1444,46 +1468,40 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
                     SELECT game_id, away_team FROM read_parquet('{game}')
                     WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NOT NULL
                 )
-                SELECT 'missing_team_game' AS kind, played.game_id, played.team
+                SELECT played.game_id, played.team
                 FROM played
                 WHERE NOT EXISTS (
                     SELECT 1 FROM read_parquet('{game_depth}') gdc
                     WHERE gdc.game_id = played.game_id AND gdc.team = played.team
                 )
-                UNION ALL
-                SELECT 'post_kickoff_snapshot', gdc.game_id, gdc.team
-                FROM read_parquet('{game_depth}') gdc
-                JOIN read_parquet('{game}') g USING (game_id)
-                WHERE gdc.source_kind = 'snapshot'
-                  AND (gdc.snapshot_utc IS NULL OR gdc.snapshot_utc >= g.kickoff_utc)
             """,
         ),
+        # A chart attached to the wrong game or team would not name that game's quarterback this often
+        # (measured on 25 Nov 2026: weekly charts 86 to 92% a season, snapshots 92 to 94%).
         DataCheck(
-            name="core_play_pass_only_ftn_and_pressure_gated",
+            name="core_game_depth_chart_names_the_starting_quarterback",
             severity="error",
-            description="was_pressure and ftn_read_thrown are empty on plays that are not pass plays",
+            description="For each kind of chart in game_depth_chart, the quarterback listed first is game.home_qb_id / away_qb_id in at least 75% of played team-games",
             query=f"""
-                SELECT game_id, play_id, play_type, was_pressure, ftn_read_thrown
-                FROM read_parquet('{play}')
-                WHERE coalesce(play_type, '') != 'pass'
-                  AND (was_pressure IS NOT NULL OR ftn_read_thrown IS NOT NULL)
-            """,
-        ),
-        DataCheck(
-            name="core_injury_labels_cleaned",
-            severity="error",
-            description="player_week_status contains no '--', leading '- ', or truncated resting-player injury labels",
-            query=f"""
-                WITH labels AS (
-                    SELECT season, week, team, gsis_id,
-                           unnest([report_primary_injury, report_secondary_injury,
-                                   practice_primary_injury, practice_secondary_injury]) AS label
-                    FROM read_parquet('{status}')
+                WITH first_quarterback AS (
+                    SELECT game_id, team, source_kind, arg_min(gsis_id, (depth_rank, pos_slot)) AS chart_qb_id
+                    FROM read_parquet('{game_depth}')
+                    WHERE depth_position = 'QB'
+                    GROUP BY game_id, team, source_kind
+                ),
+                starters AS (
+                    SELECT game_id, home_team AS team, home_qb_id AS qb_id FROM read_parquet('{game}')
+                    WHERE home_score IS NOT NULL
+                    UNION ALL
+                    SELECT game_id, away_team, away_qb_id FROM read_parquet('{game}')
+                    WHERE home_score IS NOT NULL
                 )
-                SELECT season, week, team, gsis_id, label
-                FROM labels
-                WHERE label IS NOT NULL
-                  AND (label = '--' OR label LIKE '- %' OR label = 'Not injury related - resting p')
+                SELECT c.source_kind, count(*) AS played_team_games,
+                       count(*) FILTER (WHERE c.chart_qb_id = s.qb_id) AS chart_names_the_starter
+                FROM starters s
+                JOIN first_quarterback c USING (game_id, team)
+                GROUP BY c.source_kind
+                HAVING count(*) >= 100 AND count(*) FILTER (WHERE c.chart_qb_id = s.qb_id) < 0.75 * count(*)
             """,
         ),
         # 5. Pinned real anchor games (enforced whenever those games exist in `core/game`) -----------

@@ -49,8 +49,10 @@ LISTING_RECHECKS = 3
 # What polars raises for a Parquet file it cannot read. PanicException is not an Exception subclass.
 UNREADABLE_PARQUET_ERRORS = (pl.exceptions.PolarsError, pl.exceptions.PanicException, OSError)
 _RAW_METADATA_FIELDS = ("raw_sha256", "raw_size", "raw_path", "upstream_updated_at", "upstream_built_at")
-# An update leaves a published file alone while upstream has not changed, so a damaged one has to go first.
-_REPAIR_ADVICE = "delete it and run update to rebuild it"
+# An update rebuilds or fetches again a published file that no longer matches its record.
+_REPAIR_ADVICE = "run update to rebuild it"
+# Only the newest raw snapshot of a file is replaced by an update; an older one that is damaged can only be deleted.
+_OLD_SNAPSHOT_ADVICE = "if it is not the newest snapshot of its file, delete it; update replaces the newest"
 
 
 class UpdateFailed(Exception):
@@ -591,20 +593,19 @@ def _publish_staged_files(
             rejects_backup_path.unlink(missing_ok=True)
             if final_rejects_path.exists():
                 replace_with_retry(final_rejects_path, rejects_backup_path)
-            if staged_file.staged_rejects_path:
-                final_rejects_path.parent.mkdir(parents=True, exist_ok=True)
-                replace_with_retry(staged_file.staged_rejects_path, final_rejects_path)
             final_clean_path = lake.clean_file_path(target.dataset.name, target.asset.filename)
             final_clean_path.parent.mkdir(parents=True, exist_ok=True)
             try:
+                if staged_file.staged_rejects_path:
+                    final_rejects_path.parent.mkdir(parents=True, exist_ok=True)
+                    replace_with_retry(staged_file.staged_rejects_path, final_rejects_path)
                 replace_with_retry(staged_file.staged_clean_path, final_clean_path)
             except OSError:
                 final_rejects_path.unlink(missing_ok=True)
                 if rejects_backup_path.exists():
                     replace_with_retry(rejects_backup_path, final_rejects_path)
                 raise
-            finally:
-                rejects_backup_path.unlink(missing_ok=True)
+            rejects_backup_path.unlink(missing_ok=True)  # only once both files are in place
             clean_state[target.file_id] = {
                 **staged_file.clean_state_entry,
                 "built_at": published_at,
@@ -620,6 +621,12 @@ def _publish_staged_files(
     finally:
         if state_updated:  # also after a failure part-way, so clean/ and its record agree
             lake.save_clean_state(clean_state)
+
+
+def _note_damage(summary: UpdateSummary, message: str) -> None:
+    """Damage found on disk is logged and kept in the run's notes, which the summary prints and runs.jsonl records."""
+    logger.warning("%s", message)
+    summary.notes.append(message)
 
 
 def _execute_update(
@@ -670,12 +677,15 @@ def _execute_update(
         dataset_staging = staging_dir / dataset_name
         rebuilt_before = len(summary.rebuilt_file_ids)
         try:
-            for target in dataset_targets:
-                damaged_raw_path = disk_state_by_file_id[target.file_id].damaged_raw_path
-                if damaged_raw_path is not None and damaged_raw_path.exists():
-                    quarantine_path = lake.quarantine_dir / damaged_raw_path.relative_to(lake.root_dir)
-                    quarantine_path.parent.mkdir(parents=True, exist_ok=True)
-                    replace_with_retry(damaged_raw_path, quarantine_path)
+            for target in dataset_to_build:
+                if clean_state.get(target.file_id) is not None and not (
+                    disk_state_by_file_id[target.file_id].published_files_exist
+                ):
+                    _note_damage(
+                        summary,
+                        f"{target.file_id}: the published clean or set-aside file was missing or did not match "
+                        "its recorded checksum; rebuilding it",
+                    )
             if dataset_to_fetch:
                 dataset_to_build, fetched_by_file_id = _fetch_with_rechecks(
                     source, lake, dataset_to_build, dataset_to_fetch, dataset_staging, summary, workers
@@ -691,6 +701,18 @@ def _execute_update(
                 dataset_staging,
                 accept_schema_change,
             )
+            # A damaged raw snapshot is moved aside only now, when the file that replaces it is fetched and built.
+            for target in dataset_to_fetch:
+                damaged_raw_path = disk_state_by_file_id[target.file_id].damaged_raw_path
+                if damaged_raw_path is not None and damaged_raw_path.exists():
+                    quarantine_path = lake.quarantine_dir / damaged_raw_path.relative_to(lake.root_dir)
+                    quarantine_path.parent.mkdir(parents=True, exist_ok=True)
+                    replace_with_retry(damaged_raw_path, quarantine_path)
+                    _note_damage(
+                        summary,
+                        f"{target.file_id}: its raw snapshot did not match the checksum in its name; moved to "
+                        f"{lake.relative_posix_path(quarantine_path)} and fetched again",
+                    )
             if staged_files:
                 _publish_staged_files(lake, staged_files, clean_state, summary, format_utc_iso(utc_now()))
             rebuilt_file_count = len(summary.rebuilt_file_ids) - rebuilt_before
@@ -753,7 +775,14 @@ def run_update(
         return summary
 
     with lake.acquire_lock():
-        recover_interrupted_core_publish(lake)
+        try:
+            recover_interrupted_core_publish(lake)
+        except OSError as error:  # trouble in the core layer must not stop the clean layer's update
+            _note_damage(
+                summary,
+                f"{lake.core_backup_dir} could not be moved back to {lake.core_dir} ({error.strerror or error}); "
+                "close any program using a file in it and run build-core",
+            )
         # Under the lock nothing else uses staging, so whatever a killed run left there is removed first.
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:
@@ -868,7 +897,8 @@ def verify_lake(
                     continue
                 if actual_prefix != named_checksum:
                     errors.append(
-                        f"raw file {lake.relative_posix_path(raw_path)} no longer matches the checksum in its name"
+                        f"raw file {lake.relative_posix_path(raw_path)} no longer matches the checksum in its name; "
+                        f"{_OLD_SNAPSHOT_ADVICE}"
                     )
     if not checked_file_count and not errors:  # a wrong lake folder must not pass as a clean one
         errors.append("nothing is published for the datasets selected, so nothing was verified")

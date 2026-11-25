@@ -23,6 +23,7 @@ from .core import (
     build_core_tables,
     core_needs_rebuild,
     core_was_built_by_this_code,
+    find_core_damage,
     list_changed_clean_inputs,
     verify_core_tables,
 )
@@ -123,10 +124,30 @@ def _parse_workers(raw_value: str) -> int:
     return workers
 
 
+# A core build that waits for a recent game to reach every feed. Not 2: argparse, uv and Python exit 2 when a
+# command could not start at all, and a scheduler must be able to tell the two apart.
+EXIT_DEFERRED = 75
+
+
 def _exit_with_errors(error_lines: list[str]) -> NoReturn:
     for error_line in error_lines:
         print(f"ERROR {error_line}", file=sys.stderr)
     raise SystemExit(1)
+
+
+def _exit_deferred(lake: LakeStore, deferred: CoreBuildDeferred, update_errors: list[str]) -> NoReturn:
+    """Exit with EXIT_DEFERRED when waiting costs nothing, and with 1 when the core that stays in place is damaged."""
+    for reason in deferred.reasons:
+        print(f"DEFERRED {reason}", file=sys.stderr)
+    damage = find_core_damage(lake)
+    if damage is not None:
+        _exit_with_errors(
+            [*update_errors, f"core build deferred until recent games land, but data/core needs repair now: {damage}"]
+        )
+    print("core build deferred until recent games land; data/core was not changed", file=sys.stderr)
+    if update_errors:
+        _exit_with_errors(update_errors)
+    raise SystemExit(EXIT_DEFERRED)
 
 
 @contextmanager
@@ -140,11 +161,6 @@ def _handle_cli_errors() -> Iterator[None]:
         else:
             publish_outcome = "nothing was published; the clean layer is unchanged"
         _exit_with_errors(error.errors + [publish_outcome])
-    except CoreBuildDeferred as error:
-        for reason in error.reasons:
-            print(f"DEFERRED {reason}", file=sys.stderr)
-        print("core build deferred until recent games land; existing core layer is unchanged", file=sys.stderr)
-        raise SystemExit(2) from None
     except CoreBuildFailed as error:
         _exit_with_errors(error.errors + ["nothing was published; the core layer is unchanged"])
     except (LakeLocked, SourceError, ValueError, OSError, yaml.YAMLError) as error:
@@ -255,19 +271,15 @@ def _cmd_status(args: argparse.Namespace) -> None:
             print(f"quality: {error}")
         else:
             if quality_report is None or quality_report.run_id != core_state.run_id:
-                print("quality: no scorecard for this core build; run build-core")
+                print("quality: no quality report for this core build; the next build-core writes one")
             else:
-                outcome_label = "passed" if quality_report.passed else "failed"
-                report_path = lake.manifest_dir / "quality_report.json"
+                warnings = [check for check in quality_report.checks if check.failure_count]
                 print(
-                    f"quality: {outcome_label} ({quality_report.checks_run} checks, "
-                    f"{quality_report.error_count} errors, {quality_report.warning_count} warning(s)); "
-                    f"see {report_path}"
+                    f"quality of the published core build: {len(quality_report.checks)} checks, "
+                    f"{len(warnings)} warning(s); see {lake.manifest_dir / 'quality_report.json'}"
                 )
-                for check in quality_report.checks:
-                    if check.status != "pass":
-                        tag = check.status.upper()
-                        print(f"  {tag} {check.name} ({check.failure_count} failing): {check.description}")
+                for check in warnings:
+                    print(f"  WARN {check.name} ({check.failure_count} failing): {check.description}")
 
 
 def _print_core_summary(summary) -> None:
@@ -287,14 +299,21 @@ def _print_core_summary(summary) -> None:
 
 def _cmd_build_core(args: argparse.Namespace) -> None:
     lake = _open_lake()
-    summary = build_core_tables(lake, dry_run=args.dry_run)
+    try:
+        summary = build_core_tables(lake, dry_run=args.dry_run)
+    except CoreBuildDeferred as deferred:
+        _exit_deferred(lake, deferred, [])
     _print_core_summary(summary)
 
 
 def _cmd_sync(args: argparse.Namespace) -> None:
     catalog = load_catalog(args.catalog)
+    selected_datasets = catalog.select_datasets(None, exclude_names=args.skip)
+    if args.skip is not None and not selected_datasets:
+        raise ValueError("--skip leaves no dataset to update")
     lake = _open_lake()
     source = open_source(catalog, lake, dry_run=args.dry_run)
+    # The errors of a failed update are printed once, at the end, after the core build has had its turn.
     update_errors: list[str] = []
     update_summary = None
     try:
@@ -302,17 +321,19 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             catalog,
             source,
             lake,
+            dataset_names=None if args.skip is None else [dataset.name for dataset in selected_datasets],
             accept_schema_change=args.accept_schema_change,
             dry_run=args.dry_run,
             workers=args.workers,
         )
     except UpdateFailed as error:
-        update_errors = list(error.errors)
-        for error_line in update_errors:
-            print(f"ERROR {error_line}", file=sys.stderr)
+        if error.published_file_count:
+            publish_outcome = f"{error.published_file_count} file(s) were published; run update again for the rest"
+        else:
+            publish_outcome = "nothing was published by update; the clean layer is unchanged"
+        update_errors = [*error.errors, publish_outcome]
     except SourceError as error:
         update_errors = [str(error)]
-        print(f"ERROR {error}", file=sys.stderr)
 
     if args.dry_run:
         if update_summary is not None:
@@ -340,15 +361,11 @@ def _cmd_sync(args: argparse.Namespace) -> None:
         _print_update_summary(update_summary, lake)
     rebuild_reason = core_needs_rebuild(lake)
     if rebuild_reason is not None or (update_summary is not None and update_summary.rebuilt_file_ids):
+        print(f"core: rebuilding ({rebuild_reason or 'clean files changed'})")
         try:
             core_summary = build_core_tables(lake)
         except CoreBuildDeferred as deferred:
-            for reason in deferred.reasons:
-                print(f"DEFERRED {reason}", file=sys.stderr)
-            print("core build deferred until recent games land; existing core layer is unchanged", file=sys.stderr)
-            if update_errors:
-                _exit_with_errors(update_errors)
-            raise SystemExit(2) from None
+            _exit_deferred(lake, deferred, update_errors)
         except CoreBuildFailed as core_error:
             _exit_with_errors(
                 update_errors + core_error.errors + ["nothing was published; the core layer is unchanged"]
@@ -378,6 +395,7 @@ def _cmd_verify(args: argparse.Namespace) -> None:
 def _cmd_unlock(args: argparse.Namespace) -> None:
     del args  # the catalog is not read, so a broken one cannot keep a lock in place
     lake = _open_lake()
+    lake.lock_takeover_path.unlink(missing_ok=True)  # left only by a run killed while clearing an old lock
     try:
         lake.lock_path.unlink()
     except FileNotFoundError:
@@ -447,7 +465,12 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_parser = add_command(
         "sync",
         _cmd_sync,
-        "Run update (with self-healing) and rebuild core tables whenever needed, holding core on recent upstream lag.",
+        "Run update, then build-core when the clean files changed or the core tables need repair.",
+    )
+    sync_parser.add_argument(
+        "--skip",
+        type=_parse_dataset_names,
+        help="Comma-separated dataset names to leave out, e.g. one that is broken upstream.",
     )
     sync_parser.add_argument(
         "--accept-schema-change",

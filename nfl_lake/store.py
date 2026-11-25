@@ -6,10 +6,12 @@
 <root>/core/                                                       joined, normalized core tables
 <root>/manifest/clean_state.json                                   what each clean file was built from
 <root>/manifest/core_state.json                                    the published core build: tables, checksums, clean inputs
-<root>/manifest/quality_report.json                                cached checks, table profiles, and diffs from the last core build
+<root>/manifest/quality_report.json                                checks, empty-value shares and changes of the published core build
 <root>/manifest/listing_cache.json                                 cached GitHub release pages with ETags
 <root>/manifest/runs.jsonl                                         one line per update run
 <root>/_staging/<run_id>/                                          files being fetched and built; removed after the run
+<root>/_core_backup/                                               the previous core tables while a build is publishing
+<root>/_quarantine/raw/...                                         damaged raw snapshots that update moved aside
 <root>/.update.lock                                                present while an update or core build runs
 """
 
@@ -17,14 +19,14 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
 import time
-import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -76,22 +78,20 @@ class CoreState(_CoreRecord):
 
 
 class CheckResultRecord(_CoreRecord):
+    """One check of a published build. Only a `warn` check can have failing rows: a failing `error` check stops
+    the build before anything is recorded."""
+
     name: str
     severity: str
-    status: str  # 'pass', 'warn', or 'fail'
     description: str
     failure_count: int = Field(ge=0)
     sample_rows: list[dict[str, bool | int | float | str | None]] = Field(default_factory=list)
-    query_error: str | None = None
 
 
 class TableQualityRecord(_CoreRecord):
-    rows: int = Field(ge=0)
-    files: int = Field(ge=0)
     season_min: int | None = None
     season_max: int | None = None
-    columns: list[str]
-    null_rates: dict[str, float] = Field(default_factory=dict)
+    null_rates: dict[str, float] = Field(default_factory=dict)  # share of rows that are empty, for chosen columns
 
 
 class TableChangeRecord(_CoreRecord):
@@ -108,16 +108,11 @@ class TableChangeRecord(_CoreRecord):
 
 
 class QualityReport(_CoreRecord):
-    """What `manifest/quality_report.json` holds: the checks, table profiles, and diff of the last core build."""
+    """What `manifest/quality_report.json` holds about the published core build (`run_id` is that of
+    `core_state.json`): its checks, the share of empty values in chosen columns, and what it changed against the
+    build published before it. A dry run or a build that fails its checks writes none."""
 
     run_id: str
-    generated_at: str
-    core_built_at: str
-    code_sha256: str
-    passed: bool
-    checks_run: int = Field(ge=0)
-    error_count: int = Field(ge=0)
-    warning_count: int = Field(ge=0)
     checks: list[CheckResultRecord]
     tables: dict[str, TableQualityRecord]
     changes: dict[str, TableChangeRecord] | None = None
@@ -131,29 +126,42 @@ def format_utc_iso(timestamp: datetime) -> str:
     return timestamp.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _current_process_created_100ns() -> int | None:
-    """Process creation timestamp in 100ns ticks on Windows so PID reuse cannot fool lock checks."""
-    if os.name != "nt":
-        return None
+def _windows_process_state(pid: int) -> tuple[bool, int | None]:
+    """Whether the Windows process with this id is running, and when it started (100 ns ticks, None if unknown).
 
-    class _FileTime(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+    The handle types are declared: left to ctypes' default 32-bit int, a 64-bit handle is cut short and the calls fail.
+    """
+    from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    created, exited, kernel, user = _FileTime(), _FileTime(), _FileTime(), _FileTime()
-    if not kernel32.GetProcessTimes(
-        kernel32.GetCurrentProcess(),
-        ctypes.byref(created),
-        ctypes.byref(exited),
-        ctypes.byref(kernel),
-        ctypes.byref(user),
-    ):
-        return None
-    return (created.dwHighDateTime << 32) | created.dwLowDateTime
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        # Error 87 means no process has this id. Any other refusal, such as access denied, is a running process.
+        return ctypes.get_last_error() != 87, None
+    try:
+        exit_code = wintypes.DWORD()
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != 259:  # STILL_ACTIVE
+            return False, None
+        created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+        if not kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel_time), ctypes.byref(user_time)
+        ):
+            return True, None
+        return True, (created.dwHighDateTime << 32) | created.dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
 
 
-def is_local_process_alive(lock_info: dict) -> bool:
-    """True unless the recorded local process has demonstrably exited (or its PID was reused)."""
+def _lock_holder_is_running(lock_info: dict) -> bool:
+    """False only when the process that wrote the lock has exited, or its id now belongs to another process.
+
+    Anything that cannot be told (another host, no process id, a process this user may not look at) counts as running.
+    """
     pid = lock_info.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return True
@@ -161,30 +169,14 @@ def is_local_process_alive(lock_info: dict) -> bool:
     if isinstance(host, str) and host and host != socket.gethostname():
         return True
     if os.name == "nt":
-
-        class _FileTime(ctypes.Structure):
-            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        handle = kernel32.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER -> dead PID; access denied -> alive
-        try:
-            exit_code = ctypes.c_uint32()
-            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != 259:
-                return False
-            recorded_created = lock_info.get("process_created_100ns")
-            if isinstance(recorded_created, int) and not isinstance(recorded_created, bool):
-                created, exited, kernel, user = _FileTime(), _FileTime(), _FileTime(), _FileTime()
-                if kernel32.GetProcessTimes(
-                    handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)
-                ):
-                    actual_created = (created.dwHighDateTime << 32) | created.dwLowDateTime
-                    if actual_created != recorded_created:
-                        return False
-            return True
-        finally:
-            kernel32.CloseHandle(handle)
+        running, created_100ns = _windows_process_state(pid)
+        recorded_created_100ns = lock_info.get("process_created_100ns")
+        id_was_reused = (
+            isinstance(recorded_created_100ns, int)
+            and created_100ns is not None
+            and created_100ns != recorded_created_100ns
+        )
+        return running and not id_was_reused
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -195,12 +187,7 @@ def is_local_process_alive(lock_info: dict) -> bool:
 
 
 class LakeStore:
-    def __init__(
-        self,
-        root_dir: str | Path,
-        *,
-        is_lock_holder_alive: Callable[[dict], bool] | None = None,
-    ):
+    def __init__(self, root_dir: str | Path):
         self.root_dir = Path(root_dir)
         self.raw_dir = self.root_dir / "raw"
         self.clean_dir = self.root_dir / "clean"
@@ -211,7 +198,7 @@ class LakeStore:
         self.core_backup_dir = self.root_dir / "_core_backup"
         self.quarantine_dir = self.root_dir / "_quarantine"
         self.lock_path = self.root_dir / ".update.lock"
-        self._is_lock_holder_alive = is_lock_holder_alive or is_local_process_alive
+        self.lock_takeover_path = self.root_dir / ".update.lock.takeover"
 
     # paths ---------------------------------------------------------------------------------
     def raw_file_path(self, dataset_name: str, asset_filename: str, updated_at: str, sha256: str) -> Path:
@@ -288,7 +275,7 @@ class LakeStore:
         self._write_json_manifest("core_state.json", core_state.model_dump())
 
     def load_quality_report(self) -> QualityReport | None:
-        """The scorecard written by the last published core build, or None when absent."""
+        """The quality report of the published core build, or None when there is none."""
         report_path = self.manifest_dir / "quality_report.json"
         if not report_path.exists():
             return None
@@ -296,7 +283,7 @@ class LakeStore:
             return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
         except ValueError as error:
             raise ValueError(
-                f"{report_path} is not a quality scorecard written by build-core; run build-core to replace it"
+                f"{report_path} is not a quality report written by build-core; run build-core to replace it"
             ) from error
 
     def save_quality_report(self, quality_report: QualityReport) -> None:
@@ -305,10 +292,6 @@ class LakeStore:
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = self.manifest_dir / filename
-        if filename == "clean_state.json" and dest_path.exists():
-            backup_tmp = self.manifest_dir / f"{filename}.bak.tmp"
-            shutil.copy2(dest_path, backup_tmp)
-            replace_with_retry(backup_tmp, self.manifest_dir / f"{filename}.bak")
         temp_path = self.manifest_dir / f"{filename}.tmp"
         with open(temp_path, "w", encoding="utf-8") as file_handle:
             file_handle.write(json.dumps(payload, indent=1, sort_keys=True))
@@ -325,51 +308,55 @@ class LakeStore:
         except OSError, ValueError, KeyError, TypeError:
             return ""
 
-    def _try_clear_stale_lock(self) -> bool:
+    def _clear_lock_of_exited_process(self) -> bool:
+        """Remove the lock when the process that wrote it has exited. True when it was removed.
+
+        Two starters that both find such a lock must not both remove "it": the second would remove the lock the
+        first has just written. So the lock is read and removed only while holding a second file that one starter
+        at a time can create. A starter that finds that file taken does not clear anything.
+        """
+        try:
+            os.close(os.open(self.lock_takeover_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            return False
         try:
             lock_info = json.loads(self.lock_path.read_text(encoding="utf-8"))
+            if not isinstance(lock_info, dict) or not isinstance(lock_info.get("pid"), int):
+                return False
+            if _lock_holder_is_running(lock_info):
+                return False
+            self.lock_path.unlink(missing_ok=True)
+            return True
         except OSError, ValueError:
             return False
-        if not isinstance(lock_info, dict):
-            return False
-        pid = lock_info.get("pid")
-        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-            return False
-        if self._is_lock_holder_alive(lock_info):
-            return False
-        stale_path = self.lock_path.with_name(f".update.lock.stale.{uuid.uuid4().hex[:6]}")
-        try:
-            os.replace(self.lock_path, stale_path)
-        except OSError:
-            return False
-        stale_path.unlink(missing_ok=True)
-        return True
+        finally:
+            self.lock_takeover_path.unlink(missing_ok=True)
 
     @contextlib.contextmanager
     def acquire_lock(self) -> Iterator[None]:
         self.root_dir.mkdir(parents=True, exist_ok=True)
-        lock_fd: int | None = None
-        for attempt in range(2):
+        try:
+            lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
             try:
+                if not self._clear_lock_of_exited_process():
+                    raise FileExistsError
                 lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                break
             except FileExistsError:
-                if attempt == 0 and self._try_clear_stale_lock():
-                    continue
                 raise LakeLocked(
                     f"{self.lock_path} exists{self._format_lock_holder()}: another update is running, or one was killed. "
                     "If none is running, clear it with `python -m nfl_lake unlock`."
                 ) from None
-        assert lock_fd is not None
         try:
             payload: dict[str, object] = {
                 "pid": os.getpid(),
                 "started": format_utc_iso(utc_now()),
                 "host": socket.gethostname(),
             }
-            created_100ns = _current_process_created_100ns()
-            if created_100ns is not None:
-                payload["process_created_100ns"] = created_100ns
+            if os.name == "nt":  # with the start time a process id that was given to another program is not mistaken
+                _, created_100ns = _windows_process_state(os.getpid())
+                if created_100ns is not None:
+                    payload["process_created_100ns"] = created_100ns
             with os.fdopen(lock_fd, "w") as lock_file:
                 lock_file.write(json.dumps(payload))
             yield
@@ -377,9 +364,9 @@ class LakeStore:
             self.lock_path.unlink(missing_ok=True)
 
 
-def replace_with_retry(src: Path, dst: Path, delays: Sequence[float] = (0.1, 0.3, 0.8)) -> None:
+def replace_with_retry(src: Path, dst: Path) -> None:
     """Move `src` onto `dst`, retrying briefly on transient Windows sharing locks (`PermissionError`)."""
-    for delay in delays:
+    for delay in (0.1, 0.3, 0.8):
         try:
             os.replace(src, dst)
             return
@@ -388,11 +375,40 @@ def replace_with_retry(src: Path, dst: Path, delays: Sequence[float] = (0.1, 0.3
     os.replace(src, dst)
 
 
-def recover_interrupted_core_publish(lake: LakeStore) -> bool:
-    """Restore a backed-up `core/` folder if a previous `build-core` died mid-swap, or remove a finished backup."""
-    if not lake.core_dir.exists() and lake.core_backup_dir.exists():
-        replace_with_retry(lake.core_backup_dir, lake.core_dir)
-        return True
-    if lake.core_dir.exists() and lake.core_backup_dir.exists():
-        shutil.rmtree(lake.core_backup_dir, ignore_errors=True)
-    return False
+def _holds_recorded_core(lake: LakeStore, folder: Path) -> bool:
+    """True when `folder` holds every file `core_state.json` records, each with its recorded checksum."""
+    try:
+        core_state = lake.load_core_state()
+    except ValueError:
+        return False
+    if core_state is None:
+        return False
+    for table_record in core_state.tables.values():
+        for rel_path, recorded_sha256 in table_record.files.items():
+            try:
+                with open(folder / Path(rel_path).relative_to(lake.core_dir.name), "rb") as file_handle:
+                    if hashlib.file_digest(file_handle, "sha256").hexdigest() != recorded_sha256:
+                        return False
+            except OSError:
+                return False
+    return True
+
+
+def recover_interrupted_core_publish(lake: LakeStore) -> None:
+    """Put back the `core/` folder that `core_state.json` records when a `build-core` died while publishing.
+
+    `_core_backup/` exists only between the first move of a publish and its last step. With `core/` missing, the
+    run died between the two moves. With both present, it died before `core_state.json` was saved (the backup is
+    the recorded build, so it goes back) or after (`core/` is the recorded build, so the backup goes).
+    """
+    if not lake.core_backup_dir.exists():
+        return
+    if lake.core_dir.exists():
+        if _holds_recorded_core(lake, lake.core_dir) or not _holds_recorded_core(lake, lake.core_backup_dir):
+            shutil.rmtree(lake.core_backup_dir, ignore_errors=True)
+            return
+        unrecorded_dir = lake.staging_dir / "unrecorded_core"  # the caller empties staging next
+        shutil.rmtree(unrecorded_dir, ignore_errors=True)
+        unrecorded_dir.parent.mkdir(parents=True, exist_ok=True)
+        replace_with_retry(lake.core_dir, unrecorded_dir)
+    replace_with_retry(lake.core_backup_dir, lake.core_dir)

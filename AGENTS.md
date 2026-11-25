@@ -20,7 +20,7 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 
 ## Commands
 
-- `uv sync`, then `uv run pytest`. The suite takes well under a minute, and a test that opens a network connection fails.
+- `uv sync`, then `uv run pytest`. A test that opens a network connection fails.
 - `git config core.hooksPath .githooks`, once per clone; worktrees share it. Before each commit the hook runs `ruff format --check`, `ruff check` and the tests. It stops a commit made on `master`, or one made while files on disk differ from what is staged. `uv run ruff format` lays the code out.
 - `uv run python -m nfl_lake update --dry-run` shows what a run would fetch and rebuild, and writes nothing.
 - `uv run python -m nfl_lake build-core --dry-run` builds and checks the core tables from the real clean layer and prints what would change against the published ones. It is safe for a reviewer: it publishes nothing, takes the lake lock while it runs, and builds in `data/_staging/`, which it empties before and after.
