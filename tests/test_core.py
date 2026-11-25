@@ -352,7 +352,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             pl.lit(0).alias("interception"),
             pl.lit(0).alias("safety"),
             pl.lit(0).alias("defensive_two_point_conv"),
-            *[pl.lit(0).alias(name) for name in ("posteam_score", "posteam_score_post", "defteam_score")],
+            *[pl.lit(0).alias(name) for name in ("posteam_score", "posteam_score_post")],
             pl.lit(None, dtype=pl.String).alias("fumble_recovery_1_player_id"),
             pl.lit(None, dtype=pl.String).alias("td_team"),
             pl.lit(None, dtype=pl.String).alias("td_player_id"),
@@ -1530,7 +1530,7 @@ def test_vegas_implied_totals_and_vig_free_probabilities(lake: LakeStore):
     assert lv_row["team_vig_free_win_probability"] == pytest.approx(expected_home_prob)
 
 
-def test_fumble_recovery_td_split_and_opponent_non_defense_scoring_components(lake: LakeStore):
+def test_fumble_recovery_td_split_and_points_allowed_excluding_offense(lake: LakeStore):
     _populate_valid_clean_lake(lake)
 
     sched_path = lake.clean_file_path("schedules", "games.parquet")
@@ -1596,11 +1596,13 @@ def test_fumble_recovery_td_split_and_opponent_non_defense_scoring_components(la
     tg = pl.read_parquet(lake.core_dir / "team_game.parquet").filter(pl.col("game_id") == GAME_1)
     kc_team = tg.filter(pl.col("team") == "KC").row(0, named=True)
     lv_team = tg.filter(pl.col("team") == "LV").row(0, named=True)
+    # KC allowed 21: OAK's defensive touchdown comes off, the extra point after it does not.
     assert kc_team["opponent_defensive_td_points"] == 6
-    assert kc_team["opponent_defensive_td_pat_points"] == 1
+    assert kc_team["points_allowed_excluding_offense"] == 15
     assert kc_team["defensive_fumble_recovery_tds"] == 0
     assert lv_team["defensive_fumble_recovery_tds"] == 1
     assert lv_team["opponent_defensive_td_points"] == 0
+    assert lv_team["points_allowed_excluding_offense"] == 27
 
 
 def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: LakeStore):

@@ -560,33 +560,24 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
     norm_defteam = normalize_franchise_code_sql("defteam")
     norm_td_team = normalize_franchise_code_sql("td_team")
     query = f"""
-        WITH play_ordered AS (
-            SELECT game_id, play_id, order_sequence,
+        WITH scoring_play AS (
+            SELECT game_id,
                    {norm_posteam} AS posteam,
                    {norm_defteam} AS defteam,
                    play_type, touchdown,
                    {norm_td_team} AS td_team,
                    pass_touchdown, rush_touchdown, fumble, fumble_recovery_1_player_id,
-                   td_player_id, interception, interception_player_id, safety, defensive_two_point_conv,
-                   -- A safety on which the team with the ball gained the points: the defence took the ball away
-                   -- and was downed in its own end zone.
-                   coalesce(posteam_score_post > posteam_score, false) AS safety_for_posteam,
-                   -- The try that follows a touchdown is the next row that holds a try result. A timeout, a penalty
-                   -- or a kick annulled by one can sit in between, so the row straight after is not always it.
-                   lead(CASE WHEN extra_point_result IS NOT NULL OR two_point_conv_result IS NOT NULL
-                             THEN CASE WHEN extra_point_result = 'good' THEN 1
-                                       WHEN two_point_conv_result = 'success' THEN 2 ELSE 0 END END
-                        IGNORE NULLS) OVER in_order AS next_try_points,
-                   lead(CASE WHEN extra_point_result IS NOT NULL OR two_point_conv_result IS NOT NULL
-                             THEN {norm_posteam} END
-                        IGNORE NULLS) OVER in_order AS next_try_team
+                   td_player_id, interception, interception_player_id, safety,
+                   -- A safety is scored by the side whose score rose. That is nearly always the side without the
+                   -- ball; a returner downed in his own end zone after a muffed punt gives it to the punting team.
+                   coalesce(posteam_score_post > posteam_score, false) AS posteam_gained
             FROM read_parquet('{pbp}')
-            WINDOW in_order AS (PARTITION BY game_id ORDER BY order_sequence, play_id)
+            WHERE touchdown = 1 OR safety = 1
         ),
         def_fr AS (
             SELECT game_id, defteam AS team,
                    CAST(count(*) AS INTEGER) AS defensive_fumble_recovery_tds
-            FROM play_ordered
+            FROM scoring_play
             WHERE defteam IS NOT NULL
               AND touchdown = 1 AND fumble = 1
               AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
@@ -596,26 +587,23 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
               AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)
             GROUP BY game_id, defteam
         ),
-        opponent_non_defense_scoring AS (
-            SELECT game_id, posteam AS team,
-                   CAST(6 * count(*) FILTER (
-                       WHERE touchdown = 1 AND td_team = defteam AND play_type IN ('pass', 'run')
-                   ) AS INTEGER) AS opponent_defensive_td_points,
-                   CAST(6 * count(*) FILTER (
-                       WHERE touchdown = 1 AND td_team = defteam AND play_type = 'field_goal'
-                   ) AS INTEGER) AS opponent_fg_return_td_points,
-                   CAST(coalesce(sum(CASE
-                       WHEN touchdown = 1 AND td_team = defteam AND play_type IN ('pass', 'run')
-                        AND next_try_team = defteam
-                       THEN next_try_points
-                       ELSE 0 END), 0) AS INTEGER) AS opponent_defensive_td_pat_points,
-                   CAST(2 * count(*) FILTER (
-                       WHERE safety = 1 AND play_type IN ('pass', 'run', 'no_play') AND NOT safety_for_posteam
-                   ) AS INTEGER) AS opponent_offensive_safety_points,
-                   CAST(2 * count(*) FILTER (WHERE defensive_two_point_conv = 1) AS INTEGER) AS opponent_defensive_2pt_points
-            FROM play_ordered
-            WHERE posteam IS NOT NULL
-            GROUP BY game_id, posteam
+        -- The opponent's points that DraftKings does not count as allowed by a team's defence and special teams
+        -- (catalog/draftkings.yml): touchdowns the opponent's defence scored on a pass or run play, and safeties.
+        opponent_points_not_allowed_by_defense AS (
+            SELECT game_id, team,
+                   CAST(sum(defensive_td_points) AS INTEGER) AS opponent_defensive_td_points,
+                   CAST(sum(safety_points) AS INTEGER) AS opponent_safety_points
+            FROM (
+                SELECT game_id, posteam AS team, 6 AS defensive_td_points, 0 AS safety_points
+                FROM scoring_play
+                WHERE touchdown = 1 AND td_team = defteam AND play_type IN ('pass', 'run')
+                UNION ALL
+                SELECT game_id, CASE WHEN posteam_gained THEN defteam ELSE posteam END, 0, 2
+                FROM scoring_play
+                WHERE safety = 1
+            )
+            WHERE team IS NOT NULL
+            GROUP BY game_id, team
         )
         SELECT
             t.game_id,
@@ -645,15 +633,15 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
             g.wind,
             coalesce(dfr.defensive_fumble_recovery_tds, 0) AS defensive_fumble_recovery_tds,
             coalesce(ond.opponent_defensive_td_points, 0) AS opponent_defensive_td_points,
-            coalesce(ond.opponent_fg_return_td_points, 0) AS opponent_fg_return_td_points,
-            coalesce(ond.opponent_defensive_td_pat_points, 0) AS opponent_defensive_td_pat_points,
-            coalesce(ond.opponent_offensive_safety_points, 0) AS opponent_offensive_safety_points,
-            coalesce(ond.opponent_defensive_2pt_points, 0) AS opponent_defensive_2pt_points,
+            coalesce(ond.opponent_safety_points, 0) AS opponent_safety_points,
+            CAST(CASE WHEN {norm_team} = g.home_team THEN g.away_score ELSE g.home_score END
+                 - coalesce(ond.opponent_defensive_td_points, 0) - coalesce(ond.opponent_safety_points, 0)
+                 AS INTEGER) AS points_allowed_excluding_offense,
             t.* EXCLUDE (game_id, team, opponent_team, season, week, season_type)
         FROM read_parquet('{team_stats}') t
         JOIN read_parquet('{game_path}') g USING (game_id)
         LEFT JOIN def_fr dfr ON dfr.game_id = t.game_id AND dfr.team = {norm_team}
-        LEFT JOIN opponent_non_defense_scoring ond ON ond.game_id = t.game_id AND ond.team = {norm_team}
+        LEFT JOIN opponent_points_not_allowed_by_defense ond ON ond.game_id = t.game_id AND ond.team = {norm_team}
         ORDER BY t.game_id, team
     """
     return _write_cleaned_text_parquet(connection, query, staged_core_dir / "team_game.parquet")
@@ -1506,7 +1494,7 @@ _QUALITY_NULL_RATE_COLUMNS: dict[str, tuple[str, ...]] = {
     "team_game": (
         "team_implied_total",
         "team_vig_free_win_probability",
-        "opponent_defensive_td_points",
+        "points_allowed_excluding_offense",
         "surface",
         "wind",
     ),

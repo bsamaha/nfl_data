@@ -1401,59 +1401,25 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                   AND t.defensive_fumble_recovery_tds IS DISTINCT FROM coalesce(p.def_fr, 0)
             """,
         ),
+        # The build counts these from play-by-play; the opponent's own team stats count them a second way.
         DataCheck(
-            name="core_opponent_non_defense_scoring_valid",
+            name="core_points_allowed_excluding_offense_agrees_with_opponent_stats",
             severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, opponent non-defense scoring components are non-null, >= 0, and <= points_allowed",
+            description=f"For {STRICT_MIN_SEASON}+, the opponent defensive touchdowns and safeties that team_game takes off points_allowed equal the opponent's own def_tds + defensive_fumble_recovery_tds and def_safeties, and points_allowed_excluding_offense lies between 0 and points_allowed",
             query=f"""
-                SELECT game_id, team, points_allowed, opponent_defensive_td_points, opponent_fg_return_td_points,
-                       opponent_defensive_td_pat_points, opponent_offensive_safety_points, opponent_defensive_2pt_points
-                FROM read_parquet('{team_game}')
-                WHERE season >= {STRICT_MIN_SEASON}
+                SELECT t.game_id, t.team, t.points_allowed, t.points_allowed_excluding_offense,
+                       t.opponent_defensive_td_points, o.def_tds, o.defensive_fumble_recovery_tds,
+                       t.opponent_safety_points, o.def_safeties
+                FROM read_parquet('{team_game}') t
+                LEFT JOIN read_parquet('{team_game}') o ON o.game_id = t.game_id AND o.team = t.opponent
+                WHERE t.season >= {STRICT_MIN_SEASON}
                   AND (
-                      opponent_defensive_td_points IS NULL OR opponent_fg_return_td_points IS NULL
-                      OR opponent_defensive_td_pat_points IS NULL OR opponent_offensive_safety_points IS NULL
-                      OR opponent_defensive_2pt_points IS NULL
-                      OR opponent_defensive_td_points < 0 OR opponent_fg_return_td_points < 0
-                      OR opponent_defensive_td_pat_points < 0 OR opponent_offensive_safety_points < 0
-                      OR opponent_defensive_2pt_points < 0
-                      OR opponent_defensive_td_points + opponent_fg_return_td_points + opponent_defensive_td_pat_points
-                         + opponent_offensive_safety_points + opponent_defensive_2pt_points > points_allowed
+                      t.opponent_defensive_td_points
+                          IS DISTINCT FROM 6 * (o.def_tds + o.defensive_fumble_recovery_tds)
+                      OR t.opponent_safety_points IS DISTINCT FROM 2 * o.def_safeties
+                      OR t.points_allowed_excluding_offense IS NULL
+                      OR t.points_allowed_excluding_offense NOT BETWEEN 0 AND t.points_allowed
                   )
-            """,
-        ),
-        # The try's points from the scoreboard, not from the rows the build reads: the scoring team's score at its
-        # next kickoff, less its score before the touchdown and the six points of the touchdown itself.
-        DataCheck(
-            name="core_points_after_defensive_td_match_score",
-            severity="error",
-            description="team_game.opponent_defensive_td_points + opponent_defensive_td_pat_points equal what the opponent's score rose by between each of its defensive touchdowns and its next kickoff",
-            query=f"""
-                WITH ordered AS (
-                    SELECT game_id, play_type, touchdown, {normalize_franchise_code_sql("posteam")} AS posteam,
-                           {normalize_franchise_code_sql("defteam")} AS defteam, {normalize_franchise_code_sql("td_team")} AS td_team,
-                           defteam_score,
-                           lead(CASE WHEN play_type = 'kickoff' THEN defteam_score END IGNORE NULLS) OVER in_order
-                               AS kicking_team_score_at_next_kickoff,
-                           lead(CASE WHEN play_type = 'kickoff' THEN {normalize_franchise_code_sql("defteam")} END IGNORE NULLS)
-                               OVER in_order AS team_kicking_off_next
-                    FROM read_parquet('{clean_pbp}')
-                    WINDOW in_order AS (PARTITION BY game_id ORDER BY order_sequence, play_id)
-                ),
-                by_score AS (
-                    SELECT game_id, posteam AS team,
-                           sum(kicking_team_score_at_next_kickoff - defteam_score) AS points_by_score,
-                           -- A touchdown on a half's last play has no kickoff of its own to read the score at.
-                           bool_and(coalesce(team_kicking_off_next = defteam, false)) AS every_td_has_its_kickoff
-                    FROM ordered
-                    WHERE touchdown = 1 AND td_team = defteam AND play_type IN ('pass', 'run')
-                    GROUP BY game_id, posteam
-                )
-                SELECT s.game_id, s.team, t.opponent_defensive_td_points, t.opponent_defensive_td_pat_points, s.points_by_score
-                FROM by_score s
-                JOIN read_parquet('{team_game}') t USING (game_id, team)
-                WHERE s.every_td_has_its_kickoff
-                  AND t.opponent_defensive_td_points + t.opponent_defensive_td_pat_points IS DISTINCT FROM s.points_by_score
             """,
         ),
         DataCheck(
@@ -1625,6 +1591,16 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                       OR tg.def_sacks IS DISTINCT FROM 3
                       OR tg.def_interceptions IS DISTINCT FROM 3
                       OR tg.def_tds IS DISTINCT FROM 2
+                  )
+                UNION ALL
+                -- Cleveland allowed 41, 12 of them on Denver's two interception returns; the two kicks after count.
+                SELECT 'anchor_8_cle_points_allowed_excluding_offense', g.game_id
+                FROM g
+                LEFT JOIN tg ON g.game_id = tg.game_id AND tg.team = 'CLE'
+                WHERE g.game_id = '2024_13_CLE_DEN'
+                  AND (
+                      tg.points_allowed IS DISTINCT FROM 41
+                      OR tg.points_allowed_excluding_offense IS DISTINCT FROM 29
                   )
                 UNION ALL
                 -- Anchor 7: Saquon Barkley 2024_09_JAX_PHI

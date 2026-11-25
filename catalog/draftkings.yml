@@ -1,6 +1,7 @@
 # DraftKings NFL scoring and lineup rules. No code reads this file yet.
 # The previous team copied the values from the DraftKings rules pages and labelled them 2025-04 (best ball)
-# and 2025-09 (classic, showdown). They have not been re-checked for the 2026 season.
+# and 2025-09 (classic, showdown). The offense, dst and classic entries were compared with the text of the
+# NFL Classic rules page on 25 Nov 2026 and agree with it. Kicker, showdown and best ball were not re-checked.
 
 # Points for offensive players. The same in classic, showdown and best ball.
 offense:
@@ -21,6 +22,8 @@ offense:
   offensive_fumble_recovery_tds: 6
 
 # Team defense and special teams. Used in classic and showdown.
+# A fumble recovery also goes to a team's defense when its offense recovers a fumble by the opposing defense,
+# as after an offensive turnover.
 dst:
   sacks: 1
   interceptions: 2
@@ -38,6 +41,16 @@ dst:
     "21-27": 0
     "28-34": -1
     "35+": -4
+  # Points allowed are only those given up while the defense or special teams is on the field. The rules list
+  # what counts: rushing, passing and offensive fumble-recovery touchdowns; punt, kickoff and field-goal return
+  # touchdowns; blocked field-goal and blocked punt touchdowns; two-point conversions and extra points, with
+  # no exception for the one after a touchdown that does not count; returns of a two-point or extra-point try;
+  # and field goals. Not listed, so not counted: a touchdown the opponent's defense scores on an interception
+  # or fumble return, and a safety. core/team_game.points_allowed_excluding_offense holds the result.
+  # The rules do not name a safety on a punt or kickoff, or a touchdown off a botched punt or field-goal snap,
+  # where special teams gave up the points. This project leaves both out, as it does every other safety and
+  # fumble-return touchdown. That is a reading of the list, not a statement in the rules.
+  points_allowed_excludes: [opponent_defensive_return_tds, opponent_safeties]
 
 # Kickers. Used in showdown only.
 kicker:
@@ -50,6 +63,7 @@ contest_formats:
   classic:
     salary_cap: 50000
     lineup_slots: {QB: 1, RB: 2, WR: 3, TE: 1, FLEX: 1, DST: 1}
+    min_nfl_games: 2
     flex_positions: [RB, WR, TE]
 
   showdown:
