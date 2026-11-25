@@ -205,6 +205,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
     schedules = sql_path(clean_dir / "schedules" / "games.parquet")
     pbp = sql_path(clean_dir / "pbp" / "*.parquet")
     open_air_stadiums = ", ".join(f"'{stadium}'" for stadium in _OPEN_AIR_STADIUMS_ABROAD)
+    team_stats = sql_path(clean_dir / "stats_team_week" / "*.parquet")
     query = f"""
         WITH play_venue AS (
             SELECT game_id, min(stadium) AS stadium, min(weather) AS weather
@@ -235,6 +236,25 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             FROM read_parquet('{schedules}') s
             LEFT JOIN usual_stadium usual USING (season, home_team)
             LEFT JOIN play_venue USING (game_id)
+        ),
+        -- Whether both teams have team stats whose scoring adds up to their score. Upstream merges both teams of
+        -- 16 Jacksonville home games of 2001-2002 into the visitor's row, so a consumer can leave those games out.
+        box_scores AS (
+            SELECT t.game_id,
+                   count(*) = 2 AND bool_and(coalesce(
+                       6 * (coalesce(t.passing_tds, 0) + coalesce(t.rushing_tds, 0) + coalesce(t.def_tds, 0)
+                            + coalesce(t.special_teams_tds, 0) + coalesce(t.fumble_recovery_tds, 0))
+                       + 3 * coalesce(t.fg_made, 0) + coalesce(t.pat_made, 0)
+                       + 2 * (coalesce(t.rushing_2pt_conversions, 0) + coalesce(t.receiving_2pt_conversions, 0)
+                              + coalesce(t.def_2pt_made, 0) + coalesce(t.def_safeties, 0))
+                       = CASE {normalize_team_sql("t.team")}
+                             WHEN {normalize_team_sql("s.home_team")} THEN s.home_score
+                             WHEN {normalize_team_sql("s.away_team")} THEN s.away_score
+                         END,
+                       false)) AS add_up
+            FROM read_parquet('{team_stats}') t
+            JOIN read_parquet('{schedules}') s USING (game_id)
+            GROUP BY t.game_id
         ),
         sched AS (
             SELECT listed.* EXCLUDE (temp, wind),
@@ -271,6 +291,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             result,
             total,
             overtime,
+            CASE WHEN home_score IS NOT NULL THEN coalesce(box_scores.add_up, false) END AS box_scores_add_up,
             location,
             div_game,
             spread_line,
@@ -300,6 +321,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             pfr,
             espn
         FROM sched
+        LEFT JOIN box_scores USING (game_id)
         ORDER BY game_id
     """
     return _copy_query_to_parquet(connection, query, staged_core_dir / "game.parquet")

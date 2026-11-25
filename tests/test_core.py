@@ -523,6 +523,7 @@ def test_build_core_publishes_all_seven_tables_and_normalizes_sources(lake: Lake
     games = pl.read_parquet(lake.core_dir / "game.parquet").sort("game_id")
     assert games["home_team"].to_list() == ["LV", "BUF"]
     assert games["away_team"].to_list() == ["KC", "LA"]
+    assert games["box_scores_add_up"].to_list() == [True, True]
     assert games["kickoff_utc"].to_list() == [
         datetime(2025, 9, 7, 17, 0, tzinfo=UTC),
         datetime(2026, 2, 8, 23, 30, tzinfo=UTC),

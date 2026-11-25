@@ -62,6 +62,15 @@ CORE_TABLE_KEYS = {
     "depth_chart_snapshot": ("dt", "team", "pos_id", "pos_rank"),
 }
 _HISTORICAL_PLAYLESS_GAMES = "'1999_01_BAL_STL', '2000_03_SD_KC', '2000_06_BUF_MIA'"
+# Played games whose team stats do not add up to the score: the three above have none, upstream merges both teams of
+# 16 Jacksonville home games into the visitor's row, and 2011_13_DET_NO counts each team's rushing touchdowns twice.
+_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP = (
+    _HISTORICAL_PLAYLESS_GAMES
+    + ", '2001_01_PIT_JAX', '2001_02_TEN_JAX', '2001_03_CLE_JAX', '2001_06_BUF_JAX', '2001_09_CIN_JAX'"
+    + ", '2001_11_BAL_JAX', '2001_12_GB_JAX', '2001_16_KC_JAX', '2002_01_IND_JAX', '2002_04_NYJ_JAX'"
+    + ", '2002_05_PHI_JAX', '2002_08_HOU_JAX', '2002_10_WAS_JAX', '2002_13_PIT_JAX', '2002_14_CLE_JAX'"
+    + ", '2002_16_TEN_JAX', '2011_13_DET_NO'"
+)
 # The first season in which every cross-source identity holds with no exception; section 6 of
 # docs/DATA_VERIFICATION.md gives the measurements.
 STRICT_MIN_SEASON = 2016
@@ -606,6 +615,16 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                 HAVING count(*) >= 100
                    AND (count(text_temp) < 0.5 * count(*)
                         OR count(*) FILTER (WHERE abs(schedule_temp - text_temp) <= 3) < 0.95 * count(text_temp))
+            """,
+        ),
+        DataCheck(
+            name="core_box_scores_add_up_except_known_games",
+            severity="error",
+            description="Every played game's team stats add up to its score, except 20 known games before 2012",
+            query=f"""
+                SELECT game_id, season
+                FROM read_parquet('{game}')
+                WHERE box_scores_add_up = false AND game_id NOT IN ({_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP})
             """,
         ),
         DataCheck(

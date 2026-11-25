@@ -190,7 +190,7 @@ Built into `data/core/` by `python -m nfl_lake build-core`, gated by publish-tim
 
 | Table | Key | Built from |
 |---|---|---|
-| `game.parquet` | `game_id` | Schedules: kickoff in UTC (`kickoff_utc`), teams in current 32 codes, lines, rest, roof, surface |
+| `game.parquet` | `game_id` | Schedules: kickoff in UTC (`kickoff_utc`), teams in current 32 codes, lines, rest, roof, surface, venue and weather corrected from play-by-play, and `box_scores_add_up` (false where the team stats do not add up to the score) |
 | `team_game.parquet` | `game_id, team` | Team stats joined to `game` for opponent, `is_home`, `location` (`Neutral` at a neutral site), `points_scored`/`points_allowed`, `favored_by` (+ if team is favored), and `total_line` |
 | `player.parquet` | `gsis_id` | Players with normalized `latest_team`/`draft_team`, enriched with latest `sleeper_id` and `yahoo_id` from `weekly_rosters` |
 | `player_game.parquet` | `game_id, player_id` | Every player with a stat line or a snap in the game: player stats, plus snaps named through that week's roster or `players.pfr_id`, plus Next Gen Stats (with Super Bowl week `22→21` / `23→22` alignment), plus PFR advanced stats where present, matched on the PFR ID of the snap row. `location` comes from `game`, and `roster_position` is the player's position on that week's roster (2016 on), where `position` is upstream's label for him today. A player with snaps and no stat line (2013 on) has `has_stat_line` false, the values of an empty stat line, and the right team even in a game that `snap_counts` lists under the other team. A share upstream publishes as NaN or infinity is null |
