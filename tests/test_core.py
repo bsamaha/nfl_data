@@ -1151,15 +1151,27 @@ def test_build_core_blocks_duplicate_pfr_bridge_id(lake: LakeStore):
 
 def test_pinned_anchor_game_without_its_pinned_player_row_blocks_the_build(lake: LakeStore):
     _populate_valid_clean_lake(lake)
-    # Super Bowl LVIII is pinned to Patrick Mahomes's stat line. Here it is on the schedule as a game not yet
-    # played, so the missing pinned row is the only fault.
-    _add_unplayed_game(lake, "2023_22_SF_KC")
+    for game_id in (
+        "2015_01_CIN_OAK",
+        "2025_01_ARI_NO",
+        "2025_10_BAL_MIN",
+        "2024_03_CAR_LV",
+        "2024_15_NYJ_JAX",
+        "2023_22_SF_KC",
+        "2025_10_ARI_SEA",
+        "2024_13_CLE_DEN",
+        "2024_09_JAX_PHI",
+        "2024_01_NYJ_SF",
+        "2025_03_NYJ_TB",
+    ):
+        _add_unplayed_game(lake, game_id)
 
     with pytest.raises(CoreBuildFailed) as exc_info:
         build_core_tables(lake)
 
     assert exc_info.value.report is not None
     assert {outcome.name for outcome in exc_info.value.report.errors} == {"core_anchor_games_exact"}
+    assert exc_info.value.report.errors[0].failure_count == 14
 
 
 def test_clean_file_that_core_cannot_read_fails_the_build_without_publishing(lake: LakeStore, monkeypatch):
