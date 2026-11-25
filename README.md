@@ -126,6 +126,8 @@ Snap counts and PFR advanced stats name a player by Pro Football Reference (PFR)
 
 `player_week_status` writes each injury label one way where upstream spells it several ways (`right Shoulder`, `Right Shoulder`). `Not injury related - resting player`, one of the most common practice entries, is a rest day, not an injury. `injury_report_modified_utc` is UTC in every season. Upstream marks its own column as UTC as well, but through the 2020 season that column holds US Pacific clock time; `docs/DATA_VERIFICATION.md` has the measurements.
 
+The participation columns of `play` (who was on the field, formation, coverage; 2016 to 2025, none yet for 2026) come from another source from 2023, and some changed what they hold. The personnel strings changed format, so filter on `offense_rb_count`, `offense_te_count`, `offense_wr_count` and the three `defense_*_count` columns, which read both formats alike. `was_pressure`, `number_of_pass_rushers`, `time_to_throw`, `route` and the coverage columns are kept on dropbacks only, as upstream has them through 2022. `offense_formation` and `route` use other words from 2023; section 2.11 of `docs/DATA_VERIFICATION.md` lists both.
+
 If querying `data/clean/` directly, join games on `game_id`, not on team codes; `docs/SOURCE_INVENTORY.md` explains why.
 
 ### The catalog

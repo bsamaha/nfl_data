@@ -150,6 +150,22 @@ Every text column of every core table is trimmed of spaces, tabs and line breaks
 - `injuries.practice_status` is a line break followed by spaces on `210` rows from 2016.
 - `22` labels of `report_primary_injury` and `36` of `practice_primary_injury` differ only by case or spaces (`right Shoulder` and `Right Shoulder`). `player_week_status` writes each label the way it is written most often across its four injury columns, preferring a spelling that starts with a capital letter.
 
+### 2.11 Participation Before and After 2023 (`pbp_participation` → `play`)
+Participation comes from another source from the 2023 season on (FTN, as the licence section of `README.md` says). Several columns keep their name and change what they hold.
+
+- **Personnel strings:** through 2022 they name groups (`1 RB, 1 TE, 3 WR`; `4 DL, 2 LB, 5 DB`), from 2023 every position (`1 C, 2 G, 1 QB, 1 RB, 2 T, 1 TE, 3 WR`; `3 CB, 2 DE, 2 DT, 1 FS, 1 MLB, 1 OLB, 1 SS`). A filter on `1 RB, 1 TE, 3 WR` finds `58.5–61.9%` of 2020–2022 pass and run plays and `0.0%` from 2023. Through 2022 only scrimmage plays carry personnel; from 2023 kickoffs, punts and kicks do too.
+- **Counts read both formats:** `offense_rb_count` adds `RB` and `FB`; `defense_dl_count` adds `DL`, `DE`, `DT` and `NT`; `defense_lb_count` adds `LB`, `ILB`, `MLB` and `OLB`; `defense_db_count` adds `DB`, `CB`, `FS`, `SS` and `S`. They are empty on kickoffs, punts and kicks in every season. On pass and run plays, `2016–2025`:
+
+| Seasons | 1 RB and 1 TE | WR | DL | LB | DB |
+|---|---|---|---|---|---|
+| `2016–2022` | `59.8–64.7%` | `2.53–2.60` | `3.15–3.41` | `2.70–3.02` | `4.79–4.89` |
+| `2023–2025` | `58.8–64.1%` | `2.47–2.60` | `3.08–3.22` | `2.93–3.15` | `4.77–4.89` |
+
+- **Fields about a pass:** through 2022 `was_pressure`, `number_of_pass_rushers`, `time_to_throw`, `route` and the coverage columns are filled on dropbacks (`qb_dropback = 1`) and on almost no other play. From 2023 `was_pressure` is filled on `92.0%` of other plays and `number_of_pass_rushers` on `90.4%`, so a pressure rate over all plays falls for no football reason. `play` keeps all of them on dropbacks only, in every season. The pressure rate on dropbacks is `28.0%` through 2022 and `30.0%` from 2023.
+- **Player counts:** through 2022, `23,792` plays have an `n_offense` of `0` and `23,784` an `n_defense` of `0`, with no player ids, meaning not recorded; `play` holds null there.
+- **Not unified:** `offense_formation` is `SHOTGUN`, `SINGLEBACK`, `I_FORM`, `EMPTY`, `PISTOL`, `JUMBO` or `WILDCAT` through 2022 and `SHOTGUN`, `UNDER CENTER` or `PISTOL` from 2023, and `route` changes words too. That `SINGLEBACK`, `I_FORM` and `JUMBO` are under-center formations is an inference, so no shared column is built. `ngs_air_yards` has no values from 2023, and no participation file exists for 2026 yet.
+- **Check:** `core_personnel_counts_steady_across_seasons` fails when, in a season with `1,000` or more pass and run plays with personnel, 1 RB and 1 TE are on less than `40%` or more than `80%` of them, or defenses average fewer than `4.5` or more than `5.2` defensive backs.
+
 ---
 
 ## 3. Calibrated check rules
@@ -191,6 +207,7 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 | **Shape & Joins** | `core_keys_unique` | `error` | all | Primary key unique + non-null on all 7 core tables. |
 | **Shape & Joins** | `core_zero_join_fanout` | `error` | all | `count(game) == count(schedules)`, `count(player) == count(players)`, `count(play) == count(pbp)`, `count(depth_chart_snapshot) == count(depth_charts)`, `count(team_game) == 2 * count(played games in game)` (`2016+`). For `player_game`: rows with `has_stat_line` `== count(stats_player_week)`, and all rows `==` the stat lines plus the `snap_counts` rows whose player the build names and who have no stat line in that game (Sections 2.4 and 2.8). |
 | **Shape & Joins** | `core_one_game_per_player_week` | `error` | all | No player has `player_game` rows in two games of one week (Section 2.8). |
+| **Standardization** | `core_personnel_counts_steady_across_seasons` | `error` | seasons with participation | 1 RB and 1 TE on `40–80%` of pass and run plays, and `4.5–5.2` defensive backs on average (measured: `58.8–64.7%`, `4.77–4.89`; Section 2.11). |
 | **Shape & Joins** | `core_passers_are_quarterbacks_on_the_roster` | `error` | `2016+` | At least `99%` of `player_game` rows with `10` or more pass attempts have `roster_position` `QB` (measured: `100%`; Section 2.9). |
 | **Shape & Joins** | `core_team_game_symmetry` | `error` | `2016+` | Every played game has exactly 2 `team_game` rows (1 home, 1 away) with matching reciprocal `opponent`. |
 | **Shape & Joins** | `core_players_bridge_ids_unique` | `error` | all | `players.pfr_id` and `players.espn_id` have `0` duplicates among non-null values. |

@@ -293,6 +293,9 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 lateral_rushing_yards pass_touchdown rush_touchdown"""
             ),
             orient="row",
+        ).with_columns(
+            pl.when(pl.col("passing_yards") > 0).then(pl.lit("pass")).otherwise(pl.lit("run")).alias("play_type"),
+            (pl.col("passing_yards") > 0).cast(pl.Float64).alias("qb_dropback"),
         ),
     )
 
@@ -701,6 +704,55 @@ def test_an_injury_label_upstream_spells_two_ways_is_written_one_way(lake: LakeS
 
     status_frame = pl.read_parquet(lake.core_dir / "player_week_status.parquet")
     assert status_frame["report_primary_injury"].drop_nulls().unique().to_list() == ["Right Shoulder"]
+
+
+def _add_participation(lake: LakeStore, play_id: float, **values: str | float | bool) -> None:
+    """Add a participation row for another play of Game 1, like the one the clean lake has but for `values`."""
+    participation_path = lake.clean_file_path("pbp_participation", "pbp_participation_2025.parquet")
+    participation = pl.read_parquet(participation_path)
+    added_play = participation.head(1).with_columns(
+        pl.lit(play_id).alias("play_id"), *[pl.lit(value).alias(name) for name, value in values.items()]
+    )
+    pl.concat([participation, added_play]).write_parquet(participation_path)
+
+
+def test_personnel_counts_read_the_same_from_both_upstream_formats(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # Through 2022 upstream writes personnel by group, and from 2023 it lists every position.
+    _rewrite_clean(
+        lake,
+        "pbp_participation",
+        "pbp_participation_2025.parquet",
+        pl.lit("1 RB, 1 TE, 3 WR").alias("offense_personnel"),
+        pl.lit("4 DL, 2 LB, 5 DB").alias("defense_personnel"),
+    )
+    _add_participation(
+        lake,
+        play_id=4.0,
+        offense_personnel="1 C, 2 G, 1 QB, 1 RB, 2 T, 1 TE, 3 WR",
+        defense_personnel="2 DE, 2 DT, 1 MLB, 1 OLB, 3 CB, 1 FS, 1 SS",
+    )
+
+    build_core_tables(lake)
+
+    plays = pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet")
+    personnel = plays.filter(pl.col("offense_personnel").is_not_null()).sort("play_id")
+    counts = ["offense_rb_count", "offense_te_count", "offense_wr_count"]
+    counts += ["defense_dl_count", "defense_lb_count", "defense_db_count"]
+    assert personnel.select(counts).rows() == [(1, 1, 3, 4, 2, 5), (1, 1, 3, 4, 2, 5)]
+
+
+def test_a_pass_play_field_is_empty_on_a_run_play(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # From 2023 upstream fills was_pressure on run plays too; through 2022 it is empty there.
+    _add_participation(lake, play_id=2.0, was_pressure=False)
+
+    build_core_tables(lake)
+
+    plays = pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet")
+    run_play = plays.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 2.0))
+    assert run_play["play_type"].item() == "run"
+    assert run_play["was_pressure"].item() is None
 
 
 def _give_a_linemans_pfr_id_to_a_namesake(lake: LakeStore, career_year: int) -> None:

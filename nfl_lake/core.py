@@ -97,6 +97,20 @@ _FLOAT_COLUMN_TYPES = frozenset({"FLOAT", "DOUBLE"})
 # The last season whose injury report times upstream holds as US Pacific clock time; section 2.7 of
 # docs/DATA_VERIFICATION.md gives the measurements.
 _LAST_SEASON_WITH_PACIFIC_REPORT_TIMES = 2020
+# Each personnel count, with the personnel column it reads and the position words it adds up. Through 2022 upstream
+# writes groups (`1 RB, 1 TE, 3 WR`, `4 DL, 2 LB, 5 DB`); from 2023 it lists each position (`1 C, 2 G, 1 QB, 1 RB,
+# 1 FB, ...`, `2 DE, 2 DT, 1 OLB, 1 ILB, 3 CB, 1 FS, 1 SS`). Section 2.11 of docs/DATA_VERIFICATION.md shows both
+# read the same.
+_PERSONNEL_COUNTS = {
+    "offense_rb_count": ("offense_personnel", "RB|FB"),
+    "offense_te_count": ("offense_personnel", "TE"),
+    "offense_wr_count": ("offense_personnel", "WR"),
+    "defense_dl_count": ("defense_personnel", "DL|DE|DT|NT"),
+    "defense_lb_count": ("defense_personnel", "LB|ILB|MLB|OLB"),
+    "defense_db_count": ("defense_personnel", "DB|CB|FS|SS|S|SAF"),
+}
+# Through 2022 upstream writes personnel on scrimmage plays only, so the counts leave these out in every season.
+_SPECIAL_TEAMS_PLAY_TYPES = "'kickoff', 'punt', 'extra_point', 'field_goal'"
 
 
 class CoreBuildFailed(Exception):
@@ -491,7 +505,13 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
 
 
 def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
-    """Build per-season `core/play/play_<season>.parquet` so peak RAM stays low."""
+    """Build per-season `core/play/play_<season>.parquet` so peak RAM stays low.
+
+    Participation changed source with the 2023 season, and these columns are put on one footing: the personnel
+    counts read both formats of the personnel strings alike, the fields about a pass are empty on a play that is
+    not a dropback (from 2023 upstream fills them on runs too), and a player count of 0, which means not recorded,
+    is empty.
+    """
     total_rows = 0
     for pbp_path in sorted((clean_dir / "pbp").glob("*.parquet")):
         season_match = re.fullmatch(r"play_by_play_(\d{4})", pbp_path.stem)
@@ -504,22 +524,32 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
         ftn_path = clean_dir / "ftn_charting" / f"ftn_charting_{season}.parquet"
 
         if part_path.exists():
-            part_select = """
+            personnel_counts = ",\n".join(
+                f"""CASE WHEN p.play_type IN ({_SPECIAL_TEAMS_PLAY_TYPES}) THEN NULL
+                         WHEN NULLIF(trim(part.{personnel_column}), '') IS NOT NULL THEN coalesce(list_sum(list_transform(
+                             regexp_extract_all(part.{personnel_column}, '(\\d+) (?:{position_words})(?:,|$)', 1),
+                             lambda players: CAST(players AS INTEGER))), 0)
+                    END AS {count_column}"""
+                for count_column, (personnel_column, position_words) in _PERSONNEL_COUNTS.items()
+            )
+            on_dropback = "p.qb_dropback = 1"
+            part_select = f"""
                 part.offense_formation,
                 part.offense_personnel,
                 part.defenders_in_box,
                 part.defense_personnel,
-                part.number_of_pass_rushers,
-                part.n_offense,
-                part.n_defense,
+                {personnel_counts},
+                CASE WHEN {on_dropback} THEN part.number_of_pass_rushers END AS number_of_pass_rushers,
+                NULLIF(part.n_offense, 0) AS n_offense,
+                NULLIF(part.n_defense, 0) AS n_defense,
                 part.offense_players,
                 part.defense_players,
-                part.ngs_air_yards,
-                part.time_to_throw,
-                part.was_pressure,
-                part.route,
-                part.defense_man_zone_type,
-                part.defense_coverage_type
+                CASE WHEN {on_dropback} THEN part.ngs_air_yards END AS ngs_air_yards,
+                CASE WHEN {on_dropback} THEN part.time_to_throw END AS time_to_throw,
+                CASE WHEN {on_dropback} THEN part.was_pressure END AS was_pressure,
+                CASE WHEN {on_dropback} THEN part.route END AS route,
+                CASE WHEN {on_dropback} THEN part.defense_man_zone_type END AS defense_man_zone_type,
+                CASE WHEN {on_dropback} THEN part.defense_coverage_type END AS defense_coverage_type
             """
             part_join = (
                 f"LEFT JOIN read_parquet('{sql_path(part_path)}') part "
@@ -531,6 +561,12 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
                 CAST(NULL AS VARCHAR) AS offense_personnel,
                 CAST(NULL AS INTEGER) AS defenders_in_box,
                 CAST(NULL AS VARCHAR) AS defense_personnel,
+                CAST(NULL AS INTEGER) AS offense_rb_count,
+                CAST(NULL AS INTEGER) AS offense_te_count,
+                CAST(NULL AS INTEGER) AS offense_wr_count,
+                CAST(NULL AS INTEGER) AS defense_dl_count,
+                CAST(NULL AS INTEGER) AS defense_lb_count,
+                CAST(NULL AS INTEGER) AS defense_db_count,
                 CAST(NULL AS INTEGER) AS number_of_pass_rushers,
                 CAST(NULL AS INTEGER) AS n_offense,
                 CAST(NULL AS INTEGER) AS n_defense,

@@ -521,6 +521,25 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                 HAVING count(*) FILTER (WHERE roster_position IS DISTINCT FROM 'QB') > 0.01 * count(*)
             """,
         ),
+        # Upstream changed the personnel strings in 2023, and a filter on the old string found no play after it. The
+        # counts read both formats, so what they say about a season stays in a narrow band (2016-2025: 1 RB and 1 TE
+        # on 58.8-64.7% of plays, 4.77-4.89 defensive backs on average).
+        DataCheck(
+            name="core_personnel_counts_steady_across_seasons",
+            severity="error",
+            description="In every season with participation, 1 RB and 1 TE are on 40-80% of pass and run plays, and defenses average 4.5-5.2 defensive backs",
+            query=f"""
+                SELECT season, count(*) AS plays,
+                       round(avg((offense_rb_count = 1 AND offense_te_count = 1)::INTEGER), 3) AS share_1_rb_1_te,
+                       round(avg(defense_db_count), 2) AS average_defensive_backs
+                FROM read_parquet('{play}')
+                WHERE play_type IN ('pass', 'run') AND offense_rb_count IS NOT NULL AND defense_db_count IS NOT NULL
+                GROUP BY season
+                HAVING count(*) >= 1000
+                   AND (avg((offense_rb_count = 1 AND offense_te_count = 1)::INTEGER) NOT BETWEEN 0.4 AND 0.8
+                        OR avg(defense_db_count) NOT BETWEEN 4.5 AND 5.2)
+            """,
+        ),
         DataCheck(
             name="core_team_game_symmetry",
             severity="error",
