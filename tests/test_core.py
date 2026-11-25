@@ -162,7 +162,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             orient="row",
         ).with_columns(
             pl.col("player_id").str.slice(-2).alias("position"),  # QB, RB or WR
-            pl.col("player_id").alias("player_display_name"),
+            pl.col("player_id").str.replace(r"^00-(.+)(..)$", "$1 $2").alias("player_display_name"),  # `LV QB`
             *[pl.lit(0.0).alias(column_name) for column_name in _names("target_share air_yards_share wopr")],
             *[
                 pl.lit(0).alias(column_name)
@@ -642,6 +642,15 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
     assert lv_qb_w1["team"].item() == "LV"
     assert lv_qb_w1["ngs_pass_attempts"].item() == 30
     assert lv_qb_w1["roster_position"].item() == "QB"  # the position on that week's roster
+
+    # one name for one thing in every table: the position today, the position that week, the name written out
+    availability = pl.read_parquet(lake.core_dir / "player_week_availability.parquet")
+    lv_qb_week_1 = availability.filter((pl.col("gsis_id") == "00-LVQB") & (pl.col("week") == 1))
+    assert lv_qb_week_1["roster_position"].item() == lv_qb_w1["roster_position"].item()
+    assert lv_qb["career_position"].item() == lv_qb_w1["career_position"].item() == "QB"
+    assert lv_qb["full_name"].item() == lv_qb_w1["full_name"].item()
+    for table in (players, player_game, availability):
+        assert not {"position", "display_name", "player_display_name", "player_name"} & set(table.columns)
 
     # player_game: a player with snaps and no stat line still has a row, with zeros where a stat line has them
     snaps_only = player_game.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-OAKOL1"))
@@ -1681,7 +1690,7 @@ def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: Lak
         (pl.col("espn_id") == "7001") & (pl.col("snapshot_utc") == datetime(2025, 9, 7, 15, 0, tzinfo=UTC))
     ).row(0, named=True)
     assert pre_k["gsis_id"] == "00-LVK"
-    assert pre_k["player_name"] == "LV K"
+    assert pre_k["full_name"] == "LV K"
     assert pre_k["depth_position"] == "K"
     assert pre_k["pos_rank"] == 1
 
@@ -1699,7 +1708,7 @@ def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: Lak
     assert lv_game_dc.height == 6  # the whole 15:00 chart, not the one-row chart of 15:30
     assert set(lv_game_dc["source_kind"].to_list()) == {"snapshot"}
     assert "K" in lv_game_dc["depth_position"].to_list()
-    assert lv_game_dc.filter(pl.col("gsis_id") == "00-LVK")["player_name"].item() == "LV K"
+    assert lv_game_dc.filter(pl.col("gsis_id") == "00-LVK")["full_name"].item() == "LV K"
 
     kc_st_k = game_dc.filter(
         (pl.col("game_id") == GAME_1)
