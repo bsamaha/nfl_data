@@ -15,6 +15,7 @@ CHAT_WORDS = re.compile(
 MACHINE_PATHS = re.compile(r"file:///|\b[A-Za-z]:[\\/]Users[\\/]|/c/Users/", re.IGNORECASE)
 RETIRED_TERMS = re.compile(
     r"clean_state\.json|\.update\.lock|data[/\\]rejects|"
+    r"pipeline\.py|\bnfl_lake\.pipeline\b|from \.pipeline\b|"
     r"\bplayer_week_status\b|\breject_null_keys\b|\bmax_row_drop\b|\bmax_reject_share\b|"
     r"win_prob_novig\b|"
     r"\bopp_(?:def_td|fg_return_td|def_td_pat|off_safety|def_2pt)_points\b|"
