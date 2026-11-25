@@ -38,6 +38,7 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 
 - Keep the repo small. Add a file, dependency, option or helper only when something needs it now, and delete what nothing uses.
 - Names say what a thing is: no abbreviations a reader has to guess. Words invented in a chat ("Strategy 1", "Option A", "Tier 2", "Stage 4", "checkbook") do not go in code or docs, because the reader has not seen the chat. Name what the thing does. `tests/test_rules_for_docs.py` fails on these words and on local file paths.
+- Keep comments to external upstream or library quirks that the code cannot show (prefer pointing to `docs/DATA_VERIFICATION.md`), public docstrings, and rule-specific suppressions that guard real correctness. Do not use a comment to explain confusing internal code or warn "do not remove": refactor the code or encode the rule in `nfl_lake/checks.py` or `tests/`, and run the `no-comments` skill on your branch diff before committing or handing off.
 - Measure before you claim. A statement about upstream or GitHub behaviour, about atomicity, or about a speed-up goes in only with a measurement on real files. Label an inference as one.
 - Leave out numbers that go stale by themselves, such as test counts, run times and download sizes. A measured number about the data says what it was measured on.
 - Tests assert outcomes: files on disk, which files were fetched or rebuilt, counts, exit codes. `tests/test_rules_for_tests.py` fails a test that pins message wording, reads log lines, patches or mocks anything, or reaches for a private name, and says what to do instead. When you correct a test for a new reason, add the reason there.
@@ -87,3 +88,4 @@ Do not raise these again in a review:
 - `docs/SOURCE_INVENTORY.md`: what each nflverse file holds, and the core tables.
 - `docs/DATA_VERIFICATION.md`: the measured numbers behind the core checks, team-code and join maps, DraftKings scoring differences, and pinned real games.
 - `.githooks/pre-commit`: the checks a commit must pass.
+- `.agents/skills/no-comments/SKILL.md` (and `.claude/skills/no-comments/SKILL.md`): audits branch-diff comments and suppressions with a fresh read-only subagent.

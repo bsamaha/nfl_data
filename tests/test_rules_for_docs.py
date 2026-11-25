@@ -22,7 +22,17 @@ RETIRED_TERMS = re.compile(
     r"\bdef_fumble_recovery_tds\b|\bpfr_rec_rat\b|\bscorecard\b",
     re.IGNORECASE,
 )
-CHECKED_FILES = ("*.md", "docs/*.md", "catalog/*.yml", "nfl_lake/*.py", "tests/*.py", "pyproject.toml", ".githooks/*")
+CHECKED_FILES = (
+    "*.md",
+    "docs/*.md",
+    ".agents/skills/*/*.md",
+    ".claude/skills/*/*.md",
+    "catalog/*.yml",
+    "nfl_lake/*.py",
+    "tests/*.py",
+    "pyproject.toml",
+    ".githooks/*",
+)
 WHERE_THE_RULE_LIVES = {"AGENTS.md", Path(__file__).name}
 
 
