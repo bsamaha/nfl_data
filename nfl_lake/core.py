@@ -31,6 +31,8 @@ from .changes import TableChange, compare_table
 from .checks import (
     CORE_TABLE_KEYS,
     NGS_WEEK_AS_SCHEDULE_WEEK,
+    TEMPERATURE_IN_WEATHER_TEXT,
+    WIND_IN_WEATHER_TEXT,
     CheckReport,
     build_clean_health_checks,
     build_core_checks,
@@ -109,6 +111,24 @@ _PERSONNEL_COUNTS = {
     "defense_lb_count": ("defense_personnel", "LB|ILB|MLB|OLB"),
     "defense_db_count": ("defense_personnel", "DB|CB|FS|SS|S|SAF"),
 }
+# Stadiums abroad with no roof over the field, by the names schedules and play-by-play use. The schedule gives some
+# neutral-site games the roof of the home team's stadium ('dome' at the Melbourne Cricket Ground in 2026).
+_OPEN_AIR_STADIUMS_ABROAD = (
+    "Allianz Arena",
+    "Arena Corinthians",
+    "Azteca Stadium",
+    "Croke Park",
+    "Estadio Banorte",
+    "FC Bayern Munich Stadium",
+    "Maracana Stadium",
+    "Melbourne Cricket Ground",
+    "Olympic Stadium",
+    "Stade de France",
+    "Tottenham Hotspur Stadium",
+    "Tottenham Stadium",
+    "Twickenham Stadium",
+    "Wembley Stadium",
+)
 # Through 2022 upstream writes personnel on scrimmage plays only, so the counts leave these out in every season.
 _SPECIAL_TEAMS_PLAY_TYPES = "'kickoff', 'punt', 'extra_point', 'field_goal'"
 
@@ -174,8 +194,63 @@ def _require_clean_inputs(clean_dir: Path) -> None:
 
 
 def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
+    """One row per game from the schedule, with the venue and weather corrected where play-by-play knows better.
+
+    The 2025 schedule puts neutral-site games at the home team's own stadium (the Sao Paulo game at SoFi Stadium);
+    play-by-play names the real venue, and the stadium id, roof and surface of such a game are unknown. A
+    neutral-site game at an open-air stadium abroad is outdoors whatever the schedule's roof says. Where the
+    schedule has no temperature or wind for an outdoor game, play-by-play's weather text often has them.
+    Section 2.13 of docs/DATA_VERIFICATION.md has the measurements.
+    """
     schedules = sql_path(clean_dir / "schedules" / "games.parquet")
+    pbp = sql_path(clean_dir / "pbp" / "*.parquet")
+    open_air_stadiums = ", ".join(f"'{stadium}'" for stadium in _OPEN_AIR_STADIUMS_ABROAD)
     query = f"""
+        WITH play_venue AS (
+            SELECT game_id, min(stadium) AS stadium, min(weather) AS weather
+            FROM read_parquet('{pbp}')
+            GROUP BY game_id
+        ),
+        usual_stadium AS (
+            SELECT season, home_team, first(stadium_id ORDER BY home_games DESC, stadium_id) AS stadium_id
+            FROM (
+                SELECT season, home_team, stadium_id, count(*) AS home_games
+                FROM read_parquet('{schedules}')
+                WHERE location = 'Home'
+                GROUP BY season, home_team, stadium_id
+            )
+            GROUP BY season, home_team
+        ),
+        listed AS (
+            SELECT s.* EXCLUDE (stadium_id, stadium, roof, surface),
+                   (s.location = 'Neutral' AND s.game_type != 'SB' AND s.stadium_id = usual.stadium_id)
+                       AS at_home_stadium_on_paper,
+                   s.stadium_id AS listed_stadium_id,
+                   s.stadium AS listed_stadium,
+                   s.roof AS listed_roof,
+                   s.surface AS listed_surface,
+                   play_venue.stadium AS play_stadium,
+                   TRY_CAST(regexp_extract(play_venue.weather, '{TEMPERATURE_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_temp,
+                   TRY_CAST(regexp_extract(play_venue.weather, '{WIND_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_wind
+            FROM read_parquet('{schedules}') s
+            LEFT JOIN usual_stadium usual USING (season, home_team)
+            LEFT JOIN play_venue USING (game_id)
+        ),
+        sched AS (
+            SELECT listed.* EXCLUDE (temp, wind),
+                   CASE WHEN at_home_stadium_on_paper THEN NULL ELSE listed_stadium_id END AS stadium_id,
+                   CASE WHEN at_home_stadium_on_paper THEN coalesce(play_stadium, listed_stadium)
+                        ELSE listed_stadium END AS stadium,
+                   CASE WHEN location = 'Neutral'
+                         AND (CASE WHEN at_home_stadium_on_paper THEN play_stadium ELSE listed_stadium END)
+                             IN ({open_air_stadiums}) THEN 'outdoors'
+                        WHEN at_home_stadium_on_paper THEN NULL
+                        ELSE listed_roof END AS roof,
+                   CASE WHEN at_home_stadium_on_paper THEN NULL ELSE listed_surface END AS surface,
+                   temp AS listed_temp,
+                   wind AS listed_wind
+            FROM listed
+        )
         SELECT
             game_id,
             season,
@@ -210,8 +285,8 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             away_rest,
             roof,
             surface,
-            temp,
-            wind,
+            coalesce(listed_temp, CASE WHEN roof IN ('outdoors', 'open') THEN text_temp END) AS temp,
+            coalesce(listed_wind, CASE WHEN roof IN ('outdoors', 'open') THEN text_wind END) AS wind,
             home_qb_id,
             away_qb_id,
             home_qb_name,
@@ -224,7 +299,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             old_game_id,
             pfr,
             espn
-        FROM read_parquet('{schedules}') sched
+        FROM sched
         ORDER BY game_id
     """
     return _copy_query_to_parquet(connection, query, staged_core_dir / "game.parquet")
@@ -513,7 +588,11 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
     counts read both formats of the personnel strings alike, the fields about a pass are empty on a play that is
     not a dropback (from 2023 upstream fills them on runs too), and a player count of 0, which means not recorded,
     is empty.
+
+    The game's venue and weather (`game_stadium`, `stadium_id`, `roof`, `surface`, `temp`, `wind`) come from the
+    `game` table, so a play agrees with its game after the corrections made there.
     """
+    game_path = sql_path(staged_core_dir / "game.parquet")
     total_rows = 0
     for pbp_path in sorted((clean_dir / "pbp").glob("*.parquet")):
         season_match = re.fullmatch(r"play_by_play_(\d{4})", pbp_path.stem)
@@ -642,7 +721,16 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
         query = f"""
             SELECT
                 p.* EXCLUDE (home_team, away_team, posteam, defteam)
-                    REPLACE (CAST(p.play_id AS INTEGER) AS play_id, CAST(p.game_date AS DATE) AS game_date),
+                    REPLACE (
+                        CAST(p.play_id AS INTEGER) AS play_id,
+                        CAST(p.game_date AS DATE) AS game_date,
+                        g.stadium AS game_stadium,
+                        g.stadium_id AS stadium_id,
+                        g.roof AS roof,
+                        g.surface AS surface,
+                        g.temp AS temp,
+                        g.wind AS wind
+                    ),
                 {normalize_team_sql("p.home_team")} AS home_team,
                 {normalize_team_sql("p.away_team")} AS away_team,
                 {normalize_team_sql("p.posteam")} AS posteam,
@@ -650,6 +738,7 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
                 {part_select},
                 {ftn_select}
             FROM read_parquet('{sql_path(pbp_path)}') p
+            LEFT JOIN read_parquet('{game_path}') g ON g.game_id = p.game_id
             {part_join}
             {ftn_join}
             ORDER BY p.game_id, p.play_id

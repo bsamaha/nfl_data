@@ -46,6 +46,7 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Useful columns:** `gameday`, `gametime`, `game_type`, `week`, scores, `spread_line`, `total_line`, moneylines, `away_rest`, `home_rest`, `roof`, `surface`, `temp`, `wind`, starting QB IDs, coaches, `stadium_id`.
 - **Betting lines:** `spread_line` and `total_line` are present for every game from 1999 to 2025. Both moneylines are null for every game from 1999 to 2005, for 135 games in 2006–2009 and for one game in 2017. For the season in progress, lines exist for played games and only the nearest scheduled ones (28 of 121 unplayed games on the check date).
 - **Kickoff time:** `gameday` and `gametime` are strings in US Eastern time with no zone. `gametime` is null for all of 1999. Convert to UTC when building the game table.
+- **Venue and weather:** the 2025 file puts its seven international games at the home team's own stadium, and some 2026 neutral-site games carry the home team's roof (`dome` at the Melbourne Cricket Ground). `temp` and `wind` are empty for 91 of 198 outdoor games in 2022 and most of 2026; play-by-play's `weather` text has them. Section 2.13 of `docs/DATA_VERIFICATION.md` says how `game` corrects both.
 - **Quirks:** `game_type` is `REG`, `WC`, `DIV`, `CON` or `SB`, where most other sources use `REG` and `POST`. `roof` is an empty string for 18 games. 2026 rows are regular-season only; playoff rows appear later.
 - **Other IDs:** `old_game_id`, `pfr` and `espn` are always filled. `gsis` is 99% filled, `pff` 62%, `ftn` 26%.
 

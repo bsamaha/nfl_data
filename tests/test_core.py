@@ -304,6 +304,10 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             .then(pl.lit("2025-09-07"))
             .otherwise(pl.lit("2026-02-08"))
             .alias("game_date"),
+            pl.lit("Cloudy Temp: 59° F, Humidity: 77%, Wind: SSE 8 mph").alias("weather"),
+            *[pl.lit("x").alias(name) for name in ("stadium", "game_stadium", "stadium_id", "roof", "surface")],
+            pl.lit(0).alias("temp"),
+            pl.lit(0).alias("wind"),
         ),
     )
 
@@ -621,6 +625,7 @@ def test_dry_run_reports_what_a_build_would_change_and_publishes_nothing(lake: L
     game_change = changes.pop("game")
     assert (game_change.added_rows, game_change.removed_rows, game_change.changed_rows) == (1, 0, 2)
     assert game_change.changed_columns == {"stadium": 2}
+    assert changes.pop("play").changed_columns == {"game_stadium": 6}  # every play carries its game's stadium
     assert all(change.unchanged for change in changes.values())
     assert not summary.published and _hash_core_files(lake) == published
 
@@ -703,6 +708,27 @@ def test_padded_and_blank_text_from_upstream_is_trimmed_or_empty_in_core(lake: L
 
     games = pl.read_parquet(lake.core_dir / "game.parquet").sort("game_id")
     assert games["surface"].to_list() == ["grass", None]
+
+
+def test_an_outdoor_game_without_a_temperature_takes_it_from_the_weather_text(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # As for 91 of 198 outdoor games in 2022: the schedule has no temperature or wind, play-by-play's text has both.
+    _rewrite_clean(
+        lake,
+        "schedules",
+        "games.parquet",
+        pl.lit("outdoors").alias("roof"),
+        pl.lit(None, dtype=pl.Int64).alias("temp"),
+        pl.lit(None, dtype=pl.Int64).alias("wind"),
+    )
+
+    build_core_tables(lake)
+
+    games = pl.read_parquet(lake.core_dir / "game.parquet")
+    assert games["temp"].to_list() == [59, 59]
+    assert games["wind"].to_list() == [8, 8]
+    plays = pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet")
+    assert plays["temp"].unique().to_list() == [59]  # each play agrees with its game
 
 
 def test_an_injury_label_upstream_spells_two_ways_is_written_one_way(lake: LakeStore):

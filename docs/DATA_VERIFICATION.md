@@ -172,6 +172,12 @@ Participation comes from another source from the 2023 season on (FTN, as the lic
 - **Past 0 and 1:** `air_yards_share` runs from `-3.0` to `4.0` (`10,914` rows outside 0–1, `6,921` of them from 2016) and `wopr` from `-1.82` to `2.90`, because a team's air yards can be near zero or negative. `ngs_rec_intended_air_yards_share` runs from `-0.22` to `1.49`, and `pfr_pass_times_pressured_pct` and `pfr_def_completion_pct` exceed 1 on one row each.
 - **Sign:** `sack_yards_lost` holds `-91` to `0`, the yards play-by-play gives the sacks (Cleveland's three sacks in `2024_13_CLE_DEN` total `-22` in both). `def_sack_yards` is positive.
 
+### 2.13 Venue and Weather (`schedules` + play-by-play → `game`)
+- **Neutral sites listed at home:** all `7` international games of 2025 and `2026_05_PHI_JAX` carry the home team's usual `stadium_id` (the Sao Paulo game at `LAX01`, SoFi Stadium, roof `dome`). Play-by-play's `stadium` names the real venue: Arena Corinthians, Croke Park, Tottenham Hotspur Stadium, Wembley Stadium, Olympic Stadium, Bernabeu. `game` takes that name and leaves `stadium_id` and `surface` empty for those `8` games, since the schedule's are the home team's.
+- **Roof:** a neutral-site game at one of the open-air stadiums abroad listed in `nfl_lake/core.py` is `outdoors`. That changes `7` games, among them the Melbourne Cricket Ground, Stade de France and Munich games of 2026, which the schedule lists as `dome`. The 2025 Madrid game, whose stadium has a roof that closes, has an empty roof.
+- **Weather text:** where both have a temperature, play-by-play's weather text (`Temp: 59° F, ... Wind: SSE 8 mph`) matches the schedule in `4,585` of `4,843` outdoor games and is within 3°F in `200` more. `game` fills a temperature or wind the schedule lacks from that text, for outdoor and open-roof games only: `322` temperatures (`91` in 2022, `39` in 2023, `72` in 2026) and `312` winds. `6` played outdoor games are still without a temperature. `team_game` and `play` take these values from `game`.
+- **Check:** `core_weather_text_agrees_with_schedule` fails when the text has a temperature for fewer than half of the games where the schedule has one, or agrees within 3°F for fewer than `95%` of them, as it would if the text changed form.
+
 ---
 
 ## 3. Calibrated check rules
@@ -213,6 +219,7 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 | **Shape & Joins** | `core_keys_unique` | `error` | all | Primary key unique + non-null on all 7 core tables. |
 | **Shape & Joins** | `core_zero_join_fanout` | `error` | all | `count(game) == count(schedules)`, `count(player) == count(players)`, `count(play) == count(pbp)`, `count(depth_chart_snapshot) == count(depth_charts)`, `count(team_game) == 2 * count(played games in game)` (`2016+`). For `player_game`: rows with `has_stat_line` `== count(stats_player_week)`, and all rows `==` the stat lines plus the `snap_counts` rows whose player the build names and who have no stat line in that game (Sections 2.4 and 2.8). |
 | **Shape & Joins** | `core_one_game_per_player_week` | `error` | all | No player has `player_game` rows in two games of one week (Section 2.8). |
+| **Standardization** | `core_weather_text_agrees_with_schedule` | `error` | all | Where the schedule has a temperature, the weather text has one for at least half of the games and agrees within 3°F for at least `95%` of them (measured: `98.8%`; Section 2.13). |
 | **Standardization** | `core_ngs_percentages_from_0_to_1` | `error` | all | The median of each of the four Next Gen Stats percentages in `player_game` lies in `0.05–1` (measured: `0.152`, `0.645`, `0.200`, `0.261`; Section 2.12). |
 | **Standardization** | `core_personnel_counts_steady_across_seasons` | `error` | seasons with participation | 1 RB and 1 TE on `40–80%` of pass and run plays, and `4.5–5.2` defensive backs on average (measured: `58.8–64.7%`, `4.77–4.89`; Section 2.11). |
 | **Shape & Joins** | `core_passers_are_quarterbacks_on_the_roster` | `error` | `2016+` | At least `99%` of `player_game` rows with `10` or more pass attempts have `roster_position` `QB` (measured: `100%`; Section 2.9). |

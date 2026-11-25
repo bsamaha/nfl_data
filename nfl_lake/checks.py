@@ -70,6 +70,9 @@ NGS_WEEK_AS_SCHEDULE_WEEK = (
     "CASE WHEN season_type = 'POST' AND ((season <= 2020 AND week = 22) OR (season >= 2021 AND week = 23)) "
     "THEN week - 1 ELSE week END"
 )
+# Play-by-play's weather text, such as 'Cloudy Temp: 59° F, Humidity: 77%, Wind: SSE 8 mph': degrees and mph.
+TEMPERATURE_IN_WEATHER_TEXT = r"Temp: (-?\d+)"
+WIND_IN_WEATHER_TEXT = r"Wind: [A-Za-z]* ?(\d+) ?mph"
 _SAMPLE_ROW_LIMIT = 5  # failing rows kept from each check to show what failed
 
 
@@ -557,6 +560,29 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                 )
                 WHERE NOT (pass_aggressiveness BETWEEN 0.05 AND 1 AND pass_expected_completion BETWEEN 0.05 AND 1
                            AND rush_8_in_the_box BETWEEN 0.05 AND 1 AND receiving_intended_air_yards_share BETWEEN 0.05 AND 1)
+            """,
+        ),
+        # game fills a missing temperature from play-by-play's weather text. Where the schedule has one too, the two
+        # agree within 3 degrees in 98.8% of games; a change to the text would show here first.
+        DataCheck(
+            name="core_weather_text_agrees_with_schedule",
+            severity="error",
+            description="Where the schedule has a temperature, the weather text has one for at least half of the games and agrees within 3 degrees F for at least 95% of those",
+            query=f"""
+                WITH both_sources AS (
+                    SELECT s.temp AS schedule_temp,
+                           TRY_CAST(regexp_extract(w.weather, '{TEMPERATURE_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_temp
+                    FROM read_parquet('{clean_schedules}') s
+                    JOIN (SELECT game_id, min(weather) AS weather FROM read_parquet('{clean_pbp}') GROUP BY game_id) w
+                      USING (game_id)
+                    WHERE s.temp IS NOT NULL
+                )
+                SELECT count(*) AS games_with_schedule_temp, count(text_temp) AS with_text_temp,
+                       count(*) FILTER (WHERE abs(schedule_temp - text_temp) <= 3) AS within_3_degrees
+                FROM both_sources
+                HAVING count(*) >= 100
+                   AND (count(text_temp) < 0.5 * count(*)
+                        OR count(*) FILTER (WHERE abs(schedule_temp - text_temp) <= 3) < 0.95 * count(text_temp))
             """,
         ),
         DataCheck(
