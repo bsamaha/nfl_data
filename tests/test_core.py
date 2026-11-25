@@ -669,6 +669,40 @@ def test_a_share_upstream_could_not_compute_is_empty_in_player_game(lake: LakeSt
     assert target_shares["00-LVWR"] == 0.25
 
 
+def test_padded_and_blank_text_from_upstream_is_trimmed_or_empty_in_core(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # As upstream writes 'grass ' for 93 games of 2021, and a line break with spaces as a practice status.
+    _rewrite_clean(
+        lake,
+        "schedules",
+        "games.parquet",
+        pl.when(pl.col("game_id") == GAME_1).then(pl.lit("grass ")).otherwise(pl.lit("\n    ")).alias("surface"),
+    )
+
+    build_core_tables(lake)
+
+    games = pl.read_parquet(lake.core_dir / "game.parquet").sort("game_id")
+    assert games["surface"].to_list() == ["grass", None]
+
+
+def test_an_injury_label_upstream_spells_two_ways_is_written_one_way(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    _rewrite_clean(
+        lake,
+        "injuries",
+        "injuries_2025.parquet",
+        pl.when(pl.col("gsis_id") == "00-LVQB")
+        .then(pl.lit("right Shoulder"))
+        .otherwise(pl.lit("Right Shoulder"))
+        .alias("report_primary_injury"),
+    )
+
+    build_core_tables(lake)
+
+    status_frame = pl.read_parquet(lake.core_dir / "player_week_status.parquet")
+    assert status_frame["report_primary_injury"].drop_nulls().unique().to_list() == ["Right Shoulder"]
+
+
 def _give_a_linemans_pfr_id_to_a_namesake(lake: LakeStore, career_year: int) -> None:
     """Upstream players gives the PFR id of Kansas City's first lineman to an older player of the same name."""
     players_path = lake.clean_file_path("players", "players.parquet")

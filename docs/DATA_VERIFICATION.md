@@ -141,6 +141,15 @@ The weekly roster pairs a PFR id with a gsis id for each player-week from 2016. 
 - **What it means:** every passer with `10` or more attempts from 2016 to 2026 is a `QB` on that week's roster (`6,045` of `6,045`). Kickers with a field goal attempt are `K` in `99.44%` of games and punters with a punt `P` in `99.45%`; the rest are emergency kicks and punts.
 - **Check:** `core_passers_are_quarterbacks_on_the_roster` fails when fewer than `99%` of passers with `10` or more attempts are `QB` on that week's roster. A week of rosters not yet published costs `0.53%` of those rows; a team whose rows miss the roster costs about `3%`.
 
+### 2.10 Text in the Core Tables
+Every text column of every core table is trimmed of spaces, tabs and line breaks, and empty text is null. What upstream writes:
+
+- `schedules.surface` is `'grass '` on `93` games of 2021, which split grass in two in a `GROUP BY` of `game` and `team_game`.
+- Play-by-play's `surface` is `''` on `24,914` plays and `'grass '` on `16,231`. Participation writes `''` for an empty `route` (`79,651` plays), `defense_man_zone_type` (`69,869`), `offense_players` and `defense_players` (`23,792` and `23,784`) and the personnel strings (`580`).
+- `players.college_name` is `''` for `94` players.
+- `injuries.practice_status` is a line break followed by spaces on `210` rows from 2016.
+- `22` labels of `report_primary_injury` and `36` of `practice_primary_injury` differ only by case or spaces (`right Shoulder` and `Right Shoulder`). `player_week_status` writes each label the way it is written most often across its four injury columns, preferring a spelling that starts with a capital letter.
+
 ---
 
 ## 3. Calibrated check rules

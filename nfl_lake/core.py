@@ -122,9 +122,32 @@ def _open_utc_duckdb() -> duckdb.DuckDBPyConnection:
     return connection
 
 
+def _clean_text_sql(column_expr: str) -> str:
+    """The text without the spaces, tabs and line breaks around it, and NULL where nothing is left."""
+    return f"NULLIF(trim({column_expr}, ' ' || chr(9) || chr(10) || chr(13)), '')"
+
+
+def _quote_name(column_name: str) -> str:
+    return '"' + column_name.replace('"', '""') + '"'
+
+
 def _copy_query_to_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
+    """Write the rows of `query` to `dest_path` with every text column cleaned by `_clean_text_sql`.
+
+    Upstream pads a few values (`'grass '`, a line break as a practice status) and writes `''` for some empty ones,
+    and either splits one value into two groups, so no core table holds them.
+    """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    connection.execute(f"COPY ({query}) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+    relation = connection.sql(query)
+    selects = ", ".join(
+        f"{_clean_text_sql(_quote_name(column_name))} AS {_quote_name(column_name)}"
+        if str(column_type) == "VARCHAR"
+        else _quote_name(column_name)
+        for column_name, column_type in zip(relation.columns, relation.types, strict=True)
+    )
+    connection.execute(
+        f"COPY (SELECT {selects} FROM ({query})) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+    )
     return int(connection.sql(f"SELECT count(*) FROM read_parquet('{sql_path(dest_path)}')").fetchall()[0][0])
 
 
@@ -171,8 +194,8 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             under_odds,
             home_rest,
             away_rest,
-            NULLIF(roof, '') AS roof,
-            NULLIF(surface, '') AS surface,
+            roof,
+            surface,
             temp,
             wind,
             home_qb_id,
@@ -636,15 +659,32 @@ def _build_player_week_status_table(
                 {normalize_team_sql("team")} AS team,
                 gsis_id,
                 position,
-                report_primary_injury,
-                report_secondary_injury,
+                {_clean_text_sql("report_primary_injury")} AS report_primary_injury,
+                {_clean_text_sql("report_secondary_injury")} AS report_secondary_injury,
                 report_status,
-                practice_primary_injury,
-                practice_secondary_injury,
+                {_clean_text_sql("practice_primary_injury")} AS practice_primary_injury,
+                {_clean_text_sql("practice_secondary_injury")} AS practice_secondary_injury,
                 practice_status,
                 {report_modified} AS injury_report_modified_utc
             FROM read_parquet('{injuries}', union_by_name=true)
             WHERE CAST(season AS INTEGER) >= 2016
+        ),
+        -- Upstream writes some labels several ways ('right Shoulder', 'Right Shoulder'). Each is written the way it
+        -- is written most often across the four columns, preferring a spelling that starts with a capital letter.
+        injury_label AS (
+            SELECT lower(label) AS label_key,
+                   first(label ORDER BY regexp_matches(label, '^[A-Z]') DESC, uses DESC, label) AS spelling
+            FROM (
+                SELECT label, count(*) AS uses
+                FROM (
+                    SELECT unnest([report_primary_injury, report_secondary_injury,
+                                   practice_primary_injury, practice_secondary_injury]) AS label
+                    FROM inj
+                )
+                WHERE label IS NOT NULL
+                GROUP BY label
+            )
+            GROUP BY lower(label)
         )
         SELECT
             coalesce(wr.season, inj.season) AS season,
@@ -657,15 +697,20 @@ def _build_player_week_status_table(
             wr.roster_status,
             wr.status_description_abbr,
             wr.jersey_number,
-            inj.report_primary_injury,
-            inj.report_secondary_injury,
+            coalesce(report_primary.spelling, inj.report_primary_injury) AS report_primary_injury,
+            coalesce(report_secondary.spelling, inj.report_secondary_injury) AS report_secondary_injury,
             inj.report_status,
-            inj.practice_primary_injury,
-            inj.practice_secondary_injury,
+            coalesce(practice_primary.spelling, inj.practice_primary_injury) AS practice_primary_injury,
+            coalesce(practice_secondary.spelling, inj.practice_secondary_injury) AS practice_secondary_injury,
             inj.practice_status,
             inj.injury_report_modified_utc
         FROM wr
         FULL OUTER JOIN inj USING (season, week, team, gsis_id)
+        LEFT JOIN injury_label report_primary ON report_primary.label_key = lower(inj.report_primary_injury)
+        LEFT JOIN injury_label report_secondary ON report_secondary.label_key = lower(inj.report_secondary_injury)
+        LEFT JOIN injury_label practice_primary ON practice_primary.label_key = lower(inj.practice_primary_injury)
+        LEFT JOIN injury_label practice_secondary
+            ON practice_secondary.label_key = lower(inj.practice_secondary_injury)
         ORDER BY season, week, team, gsis_id
     """
     return _copy_query_to_parquet(connection, query, staged_core_dir / "player_week_status.parquet")

@@ -105,7 +105,7 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **In-season:** yes. The 2026 file had rows for weeks 1–11.
 - **Schema breaks:** `season` and `week` are doubles before 2021. From 2025 the file gains `season_type` and loses `date_modified`.
 - **Point in time:** through 2024, `date_modified` shows when the row last changed, and 78% of 2024 rows were last changed on a Friday. So the file is the final weekly report, not a daily history. The value is marked as UTC in every season, but through the 2020 season it holds US Pacific clock time, seven or eight hours behind; `player_week_status` converts those seasons. From 2025 there is no timestamp at all, so the only way to know what a report said on a given day is to snapshot it yourself.
-- **Values:** `report_status` is null, `Questionable`, `Out` or `Doubtful`, plus 6 rows with `Note` in 2024. Practice status is spelled out in full.
+- **Values:** `report_status` is null, `Questionable`, `Out` or `Doubtful`, plus 6 rows with `Note` in 2024. Practice status is spelled out in full, and on 210 rows from 2016 it is a line break followed by spaces. Some injury labels come in several spellings that differ only by case or spaces (`right Shoulder`, `Right Shoulder`); `player_week_status` writes each one way.
 
 ### Depth charts
 
@@ -195,6 +195,8 @@ Built into `data/core/` by `python -m nfl_lake build-core`, gated by publish-tim
 | `play/play_<season>.parquet` | `game_id, play_id` | Play-by-play partitioned per season with normalized teams, plus participation (`2016+`), plus FTN charting (`2022+`) |
 | `player_week_status.parquet` | `season, week, team, gsis_id` | `FULL OUTER JOIN` of `weekly_rosters` (`2016+`) and `injuries` (`2016+`) so injury-only rows are preserved. `injury_report_modified_utc` is the injuries `date_modified` in UTC (seasons through 2020 converted from Pacific clock time), which upstream publishes through 2024 only |
 | `depth_chart_snapshot.parquet` | `dt, team, pos_id, pos_rank` | Snapshot depth charts (`2025+`), parsed `snapshot_utc`, and missing `gsis_id` values rescued via `players.espn_id` |
+
+In every core table, text has no spaces or line breaks around it and empty text is null.
 
 Week-based depth charts and weekly rosters before 2016 need a deduplication rule before they can be loaded. Decide whether they are worth it once the first features exist.
 

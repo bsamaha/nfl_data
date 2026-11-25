@@ -116,7 +116,7 @@ print(
 )
 ```
 
-In `data/core/`, every team column uses the 32 current NFL team codes (`LV`, `LAC`, `LA`), `game.kickoff_utc` is UTC, `team_game.favored_by` is positive when that team is favored, `game.spread_line` is upstream's and is positive when the home team is favored, and `player_game` already includes snaps, Next Gen Stats (with Super Bowl week offsets fixed), and PFR advanced stats. `is_home` marks the home team on paper even at a neutral site, so `team_game` and `player_game` also carry the game's `location`: `Neutral` for every Super Bowl and for games away from both teams' stadiums, such as those abroad. Upstream marks four of the Bills' six Toronto games (2009 to 2012) `Home`.
+In `data/core/`, no text value has spaces or line breaks around it and an empty one is null, every team column uses the 32 current NFL team codes (`LV`, `LAC`, `LA`), `game.kickoff_utc` is UTC, `team_game.favored_by` is positive when that team is favored, `game.spread_line` is upstream's and is positive when the home team is favored, and `player_game` already includes snaps, Next Gen Stats (with Super Bowl week offsets fixed), and PFR advanced stats. `is_home` marks the home team on paper even at a neutral site, so `team_game` and `player_game` also carry the game's `location`: `Neutral` for every Super Bowl and for games away from both teams' stadiums, such as those abroad. Upstream marks four of the Bills' six Toronto games (2009 to 2012) `Home`.
 
 `player_game.position` is upstream's label for the player today, applied to every season he played; `roster_position` is his position on that week's roster of his team, from 2016 on. Group by `roster_position` for anything that should know only what was known at the time. The `player` table is likewise as of its last update: `latest_team`, `status`, `jersey_number` and `years_of_experience` are today's.
 
@@ -124,7 +124,7 @@ In `data/core/`, every team column uses the 32 current NFL team codes (`LV`, `LA
 
 Snap counts and PFR advanced stats name a player by Pro Football Reference (PFR) id only. The build takes the player from that week's roster of his team where it carries the PFR id, and otherwise from `player.pfr_id`. Upstream gives a few PFR ids to an older player of the same name, so a `player.pfr_id` match is refused when the season is outside that player's career or when that week's roster lists him with another team; those snaps then reach no row. Section 2.8 of `docs/DATA_VERIFICATION.md` lists the rows this affects.
 
-`player_week_status.injury_report_modified_utc` is UTC in every season. Upstream marks its own column as UTC as well, but through the 2020 season that column holds US Pacific clock time; `docs/DATA_VERIFICATION.md` has the measurements.
+`player_week_status` writes each injury label one way where upstream spells it several ways (`right Shoulder`, `Right Shoulder`). `Not injury related - resting player`, one of the most common practice entries, is a rest day, not an injury. `injury_report_modified_utc` is UTC in every season. Upstream marks its own column as UTC as well, but through the 2020 season that column holds US Pacific clock time; `docs/DATA_VERIFICATION.md` has the measurements.
 
 If querying `data/clean/` directly, join games on `game_id`, not on team codes; `docs/SOURCE_INVENTORY.md` explains why.
 
