@@ -187,10 +187,14 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
     other side. Otherwise player.pfr_id decides, unless it names someone else: upstream gives a few PFR ids to an
     older player of the same name. Such a match is refused when the season falls outside that player's career, or
     when the roster of that week lists the player with a third team and with neither team of the game. A listing as
-    cut (`CUT`) does not count, since a released player can sign elsewhere that week. Section 2.8 of
-    docs/DATA_VERIFICATION.md has the measurements.
+    cut (`CUT`) does not count, since a released player can sign elsewhere that week.
+
+    A row still without a player goes to the one player of that team in that game with the same name and a stat
+    line but no snaps, as the 2024 Detroit snaps of Chris Smith, whose PFR id `players` gives to a tackle of 2002.
+    Section 2.8 of docs/DATA_VERIFICATION.md has the measurements.
     """
     snaps = sql_path(clean_dir / "snap_counts" / "*.parquet")
+    player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
     rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
     game = sql_path(core_dir / "game.parquet")
     player = sql_path(core_dir / "player.parquet")
@@ -199,7 +203,8 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
             SELECT sn.game_id, g.season, g.week, NULLIF(sn.pfr_player_id, '') AS pfr_id,
                    {normalize_team_sql("sn.team")} AS team,
                    {normalize_team_sql("sn.opponent")} AS opponent,
-                   sn.offense_snaps, sn.offense_pct, sn.defense_snaps, sn.defense_pct, sn.st_snaps, sn.st_pct
+                   sn.offense_snaps, sn.offense_pct, sn.defense_snaps, sn.defense_pct, sn.st_snaps, sn.st_pct,
+                   sn.player AS snap_name
             FROM read_parquet('{snaps}') sn
             JOIN read_parquet('{game}') g USING (game_id)
         ),
@@ -215,7 +220,8 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
             WHERE pfr_id IS NOT NULL
             GROUP BY season, week, team, pfr_id
             HAVING count(DISTINCT gsis_id) = 1
-        )
+        ),
+        named AS (
         SELECT listing.*,
                coalesce(
                    on_team.gsis_id,
@@ -240,6 +246,23 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
           ON on_team.season = listing.season AND on_team.week = listing.week
          AND on_team.team = listing.team AND on_team.pfr_id = listing.pfr_id
         LEFT JOIN read_parquet('{player}') p ON NULLIF(p.pfr_id, '') = listing.pfr_id
+        ),
+        rescued AS (
+            SELECT named.game_id, named.pfr_id, s.player_id
+            FROM named
+            JOIN read_parquet('{player_stats}') s
+              ON s.game_id = named.game_id AND {normalize_team_sql("s.team")} = named.team
+             AND s.player_display_name = named.snap_name
+            WHERE named.player_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM named other WHERE other.game_id = named.game_id AND other.player_id = s.player_id
+              )
+            QUALIFY count(*) OVER (PARTITION BY named.game_id, named.pfr_id) = 1
+                AND count(*) OVER (PARTITION BY named.game_id, s.player_id) = 1
+        )
+        SELECT named.* EXCLUDE (snap_name, player_id), coalesce(named.player_id, rescued.player_id) AS player_id
+        FROM named
+        LEFT JOIN rescued USING (game_id, pfr_id)
     """
 
 

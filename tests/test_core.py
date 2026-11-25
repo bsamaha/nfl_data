@@ -144,6 +144,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             orient="row",
         ).with_columns(
             pl.col("player_id").str.slice(-2).alias("position"),  # QB, RB or WR
+            pl.col("player_id").alias("player_display_name"),
             *[
                 pl.lit(0).alias(column_name)
                 for column_name in _names(
@@ -270,6 +271,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             schema=_names("game_id season team opponent pfr_player_id position offense_snaps offense_pct"),
             orient="row",
         ).with_columns(
+            pl.col("pfr_player_id").alias("player"),
             pl.lit(0).alias("defense_snaps"),
             pl.lit(0.0).alias("defense_pct"),
             pl.lit(0).alias("st_snaps"),
@@ -843,6 +845,42 @@ def test_a_pfr_id_that_only_a_retired_namesake_holds_puts_no_snaps_on_him(lake: 
     build_core_tables(lake)
 
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    assert player_game.filter(pl.col("player_id") == "00-NAMESAKE").is_empty()
+
+
+def test_snaps_refused_for_a_namesake_reach_the_player_of_that_name_with_a_stat_line(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # As with Chris Smith in 2024: players gives a Detroit lineman's PFR id to a tackle who played in 2002, so that
+    # match is refused, and the lineman's own stat line in the game has the same name and no snaps.
+    _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2002)
+    stats_path = lake.clean_file_path("stats_player_week", "stats_player_week_2025.parquet")
+    stats = pl.read_parquet(stats_path)
+    counted = _names(
+        """completions attempts passing_yards passing_tds passing_interceptions carries rushing_yards rushing_tds
+        receptions targets receiving_yards receiving_tds"""
+    )
+    lineman_line = stats.filter(pl.col("player_id") == "00-KCRB").with_columns(
+        pl.lit("00-KCOL1").alias("player_id"),
+        pl.lit("KC OL 1").alias("player_display_name"),
+        pl.lit("OL").alias("position"),
+        *[pl.lit(0, dtype=stats.schema[name]).alias(name) for name in counted],
+    )
+    pl.concat([stats, lineman_line]).write_parquet(stats_path)
+    _rewrite_clean(
+        lake,
+        "snap_counts",
+        "snap_counts_2025.parquet",
+        pl.when(pl.col("pfr_player_id") == "KCOl01")
+        .then(pl.lit("KC OL 1"))
+        .otherwise(pl.col("player"))
+        .alias("player"),
+    )
+
+    build_core_tables(lake)
+
+    player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    lineman = player_game.filter(pl.col("player_id") == "00-KCOL1")
+    assert lineman.select("has_stat_line", "offense_snaps").rows() == [(True, 60)]
     assert player_game.filter(pl.col("player_id") == "00-NAMESAKE").is_empty()
 
 
