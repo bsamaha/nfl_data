@@ -52,11 +52,13 @@ The first run downloads every file in the catalog, about 600 MB as of November 2
 | `update --skip weekly_rosters` | Leave datasets out, e.g. to skip one that is broken upstream for a clean exit 0 |
 | `build-core` | Build the normalized core tables into `data/core/`, gated by publish-time checks, and show what changed against the tables published before |
 | `build-core --dry-run` | Build and check the core tables, show what would change, and publish nothing |
+| `sync` | Run `update` (healing damaged files and continuing past single-dataset failures) and rebuild `data/core/` whenever clean inputs changed or core needs repair; defers with exit code 2 on recent (<48h) upstream lag |
+| `sync --dry-run` | Show what `update` and `build-core` would do, and change nothing |
 | `status` | What is published per clean dataset and core table, how the last run ended, and whether the core tables are behind the clean layer or were built by other `nfl_lake` code |
 | `verify` | Re-check every published clean file and (when built) core table against keys and the core checks, and report core tables built from an earlier clean layer; `--deep` also re-hashes every clean, set-aside, raw snapshot, and core file |
 | `unlock` | Clear the lock left by an update or core build that was killed |
 
-`update`, `build-core` and `verify` exit non-zero when they find a problem, and `update`/`verify` also exit non-zero when they find nothing to work on: a selection that matches no upstream file, or a lake with nothing published. `status` only reports: it exits 0 even when the last run failed. `--help` on any command lists its options.
+`update`, `build-core`, `sync` and `verify` exit non-zero when they find a problem (`build-core` and `sync` exit `2` when a core build is deferred because a played game from the last 48 hours is still missing from a required core feed, leaving the previous `data/core/` untouched), and `update`/`verify` also exit non-zero when they find nothing to work on: a selection that matches no upstream file, or a lake with nothing published. Stale lock files left by a dead local process are automatically cleared on the next run without manual `unlock`. `status` only reports: it exits 0 even when the last run failed. `--help` on any command lists its options.
 
 When `verify` reports a damaged clean or set-aside file, run `update` to rebuild it from its intact raw snapshot or re-fetch it from upstream (a damaged raw snapshot is moved to `data/_quarantine/` and re-fetched). When `verify` reports a damaged core file, or core tables built from an earlier clean layer, run `build-core` to rebuild the core layer.
 
@@ -78,7 +80,7 @@ Everything is under `data/`, which git ignores. Set `NFL_LAKE_ROOT` to put it el
 | `data/raw/<dataset>/<file stem>/` | Raw snapshots for `history: all` datasets, named by upstream update time and checksum |
 | `data/clean/<dataset>/<file name>` | The newest version of each upstream file with its key contract applied |
 | `data/rejects/<dataset>/<file name>` | Rows set aside because their key was null, such as stat rows with no player |
-| `data/core/` | Normalized, joined core tables (`game`, `team_game`, `player`, `player_game`, `play/play_<season>`, `player_week_status`, `depth_chart_snapshot`, `depth_chart_week`). Query this for modeling. |
+| `data/core/` | Normalized, joined core tables (`game`, `team_game`, `player`, `player_game`, `play/play_<season>`, `player_week_status`, `depth_chart_snapshot`, `depth_chart_week`, `game_depth_chart`). Query this for modeling. |
 | `data/manifest/clean_state.json` | Which upstream file, checksums and contract rules each clean file was built from |
 | `data/manifest/core_state.json` | The published core build: row counts and SHA-256 checksums of its files, the checksum of every clean file it was built from, and of the `nfl_lake` code that built it |
 | `data/manifest/listing_cache.json` | The last GitHub release listing of each repository, so that an unchanged one is not downloaded again |
@@ -96,8 +98,8 @@ uv run python -m nfl_lake build-core
 
 - **All tables or none.** Publishing moves the previous `data/core/` into `data/_core_backup/`, swaps the staged folder in for `data/core/` as a whole, writes `core_state.json`, and then deletes the backup (recovering automatically before clearing staging if a previous run was killed mid-swap). On Windows a core file that is open in another program stops the swap; the build then exits 1 and `data/core/` is as it was.
 - **A clean file the build cannot use fails it the same way.** A file that cannot be read, or that has lost a column a core table selects (as after `update --accept-schema-change`), exits 1 with the table or check that needed it.
-- **A played game must be in every feed.** The build refuses while a game with a final score is missing from play-by-play, player stats, team stats or snap counts, and `data/core/` stays at its previous build. Expect that between a final score reaching the schedule and the next update of the other files; whether and for how long it happens has not been observed.
-- **Core does not follow `update` on its own.** Run `build-core` after an `update` that changed anything. Until then `status` says the core tables are behind and `verify` exits 1.
+- **A played game must be in every feed.** The build refuses with exit `1` when a game with a final score older than 48 hours is missing from play-by-play, player stats, team stats or snap counts, and defers with exit `2` when a game played within the last 48 hours of the latest season is still lagging upstream; in both cases `data/core/` stays at its previous build.
+- **Core follows `sync` automatically.** Run `sync` for daily updates and repairs, or run `build-core` manually after an `update` that changed anything. Until then `status` says the core tables are behind and `verify` exits 1.
 - **Every build says what it changed.** After the checks, each table is compared on its key with the one published before: rows added, removed and changed, the columns the changed rows differ in, and columns that came or went. The checks decide whether a build publishes; this report is for you to read. `--dry-run` builds and checks the same way, prints the same report and publishes nothing. It holds the lock while it runs, because it builds in `data/_staging/`.
 
 ### Querying
@@ -116,7 +118,7 @@ print(
 )
 ```
 
-In `data/core/`, no text value has spaces or line breaks around it and an empty one is null, `play_id`, snap counts and the PFR counts are integers, `game.gameday`, `play.game_date` and `player.birth_date` are dates, every team column uses the 32 current NFL team codes (`LV`, `LAC`, `LA`), `game.kickoff_utc` is UTC, `team_game.favored_by` is positive when that team is favored, `game.spread_line` is upstream's and is positive when the home team is favored, and `player_game` already includes snaps, Next Gen Stats (with Super Bowl week offsets fixed), PFR advanced stats, and from 2016 ffverse's expected fantasy points. `is_home` marks the home team on paper even at a neutral site, so `team_game` and `player_game` also carry the game's `location`: `Neutral` for every Super Bowl and for games away from both teams' stadiums, such as those abroad. Upstream marks four of the Bills' six Toronto games (2009 to 2012) `Home`.
+In `data/core/`, no text value has spaces or line breaks around it and an empty one is null, `play_id`, snap counts and the PFR counts are integers, `game.gameday`, `play.game_date` and `player.birth_date` are dates, every team column uses the 32 current NFL team codes (`LV`, `LAC`, `LA`), `game.kickoff_utc` is UTC, `team_game.favored_by` is positive when that team is favored, `game.spread_line` is upstream's and is positive when the home team is favored, `game` and `team_game` include Vegas implied totals (`home_implied_total`, `away_implied_total`, `team_implied_total`, `opponent_implied_total`) and vig-free moneyline win probabilities (`*_win_prob_novig`), and `player_game` already includes snaps, Next Gen Stats (with Super Bowl week offsets fixed), PFR advanced stats, play-verified `offensive_fumble_recovery_tds` / `defensive_fumble_recovery_tds`, and from 2016 ffverse's expected fantasy points. `team_game` also separates `def_fumble_recovery_tds` and records the opponent non-DST points components (`opp_def_td_points`, `opp_fg_return_td_points`, `opp_def_td_pat_points`, `opp_off_safety_points`, `opp_def_2pt_points`) for DraftKings DST `points_allowed`. `is_home` marks the home team on paper even at a neutral site, so `team_game` and `player_game` also carry the game's `location`: `Neutral` for every Super Bowl and for games away from both teams' stadiums, such as those abroad. Upstream marks four of the Bills' six Toronto games (2009 to 2012) `Home`.
 
 `game.box_scores_add_up` is false for the 20 played games whose team stats do not add up to the score, all from 1999 to 2011. In 16 Jacksonville home games of 2001 and 2002 upstream files both teams' stats, and every Jacksonville player, under the visitor; leave games with `box_scores_add_up` false out of anything built on team or player stats.
 
@@ -130,9 +132,9 @@ Every share and percentage in `player_game` is on a 0 to 1 scale, including the 
 
 Snap counts and PFR advanced stats name a player by Pro Football Reference (PFR) id only. The build takes the player from that week's roster of his team where it carries the PFR id, and otherwise from `player.pfr_id`. Upstream gives a few PFR ids to an older player of the same name, so a `player.pfr_id` match is refused when the season is outside that player's career, when that week's roster lists him with another team, or when a player off that week's roster would match an offensive lineman to a defensive player or vice versa. A snap row left without a player goes first to the one player of that team in the game with the same name and a stat line but no snaps, and otherwise to the one player on that team's weekly roster that week with a matching `full_name`. Section 2.8 of `docs/DATA_VERIFICATION.md` lists the rows this affects.
 
-`player_week_status` writes each injury label one way where upstream spells it several ways (`right Shoulder`, `Right Shoulder`). `Not injury related - resting player`, one of the most common practice entries, is a rest day, not an injury. `injury_report_modified_utc` is UTC in every season. Upstream marks its own column as UTC as well, but through the 2020 season that column holds US Pacific clock time; `docs/DATA_VERIFICATION.md` has the measurements.
+`player_week_status` writes each injury label one way where upstream spells it several ways (`right Shoulder`, `Right Shoulder`), drops placeholder `'--'`, strips leading `'- '` prefixes, and expands truncated `'Not injury related - resting p'`. `Not injury related - resting player`, one of the most common practice entries, is a rest day, not an injury. `injury_report_modified_utc` is UTC in every season. Upstream marks its own column as UTC as well, but through the 2020 season that column holds US Pacific clock time; `docs/DATA_VERIFICATION.md` has the measurements.
 
-The participation columns of `play` (who was on the field, formation, coverage; 2016 to 2025, none yet for 2026) come from another source from 2023, and some changed what they hold. The personnel strings changed format, so filter on `offense_rb_count`, `offense_te_count`, `offense_wr_count` and the three `defense_*_count` columns, which read both formats alike. `was_pressure`, `number_of_pass_rushers`, `time_to_throw`, `route` and the coverage columns are kept on dropbacks only, as upstream has them through 2022. `offense_formation` and `route` use other words from 2023; section 2.11 of `docs/DATA_VERIFICATION.md` lists both. For shotgun against under center across seasons, use play-by-play's `shotgun` flag, filled on every pass and run play from 1999; it agrees with FTN's `ftn_qb_location` (2022 on) on 99% of plays.
+The participation columns of `play` (who was on the field, formation, coverage; 2016 to 2025, none yet for 2026) come from another source from 2023, and some changed what they hold. The personnel strings changed format, so filter on `offense_rb_count`, `offense_te_count`, `offense_wr_count` and the three `defense_*_count` columns, which read both formats alike. `was_pressure` and `ftn_read_thrown` are gated strictly to `play_type = 'pass'`, and `number_of_pass_rushers`, `time_to_throw`, `route` and the coverage columns are kept on dropbacks only, as upstream has them through 2022. `offense_formation` and `route` use other words from 2023; section 2.11 of `docs/DATA_VERIFICATION.md` lists both. For shotgun against under center across seasons, use play-by-play's `shotgun` flag, filled on every pass and run play from 1999; it agrees with FTN's `ftn_qb_location` (2022 on) on 99% of plays.
 
 If querying `data/clean/` directly, join games on `game_id`, not on team codes; `docs/SOURCE_INVENTORY.md` explains why.
 
@@ -144,7 +146,7 @@ A feature for a game may use only what was known before that game kicked off, an
 - **Only after the game:** every stat in `player_game`, `team_game` and `play`, snaps, Next Gen Stats, PFR, FTN, participation and the `expected_*` columns; the `temp` and `wind` of a played game; and `game.home_qb_id` and `away_qb_id`, which for a played game name the quarterback who started.
 - **Play order:** sort plays by `order_sequence`, then `play_id`. `play_id` does not always follow the order of play, and from 2022 it is out of order often enough to put a lower score after a higher one. 1999 and 2000 have no `order_sequence`.
 - **Rest:** `home_rest` and `away_rest` are 7 in every team's first game of a season and the days since the team's previous `gameday` afterward.
-- **Depth charts:** the chart of a game in `depth_chart_week` (2016 to 2024) is the one of its own season, week, game type and team. It was made before the game; the chart of the next week already reflects it. It keeps starters who are ruled out, so read it with that week's injury report. From 2025, take the last `depth_chart_snapshot` before kickoff, whose position names differ.
+- **Depth charts:** `game_depth_chart` provides the unified pre-kickoff chart for every game from 2016 on, bridging `depth_chart_week` (`2016–2024`) and the latest `depth_chart_snapshot` before `kickoff_utc` (`2025+`) with normalized position abbreviations (`PK` -> `K`) and rescued `gsis_id` / `player_name` values. Each chart was made before the game and keeps starters who are ruled out, so read it with that week's injury report.
 - **Participation:** in 2016, 2018 and 2019 upstream lists other than 11 players on hundreds of plays. Build on-field and route features from plays whose `n_offense` and `n_defense` are 11.
 - **Team defense:** a safety credited to the team, such as one from a penalty in the end zone, has no player, so score a DraftKings defense from `team_game`.
 - **Model columns change:** upstream recomputes `ep`, `epa`, `xpass` and the columns built on them for past seasons when its models change, and play-by-play keeps only the newest file. Note the upstream times `status` shows with each feature build.
@@ -168,17 +170,17 @@ To keep these in a file, let uv read it: `uv run --env-file .env python -m nfl_l
 
 ## Scheduling
 
-Run `update` once a day, and `build-core` after it; an update downloads only what changed. When upstream files land is not established yet (see Open questions in `docs/SOURCE_INVENTORY.md`), so the time in the cron line is an example, not a recommendation.
+Run `sync` once a day; it downloads only what changed, heals any damaged files, and rebuilds `data/core/` when inputs changed or core needs repair. When upstream files land is not established yet (see Open questions in `docs/SOURCE_INVENTORY.md`), so the time in the cron line is an example, not a recommendation.
 
-Windows Task Scheduler: create a task whose action has Program `cmd` and Arguments `/c "uv run --directory C:\path\to\nfl_data python -m nfl_lake update && uv run --directory C:\path\to\nfl_data python -m nfl_lake build-core"`.
+Windows Task Scheduler: create a task whose action has Program `cmd` and Arguments `/c "uv run --directory C:\path\to\nfl_data python -m nfl_lake sync"`.
 
 cron:
 
 ```
-30 9 * * * cd /path/to/nfl_data && (uv run python -m nfl_lake update && uv run python -m nfl_lake build-core) >> "$HOME/nfl_lake_update.log" 2>&1
+30 9 * * * cd /path/to/nfl_data && uv run python -m nfl_lake sync >> "$HOME/nfl_lake_update.log" 2>&1
 ```
 
-The commands need the repo as their working directory, which `uv run --directory` and `cd` set, because they read `catalog/` and write `data/` relative to it. `build-core` runs only when `update` succeeded. Either one exits 1 on failure, so point the scheduler's failure alert at the exit code.
+The command needs the repo as its working directory, which `uv run --directory` and `cd` set, because it reads `catalog/` and writes `data/` relative to it. `sync` exits `0` on success, `2` when a core build is deferred due to a recent (<48h) upstream lag on a played game (leaving the previous core intact), and `1` when an error requires attention.
 
 ## Data licence
 

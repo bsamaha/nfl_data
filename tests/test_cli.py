@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 from dataclasses import dataclass
 
 import polars as pl
@@ -17,6 +18,7 @@ from conftest import (
 
 from nfl_lake.cli import main
 from nfl_lake.pipeline import run_update
+from nfl_lake.store import LakeLocked, LakeStore
 
 
 @dataclass(frozen=True)
@@ -270,3 +272,40 @@ def test_missing_source_folder_is_an_error_and_a_relative_one_works(cli, upstrea
     monkeypatch.setenv("NFL_LAKE_SOURCE_DIR", upstream.root_dir.name)
     result = cli("update", "--dry-run")
     assert command_succeeded(result), result.output
+
+
+def test_dead_pid_lock_is_auto_cleared_while_live_pid_is_refused(lake: LakeStore):
+    guarded_lake = LakeStore(lake.root_dir, is_lock_holder_alive=lambda info: info.get("pid") == 4242)
+    guarded_lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    guarded_lake.lock_path.write_text(json.dumps({"pid": 999999, "started": "2026-01-01T00:00:00Z", "host": "h"}))
+    with guarded_lake.acquire_lock():
+        assert guarded_lake.lock_path.exists()
+    assert not guarded_lake.lock_path.exists()
+
+    guarded_lake.lock_path.write_text(json.dumps({"pid": 4242, "started": "2026-01-01T00:00:00Z", "host": "h"}))
+    with pytest.raises(LakeLocked), guarded_lake.acquire_lock():
+        pass
+    assert guarded_lake.lock_path.exists()
+
+    guarded_lake.lock_path.write_text("{}")
+    with pytest.raises(LakeLocked), guarded_lake.acquire_lock():
+        pass
+
+
+def test_sync_dry_run_succeeds_and_continues_past_single_dataset_failure(make_cli, upstream, lake):
+    caller = make_cli(stats=STATS_DATASET_SPEC, games=GAMES_DATASET_SPEC)
+    upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
+    upstream.put(
+        "schedules",
+        "games.parquet",
+        pl.DataFrame({"game_id": ["2024_01_BUF_MIA"], "season": [2024], "week": [1]}),
+    )
+
+    dry_result = caller("sync", "--dry-run")
+    assert command_succeeded(dry_result), dry_result.output
+
+    sync_result = caller("sync")
+    assert command_refused(sync_result, 1)
+    assert (lake.clean_dir / "games" / "games.parquet").exists()
+    assert not (lake.clean_dir / "stats" / STATS_FILENAME).exists()

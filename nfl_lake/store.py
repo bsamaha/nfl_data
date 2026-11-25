@@ -15,12 +15,15 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import os
 import re
 import shutil
+import socket
 import time
-from collections.abc import Iterator, Sequence
+import uuid
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -79,8 +82,76 @@ def format_utc_iso(timestamp: datetime) -> str:
     return timestamp.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _current_process_created_100ns() -> int | None:
+    """Process creation timestamp in 100ns ticks on Windows so PID reuse cannot fool lock checks."""
+    if os.name != "nt":
+        return None
+
+    class _FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    created, exited, kernel, user = _FileTime(), _FileTime(), _FileTime(), _FileTime()
+    if not kernel32.GetProcessTimes(
+        kernel32.GetCurrentProcess(),
+        ctypes.byref(created),
+        ctypes.byref(exited),
+        ctypes.byref(kernel),
+        ctypes.byref(user),
+    ):
+        return None
+    return (created.dwHighDateTime << 32) | created.dwLowDateTime
+
+
+def is_local_process_alive(lock_info: dict) -> bool:
+    """True unless the recorded local process has demonstrably exited (or its PID was reused)."""
+    pid = lock_info.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return True
+    host = lock_info.get("host")
+    if isinstance(host, str) and host and host != socket.gethostname():
+        return True
+    if os.name == "nt":
+
+        class _FileTime(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER -> dead PID; access denied -> alive
+        try:
+            exit_code = ctypes.c_uint32()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != 259:
+                return False
+            recorded_created = lock_info.get("process_created_100ns")
+            if isinstance(recorded_created, int) and not isinstance(recorded_created, bool):
+                created, exited, kernel, user = _FileTime(), _FileTime(), _FileTime(), _FileTime()
+                if kernel32.GetProcessTimes(
+                    handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)
+                ):
+                    actual_created = (created.dwHighDateTime << 32) | created.dwLowDateTime
+                    if actual_created != recorded_created:
+                        return False
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class LakeStore:
-    def __init__(self, root_dir: str | Path):
+    def __init__(
+        self,
+        root_dir: str | Path,
+        *,
+        is_lock_holder_alive: Callable[[dict], bool] | None = None,
+    ):
         self.root_dir = Path(root_dir)
         self.raw_dir = self.root_dir / "raw"
         self.clean_dir = self.root_dir / "clean"
@@ -91,6 +162,7 @@ class LakeStore:
         self.core_backup_dir = self.root_dir / "_core_backup"
         self.quarantine_dir = self.root_dir / "_quarantine"
         self.lock_path = self.root_dir / ".update.lock"
+        self._is_lock_holder_alive = is_lock_holder_alive or is_local_process_alive
 
     # paths ---------------------------------------------------------------------------------
     def raw_file_path(self, dataset_name: str, asset_filename: str, updated_at: str, sha256: str) -> Path:
@@ -189,19 +261,53 @@ class LakeStore:
         except OSError, ValueError, KeyError, TypeError:
             return ""
 
+    def _try_clear_stale_lock(self) -> bool:
+        try:
+            lock_info = json.loads(self.lock_path.read_text(encoding="utf-8"))
+        except OSError, ValueError:
+            return False
+        if not isinstance(lock_info, dict):
+            return False
+        pid = lock_info.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return False
+        if self._is_lock_holder_alive(lock_info):
+            return False
+        stale_path = self.lock_path.with_name(f".update.lock.stale.{uuid.uuid4().hex[:6]}")
+        try:
+            os.replace(self.lock_path, stale_path)
+        except OSError:
+            return False
+        stale_path.unlink(missing_ok=True)
+        return True
+
     @contextlib.contextmanager
     def acquire_lock(self) -> Iterator[None]:
         self.root_dir.mkdir(parents=True, exist_ok=True)
+        lock_fd: int | None = None
+        for attempt in range(2):
+            try:
+                lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                break
+            except FileExistsError:
+                if attempt == 0 and self._try_clear_stale_lock():
+                    continue
+                raise LakeLocked(
+                    f"{self.lock_path} exists{self._format_lock_holder()}: another update is running, or one was killed. "
+                    "If none is running, clear it with `python -m nfl_lake unlock`."
+                ) from None
+        assert lock_fd is not None
         try:
-            lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            raise LakeLocked(
-                f"{self.lock_path} exists{self._format_lock_holder()}: another update is running, or one was killed. "
-                "If none is running, clear it with `python -m nfl_lake unlock`."
-            ) from None
-        try:
+            payload: dict[str, object] = {
+                "pid": os.getpid(),
+                "started": format_utc_iso(utc_now()),
+                "host": socket.gethostname(),
+            }
+            created_100ns = _current_process_created_100ns()
+            if created_100ns is not None:
+                payload["process_created_100ns"] = created_100ns
             with os.fdopen(lock_fd, "w") as lock_file:
-                lock_file.write(json.dumps({"pid": os.getpid(), "started": format_utc_iso(utc_now())}))
+                lock_file.write(json.dumps(payload))
             yield
         finally:
             self.lock_path.unlink(missing_ok=True)

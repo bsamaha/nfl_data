@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -61,6 +62,7 @@ CORE_TABLE_KEYS = {
     "player_week_status": ("season", "week", "team", "gsis_id"),
     "depth_chart_snapshot": ("dt", "team", "pos_id", "pos_rank"),
     "depth_chart_week": ("season", "week", "game_type", "team", "gsis_id", "formation", "depth_position", "depth_team"),
+    "game_depth_chart": ("game_id", "team", "formation", "depth_position", "pos_slot", "depth_rank", "player_key"),
 }
 _HISTORICAL_PLAYLESS_GAMES = "'1999_01_BAL_STL', '2000_03_SD_KC', '2000_06_BUF_MIA'"
 # Played games whose team stats do not add up to the score: the three above have none, upstream merges both teams of
@@ -325,8 +327,10 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
     """
 
 
-def build_clean_health_checks(clean_dir: Path) -> list[DataCheck]:
+def build_clean_health_checks(clean_dir: Path, *, as_of_date: date | None = None) -> list[DataCheck]:
     """Health checks across the datasets in `data/clean/`."""
+    cutoff_date = (as_of_date or datetime.now(UTC).date()) - timedelta(days=2)
+    cutoff_sql = cutoff_date.isoformat()
     sched = sql_path(clean_dir / "schedules" / "games.parquet")
     pbp = sql_path(clean_dir / "pbp" / "*.parquet")
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
@@ -399,32 +403,75 @@ def build_clean_health_checks(clean_dir: Path) -> list[DataCheck]:
         DataCheck(
             name="clean_played_games_in_core_feeds",
             severity="error",
-            description="Every played game in schedules appears in pbp, stats_player_week, stats_team_week, and snap_counts (2013+)",
+            description="Every played game (beyond 48h upstream lag window) in schedules appears in pbp, stats_player_week, stats_team_week, and snap_counts (2013+)",
             query=f"""
                 WITH played AS (
-                    SELECT game_id, season
+                    SELECT game_id, season, CAST(gameday AS DATE) AS gameday,
+                           max(season) OVER () AS latest_season
                     FROM read_parquet('{sched}')
                     WHERE home_score IS NOT NULL
                 ),
                 pbp_games AS (SELECT DISTINCT game_id FROM read_parquet('{pbp}')),
                 player_games AS (SELECT DISTINCT game_id FROM read_parquet('{player_stats}')),
                 team_games AS (SELECT DISTINCT game_id FROM read_parquet('{team_stats}')),
-                snap_games AS (SELECT DISTINCT game_id FROM read_parquet('{snaps}'))
-                SELECT 'pbp' AS missing_from, p.game_id
-                FROM played p LEFT JOIN pbp_games x USING (game_id)
-                WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
-                UNION ALL
-                SELECT 'stats_player_week', p.game_id
-                FROM played p LEFT JOIN player_games x USING (game_id)
-                WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
-                UNION ALL
-                SELECT 'stats_team_week', p.game_id
-                FROM played p LEFT JOIN team_games x USING (game_id)
-                WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
-                UNION ALL
-                SELECT 'snap_counts', p.game_id
-                FROM played p LEFT JOIN snap_games x USING (game_id)
-                WHERE p.season >= 2013 AND x.game_id IS NULL
+                snap_games AS (SELECT DISTINCT game_id FROM read_parquet('{snaps}')),
+                missing AS (
+                    SELECT 'pbp' AS missing_from, p.game_id, p.season, p.gameday, p.latest_season
+                    FROM played p LEFT JOIN pbp_games x USING (game_id)
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    UNION ALL
+                    SELECT 'stats_player_week', p.game_id, p.season, p.gameday, p.latest_season
+                    FROM played p LEFT JOIN player_games x USING (game_id)
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    UNION ALL
+                    SELECT 'stats_team_week', p.game_id, p.season, p.gameday, p.latest_season
+                    FROM played p LEFT JOIN team_games x USING (game_id)
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    UNION ALL
+                    SELECT 'snap_counts', p.game_id, p.season, p.gameday, p.latest_season
+                    FROM played p LEFT JOIN snap_games x USING (game_id)
+                    WHERE p.season >= 2013 AND x.game_id IS NULL
+                )
+                SELECT missing_from, game_id
+                FROM missing
+                WHERE season < latest_season OR gameday < DATE '{cutoff_sql}'
+            """,
+        ),
+        DataCheck(
+            name="clean_played_games_in_core_feeds_recent_lag",
+            severity="warn",
+            description="Recent (<48h) latest-season played games still missing from a required core feed",
+            query=f"""
+                WITH played AS (
+                    SELECT game_id, season, CAST(gameday AS DATE) AS gameday,
+                           max(season) OVER () AS latest_season
+                    FROM read_parquet('{sched}')
+                    WHERE home_score IS NOT NULL
+                ),
+                pbp_games AS (SELECT DISTINCT game_id FROM read_parquet('{pbp}')),
+                player_games AS (SELECT DISTINCT game_id FROM read_parquet('{player_stats}')),
+                team_games AS (SELECT DISTINCT game_id FROM read_parquet('{team_stats}')),
+                snap_games AS (SELECT DISTINCT game_id FROM read_parquet('{snaps}')),
+                missing AS (
+                    SELECT 'pbp' AS missing_from, p.game_id, p.season, p.gameday, p.latest_season
+                    FROM played p LEFT JOIN pbp_games x USING (game_id)
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    UNION ALL
+                    SELECT 'stats_player_week', p.game_id, p.season, p.gameday, p.latest_season
+                    FROM played p LEFT JOIN player_games x USING (game_id)
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    UNION ALL
+                    SELECT 'stats_team_week', p.game_id, p.season, p.gameday, p.latest_season
+                    FROM played p LEFT JOIN team_games x USING (game_id)
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    UNION ALL
+                    SELECT 'snap_counts', p.game_id, p.season, p.gameday, p.latest_season
+                    FROM played p LEFT JOIN snap_games x USING (game_id)
+                    WHERE p.season >= 2013 AND x.game_id IS NULL
+                )
+                SELECT missing_from, game_id, gameday
+                FROM missing
+                WHERE season = latest_season AND gameday >= DATE '{cutoff_sql}'
             """,
         ),
     ]
@@ -522,6 +569,7 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
     status = sql_path(core_dir / "player_week_status.parquet")
     depth = sql_path(core_dir / "depth_chart_snapshot.parquet")
     depth_week = sql_path(core_dir / "depth_chart_week.parquet")
+    game_depth = sql_path(core_dir / "game_depth_chart.parquet")
     table_paths = {
         "game": game,
         "team_game": team_game,
@@ -531,6 +579,7 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
         "player_week_status": status,
         "depth_chart_snapshot": depth,
         "depth_chart_week": depth_week,
+        "game_depth_chart": game_depth,
     }
 
     clean_schedules = sql_path(clean_dir / "schedules" / "games.parquet")
@@ -1307,6 +1356,134 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
                   AND roster_position IS NULL
                   AND coalesce(offense_snaps, 0) >= 20
                   AND position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
+            """,
+        ),
+        DataCheck(
+            name="core_vegas_implied_values_valid",
+            severity="error",
+            description="Implied team totals sum to total_line and vig-free win probabilities lie in (0, 1) and sum to 1.0",
+            query=f"""
+                SELECT game_id, total_line, home_implied_total, away_implied_total,
+                       home_win_prob_novig, away_win_prob_novig
+                FROM read_parquet('{game}')
+                WHERE (total_line IS NOT NULL AND spread_line IS NOT NULL
+                       AND abs((home_implied_total + away_implied_total) - total_line) > 1e-6)
+                   OR (coalesce(home_moneyline, 0) != 0 AND coalesce(away_moneyline, 0) != 0
+                       AND (home_win_prob_novig IS NULL OR away_win_prob_novig IS NULL
+                            OR home_win_prob_novig <= 0 OR home_win_prob_novig >= 1
+                            OR away_win_prob_novig <= 0 OR away_win_prob_novig >= 1
+                            OR abs((home_win_prob_novig + away_win_prob_novig) - 1.0) > 1e-6))
+            """,
+        ),
+        DataCheck(
+            name="core_fumble_recovery_tds_split_reconciles",
+            severity="error",
+            description=f"For {STRICT_MIN_SEASON}+, offensive/defensive scrimmage fumble TDs stay within fumble_recovery_tds and reconcile with team_game",
+            query=f"""
+                SELECT game_id, player_id, team, offensive_fumble_recovery_tds, defensive_fumble_recovery_tds,
+                       fumble_recovery_tds
+                FROM read_parquet('{player_game}')
+                WHERE season >= {STRICT_MIN_SEASON}
+                  AND (offensive_fumble_recovery_tds < 0 OR defensive_fumble_recovery_tds < 0
+                       OR offensive_fumble_recovery_tds + defensive_fumble_recovery_tds
+                          > coalesce(fumble_recovery_tds, 0))
+                UNION ALL
+                SELECT t.game_id, NULL AS player_id, t.team,
+                       NULL, t.def_fumble_recovery_tds, coalesce(p.def_fr, 0)
+                FROM read_parquet('{team_game}') t
+                LEFT JOIN (
+                    SELECT game_id, team, sum(defensive_fumble_recovery_tds) AS def_fr
+                    FROM read_parquet('{player_game}')
+                    WHERE season >= {STRICT_MIN_SEASON}
+                    GROUP BY game_id, team
+                ) p USING (game_id, team)
+                WHERE t.season >= {STRICT_MIN_SEASON}
+                  AND t.def_fumble_recovery_tds IS DISTINCT FROM coalesce(p.def_fr, 0)
+            """,
+        ),
+        DataCheck(
+            name="core_dst_points_allowed_components_valid",
+            severity="error",
+            description=f"For {STRICT_MIN_SEASON}+, opponent non-DST point components are non-null, >= 0, and <= points_allowed",
+            query=f"""
+                SELECT game_id, team, points_allowed, opp_def_td_points, opp_fg_return_td_points,
+                       opp_def_td_pat_points, opp_off_safety_points, opp_def_2pt_points
+                FROM read_parquet('{team_game}')
+                WHERE season >= {STRICT_MIN_SEASON}
+                  AND (
+                      opp_def_td_points IS NULL OR opp_fg_return_td_points IS NULL
+                      OR opp_def_td_pat_points IS NULL OR opp_off_safety_points IS NULL
+                      OR opp_def_2pt_points IS NULL
+                      OR opp_def_td_points < 0 OR opp_fg_return_td_points < 0
+                      OR opp_def_td_pat_points < 0 OR opp_off_safety_points < 0
+                      OR opp_def_2pt_points < 0
+                      OR opp_def_td_points + opp_fg_return_td_points + opp_def_td_pat_points
+                         + opp_off_safety_points + opp_def_2pt_points > points_allowed
+                  )
+            """,
+        ),
+        DataCheck(
+            name="core_depth_chart_snapshot_pos_abb_normalized",
+            severity="error",
+            description="depth_chart_snapshot normalizes kicker pos_abb to PK (no stray K rows)",
+            query=f"""
+                SELECT dt, team, pos_id, pos_rank, pos_abb
+                FROM read_parquet('{depth}')
+                WHERE pos_abb = 'K'
+            """,
+        ),
+        DataCheck(
+            name="core_game_depth_chart_covers_played_games",
+            severity="error",
+            description=f"For {STRICT_MIN_SEASON}+, every played team-game has game_depth_chart rows and snapshot rows strictly precede kickoff",
+            query=f"""
+                WITH played AS (
+                    SELECT game_id, home_team AS team FROM read_parquet('{game}')
+                    WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NOT NULL
+                    UNION ALL
+                    SELECT game_id, away_team FROM read_parquet('{game}')
+                    WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NOT NULL
+                )
+                SELECT 'missing_team_game' AS kind, played.game_id, played.team
+                FROM played
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM read_parquet('{game_depth}') gdc
+                    WHERE gdc.game_id = played.game_id AND gdc.team = played.team
+                )
+                UNION ALL
+                SELECT 'post_kickoff_snapshot', gdc.game_id, gdc.team
+                FROM read_parquet('{game_depth}') gdc
+                JOIN read_parquet('{game}') g USING (game_id)
+                WHERE gdc.source_kind = 'snapshot'
+                  AND (gdc.snapshot_utc IS NULL OR gdc.snapshot_utc >= g.kickoff_utc)
+            """,
+        ),
+        DataCheck(
+            name="core_play_pass_only_ftn_and_pressure_gated",
+            severity="error",
+            description="was_pressure and ftn_read_thrown are empty on plays that are not pass plays",
+            query=f"""
+                SELECT game_id, play_id, play_type, was_pressure, ftn_read_thrown
+                FROM read_parquet('{play}')
+                WHERE coalesce(play_type, '') != 'pass'
+                  AND (was_pressure IS NOT NULL OR ftn_read_thrown IS NOT NULL)
+            """,
+        ),
+        DataCheck(
+            name="core_injury_labels_cleaned",
+            severity="error",
+            description="player_week_status contains no '--', leading '- ', or truncated resting-player injury labels",
+            query=f"""
+                WITH labels AS (
+                    SELECT season, week, team, gsis_id,
+                           unnest([report_primary_injury, report_secondary_injury,
+                                   practice_primary_injury, practice_secondary_injury]) AS label
+                    FROM read_parquet('{status}')
+                )
+                SELECT season, week, team, gsis_id, label
+                FROM labels
+                WHERE label IS NOT NULL
+                  AND (label = '--' OR label LIKE '- %' OR label = 'Not injury related - resting p')
             """,
         ),
         # 5. Pinned real anchor games (enforced whenever those games exist in `core/game`) -----------

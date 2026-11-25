@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import polars as pl
 import pytest
+import yaml
 
 from nfl_lake.cli import main
-from nfl_lake.core import CoreBuildFailed, build_core_tables, core_was_built_by_this_code, verify_core_tables
+from nfl_lake.core import (
+    CoreBuildDeferred,
+    CoreBuildFailed,
+    build_core_tables,
+    core_needs_rebuild,
+    core_was_built_by_this_code,
+    verify_core_tables,
+)
 from nfl_lake.source import compute_file_sha256
 from nfl_lake.store import LakeLocked, LakeStore
 
@@ -68,14 +77,16 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 "away_qb_name": ["KC QB", "LA QB"],
                 "home_rest": [7, 7],
                 "away_rest": [7, 7],
+                "total_line": [45.5, 41.5],
+                "home_moneyline": [140, -150],
+                "away_moneyline": [-160, 130],
                 **_filler(
                     "weekday roof surface home_coach away_coach referee stadium_id stadium old_game_id pfr espn",
                     "x",
                     2,
                 ),
                 **_filler(
-                    """result total overtime div_game total_line home_moneyline away_moneyline home_spread_odds
-                    away_spread_odds over_odds under_odds temp wind""",
+                    "result total overtime div_game home_spread_odds away_spread_odds over_odds under_odds temp wind",
                     0,
                     2,
                 ),
@@ -155,8 +166,8 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 pl.lit(0).alias(column_name)
                 for column_name in _names(
                     """fg_made fg_att pat_made pat_att passing_2pt_conversions rushing_fumbles_lost
-                    sack_yards_lost def_sack_yards fg_made_0_19 fg_made_20_29 fg_made_30_39 fg_made_40_49
-                    fg_made_50_59 fg_made_60_"""
+                    fumble_recovery_tds sack_yards_lost def_sack_yards fg_made_0_19 fg_made_20_29 fg_made_30_39
+                    fg_made_40_49 fg_made_50_59 fg_made_60_"""
                 )
             ],
         ),
@@ -220,6 +231,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 "game_type": ["REG", "REG", "REG", "SB", "SB"],
                 "team": ["OAK", "OAK", "KC", "BUF", "LAR"],
                 "gsis_id": ["00-LVQB", "00-LVQB", "00-KCQB", "00-BUFQB", "00-LAQB"],
+                "espn_id": ["1001", "1001", "2001", "3001", "4001"],
                 "full_name": ["LV QB", "LV QB", "KC QB", "BUF QB", "LA QB"],
                 "pfr_id": ["LvQb00", "LvQb00", "KcQb00", "BufQb00", "LaQb00"],
                 "position": ["QB", "QB", "QB", "QB", "QB"],
@@ -335,6 +347,17 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             *[pl.lit("x").alias(name) for name in ("stadium", "game_stadium", "stadium_id", "roof", "surface")],
             pl.lit(0).alias("temp"),
             pl.lit(0).alias("wind"),
+            pl.lit(0).alias("touchdown"),
+            pl.lit(0).alias("fumble"),
+            pl.lit(0).alias("interception"),
+            pl.lit(0).alias("safety"),
+            pl.lit(0).alias("defensive_two_point_conv"),
+            pl.lit(None, dtype=pl.String).alias("fumble_recovery_1_player_id"),
+            pl.lit(None, dtype=pl.String).alias("td_team"),
+            pl.lit(None, dtype=pl.String).alias("td_player_id"),
+            pl.lit(None, dtype=pl.String).alias("interception_player_id"),
+            pl.lit(None, dtype=pl.String).alias("extra_point_result"),
+            pl.lit(None, dtype=pl.String).alias("two_point_conv_result"),
         ),
     )
 
@@ -571,6 +594,7 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
         "player_week_status": 6,
         "depth_chart_snapshot": 2,
         "depth_chart_week": 6,  # OAK's QB1 listed twice has one row
+        "game_depth_chart": 6,
     }
 
     # game: normalized teams + EDT/EST -> UTC kickoffs
@@ -670,7 +694,7 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
         (22, "LA", "QB", 1, GAME_2),
     ]
 
-    assert verify_core_tables(lake, deep=True) == (8, [])
+    assert verify_core_tables(lake, deep=True) == (9, [])
 
 
 def test_dry_run_reports_what_a_build_would_change_and_publishes_nothing(lake: LakeStore, monkeypatch):
@@ -1216,7 +1240,7 @@ def test_verify_core_reports_core_built_from_an_earlier_clean_layer(lake: LakeSt
     assert errors
 
     build_core_tables(lake)
-    assert verify_core_tables(lake) == (8, [])
+    assert verify_core_tables(lake) == (9, [])
 
 
 def test_verify_core_reports_core_files_that_have_no_record(lake: LakeStore):
@@ -1516,3 +1540,306 @@ def test_interrupted_core_backup_is_recovered_and_untracked_root_file_flagged(la
     pl.read_parquet(lake.core_dir / "game.parquet").head(1).write_parquet(stray_path)
     _, errors = verify_core_tables(lake, deep=False)
     assert errors
+
+
+def test_vegas_implied_totals_and_vig_free_probabilities(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    build_core_tables(lake)
+
+    games = pl.read_parquet(lake.core_dir / "game.parquet")
+    game1 = games.filter(pl.col("game_id") == GAME_1).row(0, named=True)
+    raw_home = 100.0 / 240.0
+    raw_away = 160.0 / 260.0
+    expected_home_prob = raw_home / (raw_home + raw_away)
+    assert game1["home_implied_total"] == pytest.approx(21.0)
+    assert game1["away_implied_total"] == pytest.approx(24.5)
+    assert game1["home_win_prob_novig"] == pytest.approx(expected_home_prob)
+    assert game1["away_win_prob_novig"] == pytest.approx(1.0 - expected_home_prob)
+
+    team_games = pl.read_parquet(lake.core_dir / "team_game.parquet")
+    lv_row = team_games.filter((pl.col("game_id") == GAME_1) & (pl.col("team") == "LV")).row(0, named=True)
+    assert lv_row["team_implied_total"] == pytest.approx(21.0)
+    assert lv_row["opponent_implied_total"] == pytest.approx(24.5)
+    assert lv_row["team_win_prob_novig"] == pytest.approx(expected_home_prob)
+
+
+def test_fumble_recovery_td_split_and_dst_points_allowed_components(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+
+    sched_path = lake.clean_file_path("schedules", "games.parquet")
+    pl.read_parquet(sched_path).with_columns(
+        pl.when(pl.col("game_id") == GAME_1).then(pl.lit(21)).otherwise(pl.col("home_score")).alias("home_score"),
+        pl.when(pl.col("game_id") == GAME_1).then(pl.lit(27)).otherwise(pl.col("away_score")).alias("away_score"),
+    ).write_parquet(sched_path)
+
+    team_stats_path = lake.clean_file_path("stats_team_week", "stats_team_week_2025.parquet")
+    pl.read_parquet(team_stats_path).with_columns(
+        pl.when((pl.col("game_id") == GAME_1) & (pl.col("team") == "OAK"))
+        .then(pl.lit(3))
+        .otherwise(pl.col("pat_made"))
+        .alias("pat_made"),
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit(1))
+        .otherwise(pl.col("fumble_recovery_tds"))
+        .alias("fumble_recovery_tds"),
+    ).write_parquet(team_stats_path)
+
+    player_stats_path = lake.clean_file_path("stats_player_week", "stats_player_week_2025.parquet")
+    pl.read_parquet(player_stats_path).with_columns(
+        pl.when((pl.col("game_id") == GAME_1) & (pl.col("player_id").is_in(["00-KCWR", "00-LVRB"])))
+        .then(pl.lit(1))
+        .otherwise(pl.col("fumble_recovery_tds"))
+        .alias("fumble_recovery_tds"),
+    ).write_parquet(player_stats_path)
+
+    pbp_path = lake.clean_file_path("pbp", "play_by_play_2025.parquet")
+    existing_pbp = pl.read_parquet(pbp_path)
+    extra_plays = pl.concat([existing_pbp.head(1)] * 3).with_columns(
+        pl.Series("play_id", [5.0, 6.0, 7.0]),
+        pl.Series("order_sequence", [5.0, 6.0, 7.0]),
+        pl.Series("posteam", ["KC", "KC", "OAK"]),
+        pl.Series("defteam", ["OAK", "OAK", "KC"]),
+        pl.Series("play_type", ["run", "pass", "extra_point"]),
+        pl.Series("qb_dropback", [0.0, 1.0, 0.0]),
+        pl.Series("passing_yards", [0.0, 0.0, 0.0]),
+        pl.Series("rushing_yards", [0.0, 0.0, 0.0]),
+        pl.Series("lateral_rushing_yards", [0.0, 0.0, 0.0]),
+        pl.Series("pass_touchdown", [0, 0, 0]),
+        pl.Series("rush_touchdown", [0, 0, 0]),
+        pl.Series("touchdown", [1, 1, 0]),
+        pl.Series("fumble", [1, 1, 0]),
+        pl.Series("td_team", ["KC", "OAK", None]),
+        pl.Series("td_player_id", ["00-KCWR", "00-LVRB", None]),
+        pl.Series("fumble_recovery_1_player_id", ["00-KCWR", "00-LVRB", None]),
+        pl.Series("extra_point_result", [None, None, "good"]),
+        pl.Series("total_home_score", [14.0, 20.0, 21.0]),
+        pl.Series("total_away_score", [27.0, 27.0, 27.0]),
+    )
+    pl.concat([existing_pbp, extra_plays], how="vertical_relaxed").write_parquet(pbp_path)
+
+    build_core_tables(lake)
+
+    pg = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
+    kc_wr = pg.filter(pl.col("player_id") == "00-KCWR").row(0, named=True)
+    lv_rb = pg.filter(pl.col("player_id") == "00-LVRB").row(0, named=True)
+    assert (kc_wr["offensive_fumble_recovery_tds"], kc_wr["defensive_fumble_recovery_tds"]) == (1, 0)
+    assert (lv_rb["offensive_fumble_recovery_tds"], lv_rb["defensive_fumble_recovery_tds"]) == (0, 1)
+
+    tg = pl.read_parquet(lake.core_dir / "team_game.parquet").filter(pl.col("game_id") == GAME_1)
+    kc_team = tg.filter(pl.col("team") == "KC").row(0, named=True)
+    lv_team = tg.filter(pl.col("team") == "LV").row(0, named=True)
+    assert kc_team["opp_def_td_points"] == 6
+    assert kc_team["opp_def_td_pat_points"] == 1
+    assert kc_team["def_fumble_recovery_tds"] == 0
+    assert lv_team["def_fumble_recovery_tds"] == 1
+    assert lv_team["opp_def_td_points"] == 0
+
+
+def test_depth_chart_snapshot_rescue_and_unified_game_depth_chart(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+
+    players_path = lake.clean_file_path("players", "players.parquet")
+    players = pl.read_parquet(players_path)
+    kicker_player = players.head(1).with_columns(
+        pl.lit("00-LVK").alias("gsis_id"),
+        pl.lit("LV K").alias("display_name"),
+        pl.lit("K").alias("position"),
+        pl.lit("OAK").alias("latest_team"),
+        pl.lit("OAK").alias("draft_team"),
+        pl.lit("LvK000").alias("pfr_id"),
+        pl.lit(None, dtype=pl.String).alias("espn_id"),
+    )
+    pl.concat([players, kicker_player]).write_parquet(players_path)
+
+    roster_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    rosters = pl.read_parquet(roster_path)
+    kicker_roster = rosters.head(1).with_columns(
+        pl.lit("00-LVK").alias("gsis_id"),
+        pl.lit("7001").alias("espn_id"),
+        pl.lit("LV K").alias("full_name"),
+        pl.lit("LvK000").alias("pfr_id"),
+        pl.lit("K").alias("position"),
+        pl.lit("K").alias("depth_chart_position"),
+        pl.lit(2).alias("jersey_number"),
+    )
+    pl.concat([rosters, kicker_roster], how="vertical_relaxed").write_parquet(roster_path)
+
+    snap_path = lake.clean_file_path("depth_charts", "depth_charts_2025.parquet")
+    snaps = pl.read_parquet(snap_path)
+    extra_snaps = pl.DataFrame(
+        {
+            "dt": ["2025-09-07T15:00:00Z", "2025-09-07T20:00:00Z"],
+            "team": ["OAK", "OAK"],
+            "gsis_id": ["", "00-LVK"],
+            "espn_id": ["7001", "7001"],
+            "player_name": ["", "Post Kickoff K"],
+            "pos_grp_id": ["3", "3"],
+            "pos_grp": ["Special Teams", "Special Teams"],
+            "pos_id": ["30", "30"],
+            "pos_name": ["Placekicker", "Placekicker"],
+            "pos_abb": ["K", "K"],
+            "pos_slot": [1, 1],
+            "pos_rank": [1, 1],
+        }
+    )
+    pl.concat([snaps, extra_snaps]).write_parquet(snap_path)
+
+    week_path = lake.clean_file_path("depth_charts_week", "depth_charts_2025.parquet")
+    week_dc = pl.read_parquet(week_path)
+    kc_k_pk = (
+        week_dc.filter((pl.col("club_code") == "KC") & (pl.col("gsis_id") == "00-KCQB"))
+        .head(1)
+        .join(pl.DataFrame({"depth_position_new": ["K", "PK"]}), how="cross")
+        .with_columns(
+            pl.lit("Special Teams").alias("formation"),
+            pl.lit("K").alias("position"),
+            pl.col("depth_position_new").alias("depth_position"),
+        )
+        .drop("depth_position_new")
+    )
+    pl.concat([week_dc, kc_k_pk], how="vertical_relaxed").write_parquet(week_path)
+
+    build_core_tables(lake)
+
+    snap_core = pl.read_parquet(lake.core_dir / "depth_chart_snapshot.parquet")
+    pre_k = snap_core.filter((pl.col("espn_id") == "7001") & (pl.col("dt") == "2025-09-07T15:00:00Z")).row(
+        0, named=True
+    )
+    assert pre_k["gsis_id"] == "00-LVK"
+    assert pre_k["player_name"] == "LV K"
+    assert pre_k["pos_abb"] == "PK"
+
+    game_dc = pl.read_parquet(lake.core_dir / "game_depth_chart.parquet")
+    lv_game_dc = game_dc.filter((pl.col("game_id") == GAME_1) & (pl.col("team") == "LV"))
+    assert lv_game_dc.height == 3
+    assert set(lv_game_dc["source_kind"].to_list()) == {"snapshot"}
+    assert "K" in lv_game_dc["depth_position"].to_list()
+    assert lv_game_dc.filter(pl.col("gsis_id") == "00-LVK")["player_name"].item() == "LV K"
+
+    kc_st_k = game_dc.filter(
+        (pl.col("game_id") == GAME_1)
+        & (pl.col("team") == "KC")
+        & (pl.col("formation") == "Special Teams")
+        & (pl.col("depth_position") == "K")
+    )
+    assert kc_st_k.height == 1
+
+
+def test_play_gates_was_pressure_and_ftn_read_thrown_and_cleans_injury_labels(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+
+    part_path = lake.clean_file_path("pbp_participation", "pbp_participation_2025.parquet")
+    part = pl.read_parquet(part_path)
+    run_part = part.with_columns(pl.lit(2.0).alias("play_id"), pl.lit(True).alias("was_pressure"))
+    pl.concat([part, run_part]).write_parquet(part_path)
+
+    ftn_path = lake.clean_file_path("ftn_charting", "ftn_charting_2025.parquet")
+    ftn = pl.read_parquet(ftn_path)
+    run_ftn = ftn.head(1).with_columns(pl.lit(2).alias("nflverse_play_id"), pl.lit("1").alias("read_thrown"))
+    pl.concat([ftn, run_ftn], how="vertical_relaxed").write_parquet(ftn_path)
+
+    inj_path = lake.clean_file_path("injuries", "injuries_2025.parquet")
+    pl.read_parquet(inj_path).with_columns(
+        pl.Series("report_primary_injury", ["--", "Knee"]),
+        pl.Series("report_secondary_injury", ["- Resting Veteran", None]),
+        pl.Series("practice_primary_injury", ["Not injury related - resting p", "Knee"]),
+        pl.Series("practice_secondary_injury", ["right Shoulder", None]),
+    ).write_parquet(inj_path)
+
+    build_core_tables(lake)
+
+    plays = pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet").filter(pl.col("game_id") == GAME_1)
+    run_play = plays.filter(pl.col("play_id") == 2).row(0, named=True)
+    pass_play = plays.filter(pl.col("play_id") == 1).row(0, named=True)
+    assert run_play["play_type"] == "run"
+    assert run_play["was_pressure"] is None
+    assert run_play["ftn_read_thrown"] is None
+    assert pass_play["was_pressure"] is False
+    assert pass_play["ftn_read_thrown"] == "x"
+
+    lv_status = (
+        pl.read_parquet(lake.core_dir / "player_week_status.parquet")
+        .filter(pl.col("gsis_id") == "00-LVQB")
+        .row(0, named=True)
+    )
+    assert lv_status["report_primary_injury"] is None
+    assert lv_status["report_secondary_injury"] == "Resting Veteran"
+    assert lv_status["practice_primary_injury"] == "Not injury related - resting player"
+
+
+def test_recent_missing_game_defers_core_build_and_leaves_published_core_untouched(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    build_core_tables(lake, as_of_date=date(2026, 2, 10))
+    published_hashes = _hash_core_files(lake)
+
+    sched_path = lake.clean_file_path("schedules", "games.parquet")
+    games = pl.read_parquet(sched_path)
+    recent_missing = games.tail(1).with_columns(
+        pl.lit("2025_23_KC_OAK").alias("game_id"),
+        pl.lit("2026-02-09").alias("gameday"),
+        pl.lit("OAK").alias("home_team"),
+        pl.lit("KC").alias("away_team"),
+        pl.lit(20).alias("home_score"),
+        pl.lit(17).alias("away_score"),
+    )
+    pl.concat([games, recent_missing], how="vertical_relaxed").write_parquet(sched_path)
+
+    with pytest.raises(CoreBuildDeferred):
+        build_core_tables(lake, as_of_date=date(2026, 2, 10))
+    assert _hash_core_files(lake) == published_hashes
+
+    with pytest.raises(CoreBuildFailed):
+        build_core_tables(lake, as_of_date=date(2026, 2, 15))
+    assert _hash_core_files(lake) == published_hashes
+
+
+def test_sync_heals_damaged_core_and_defers_with_exit_2_on_recent_lag(lake: LakeStore, tmp_path: Path, monkeypatch):
+    _populate_valid_clean_lake(lake)
+    upstream_dir = tmp_path / "upstream"
+    (upstream_dir / "schedules").mkdir(parents=True)
+    sched_frame = pl.read_parquet(lake.clean_file_path("schedules", "games.parquet"))
+    sched_frame.write_parquet(upstream_dir / "schedules" / "games.parquet")
+
+    catalog_path = tmp_path / "datasets.yml"
+    catalog_path.write_text(
+        yaml.safe_dump(
+            {
+                "source": {"repo": "example/repo"},
+                "datasets": {
+                    "schedules": {"release": "schedules", "file": "games.parquet", "key": ["game_id"]},
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("NFL_LAKE_ROOT", str(lake.root_dir))
+    monkeypatch.setenv("NFL_LAKE_SOURCE_DIR", str(upstream_dir))
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+
+    main(["--catalog", str(catalog_path), "sync"])
+    assert core_needs_rebuild(lake) is None
+    assert verify_core_tables(lake) == (9, [])
+
+    (lake.core_dir / "game.parquet").unlink()
+    assert core_needs_rebuild(lake) is not None
+    main(["--catalog", str(catalog_path), "sync"])
+    assert core_needs_rebuild(lake) is None
+    assert verify_core_tables(lake) == (9, [])
+
+    today_eastern = datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    recent_missing = sched_frame.tail(1).with_columns(
+        pl.lit("2025_23_KC_OAK").alias("game_id"),
+        pl.lit(today_eastern).alias("gameday"),
+        pl.lit("OAK").alias("home_team"),
+        pl.lit("KC").alias("away_team"),
+        pl.lit(20).alias("home_score"),
+        pl.lit(17).alias("away_score"),
+    )
+    pl.concat([sched_frame, recent_missing], how="vertical_relaxed").write_parquet(
+        upstream_dir / "schedules" / "games.parquet"
+    )
+
+    published_hashes = _hash_core_files(lake)
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--catalog", str(catalog_path), "sync"])
+    assert exit_info.value.code == 2
+    assert _hash_core_files(lake) == published_hashes

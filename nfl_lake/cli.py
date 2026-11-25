@@ -18,8 +18,10 @@ from .changes import format_table_change
 from .checks import format_check_outcome
 from .core import (
     CORE_TABLE_NAMES,
+    CoreBuildDeferred,
     CoreBuildFailed,
     build_core_tables,
+    core_needs_rebuild,
     core_was_built_by_this_code,
     list_changed_clean_inputs,
     verify_core_tables,
@@ -138,32 +140,18 @@ def _handle_cli_errors() -> Iterator[None]:
         else:
             publish_outcome = "nothing was published; the clean layer is unchanged"
         _exit_with_errors(error.errors + [publish_outcome])
+    except CoreBuildDeferred as error:
+        for reason in error.reasons:
+            print(f"DEFERRED {reason}", file=sys.stderr)
+        print("core build deferred until recent games land; existing core layer is unchanged", file=sys.stderr)
+        raise SystemExit(2) from None
     except CoreBuildFailed as error:
         _exit_with_errors(error.errors + ["nothing was published; the core layer is unchanged"])
     except (LakeLocked, SourceError, ValueError, OSError, yaml.YAMLError) as error:
         _exit_with_errors([str(error)])
 
 
-def _cmd_update(args: argparse.Namespace) -> None:
-    catalog = load_catalog(args.catalog)
-    selected_datasets = catalog.select_datasets(args.datasets, exclude_names=args.skip)
-    if args.skip is not None and not selected_datasets:
-        raise ValueError("--skip leaves no dataset to update")
-    selected_dataset_names = (
-        None if args.datasets is None and args.skip is None else [dataset.name for dataset in selected_datasets]
-    )
-    lake = _open_lake()
-    source = open_source(catalog, lake, dry_run=args.dry_run)
-    summary = run_update(
-        catalog,
-        source,
-        lake,
-        dataset_names=selected_dataset_names,
-        season_filter=args.seasons,
-        accept_schema_change=args.accept_schema_change,
-        dry_run=args.dry_run,
-        workers=args.workers,
-    )
+def _print_update_summary(summary, lake: LakeStore) -> None:
     fetched_megabytes = summary.bytes_fetched / 1e6
     if summary.dry_run:
         if summary.target_file_count or not summary.plan_errors:
@@ -195,6 +183,29 @@ def _cmd_update(args: argparse.Namespace) -> None:
         )
     for note in summary.notes:
         print(f"  note: {note}")
+
+
+def _cmd_update(args: argparse.Namespace) -> None:
+    catalog = load_catalog(args.catalog)
+    selected_datasets = catalog.select_datasets(args.datasets, exclude_names=args.skip)
+    if args.skip is not None and not selected_datasets:
+        raise ValueError("--skip leaves no dataset to update")
+    selected_dataset_names = (
+        None if args.datasets is None and args.skip is None else [dataset.name for dataset in selected_datasets]
+    )
+    lake = _open_lake()
+    source = open_source(catalog, lake, dry_run=args.dry_run)
+    summary = run_update(
+        catalog,
+        source,
+        lake,
+        dataset_names=selected_dataset_names,
+        season_filter=args.seasons,
+        accept_schema_change=args.accept_schema_change,
+        dry_run=args.dry_run,
+        workers=args.workers,
+    )
+    _print_update_summary(summary, lake)
 
 
 def _cmd_status(args: argparse.Namespace) -> None:
@@ -240,9 +251,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
             print("core was built by other nfl_lake code than this checkout's; build-core --dry-run shows what changes")
 
 
-def _cmd_build_core(args: argparse.Namespace) -> None:
-    lake = _open_lake()
-    summary = build_core_tables(lake, dry_run=args.dry_run)
+def _print_core_summary(summary) -> None:
     print(f"{summary.run_id}: ok" if summary.published else f"{summary.run_id}: ok (dry run, nothing published)")
     for table_name, row_count in summary.row_counts_by_table.items():
         print(f"  core/{table_name:<22}{row_count:>11,} rows")
@@ -255,6 +264,81 @@ def _cmd_build_core(args: argparse.Namespace) -> None:
         print("  against the core tables published before:")
         for table_change in summary.changes:
             print(f"    {format_table_change(table_change)}")
+
+
+def _cmd_build_core(args: argparse.Namespace) -> None:
+    lake = _open_lake()
+    summary = build_core_tables(lake, dry_run=args.dry_run)
+    _print_core_summary(summary)
+
+
+def _cmd_sync(args: argparse.Namespace) -> None:
+    catalog = load_catalog(args.catalog)
+    lake = _open_lake()
+    source = open_source(catalog, lake, dry_run=args.dry_run)
+    update_errors: list[str] = []
+    update_summary = None
+    try:
+        update_summary = run_update(
+            catalog,
+            source,
+            lake,
+            accept_schema_change=args.accept_schema_change,
+            dry_run=args.dry_run,
+            workers=args.workers,
+        )
+    except UpdateFailed as error:
+        update_errors = list(error.errors)
+        for error_line in update_errors:
+            print(f"ERROR {error_line}", file=sys.stderr)
+    except SourceError as error:
+        update_errors = [str(error)]
+        print(f"ERROR {error}", file=sys.stderr)
+
+    if args.dry_run:
+        if update_summary is not None:
+            fetched_megabytes = update_summary.bytes_fetched / 1e6
+            print(
+                f"dry run: {update_summary.target_file_count} files in {update_summary.dataset_count} datasets; "
+                f"would fetch {len(update_summary.fetched_file_ids)} ({fetched_megabytes:.1f} MB) "
+                f"and rebuild {len(update_summary.rebuilt_file_ids)}"
+            )
+            for file_id in update_summary.fetched_file_ids:
+                print(f"  fetch {file_id}")
+            update_errors.extend(update_summary.plan_errors)
+        rebuild_reason = core_needs_rebuild(lake)
+        if update_summary is not None and update_summary.rebuilt_file_ids:
+            print("core: would rebuild (clean files would change)")
+        elif rebuild_reason is not None:
+            print(f"core: would rebuild ({rebuild_reason})")
+        else:
+            print("core: up to date")
+        if update_errors:
+            _exit_with_errors(update_errors)
+        return
+
+    if update_summary is not None:
+        _print_update_summary(update_summary, lake)
+    rebuild_reason = core_needs_rebuild(lake)
+    if rebuild_reason is not None or (update_summary is not None and update_summary.rebuilt_file_ids):
+        try:
+            core_summary = build_core_tables(lake)
+        except CoreBuildDeferred as deferred:
+            for reason in deferred.reasons:
+                print(f"DEFERRED {reason}", file=sys.stderr)
+            print("core build deferred until recent games land; existing core layer is unchanged", file=sys.stderr)
+            if update_errors:
+                _exit_with_errors(update_errors)
+            raise SystemExit(2) from None
+        except CoreBuildFailed as core_error:
+            _exit_with_errors(
+                update_errors + core_error.errors + ["nothing was published; the core layer is unchanged"]
+            )
+        _print_core_summary(core_summary)
+    else:
+        print("core: up to date")
+    if update_errors:
+        _exit_with_errors(update_errors)
 
 
 def _cmd_verify(args: argparse.Namespace) -> None:
@@ -340,6 +424,23 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Build and check the tables, show what would change against the published ones, and publish nothing.",
     )
+
+    sync_parser = add_command(
+        "sync",
+        _cmd_sync,
+        "Run update (with self-healing) and rebuild core tables whenever needed, holding core on recent upstream lag.",
+    )
+    sync_parser.add_argument(
+        "--accept-schema-change",
+        action="store_true",
+        help="Publish clean files whose columns were removed or changed type.",
+    )
+    sync_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what update and build-core would do, and change nothing.",
+    )
+    sync_parser.add_argument("--workers", type=_parse_workers, default=8, help="Parallel downloads (1-16).")
 
     add_command(
         "status", _cmd_status, "Show what is published per dataset (and core table), and how the last run ended."

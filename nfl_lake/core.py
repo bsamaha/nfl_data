@@ -24,6 +24,7 @@ import re
 import shutil
 import uuid
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 import duckdb
@@ -32,6 +33,7 @@ from .changes import TableChange, compare_table
 from .checks import (
     CORE_TABLE_KEYS,
     NGS_WEEK_AS_SCHEDULE_WEEK,
+    STRICT_MIN_SEASON,
     TEMPERATURE_IN_WEATHER_TEXT,
     WIND_IN_WEATHER_TEXT,
     CheckReport,
@@ -173,10 +175,35 @@ _OPEN_AIR_STADIUMS_ABROAD = (
 _SPECIAL_TEAMS_PLAY_TYPES = "'kickoff', 'punt', 'extra_point', 'field_goal'"
 
 
+def _american_odds_raw_prob_sql(column_expr: str) -> str:
+    return (
+        f"CASE WHEN {column_expr} < 0 THEN (-{column_expr}) / (-{column_expr} + 100.0) "
+        f"WHEN {column_expr} > 0 THEN 100.0 / ({column_expr} + 100.0) END"
+    )
+
+
+def _clean_injury_label_sql(column_expr: str) -> str:
+    cleaned = clean_text_sql(column_expr)
+    return (
+        f"CASE WHEN {cleaned} = '--' THEN NULL "
+        f"WHEN {cleaned} = 'Not injury related - resting p' THEN 'Not injury related - resting player' "
+        f"ELSE NULLIF(regexp_replace({cleaned}, '^-\\s+', ''), '') END"
+    )
+
+
 class CoreBuildFailed(Exception):
     def __init__(self, errors: list[str], report: CheckReport | None = None):
         super().__init__("; ".join(errors))
         self.errors = errors
+        self.report = report
+
+
+class CoreBuildDeferred(Exception):
+    """Raised when core build is deferred because a recent (<48h) game has not landed in all required feeds."""
+
+    def __init__(self, reasons: list[str], report: CheckReport | None = None):
+        super().__init__("; ".join(reasons))
+        self.reasons = reasons
         self.report = report
 
 
@@ -451,8 +478,22 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             div_game,
             spread_line,
             total_line,
+            CASE WHEN total_line IS NOT NULL AND spread_line IS NOT NULL
+                 THEN (total_line + spread_line) / 2.0 END AS home_implied_total,
+            CASE WHEN total_line IS NOT NULL AND spread_line IS NOT NULL
+                 THEN (total_line - spread_line) / 2.0 END AS away_implied_total,
             home_moneyline,
             away_moneyline,
+            CASE WHEN {_american_odds_raw_prob_sql("home_moneyline")} IS NOT NULL
+                  AND {_american_odds_raw_prob_sql("away_moneyline")} IS NOT NULL
+                 THEN {_american_odds_raw_prob_sql("home_moneyline")}
+                      / ({_american_odds_raw_prob_sql("home_moneyline")} + {_american_odds_raw_prob_sql("away_moneyline")})
+            END AS home_win_prob_novig,
+            CASE WHEN {_american_odds_raw_prob_sql("home_moneyline")} IS NOT NULL
+                  AND {_american_odds_raw_prob_sql("away_moneyline")} IS NOT NULL
+                 THEN {_american_odds_raw_prob_sql("away_moneyline")}
+                      / ({_american_odds_raw_prob_sql("home_moneyline")} + {_american_odds_raw_prob_sql("away_moneyline")})
+            END AS away_win_prob_novig,
             home_spread_odds,
             away_spread_odds,
             over_odds,
@@ -484,10 +525,61 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
 
 def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
     team_stats = sql_path(clean_dir / "stats_team_week" / "*.parquet")
+    pbp = sql_path(clean_dir / "pbp" / "*.parquet")
     game_path = sql_path(staged_core_dir / "game.parquet")
     norm_team = normalize_team_sql("t.team")
     norm_opp = normalize_team_sql("t.opponent_team")
+    norm_posteam = normalize_team_sql("posteam")
+    norm_defteam = normalize_team_sql("defteam")
+    norm_td_team = normalize_team_sql("td_team")
     query = f"""
+        WITH play_ordered AS (
+            SELECT game_id, play_id, order_sequence,
+                   {norm_posteam} AS posteam,
+                   {norm_defteam} AS defteam,
+                   play_type, touchdown,
+                   {norm_td_team} AS td_team,
+                   pass_touchdown, rush_touchdown, fumble, fumble_recovery_1_player_id,
+                   td_player_id, interception, interception_player_id, safety, defensive_two_point_conv,
+                   lead(extra_point_result) OVER (PARTITION BY game_id ORDER BY order_sequence, play_id) AS next_xp,
+                   lead(two_point_conv_result) OVER (PARTITION BY game_id ORDER BY order_sequence, play_id) AS next_2pt,
+                   lead({norm_posteam}) OVER (PARTITION BY game_id ORDER BY order_sequence, play_id) AS next_posteam
+            FROM read_parquet('{pbp}')
+        ),
+        def_fr AS (
+            SELECT game_id, defteam AS team,
+                   CAST(count(*) AS INTEGER) AS def_fumble_recovery_tds
+            FROM play_ordered
+            WHERE defteam IS NOT NULL
+              AND touchdown = 1 AND fumble = 1
+              AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
+              AND fumble_recovery_1_player_id IS NOT NULL
+              AND play_type IN ('pass', 'run')
+              AND td_team = defteam
+              AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)
+            GROUP BY game_id, defteam
+        ),
+        opp_non_dst AS (
+            SELECT game_id, posteam AS team,
+                   CAST(6 * count(*) FILTER (
+                       WHERE touchdown = 1 AND td_team = defteam AND play_type IN ('pass', 'run')
+                   ) AS INTEGER) AS opp_def_td_points,
+                   CAST(6 * count(*) FILTER (
+                       WHERE touchdown = 1 AND td_team = defteam AND play_type = 'field_goal'
+                   ) AS INTEGER) AS opp_fg_return_td_points,
+                   CAST(coalesce(sum(CASE
+                       WHEN touchdown = 1 AND td_team = defteam AND play_type IN ('pass', 'run')
+                        AND next_posteam = defteam
+                       THEN CASE WHEN next_xp = 'good' THEN 1 WHEN next_2pt = 'success' THEN 2 ELSE 0 END
+                       ELSE 0 END), 0) AS INTEGER) AS opp_def_td_pat_points,
+                   CAST(2 * count(*) FILTER (
+                       WHERE safety = 1 AND play_type IN ('pass', 'run', 'no_play')
+                   ) AS INTEGER) AS opp_off_safety_points,
+                   CAST(2 * count(*) FILTER (WHERE defensive_two_point_conv = 1) AS INTEGER) AS opp_def_2pt_points
+            FROM play_ordered
+            WHERE posteam IS NOT NULL
+            GROUP BY game_id, posteam
+        )
         SELECT
             t.game_id,
             {norm_team} AS team,
@@ -503,7 +595,10 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
             CASE WHEN {norm_team} = g.home_team THEN g.away_score ELSE g.home_score END AS points_allowed,
             CASE WHEN {norm_team} = g.home_team THEN g.spread_line ELSE -g.spread_line END AS favored_by,
             g.total_line,
+            CASE WHEN {norm_team} = g.home_team THEN g.home_implied_total ELSE g.away_implied_total END AS team_implied_total,
+            CASE WHEN {norm_team} = g.home_team THEN g.away_implied_total ELSE g.home_implied_total END AS opponent_implied_total,
             CASE WHEN {norm_team} = g.home_team THEN g.home_moneyline ELSE g.away_moneyline END AS team_moneyline,
+            CASE WHEN {norm_team} = g.home_team THEN g.home_win_prob_novig ELSE g.away_win_prob_novig END AS team_win_prob_novig,
             CASE WHEN {norm_team} = g.home_team THEN g.home_rest ELSE g.away_rest END AS team_rest,
             CASE WHEN {norm_team} = g.home_team THEN g.away_rest ELSE g.home_rest END AS opponent_rest,
             g.div_game,
@@ -511,9 +606,17 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
             g.surface,
             g.temp,
             g.wind,
+            coalesce(dfr.def_fumble_recovery_tds, 0) AS def_fumble_recovery_tds,
+            coalesce(ond.opp_def_td_points, 0) AS opp_def_td_points,
+            coalesce(ond.opp_fg_return_td_points, 0) AS opp_fg_return_td_points,
+            coalesce(ond.opp_def_td_pat_points, 0) AS opp_def_td_pat_points,
+            coalesce(ond.opp_off_safety_points, 0) AS opp_off_safety_points,
+            coalesce(ond.opp_def_2pt_points, 0) AS opp_def_2pt_points,
             t.* EXCLUDE (game_id, team, opponent_team, season, week, season_type)
         FROM read_parquet('{team_stats}') t
         JOIN read_parquet('{game_path}') g USING (game_id)
+        LEFT JOIN def_fr dfr ON dfr.game_id = t.game_id AND dfr.team = {norm_team}
+        LEFT JOIN opp_non_dst ond ON ond.game_id = t.game_id AND ond.team = {norm_team}
         ORDER BY t.game_id, team
     """
     return _copy_query_to_parquet(connection, query, staged_core_dir / "team_game.parquet")
@@ -593,6 +696,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     are empty for a game it has not published yet.
     """
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
+    pbp = sql_path(clean_dir / "pbp" / "*.parquet")
     game_path = sql_path(staged_core_dir / "game.parquet")
     player_path = sql_path(staged_core_dir / "player.parquet")
     rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
@@ -695,6 +799,24 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             FROM read_parquet('{rosters}', union_by_name=true)
             WHERE NULLIF(gsis_id, '') IS NOT NULL
             GROUP BY ALL
+        ),
+        play_fumble_tds AS (
+            SELECT game_id, td_player_id AS player_id,
+                   {normalize_team_sql("td_team")} AS team,
+                   CAST(count(*) FILTER (
+                       WHERE {normalize_team_sql("td_team")} = {normalize_team_sql("posteam")}
+                         AND play_type IN ('pass', 'run')
+                   ) AS INTEGER) AS offensive_fumble_recovery_tds,
+                   CAST(count(*) FILTER (
+                       WHERE {normalize_team_sql("td_team")} = {normalize_team_sql("defteam")}
+                         AND play_type IN ('pass', 'run')
+                         AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)
+                   ) AS INTEGER) AS defensive_fumble_recovery_tds
+            FROM read_parquet('{pbp}')
+            WHERE touchdown = 1 AND fumble = 1
+              AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
+              AND fumble_recovery_1_player_id IS NOT NULL AND td_player_id IS NOT NULL
+            GROUP BY game_id, td_player_id, {normalize_team_sql("td_team")}
         )
         SELECT
             {game_id} AS game_id,
@@ -756,12 +878,15 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             CAST(pd.def_tackles_combined AS INTEGER) AS pfr_def_tackles_combined,
             CAST(pd.def_missed_tackles AS INTEGER) AS pfr_def_missed_tackles,
             pd.def_missed_tackle_pct AS pfr_def_missed_tackle_pct,
+            coalesce(pft.offensive_fumble_recovery_tds, 0) AS offensive_fumble_recovery_tds,
+            coalesce(pft.defensive_fumble_recovery_tds, 0) AS defensive_fumble_recovery_tds,
             {expected_points_selects}
         FROM read_parquet('{player_stats}') s
         FULL OUTER JOIN snap ON s.game_id = snap.game_id AND s.player_id = snap.player_id
         JOIN read_parquet('{game_path}') g ON g.game_id = {game_id}
         LEFT JOIN read_parquet('{player_path}') p ON p.gsis_id = {player_id}
         LEFT JOIN roster_week rw ON rw.season = {season} AND rw.week = {week} AND rw.team = {team} AND rw.player_id = {player_id}
+        LEFT JOIN play_fumble_tds pft ON pft.game_id = g.game_id AND pft.player_id = {player_id} AND pft.team = {team}
         LEFT JOIN ngs_p ON ngs_p.season = {season} AND ngs_p.week = {week} AND ngs_p.player_id = {player_id}
         LEFT JOIN ngs_ru ON ngs_ru.season = {season} AND ngs_ru.week = {week} AND ngs_ru.player_id = {player_id}
         LEFT JOIN ngs_re ON ngs_re.season = {season} AND ngs_re.week = {week} AND ngs_re.player_id = {player_id}
@@ -825,7 +950,7 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
                 part.defense_players,
                 CASE WHEN {on_dropback} THEN part.ngs_air_yards END AS ngs_air_yards,
                 CASE WHEN {on_dropback} THEN part.time_to_throw END AS time_to_throw,
-                CASE WHEN {on_dropback} THEN part.was_pressure END AS was_pressure,
+                CASE WHEN p.play_type = 'pass' THEN part.was_pressure END AS was_pressure,
                 CASE WHEN {on_dropback} THEN part.route END AS route,
                 CASE WHEN {on_dropback} THEN part.defense_man_zone_type END AS defense_man_zone_type,
                 CASE WHEN {on_dropback} THEN part.defense_coverage_type END AS defense_coverage_type
@@ -875,7 +1000,7 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
                 ftn.is_qb_out_of_pocket AS ftn_is_qb_out_of_pocket,
                 ftn.is_interception_worthy AS ftn_is_interception_worthy,
                 ftn.is_throw_away AS ftn_is_throw_away,
-                ftn.read_thrown AS ftn_read_thrown,
+                CASE WHEN p.play_type = 'pass' THEN ftn.read_thrown END AS ftn_read_thrown,
                 ftn.is_catchable_ball AS ftn_is_catchable_ball,
                 ftn.is_contested_ball AS ftn_is_contested_ball,
                 ftn.is_created_reception AS ftn_is_created_reception,
@@ -986,11 +1111,11 @@ def _build_player_week_status_table(
                 {normalize_team_sql("team")} AS team,
                 gsis_id,
                 position,
-                {clean_text_sql("report_primary_injury")} AS report_primary_injury,
-                {clean_text_sql("report_secondary_injury")} AS report_secondary_injury,
+                {_clean_injury_label_sql("report_primary_injury")} AS report_primary_injury,
+                {_clean_injury_label_sql("report_secondary_injury")} AS report_secondary_injury,
                 report_status,
-                {clean_text_sql("practice_primary_injury")} AS practice_primary_injury,
-                {clean_text_sql("practice_secondary_injury")} AS practice_secondary_injury,
+                {_clean_injury_label_sql("practice_primary_injury")} AS practice_primary_injury,
+                {_clean_injury_label_sql("practice_secondary_injury")} AS practice_secondary_injury,
                 practice_status,
                 {report_modified} AS injury_report_modified_utc
             FROM read_parquet('{injuries}', union_by_name=true)
@@ -1047,25 +1172,38 @@ def _build_depth_chart_snapshot_table(
     connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path
 ) -> int:
     depth_charts = sql_path(clean_dir / "depth_charts" / "*.parquet")
+    rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
     player_path = sql_path(staged_core_dir / "player.parquet")
     query = f"""
+        WITH wr_espn AS (
+            SELECT NULLIF(CAST(espn_id AS VARCHAR), '') AS espn_id,
+                   min(NULLIF(gsis_id, '')) AS gsis_id,
+                   arg_max(NULLIF(trim(full_name), ''), CAST(season AS INTEGER) * 100 + CAST(week AS INTEGER))
+                       FILTER (WHERE NULLIF(trim(full_name), '') IS NOT NULL) AS full_name
+            FROM read_parquet('{rosters}', union_by_name=true)
+            WHERE NULLIF(CAST(espn_id AS VARCHAR), '') IS NOT NULL AND NULLIF(gsis_id, '') IS NOT NULL
+            GROUP BY NULLIF(CAST(espn_id AS VARCHAR), '')
+            HAVING count(DISTINCT NULLIF(gsis_id, '')) = 1
+        )
         SELECT
             dc.dt,
             CAST(dc.dt AS TIMESTAMPTZ) AS snapshot_utc,
             {normalize_team_sql("dc.team")} AS team,
-            coalesce(NULLIF(dc.gsis_id, ''), p.gsis_id) AS gsis_id,
+            coalesce(NULLIF(dc.gsis_id, ''), p.gsis_id, w.gsis_id) AS gsis_id,
             NULLIF(dc.espn_id, '') AS espn_id,
-            dc.player_name,
+            coalesce({clean_text_sql("dc.player_name")}, p.display_name, w.full_name) AS player_name,
             dc.pos_grp_id,
             dc.pos_grp,
             dc.pos_id,
             dc.pos_name,
-            dc.pos_abb,
+            CASE dc.pos_abb WHEN 'K' THEN 'PK' ELSE dc.pos_abb END AS pos_abb,
             dc.pos_slot,
             dc.pos_rank
         FROM read_parquet('{depth_charts}') dc
         LEFT JOIN read_parquet('{player_path}') p
           ON NULLIF(dc.espn_id, '') = NULLIF(p.espn_id, '')
+        LEFT JOIN wr_espn w
+          ON NULLIF(dc.espn_id, '') = w.espn_id
         ORDER BY dc.dt, team, dc.pos_id, dc.pos_rank
     """
     return _copy_query_to_parquet(connection, query, staged_core_dir / "depth_chart_snapshot.parquet")
@@ -1125,6 +1263,86 @@ def _build_depth_chart_week_table(connection: duckdb.DuckDBPyConnection, clean_d
     return _copy_query_to_parquet(connection, query, staged_core_dir / "depth_chart_week.parquet")
 
 
+def _build_game_depth_chart_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
+    """Unified pre-kickoff depth chart per game and team, bridging weekly charts (2016-2024) and snapshots (2025+)."""
+    del clean_dir
+    game_path = sql_path(staged_core_dir / "game.parquet")
+    snap_path = sql_path(staged_core_dir / "depth_chart_snapshot.parquet")
+    week_path = sql_path(staged_core_dir / "depth_chart_week.parquet")
+    query = f"""
+        WITH team_games AS (
+            SELECT game_id, season, week, game_type, kickoff_utc, home_team AS team
+            FROM read_parquet('{game_path}')
+            WHERE season >= {STRICT_MIN_SEASON}
+            UNION ALL
+            SELECT game_id, season, week, game_type, kickoff_utc, away_team
+            FROM read_parquet('{game_path}')
+            WHERE season >= {STRICT_MIN_SEASON}
+        ),
+        snap_asof AS (
+            SELECT tg.game_id, tg.season, tg.week, tg.game_type, tg.kickoff_utc, tg.team,
+                   max(dc.snapshot_utc) AS snapshot_utc
+            FROM team_games tg
+            JOIN read_parquet('{snap_path}') dc
+              ON dc.team = tg.team AND dc.snapshot_utc < tg.kickoff_utc
+            GROUP BY tg.game_id, tg.season, tg.week, tg.game_type, tg.kickoff_utc, tg.team
+        ),
+        snap_rows AS (
+            SELECT a.game_id, a.season, a.week, a.game_type, a.team,
+                   'snapshot' AS source_kind,
+                   CASE
+                       WHEN dc.pos_grp = 'Special Teams' THEN 'Special Teams'
+                       WHEN dc.pos_grp LIKE '%D%' THEN 'Defense'
+                       ELSE 'Offense'
+                   END AS formation,
+                   CASE dc.pos_abb WHEN 'PK' THEN 'K' ELSE dc.pos_abb END AS depth_position,
+                   CAST(dc.pos_slot AS INTEGER) AS pos_slot,
+                   CAST(row_number() OVER (
+                       PARTITION BY a.game_id, a.team, dc.pos_id, dc.pos_slot ORDER BY dc.pos_rank
+                   ) AS INTEGER) AS depth_rank,
+                   dc.gsis_id,
+                   dc.espn_id,
+                   coalesce(dc.gsis_id, 'espn:' || dc.espn_id) AS player_key,
+                   dc.player_name,
+                   a.snapshot_utc,
+                   round(date_diff('second', a.snapshot_utc, a.kickoff_utc) / 3600.0, 2) AS lead_hours
+            FROM snap_asof a
+            JOIN read_parquet('{snap_path}') dc
+              ON dc.team = a.team AND dc.snapshot_utc = a.snapshot_utc
+        ),
+        weekly_rows AS (
+            SELECT dcw.game_id, dcw.season, dcw.week, dcw.game_type, dcw.team,
+                   'weekly' AS source_kind,
+                   dcw.formation,
+                   CASE dcw.depth_position WHEN 'PK' THEN 'K' ELSE dcw.depth_position END AS depth_position,
+                   CAST(0 AS INTEGER) AS pos_slot,
+                   dcw.depth_team AS depth_rank,
+                   dcw.gsis_id,
+                   CAST(NULL AS VARCHAR) AS espn_id,
+                   dcw.gsis_id AS player_key,
+                   dcw.full_name AS player_name,
+                   CAST(NULL AS TIMESTAMPTZ) AS snapshot_utc,
+                   CAST(NULL AS DOUBLE) AS lead_hours
+            FROM read_parquet('{week_path}') dcw
+            WHERE dcw.game_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM snap_asof a WHERE a.game_id = dcw.game_id AND a.team = dcw.team
+              )
+            QUALIFY row_number() OVER (
+                PARTITION BY dcw.game_id, dcw.team, dcw.formation,
+                             CASE dcw.depth_position WHEN 'PK' THEN 'K' ELSE dcw.depth_position END,
+                             dcw.depth_team, dcw.gsis_id
+                ORDER BY CASE WHEN dcw.depth_position = 'K' THEN 0 ELSE 1 END, dcw.full_name NULLS LAST
+            ) = 1
+        )
+        SELECT * FROM weekly_rows
+        UNION ALL
+        SELECT * FROM snap_rows
+        ORDER BY game_id, team, formation, depth_position, pos_slot, depth_rank, player_key
+    """
+    return _copy_query_to_parquet(connection, query, staged_core_dir / "game_depth_chart.parquet")
+
+
 def _list_table_files(core_dir: Path, table_name: str) -> list[Path]:
     if table_name == "play":
         return sorted((core_dir / "play").glob("*.parquet"))
@@ -1142,6 +1360,7 @@ _TABLE_BUILDERS = {
     "player_week_status": _build_player_week_status_table,
     "depth_chart_snapshot": _build_depth_chart_snapshot_table,
     "depth_chart_week": _build_depth_chart_week_table,
+    "game_depth_chart": _build_game_depth_chart_table,
 }
 CORE_TABLE_NAMES = tuple(_TABLE_BUILDERS)
 
@@ -1231,7 +1450,7 @@ def _compare_with_published(
     return table_changes
 
 
-def build_core_tables(lake: LakeStore, *, dry_run: bool = False) -> CoreBuildSummary:
+def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: date | None = None) -> CoreBuildSummary:
     """Build every core table into staging, run the checks, and publish only if all errors pass.
 
     A dry run builds and checks the same way and stops before publishing. It holds the lock while it runs,
@@ -1249,11 +1468,18 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False) -> CoreBuildSum
             clean_inputs = _hash_clean_inputs(lake)
             connection = _open_utc_duckdb()
             try:
-                clean_report = run_checks(connection, build_clean_health_checks(lake.clean_dir))
+                clean_report = run_checks(connection, build_clean_health_checks(lake.clean_dir, as_of_date=as_of_date))
+                lag_warnings = [
+                    outcome
+                    for outcome in clean_report.warnings
+                    if outcome.name == "clean_played_games_in_core_feeds_recent_lag"
+                ]
                 for warning in clean_report.warnings:
                     logger.warning("%s", format_check_outcome(warning))
                 if not clean_report.passed:
                     raise CoreBuildFailed([format_check_outcome(err) for err in clean_report.errors], clean_report)
+                if lag_warnings:
+                    raise CoreBuildDeferred([format_check_outcome(outcome) for outcome in lag_warnings], clean_report)
 
                 row_counts: dict[str, int] = {}
                 for table_name, build_table in _TABLE_BUILDERS.items():
@@ -1303,6 +1529,51 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False) -> CoreBuildSum
             return CoreBuildSummary(run_id, row_counts, combined_report, published=True, changes=table_changes)
         finally:
             shutil.rmtree(lake.staging_dir, ignore_errors=True)
+
+
+def core_needs_rebuild(lake: LakeStore) -> str | None:
+    """Return a short reason why `data/core/` needs rebuilding, or None when it is intact and current."""
+    if not lake.core_dir.exists() and lake.core_backup_dir.exists():
+        return "an interrupted core swap needs recovery"
+    try:
+        core_state = lake.load_core_state()
+    except ValueError:
+        return "manifest/core_state.json is damaged"
+    if core_state is None:
+        return "core tables have not been built yet"
+    expected_root_files = {
+        lake.relative_posix_path(lake.core_dir / f"{table_name}.parquet")
+        for table_name in CORE_TABLE_NAMES
+        if table_name != "play"
+    }
+    if lake.core_dir.exists():
+        for root_parquet in sorted(lake.core_dir.glob("*.parquet")):
+            if lake.relative_posix_path(root_parquet) not in expected_root_files:
+                return f"untracked core file {root_parquet.name}"
+    for table_name in CORE_TABLE_NAMES:
+        table_record = core_state.tables.get(table_name)
+        if table_record is None or not table_record.files:
+            return f"core/{table_name} is missing from core_state.json"
+        if table_name == "play" and (lake.core_dir / "play").exists():
+            actual_play_files = {
+                lake.relative_posix_path(path) for path in sorted((lake.core_dir / "play").glob("*.parquet"))
+            }
+            if actual_play_files - set(table_record.files):
+                return "untracked core/play file on disk"
+        for rel_path, expected_sha256 in sorted(table_record.files.items()):
+            file_path = lake.root_dir / rel_path
+            try:
+                actual_sha256 = compute_file_sha256(file_path)
+            except OSError:
+                return f"{rel_path} is missing or unreadable"
+            if actual_sha256 != expected_sha256:
+                return f"{rel_path} does not match its recorded checksum"
+    changed_inputs = list_changed_clean_inputs(lake, core_state)
+    if changed_inputs:
+        return f"{len(changed_inputs)} clean input file(s) changed"
+    if not core_was_built_by_this_code(core_state):
+        return "core was built by other nfl_lake code"
+    return None
 
 
 def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, list[str]]:
