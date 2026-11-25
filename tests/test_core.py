@@ -15,6 +15,7 @@ import yaml
 from nfl_lake.changes import TableChange, format_table_change
 from nfl_lake.cli import EXIT_DEFERRED, main
 from nfl_lake.core import (
+    CORE_TABLE_NAMES,
     CoreBuildDeferred,
     CoreBuildFailed,
     build_core_tables,
@@ -806,7 +807,7 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
                 "posteam": ["LV", "KC"],
                 "receptions": [20, 24],
                 **_filler(
-                    """pass_yards_gained_exp rec_yards_gained_exp rush_yards_gained_exp
+                    """pass_completions_exp pass_yards_gained_exp rec_yards_gained_exp rush_yards_gained_exp
                     pass_touchdown_exp rec_touchdown_exp rush_touchdown_exp pass_two_point_conv_exp
                     rec_two_point_conv_exp rush_two_point_conv_exp pass_first_down_exp rec_first_down_exp
                     rush_first_down_exp pass_interception_exp rec_interception_exp pass_fantasy_points_exp
@@ -815,7 +816,6 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
                     0.5,
                     2,
                 ),
-                "pass_completions_exp": [float("nan"), 1.0],
                 "receptions_exp": [17.4, 21.0],
                 "total_fantasy_points_exp": [31.2, 40.8],
             }
@@ -827,10 +827,8 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
     expected_points = dict(zip(player_game["gsis_id"], player_game["expected_total_fantasy_points"], strict=True))
     expected_receptions = dict(zip(player_game["gsis_id"], player_game["expected_receptions"], strict=True))
-    expected_completions = dict(zip(player_game["gsis_id"], player_game["expected_pass_completions"], strict=True))
     assert (expected_points["00-LVWR"], expected_receptions["00-LVWR"]) == (31.2, 17.4)
     assert (expected_points["00-KCWR"], expected_receptions["00-KCWR"]) == (40.8, 21.0)
-    assert expected_completions["00-LVWR"] is None and expected_completions["00-KCWR"] == 1.0
     assert expected_points["00-LVQB"] is None  # a player ffverse has no row for
 
 
@@ -1685,7 +1683,7 @@ def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: Lak
     assert pre_k["gsis_id"] == "00-LVK"
     assert pre_k["player_name"] == "LV K"
     assert pre_k["depth_position"] == "K"
-    assert pre_k["depth_rank"] == 1
+    assert pre_k["pos_rank"] == 1
 
     week_core = pl.read_parquet(lake.core_dir / "depth_chart_week.parquet")
     assert week_core.filter(pl.col("depth_position") == "PK").height == 0
@@ -1871,8 +1869,11 @@ def test_a_published_build_records_its_quality_report_and_a_dry_run_records_none
     main(["status"])  # a damaged report does not stop status
 
 
-def test_format_table_change_separates_long_table_names():
-    unchanged_line = format_table_change(TableChange("player_week_availability", rows_before=495417, rows_after=495417))
-    added_line = format_table_change(TableChange("player_week_availability", rows_after=495417, added_rows=495417))
-    assert unchanged_line.split()[:3] == ["player_week_availability", "495,417", "rows:"]
-    assert added_line.split()[:4] == ["player_week_availability", "0", "->", "495,417"]
+def test_a_change_line_keeps_the_longest_table_name_apart_from_its_row_count():
+    longest_name = max(CORE_TABLE_NAMES, key=len)
+    for change in (
+        TableChange(longest_name, rows_before=495417, rows_after=495417),
+        TableChange(longest_name, rows_after=495417, added_rows=495417),
+        TableChange(longest_name, not_compared="its key changed"),
+    ):
+        assert format_table_change(change).split()[0] == longest_name

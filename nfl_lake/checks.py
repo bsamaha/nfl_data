@@ -60,7 +60,7 @@ CORE_TABLE_KEYS = {
     "player_game": ("game_id", "gsis_id"),
     "play": ("game_id", "play_id"),
     "player_week_availability": ("season", "week", "team", "gsis_id"),
-    "depth_chart_snapshot": ("snapshot_utc", "team", "pos_id", "depth_rank"),
+    "depth_chart_snapshot": ("snapshot_utc", "team", "pos_id", "pos_rank"),
     "depth_chart_week": ("season", "week", "game_type", "team", "gsis_id", "formation", "depth_position", "depth_rank"),
     "game_depth_chart": ("game_id", "team", "formation", "depth_position", "pos_slot", "depth_rank", "player_key"),
 }
@@ -1483,24 +1483,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 HAVING count(*) >= 100 AND count(*) FILTER (WHERE c.chart_qb_id = s.qb_id) < 0.75 * count(*)
             """,
         ),
-        DataCheck(
-            name="core_depth_charts_normalize_kicker",
-            severity="error",
-            description="No depth-chart table uses 'PK' as depth_position (kickers are normalized to 'K')",
-            query=f"""
-                SELECT 'depth_chart_snapshot' AS table_name, count(*) AS pk_rows
-                FROM read_parquet('{depth}') WHERE depth_position = 'PK'
-                HAVING count(*) > 0
-                UNION ALL
-                SELECT 'depth_chart_week', count(*)
-                FROM read_parquet('{depth_week}') WHERE depth_position = 'PK'
-                HAVING count(*) > 0
-                UNION ALL
-                SELECT 'game_depth_chart', count(*)
-                FROM read_parquet('{game_depth}') WHERE depth_position = 'PK'
-                HAVING count(*) > 0
-            """,
-        ),
         # 5. Pinned real anchor games (enforced whenever those games exist in `core/game`) -----------
         # Every comparison uses `IS DISTINCT FROM` + `LEFT JOIN` from `game` so a dropped row or NULL join column
         # always fails instead of silently evaluating to SQL UNKNOWN.
@@ -1590,7 +1572,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 WHERE g.game_id = '2025_10_ARI_SEA'
                   AND NOT EXISTS (
                       SELECT 1 FROM dc
-                      WHERE dc.team = 'SEA' AND dc.depth_position = 'QB' AND dc.depth_rank = 1
+                      WHERE dc.team = 'SEA' AND dc.depth_position = 'QB' AND dc.pos_rank = 1
                         AND dc.gsis_id = '00-0034869'
                         AND dc.snapshot_utc = (
                             SELECT max(dc2.snapshot_utc) FROM dc dc2

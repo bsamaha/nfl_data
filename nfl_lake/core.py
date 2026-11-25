@@ -7,7 +7,7 @@ Tables built from `data/clean/`:
 - `player_game.parquet`               key: game_id, gsis_id (every player with a stat line or a snap in the game)
 - `play/play_<season>.parquet`        key: game_id, play_id (partitioned by season for low RAM and fast reads)
 - `player_week_availability.parquet`  key: season, week, team, gsis_id (2016+)
-- `depth_chart_snapshot.parquet`      key: snapshot_utc, team, pos_id, depth_rank (2025+)
+- `depth_chart_snapshot.parquet`      key: snapshot_utc, team, pos_id, pos_rank (2025+)
 - `depth_chart_week.parquet`          key: season, week, game_type, team, gsis_id, formation, depth_position, depth_rank
                                       (2016-2024)
 - `game_depth_chart.parquet`          key: game_id, team, formation, depth_position, pos_slot, depth_rank, player_key
@@ -745,8 +745,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     if any(expected_points_dir.glob("*.parquet")):
         expected_points = sql_path(expected_points_dir / "*.parquet")
         expected_points_selects = ",\n            ".join(
-            f"CASE WHEN isfinite(ep.{column}_exp) THEN ep.{column}_exp END AS expected_{column}"
-            for column in _EXPECTED_POINTS_COLUMNS
+            f"ep.{column}_exp AS expected_{column}" for column in _EXPECTED_POINTS_COLUMNS
         )
         expected_points_join = (
             f"LEFT JOIN read_parquet('{expected_points}', union_by_name=true) ep "
@@ -1225,13 +1224,13 @@ def _build_depth_chart_snapshot_table(
             dc.pos_name,
             CASE dc.pos_abb WHEN 'PK' THEN 'K' ELSE dc.pos_abb END AS depth_position,
             dc.pos_slot,
-            dc.pos_rank AS depth_rank
+            dc.pos_rank
         FROM read_parquet('{depth_charts}') dc
         LEFT JOIN read_parquet('{player_path}') p
           ON NULLIF(dc.espn_id, '') = NULLIF(p.espn_id, '')
         LEFT JOIN wr_espn w
           ON NULLIF(dc.espn_id, '') = w.espn_id
-        ORDER BY snapshot_utc, team, dc.pos_id, depth_rank
+        ORDER BY snapshot_utc, team, dc.pos_id, dc.pos_rank
     """
     return _write_cleaned_text_parquet(connection, query, staged_core_dir / "depth_chart_snapshot.parquet")
 
@@ -1335,7 +1334,7 @@ def _build_game_depth_chart_table(connection: duckdb.DuckDBPyConnection, clean_d
                    dc.depth_position,
                    CAST(dc.pos_slot AS INTEGER) AS pos_slot,
                    CAST(row_number() OVER (
-                       PARTITION BY a.game_id, a.team, dc.pos_id, dc.pos_slot ORDER BY dc.depth_rank
+                       PARTITION BY a.game_id, a.team, dc.pos_id, dc.pos_slot ORDER BY dc.pos_rank
                    ) AS INTEGER) AS depth_rank,
                    dc.gsis_id,
                    dc.espn_id,
