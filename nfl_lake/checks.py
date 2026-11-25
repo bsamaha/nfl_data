@@ -689,15 +689,18 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 HAVING count(*) FILTER (WHERE roster_position IS DISTINCT FROM 'QB') > 0.01 * count(*)
             """,
         ),
-        # Upstream uses `position` for a player's position today (players, player stats) and for his position that
-        # week (weekly rosters), and core gives each its own name in every table. Measured on 25 Nov 2026: the names
-        # and both positions agree on every row, and the two positions differ from each other on 53% of rows, so a
-        # table that carried the wrong one under either name fails here.
+        # Upstream calls a player's position today and his position that week both `position`; they differ on 53% of
+        # rows (Section 2.9 of docs/DATA_VERIFICATION.md).
         DataCheck(
             name="core_player_labels_agree_across_tables",
             severity="error",
             description="player_game's full_name and career_position are player's, and its roster_position is player_week_availability's, on at least 99% of rows",
             query=f"""
+                WITH players_on_the_weekly_roster AS (
+                    SELECT season, week, team, gsis_id, roster_position
+                    FROM read_parquet('{player_week_availability}')
+                    WHERE roster_status IS NOT NULL
+                )
                 SELECT label, rows_compared, rows_differing
                 FROM (
                     SELECT 'full_name against player' AS label, count(*) AS rows_compared,
@@ -711,8 +714,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                     SELECT 'roster_position against player_week_availability', count(*),
                            count(*) FILTER (WHERE pg.roster_position IS DISTINCT FROM a.roster_position)
                     FROM read_parquet('{player_game}') pg
-                    JOIN read_parquet('{player_week_availability}') a USING (season, week, team, gsis_id)
-                    WHERE a.roster_status IS NOT NULL  -- a player only on the injury report has that report's position
+                    JOIN players_on_the_weekly_roster a USING (season, week, team, gsis_id)
                 )
                 WHERE rows_differing > 0.01 * rows_compared
             """,

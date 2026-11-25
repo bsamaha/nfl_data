@@ -127,10 +127,8 @@ _STAT_PLAYER_COLUMNS = {
     "position_group": "position_group",
     "headshot_url": "headshot",
 }
-# A name upstream uses for something else in another file gets the one name core uses for it (see _PLAYER_RENAMES).
 _STAT_COLUMN_RENAMES = {"position": "career_position", "player_name": "short_name", "player_display_name": "full_name"}
-# `players` calls a player's position today `position`, the word weekly rosters use for his position that week, and
-# his name written out `display_name`, which the depth charts call `full_name` or `player_name`.
+# Upstream names these differently from file to file (Section 2.9 of docs/DATA_VERIFICATION.md).
 _PLAYER_RENAMES = {"position": "career_position", "display_name": "full_name"}
 # Numeric stat columns upstream leaves empty when a player has no attempt of that kind. It writes 0 in every other
 # one, so a player who played without recording a stat gets the same: 0 in the counts and shares, empty here.
@@ -1177,7 +1175,7 @@ def _build_player_week_availability_table(
             coalesce(wr.team, inj.team) AS team,
             coalesce(wr.gsis_id, inj.gsis_id) AS gsis_id,
             coalesce(wr.position, inj.position) AS roster_position,
-            wr.depth_chart_position,
+            wr.depth_chart_position AS roster_depth_chart_position,
             wr.roster_status,
             wr.status_description_abbr,
             wr.jersey_number,

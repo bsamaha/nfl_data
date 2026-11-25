@@ -169,7 +169,7 @@ Pass-through columns in `data/clean/` and `data/core/` keep upstream nflverse na
 | Ingest catalog (`catalog/datasets.yml`) | `default_repo`, `file_pattern`, `raw_history` (`none` \| `all`), `set_aside_null_keys`, `max_row_drop_share`, `max_set_aside_share` |
 | Lake folders & manifests (`data/`) | `set_aside/`, `.lake.lock`, `manifest/ingest_manifest.json`, `manifest/quality_report.json` (`checks`, `table_profiles`, `table_changes`) |
 | Core tables & keys (`data/core/`) | `player_week_availability`, `player_game.gsis_id`, `player_game.pfr_rec_target_passer_rating`, `is_designated_home` |
-| Players (`data/core/`) | `career_position` (`player`, `player_game`), `roster_position` (`player_game`, `player_week_availability`), `full_name` (`player`, `player_game` and the three depth-chart tables), `short_name` (`player`, `player_game`) |
+| Players (`data/core/`) | `career_position` (`player`, `player_game`), `roster_position` (`player_game`, `player_week_availability`), `roster_depth_chart_position` (`player_week_availability`; the depth-chart tables have `depth_position`), `full_name` (`player`, `player_game` and the three depth-chart tables), `short_name` (`player`, `player_game`) |
 | Depth charts (`data/core/`) | All three tables have `depth_position` (`'PK'` → `'K'`); `depth_chart_week` and `game_depth_chart` have `depth_rank`; `depth_chart_snapshot` keeps upstream's `pos_rank` and keys on `snapshot_utc, team, pos_id, pos_rank` |
 | Derived betting & scoring (`data/core/`) | `*_implied_total`, `*_vig_free_win_probability`, `defensive_fumble_recovery_tds`, `opponent_defensive_td_points`, `opponent_safety_points`, `points_allowed_excluding_offense` |
 

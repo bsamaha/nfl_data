@@ -76,7 +76,7 @@ Do not raise these again in a review:
 
 - `nfl_lake/`:
   - `cli.py`: the commands.
-  - `pipeline.py`: update, verify, status.
+  - `ingest.py`: update, verify, status.
   - `core.py`: builds and verifies the core tables.
   - `checks.py`: the DuckDB check runner and the clean-layer and core checks.
   - `changes.py`: what a core build changes against the published tables.

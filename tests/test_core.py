@@ -148,6 +148,9 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         (GAME_2, "00-LARB", 2025, 22, "POST", "LAR", "BUF", 0, 0, 0, 0, 0, 20, 88, 0, 0, 0, 0, 0),
         (GAME_2, "00-LAWR", 2025, 22, "POST", "LAR", "BUF", 0, 0, 0, 0, 0, 0, 0, 0, 18, 26, 195, 1),
     ]
+    full_name_by_stat_player = {
+        player_id: f"{player_id[3:-2]} {player_id[-2:]}" for player_id in {row[1] for row in player_rows}
+    }
     _write_clean(
         lake,
         "stats_player_week",
@@ -162,7 +165,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             orient="row",
         ).with_columns(
             pl.col("player_id").str.slice(-2).alias("position"),  # QB, RB or WR
-            pl.col("player_id").str.replace(r"^00-(.+)(..)$", "$1 $2").alias("player_display_name"),  # `LV QB`
+            pl.col("player_id").replace_strict(full_name_by_stat_player).alias("player_display_name"),
             *[pl.lit(0.0).alias(column_name) for column_name in _names("target_share air_yards_share wopr")],
             *[
                 pl.lit(0).alias(column_name)
@@ -642,15 +645,6 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
     assert lv_qb_w1["team"].item() == "LV"
     assert lv_qb_w1["ngs_pass_attempts"].item() == 30
     assert lv_qb_w1["roster_position"].item() == "QB"  # the position on that week's roster
-
-    # one name for one thing in every table: the position today, the position that week, the name written out
-    availability = pl.read_parquet(lake.core_dir / "player_week_availability.parquet")
-    lv_qb_week_1 = availability.filter((pl.col("gsis_id") == "00-LVQB") & (pl.col("week") == 1))
-    assert lv_qb_week_1["roster_position"].item() == lv_qb_w1["roster_position"].item()
-    assert lv_qb["career_position"].item() == lv_qb_w1["career_position"].item() == "QB"
-    assert lv_qb["full_name"].item() == lv_qb_w1["full_name"].item()
-    for table in (players, player_game, availability):
-        assert not {"position", "display_name", "player_display_name", "player_name"} & set(table.columns)
 
     # player_game: a player with snaps and no stat line still has a row, with zeros where a stat line has them
     snaps_only = player_game.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-OAKOL1"))
@@ -1876,6 +1870,34 @@ def test_a_published_build_records_its_quality_report_and_a_dry_run_records_none
     with pytest.raises(ValueError):
         lake.load_quality_report()
     main(["status"])  # a damaged report does not stop status
+
+
+def test_a_players_positions_and_names_have_one_name_in_every_table(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    build_core_tables(lake)
+    player = pl.read_parquet(lake.core_dir / "player.parquet").filter(pl.col("gsis_id") == "00-LVQB")
+    player_game = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(
+        (pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVQB")
+    )
+    availability = pl.read_parquet(lake.core_dir / "player_week_availability.parquet").filter(
+        (pl.col("gsis_id") == "00-LVQB") & (pl.col("week") == 1)
+    )
+
+    assert player["career_position"].item() == player_game["career_position"].item() == "QB"
+    assert availability["roster_position"].item() == player_game["roster_position"].item() == "QB"
+    assert availability["roster_depth_chart_position"].item() == "QB"
+    assert player["full_name"].item() == player_game["full_name"].item() == "LV QB"
+    upstream_names = {"position", "depth_chart_position", "display_name", "player_display_name", "player_name"}
+    for table in (player, player_game, availability):
+        assert not upstream_names & set(table.columns)
+
+
+def test_the_draftkings_rules_name_team_game_columns_for_points_not_allowed(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    build_core_tables(lake)
+    rules = yaml.safe_load((Path(__file__).parents[1] / "catalog" / "draftkings.yml").read_text(encoding="utf-8"))
+    team_game_columns = set(pl.read_parquet(lake.core_dir / "team_game.parquet").columns)
+    assert set(rules["dst"]["points_allowed_excludes"]) <= team_game_columns
 
 
 def test_a_change_line_keeps_the_longest_table_name_apart_from_its_row_count():

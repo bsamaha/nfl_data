@@ -50,7 +50,7 @@ dst:
   # The rules do not name a safety on a punt or kickoff, or a touchdown off a botched punt or field-goal snap,
   # where special teams gave up the points. This project leaves both out, as it does every other safety and
   # fumble-return touchdown. That is a reading of the list, not a statement in the rules.
-  points_allowed_excludes: [opponent_defensive_return_tds, opponent_safeties]
+  points_allowed_excludes: [opponent_defensive_td_points, opponent_safety_points]
 
 # Kickers. Used in showdown only.
 kicker:
