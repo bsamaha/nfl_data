@@ -181,12 +181,12 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             season,
             game_type,
             week,
-            gameday,
+            CAST(sched.gameday AS DATE) AS gameday,
             weekday,
             gametime,
             CASE
                 WHEN gametime IS NOT NULL AND gametime != ''
-                THEN timezone('America/New_York', strptime(gameday || ' ' || gametime, '%Y-%m-%d %H:%M'))
+                THEN timezone('America/New_York', strptime(sched.gameday || ' ' || gametime, '%Y-%m-%d %H:%M'))
                 ELSE NULL
             END AS kickoff_utc,
             {normalize_team_sql("home_team")} AS home_team,
@@ -224,7 +224,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             old_game_id,
             pfr,
             espn
-        FROM read_parquet('{schedules}')
+        FROM read_parquet('{schedules}') sched
         ORDER BY game_id
     """
     return _copy_query_to_parquet(connection, query, staged_core_dir / "game.parquet")
@@ -282,7 +282,7 @@ def _build_player_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, 
             GROUP BY gsis_id
         )
         SELECT
-            p.* EXCLUDE (latest_team, draft_team),
+            p.* EXCLUDE (latest_team, draft_team) REPLACE (TRY_CAST(p.birth_date AS DATE) AS birth_date),
             {normalize_team_sql("p.latest_team")} AS latest_team,
             {normalize_team_sql("p.draft_team")} AS draft_team,
             r.sleeper_id,
@@ -440,50 +440,50 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             (s.player_id IS NOT NULL) AS has_stat_line,
             rw.roster_position,
             {_player_game_stat_selects(connection, player_stats)},
-            snap.offense_snaps,
+            CAST(snap.offense_snaps AS INTEGER) AS offense_snaps,
             snap.offense_pct,
-            snap.defense_snaps,
+            CAST(snap.defense_snaps AS INTEGER) AS defense_snaps,
             snap.defense_pct,
-            snap.st_snaps,
+            CAST(snap.st_snaps AS INTEGER) AS st_snaps,
             snap.st_pct,
             ngs_p.* EXCLUDE (season, week, player_id),
             ngs_ru.* EXCLUDE (season, week, player_id),
             ngs_re.* EXCLUDE (season, week, player_id),
-            pp.passing_drops AS pfr_pass_drops,
+            CAST(pp.passing_drops AS INTEGER) AS pfr_pass_drops,
             pp.passing_drop_pct AS pfr_pass_drop_pct,
-            pp.passing_bad_throws AS pfr_pass_bad_throws,
+            CAST(pp.passing_bad_throws AS INTEGER) AS pfr_pass_bad_throws,
             pp.passing_bad_throw_pct AS pfr_pass_bad_throw_pct,
-            pp.times_sacked AS pfr_pass_times_sacked,
-            pp.times_blitzed AS pfr_pass_times_blitzed,
-            pp.times_hurried AS pfr_pass_times_hurried,
-            pp.times_hit AS pfr_pass_times_hit,
-            pp.times_pressured AS pfr_pass_times_pressured,
+            CAST(pp.times_sacked AS INTEGER) AS pfr_pass_times_sacked,
+            CAST(pp.times_blitzed AS INTEGER) AS pfr_pass_times_blitzed,
+            CAST(pp.times_hurried AS INTEGER) AS pfr_pass_times_hurried,
+            CAST(pp.times_hit AS INTEGER) AS pfr_pass_times_hit,
+            CAST(pp.times_pressured AS INTEGER) AS pfr_pass_times_pressured,
             pp.times_pressured_pct AS pfr_pass_times_pressured_pct,
-            pru.rushing_yards_before_contact AS pfr_rush_yards_before_contact,
+            CAST(pru.rushing_yards_before_contact AS INTEGER) AS pfr_rush_yards_before_contact,
             pru.rushing_yards_before_contact_avg AS pfr_rush_yards_before_contact_avg,
-            pru.rushing_yards_after_contact AS pfr_rush_yards_after_contact,
+            CAST(pru.rushing_yards_after_contact AS INTEGER) AS pfr_rush_yards_after_contact,
             pru.rushing_yards_after_contact_avg AS pfr_rush_yards_after_contact_avg,
-            pru.rushing_broken_tackles AS pfr_rush_broken_tackles,
-            pre.receiving_broken_tackles AS pfr_rec_broken_tackles,
-            pre.receiving_drop AS pfr_rec_drops,
+            CAST(pru.rushing_broken_tackles AS INTEGER) AS pfr_rush_broken_tackles,
+            CAST(pre.receiving_broken_tackles AS INTEGER) AS pfr_rec_broken_tackles,
+            CAST(pre.receiving_drop AS INTEGER) AS pfr_rec_drops,
             pre.receiving_drop_pct AS pfr_rec_drop_pct,
-            pre.receiving_int AS pfr_rec_int,
+            CAST(pre.receiving_int AS INTEGER) AS pfr_rec_int,
             pre.receiving_rat AS pfr_rec_rat,
-            pd.def_ints AS pfr_def_ints,
-            pd.def_targets AS pfr_def_targets,
-            pd.def_completions_allowed AS pfr_def_completions_allowed,
+            CAST(pd.def_ints AS INTEGER) AS pfr_def_ints,
+            CAST(pd.def_targets AS INTEGER) AS pfr_def_targets,
+            CAST(pd.def_completions_allowed AS INTEGER) AS pfr_def_completions_allowed,
             pd.def_completion_pct AS pfr_def_completion_pct,
-            pd.def_yards_allowed AS pfr_def_yards_allowed,
-            pd.def_receiving_td_allowed AS pfr_def_receiving_td_allowed,
+            CAST(pd.def_yards_allowed AS INTEGER) AS pfr_def_yards_allowed,
+            CAST(pd.def_receiving_td_allowed AS INTEGER) AS pfr_def_receiving_td_allowed,
             pd.def_passer_rating_allowed AS pfr_def_passer_rating_allowed,
             pd.def_adot AS pfr_def_adot,
-            pd.def_times_blitzed AS pfr_def_times_blitzed,
-            pd.def_times_hurried AS pfr_def_times_hurried,
-            pd.def_times_hitqb AS pfr_def_times_hitqb,
+            CAST(pd.def_times_blitzed AS INTEGER) AS pfr_def_times_blitzed,
+            CAST(pd.def_times_hurried AS INTEGER) AS pfr_def_times_hurried,
+            CAST(pd.def_times_hitqb AS INTEGER) AS pfr_def_times_hitqb,
             pd.def_sacks AS pfr_def_sacks,
-            pd.def_pressures AS pfr_def_pressures,
-            pd.def_tackles_combined AS pfr_def_tackles_combined,
-            pd.def_missed_tackles AS pfr_def_missed_tackles,
+            CAST(pd.def_pressures AS INTEGER) AS pfr_def_pressures,
+            CAST(pd.def_tackles_combined AS INTEGER) AS pfr_def_tackles_combined,
+            CAST(pd.def_missed_tackles AS INTEGER) AS pfr_def_missed_tackles,
             pd.def_missed_tackle_pct AS pfr_def_missed_tackle_pct
         FROM read_parquet('{player_stats}') s
         FULL OUTER JOIN snap ON s.game_id = snap.game_id AND s.player_id = snap.player_id
@@ -641,7 +641,8 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
 
         query = f"""
             SELECT
-                p.* EXCLUDE (home_team, away_team, posteam, defteam),
+                p.* EXCLUDE (home_team, away_team, posteam, defteam)
+                    REPLACE (CAST(p.play_id AS INTEGER) AS play_id, CAST(p.game_date AS DATE) AS game_date),
                 {normalize_team_sql("p.home_team")} AS home_team,
                 {normalize_team_sql("p.away_team")} AS away_team,
                 {normalize_team_sql("p.posteam")} AS posteam,

@@ -193,7 +193,11 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             player_specs,
             schema=["gsis_id", "display_name", "position", "latest_team", "draft_team", "pfr_id", "espn_id"],
             orient="row",
-        ).with_columns(pl.lit(2020).alias("rookie_season"), pl.lit(2025).alias("last_season")),
+        ).with_columns(
+            pl.lit(2020).alias("rookie_season"),
+            pl.lit(2025).alias("last_season"),
+            pl.lit("1998-05-01").alias("birth_date"),
+        ),
     )
 
     # Weekly rosters: the four quarterbacks, and 00-LVQB in weeks 1 and 2, so the newer sleeper_id and yahoo_id must win.
@@ -296,6 +300,10 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         ).with_columns(
             pl.when(pl.col("passing_yards") > 0).then(pl.lit("pass")).otherwise(pl.lit("run")).alias("play_type"),
             (pl.col("passing_yards") > 0).cast(pl.Float64).alias("qb_dropback"),
+            pl.when(pl.col("game_id") == GAME_1)
+            .then(pl.lit("2025-09-07"))
+            .otherwise(pl.lit("2026-02-08"))
+            .alias("game_date"),
         ),
     )
 
@@ -571,6 +579,9 @@ def test_build_core_publishes_all_seven_tables_and_normalizes_sources(lake: Lake
     assert play_one["offense_formation"].item() == "SHOTGUN"
     assert play_one["ftn_is_play_action"].item() is True
     assert play_three["posteam"].item() is None
+    # play ids are whole numbers and dates are dates, though upstream stores them as a double and as text
+    assert plays.schema["play_id"].is_integer() and plays.schema["game_date"] == pl.Date
+    assert games.schema["gameday"] == pl.Date
 
     # player_week_status: FULL OUTER JOIN preserves injury-only row
     status_frame = pl.read_parquet(lake.core_dir / "player_week_status.parquet")

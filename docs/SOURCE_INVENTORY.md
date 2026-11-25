@@ -52,7 +52,7 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 ### Play-by-play
 
 - **Grain:** one row per play. 372 columns, identical in every season from 1999 to 2026.
-- **Key:** `game_id, play_id`, unique in all 28 seasons. `play_id` is stored as a double but always holds whole numbers.
+- **Key:** `game_id, play_id`, unique in all 28 seasons. `play_id` is stored as a double but always holds whole numbers; the `play` table stores it as an integer, and `game_date` as a date.
 - **Links:** every `game_id` is in the schedule. Three old games (one in 1999, two in 2000) are in the schedule but have no plays.
 - **Quirks:** `posteam` is null on about 2,500 rows a season (timeouts, period ends). Team columns use current codes in every season. `time_of_day` is a string, null on 3–4% of rows in the three seasons whose values were read (2015, 2019, 2025).
 - **Not in this file:** `offense_personnel` and `defense_personnel`. They live in the participation files.
