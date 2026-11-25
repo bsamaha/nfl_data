@@ -63,7 +63,7 @@ from unittest import mock
 from nfl_lake.cli import _open_lake
 
 def test_update_says_so(monkeypatch, caplog, source):
-    monkeypatch.setattr("nfl_lake.pipeline.run_update", fake_run)
+    monkeypatch.setattr("nfl_lake.ingest.run_update", fake_run)
     with pytest.raises(ValueError, match="nothing to update"):
         run()
     assert "nothing was published" in result.stderr

@@ -146,6 +146,9 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         (GAME_2, "00-LARB", 2025, 22, "POST", "LAR", "BUF", 0, 0, 0, 0, 0, 20, 88, 0, 0, 0, 0, 0),
         (GAME_2, "00-LAWR", 2025, 22, "POST", "LAR", "BUF", 0, 0, 0, 0, 0, 0, 0, 0, 18, 26, 195, 1),
     ]
+    full_name_by_stat_player = {
+        player_id: f"{player_id[3:-2]} {player_id[-2:]}" for player_id in {row[1] for row in player_rows}
+    }
     _write_clean(
         lake,
         "stats_player_week",
@@ -160,7 +163,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             orient="row",
         ).with_columns(
             pl.col("player_id").str.slice(-2).alias("position"),
-            pl.col("player_id").alias("player_display_name"),
+            pl.col("player_id").replace_strict(full_name_by_stat_player).alias("player_display_name"),
             *[pl.lit(0.0).alias(column_name) for column_name in _names("target_share air_yards_share wopr")],
             *[
                 pl.lit(0).alias(column_name)
@@ -1653,7 +1656,7 @@ def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: Lak
         (pl.col("espn_id") == "7001") & (pl.col("snapshot_utc") == datetime(2025, 9, 7, 15, 0, tzinfo=UTC))
     ).row(0, named=True)
     assert pre_k["gsis_id"] == "00-LVK"
-    assert pre_k["player_name"] == "LV K"
+    assert pre_k["full_name"] == "LV K"
     assert pre_k["depth_position"] == "K"
     assert pre_k["pos_rank"] == 1
 
@@ -1671,7 +1674,7 @@ def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: Lak
     assert lv_game_dc.height == 6
     assert set(lv_game_dc["source_kind"].to_list()) == {"snapshot"}
     assert "K" in lv_game_dc["depth_position"].to_list()
-    assert lv_game_dc.filter(pl.col("gsis_id") == "00-LVK")["player_name"].item() == "LV K"
+    assert lv_game_dc.filter(pl.col("gsis_id") == "00-LVK")["full_name"].item() == "LV K"
 
     kc_st_k = game_dc.filter(
         (pl.col("game_id") == GAME_1)
@@ -1851,6 +1854,34 @@ def test_a_published_build_records_its_quality_report_and_a_dry_run_records_none
     with pytest.raises(ValueError):
         lake.load_quality_report()
     main(["status"])
+
+
+def test_a_players_positions_and_names_have_one_name_in_every_table(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    build_core_tables(lake)
+    player = pl.read_parquet(lake.core_dir / "player.parquet").filter(pl.col("gsis_id") == "00-LVQB")
+    player_game = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(
+        (pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVQB")
+    )
+    availability = pl.read_parquet(lake.core_dir / "player_week_availability.parquet").filter(
+        (pl.col("gsis_id") == "00-LVQB") & (pl.col("week") == 1)
+    )
+
+    assert player["career_position"].item() == player_game["career_position"].item() == "QB"
+    assert availability["roster_position"].item() == player_game["roster_position"].item() == "QB"
+    assert availability["roster_depth_chart_position"].item() == "QB"
+    assert player["full_name"].item() == player_game["full_name"].item() == "LV QB"
+    upstream_names = {"position", "depth_chart_position", "display_name", "player_display_name", "player_name"}
+    for table in (player, player_game, availability):
+        assert not upstream_names & set(table.columns)
+
+
+def test_the_draftkings_rules_name_team_game_columns_for_points_not_allowed(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    build_core_tables(lake)
+    rules = yaml.safe_load((Path(__file__).parents[1] / "catalog" / "draftkings.yml").read_text(encoding="utf-8"))
+    team_game_columns = set(pl.read_parquet(lake.core_dir / "team_game.parquet").columns)
+    assert set(rules["dst"]["points_allowed_excludes"]) <= team_game_columns
 
 
 def test_a_change_line_keeps_the_longest_table_name_apart_from_its_row_count():

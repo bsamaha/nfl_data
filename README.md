@@ -162,13 +162,14 @@ Three soft checks of `build-core` report when the play order, the participation 
 
 ### Vocabulary
 
-Pass-through columns in `data/clean/` and `data/core/` keep upstream nflverse names (such as `team_game.def_tds` and `def_safeties`) so queries stay compatible with nflverse dictionaries. Columns and files created by `nfl_lake` use full, domain-neutral names rather than provider jargon or abbreviations (`catalog/draftkings.yml` is the only place contest-specific names live).
+Pass-through columns in `data/clean/` and `data/core/` keep upstream nflverse names (such as `team_game.def_tds` and `def_safeties`) so queries stay compatible with nflverse dictionaries. Columns and files created by `nfl_lake` use full, domain-neutral names rather than provider jargon or abbreviations (`catalog/draftkings.yml` is the only place contest-specific names live). A pass-through column is renamed in one case: where upstream uses its name for something else in another file, or several names for one thing. So a player's position today is `career_position` and his position on that week's roster is `roster_position` in every core table (upstream calls both `position`), and his name written out is `full_name` and its short form (`P.Mahomes`) `short_name` (upstream: `display_name`, `player_display_name`, `player_name`, and `player_name` again for the short form).
 
 | Context | Canonical names |
 |---|---|
 | Ingest catalog (`catalog/datasets.yml`) | `default_repo`, `file_pattern`, `raw_history` (`none` \| `all`), `set_aside_null_keys`, `max_row_drop_share`, `max_set_aside_share` |
 | Lake folders & manifests (`data/`) | `set_aside/`, `.lake.lock`, `manifest/ingest_manifest.json`, `manifest/quality_report.json` (`checks`, `table_profiles`, `table_changes`) |
-| Core tables & keys (`data/core/`) | `player_week_availability`, `player_game.gsis_id`, `player_game.career_position`, `player_game.pfr_rec_target_passer_rating`, `is_designated_home` |
+| Core tables & keys (`data/core/`) | `player_week_availability`, `player_game.gsis_id`, `player_game.pfr_rec_target_passer_rating`, `is_designated_home` |
+| Players (`data/core/`) | `career_position` (`player`, `player_game`), `roster_position` (`player_game`, `player_week_availability`), `roster_depth_chart_position` (`player_week_availability`; the depth-chart tables have `depth_position`), `full_name` (`player`, `player_game` and the three depth-chart tables), `short_name` (`player`, `player_game`) |
 | Depth charts (`data/core/`) | All three tables have `depth_position` (`'PK'` → `'K'`); `depth_chart_week` and `game_depth_chart` have `depth_rank`; `depth_chart_snapshot` keeps upstream's `pos_rank` and keys on `snapshot_utc, team, pos_id, pos_rank` |
 | Derived betting & scoring (`data/core/`) | `*_implied_total`, `*_vig_free_win_probability`, `defensive_fumble_recovery_tds`, `opponent_defensive_td_points`, `opponent_safety_points`, `points_allowed_excluding_offense` |
 

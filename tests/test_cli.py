@@ -21,7 +21,7 @@ from conftest import (
 )
 
 from nfl_lake.cli import main
-from nfl_lake.pipeline import run_update
+from nfl_lake.ingest import run_update
 from nfl_lake.store import LakeLocked, LakeStore
 
 CATALOG_COMMANDS = {"update", "sync", "status", "verify"}

@@ -27,7 +27,7 @@ from .core import (
     list_changed_clean_inputs,
     verify_core_tables,
 )
-from .pipeline import UpdateFailed, get_lake_status, run_update, verify_lake
+from .ingest import UpdateFailed, get_lake_status, run_update, verify_lake
 from .source import GitHubReleasesSource, LocalFolderSource, ReleaseRoutedSource, SourceError, UpstreamSource
 from .store import LakeLocked, LakeStore
 

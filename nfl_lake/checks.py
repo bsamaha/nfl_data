@@ -267,12 +267,12 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
                                  AND NOT (
                                      listing.season >= {STRICT_MIN_SEASON}
                                      AND listing.snap_pos IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
-                                     AND p.position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
+                                     AND p.career_position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
                                  )
                                  AND NOT (
                                      listing.season >= {STRICT_MIN_SEASON}
                                      AND listing.snap_pos IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
-                                     AND p.position IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
+                                     AND p.career_position IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
                                  )
                              )
                          )
@@ -681,6 +681,36 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 FROM read_parquet('{player_game}')
                 WHERE season >= {STRICT_MIN_SEASON} AND attempts >= 10
                 HAVING count(*) FILTER (WHERE roster_position IS DISTINCT FROM 'QB') > 0.01 * count(*)
+            """,
+        ),
+        # Upstream calls a player's position today and his position that week both `position`; they differ on 53% of
+        # rows (Section 2.9 of docs/DATA_VERIFICATION.md).
+        DataCheck(
+            name="core_player_labels_agree_across_tables",
+            severity="error",
+            description="player_game's full_name and career_position are player's, and its roster_position is player_week_availability's, on at least 99% of rows",
+            query=f"""
+                WITH players_on_the_weekly_roster AS (
+                    SELECT season, week, team, gsis_id, roster_position
+                    FROM read_parquet('{player_week_availability}')
+                    WHERE roster_status IS NOT NULL
+                )
+                SELECT label, rows_compared, rows_differing
+                FROM (
+                    SELECT 'full_name against player' AS label, count(*) AS rows_compared,
+                           count(*) FILTER (WHERE pg.full_name IS DISTINCT FROM p.full_name) AS rows_differing
+                    FROM read_parquet('{player_game}') pg JOIN read_parquet('{player}') p USING (gsis_id)
+                    UNION ALL
+                    SELECT 'career_position against player', count(*),
+                           count(*) FILTER (WHERE pg.career_position IS DISTINCT FROM p.career_position)
+                    FROM read_parquet('{player_game}') pg JOIN read_parquet('{player}') p USING (gsis_id)
+                    UNION ALL
+                    SELECT 'roster_position against player_week_availability', count(*),
+                           count(*) FILTER (WHERE pg.roster_position IS DISTINCT FROM a.roster_position)
+                    FROM read_parquet('{player_game}') pg
+                    JOIN players_on_the_weekly_roster a USING (season, week, team, gsis_id)
+                )
+                WHERE rows_differing > 0.01 * rows_compared
             """,
         ),
         # Upstream switched personnel strings from position groups to individual positions in 2023 (section 2.11 of docs/DATA_VERIFICATION.md).
@@ -1326,7 +1356,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
             severity="error",
             description=f"For {STRICT_MIN_SEASON}+, snap-only players off the week's roster with >= 20 offensive snaps do not map to defensive players",
             query=f"""
-                SELECT game_id, gsis_id, player_display_name, career_position, offense_snaps
+                SELECT game_id, gsis_id, full_name, career_position, offense_snaps
                 FROM read_parquet('{player_game}')
                 WHERE season >= {STRICT_MIN_SEASON}
                   AND NOT has_stat_line

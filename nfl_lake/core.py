@@ -116,12 +116,14 @@ REQUIRED_CLEAN_DATASETS = (
 _STAT_KEY_COLUMNS = frozenset({"game_id", "player_id", "season", "week", "season_type", "team", "opponent_team"})
 _STAT_PLAYER_FALLBACK_COLUMNS = {
     "player_name": "short_name",
-    "player_display_name": "display_name",
-    "position": "position",
+    "player_display_name": "full_name",
+    "position": "career_position",
     "position_group": "position_group",
     "headshot_url": "headshot",
 }
-_STAT_COLUMN_RENAMES = {"position": "career_position"}
+_STAT_COLUMN_RENAMES = {"position": "career_position", "player_name": "short_name", "player_display_name": "full_name"}
+# Upstream names these differently from file to file (Section 2.9 of docs/DATA_VERIFICATION.md).
+_PLAYER_RENAMES = {"position": "career_position", "display_name": "full_name"}
 # Upstream leaves these per-attempt/EPA columns NULL rather than 0 without an attempt (section 2.4 of docs/DATA_VERIFICATION.md).
 _STAT_COLUMNS_EMPTY_WITHOUT_AN_ATTEMPT = frozenset(
     {
@@ -640,7 +642,8 @@ def _build_player_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, 
             GROUP BY gsis_id
         )
         SELECT
-            p.* EXCLUDE (latest_team, draft_team) REPLACE (TRY_CAST(p.birth_date AS DATE) AS birth_date),
+            p.* EXCLUDE (latest_team, draft_team) REPLACE (TRY_CAST(p.birth_date AS DATE) AS birth_date)
+                RENAME ({", ".join(f"{old} AS {new}" for old, new in _PLAYER_RENAMES.items())}),
             {normalize_franchise_code_sql("p.latest_team")} AS latest_team,
             {normalize_franchise_code_sql("p.draft_team")} AS draft_team,
             r.sleeper_id,
@@ -1145,8 +1148,8 @@ def _build_player_week_availability_table(
             coalesce(wr.game_type, inj.game_type) AS game_type,
             coalesce(wr.team, inj.team) AS team,
             coalesce(wr.gsis_id, inj.gsis_id) AS gsis_id,
-            coalesce(wr.position, inj.position) AS position,
-            wr.depth_chart_position,
+            coalesce(wr.position, inj.position) AS roster_position,
+            wr.depth_chart_position AS roster_depth_chart_position,
             wr.roster_status,
             wr.status_description_abbr,
             wr.jersey_number,
@@ -1191,7 +1194,7 @@ def _build_depth_chart_snapshot_table(
             {normalize_franchise_code_sql("dc.team")} AS team,
             coalesce(NULLIF(dc.gsis_id, ''), p.gsis_id, w.gsis_id) AS gsis_id,
             NULLIF(dc.espn_id, '') AS espn_id,
-            coalesce({clean_text_sql("dc.player_name")}, p.display_name, w.full_name) AS player_name,
+            coalesce({clean_text_sql("dc.player_name")}, p.full_name, w.full_name) AS full_name,
             dc.pos_grp_id,
             dc.pos_grp,
             dc.pos_id,
@@ -1312,7 +1315,7 @@ def _build_game_depth_chart_table(connection: duckdb.DuckDBPyConnection, clean_d
                    dc.gsis_id,
                    dc.espn_id,
                    coalesce(dc.gsis_id, 'espn:' || dc.espn_id) AS player_key,
-                   dc.player_name,
+                   dc.full_name,
                    a.snapshot_utc,
                    round(date_diff('second', a.snapshot_utc, a.kickoff_utc) / 3600.0, 2) AS lead_hours
             FROM snap_asof a
@@ -1329,7 +1332,7 @@ def _build_game_depth_chart_table(connection: duckdb.DuckDBPyConnection, clean_d
                    dcw.gsis_id,
                    CAST(NULL AS VARCHAR) AS espn_id,
                    dcw.gsis_id AS player_key,
-                   dcw.full_name AS player_name,
+                   dcw.full_name,
                    CAST(NULL AS TIMESTAMPTZ) AS snapshot_utc,
                    CAST(NULL AS DOUBLE) AS lead_hours
             FROM read_parquet('{week_path}') dcw
@@ -1471,9 +1474,9 @@ _QUALITY_NULL_RATE_COLUMNS: dict[str, tuple[str, ...]] = {
     ),
     "play": ("order_sequence", "epa", "offense_rb_count", "was_pressure", "ftn_read_thrown"),
     "player_week_availability": ("roster_status", "report_status", "practice_status", "injury_report_modified_utc"),
-    "depth_chart_snapshot": ("gsis_id", "player_name", "snapshot_utc"),
+    "depth_chart_snapshot": ("gsis_id", "full_name", "snapshot_utc"),
     "depth_chart_week": ("game_id", "depth_position", "jersey_number"),
-    "game_depth_chart": ("gsis_id", "player_name", "snapshot_utc", "lead_hours"),
+    "game_depth_chart": ("gsis_id", "full_name", "snapshot_utc", "lead_hours"),
 }
 
 

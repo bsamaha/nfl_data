@@ -19,7 +19,7 @@ from conftest import (
 )
 from polars.testing import assert_frame_equal
 
-from nfl_lake.pipeline import UpdateFailed, run_update, verify_lake
+from nfl_lake.ingest import UpdateFailed, run_update, verify_lake
 from nfl_lake.source import FetchResult, LocalFolderSource, ReleaseRoutedSource, SourceError
 from nfl_lake.store import LakeLocked, LakeStore
 
