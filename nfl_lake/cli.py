@@ -48,7 +48,7 @@ def _configure_logging() -> None:
     log_level = logging.getLevelNamesMapping().get(os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO)
     handler = _CurrentStderrHandler()
     formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%SZ")
-    formatter.converter = time.gmtime  # UTC, like run ids and the manifest
+    formatter.converter = time.gmtime
     handler.setFormatter(formatter)
     lake_logger = logging.getLogger("nfl_lake")
     lake_logger.handlers = [handler]
@@ -93,18 +93,22 @@ def _parse_dataset_names(raw_value: str) -> list[str]:
     return dataset_names
 
 
+MIN_SEASON = 1900
+MAX_SEASON = 2999
+
+
 def parse_season_filter(raw_value: str) -> set[int]:
     seasons: set[int] = set()
     try:
         for token in raw_value.split(","):
             if "-" in token:
                 start_season, end_season = (int(bound) for bound in token.split("-", 1))
-                if not (1900 <= start_season <= end_season <= 2999):
+                if not (MIN_SEASON <= start_season <= end_season <= MAX_SEASON):
                     raise ValueError
                 seasons.update(range(start_season, end_season + 1))
             elif token.strip():
                 season = int(token)
-                if not (1900 <= season <= 2999):
+                if not (MIN_SEASON <= season <= MAX_SEASON):
                     raise ValueError
                 seasons.add(season)
         if not seasons:
@@ -124,8 +128,6 @@ def _parse_workers(raw_value: str) -> int:
     return workers
 
 
-# A core build that waits for a recent game to reach every feed. Not 2: argparse, uv and Python exit 2 when a
-# command could not start at all, and a scheduler must be able to tell the two apart.
 EXIT_DEFERRED = 3
 
 
@@ -178,7 +180,7 @@ def _print_update_summary(summary, lake: LakeStore) -> None:
             )
             for file_id in summary.fetched_file_ids:
                 print(f"  fetch {file_id}")
-        if summary.plan_errors:  # a real run would do the above and then fail on these
+        if summary.plan_errors:
             _exit_with_errors(summary.plan_errors)
         return
     print(f"{summary.run_id}: ok")
@@ -328,7 +330,6 @@ def _cmd_sync(args: argparse.Namespace) -> None:
         raise ValueError("--skip leaves no dataset to update")
     lake = _open_lake()
     source = open_source(catalog, lake, dry_run=args.dry_run)
-    # The errors of a failed update are printed once, at the end, after the core build has had its turn.
     update_errors: list[str] = []
     update_summary = None
     try:
@@ -412,10 +413,9 @@ def _cmd_verify(args: argparse.Namespace) -> None:
     print(f"verified {checked_file_count} file(s): ok")
 
 
-def _cmd_unlock(args: argparse.Namespace) -> None:
-    del args  # the catalog is not read, so a broken one cannot keep a lock in place
+def _cmd_unlock(_args: argparse.Namespace) -> None:
     lake = _open_lake()
-    lake.lock_takeover_path.unlink(missing_ok=True)  # left only by a run killed while clearing an old lock
+    lake.lock_takeover_path.unlink(missing_ok=True)
     try:
         lake.lock_path.unlink()
     except FileNotFoundError:
@@ -425,7 +425,6 @@ def _cmd_unlock(args: argparse.Namespace) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    # Option names must be written in full: a shortened one would change meaning when a new option is added.
     parser = argparse.ArgumentParser(
         prog="python -m nfl_lake",
         description="Ingest nflverse and ffverse files into the local lake and build core tables.",

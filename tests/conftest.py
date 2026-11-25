@@ -20,9 +20,13 @@ from nfl_lake.store import LakeStore
 settings.register_profile("nfl_lake", deadline=None)
 settings.load_profile("nfl_lake")
 
-# Settings from the shell would point a test at the real lake or change what it logs. A test that needs one sets it.
-for setting_name in ("NFL_LAKE_ROOT", "NFL_LAKE_SOURCE_DIR", "LOG_LEVEL", "GITHUB_TOKEN"):
-    os.environ.pop(setting_name, None)
+
+def _clear_inherited_shell_lake_env() -> None:
+    for setting_name in ("NFL_LAKE_ROOT", "NFL_LAKE_SOURCE_DIR", "LOG_LEVEL", "GITHUB_TOKEN"):
+        os.environ.pop(setting_name, None)
+
+
+_clear_inherited_shell_lake_env()
 
 LOCAL_HOSTS = {None, "localhost", "127.0.0.1", "::1", b"localhost", b"127.0.0.1"}
 network_attempts: list[str] = []
@@ -96,7 +100,6 @@ def make_catalog(**datasets: dict) -> Catalog:
     return Catalog.model_validate({"default_repo": "example/repo", "datasets": datasets})
 
 
-# A seasonal dataset shaped like nflverse player stats.
 STATS_DATASET_SPEC = {
     "release": "stats_player",
     "file_pattern": "stats_player_week_{season}.parquet",
@@ -106,7 +109,6 @@ STATS_DATASET_SPEC = {
 STATS_FILENAME = "stats_player_week_2024.parquet"
 STATS_FILE_ID = f"stats/{STATS_FILENAME}"
 
-# A single-file dataset shaped like the nflverse schedule.
 GAMES_DATASET_SPEC = {"release": "schedules", "file_pattern": "games.parquet", "key": ["game_id"]}
 GAMES_FILE_ID = "games/games.parquet"
 

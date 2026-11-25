@@ -72,5 +72,4 @@ def test_update_says_so(monkeypatch, caplog, source):
 
 
 def test_each_rule_is_noticed_when_a_test_breaks_it():
-    # one line per rule: a mock, a private import, caplog, a patch, match=, a phrase looked for, a private attribute
     assert [line for line, _ in find_broken_rules(RULE_BREAKING_TEST_FILE)] == [2, 3, 5, 6, 7, 9, 10]

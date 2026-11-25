@@ -8,7 +8,6 @@ import re
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent.parent
-# Letters on either side end the match, not underscores, so `a_tier_2_check` in a test name counts too.
 CHAT_WORDS = re.compile(
     r"(?<![a-z])(?:strategy|option|tier|stage)s?[\s_]+[0-9a-c](?![a-z0-9])|checkbook", re.IGNORECASE
 )

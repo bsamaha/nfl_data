@@ -67,12 +67,8 @@ from .store import (
 
 logger = logging.getLogger("nfl_lake")
 
-# Joined in where a season has a file; a season without one gets empty columns.
 OPTIONAL_CLEAN_DATASETS = ("pbp_participation", "ftn_charting", "expected_fantasy_points_week")
-# The expected values of expected_fantasy_points_week that player_game carries, each as `expected_<name>` without
-# the `_exp` ending, which would read as experience. The file's actual values repeat player stats, and its `_team`
-# columns are sums over the team.
-_EXPECTED_POINTS_COLUMNS = (
+_EXPECTED_POINTS_STAT_NAMES = (
     "pass_completions",
     "receptions",
     "pass_yards_gained",
@@ -117,10 +113,8 @@ REQUIRED_CLEAN_DATASETS = (
     "pfr_week_def",
 )
 
-# Columns of stats_player_week that say which player and game a row is about; player_game builds its own.
 _STAT_KEY_COLUMNS = frozenset({"game_id", "player_id", "season", "week", "season_type", "team", "opponent_team"})
-# Columns of stats_player_week that describe the player, and where `player` holds the same fact.
-_STAT_PLAYER_COLUMNS = {
+_STAT_PLAYER_FALLBACK_COLUMNS = {
     "player_name": "short_name",
     "player_display_name": "display_name",
     "position": "position",
@@ -128,8 +122,7 @@ _STAT_PLAYER_COLUMNS = {
     "headshot_url": "headshot",
 }
 _STAT_COLUMN_RENAMES = {"position": "career_position"}
-# Numeric stat columns upstream leaves empty when a player has no attempt of that kind. It writes 0 in every other
-# one, so a player who played without recording a stat gets the same: 0 in the counts and shares, empty here.
+# Upstream leaves these per-attempt/EPA columns NULL rather than 0 without an attempt (section 2.4 of docs/DATA_VERIFICATION.md).
 _STAT_COLUMNS_EMPTY_WITHOUT_AN_ATTEMPT = frozenset(
     {
         "passing_epa",
@@ -146,13 +139,9 @@ _STAT_COLUMNS_EMPTY_WITHOUT_AN_ATTEMPT = frozenset(
 )
 _NUMERIC_COLUMN_TYPES = frozenset({"INTEGER", "BIGINT", "DOUBLE"})
 _FLOAT_COLUMN_TYPES = frozenset({"FLOAT", "DOUBLE"})
-# The last season whose injury report times upstream holds as US Pacific clock time; section 2.7 of
-# docs/DATA_VERIFICATION.md gives the measurements.
+# Last season whose injuries.date_modified holds US Pacific clock time (section 2.7 of docs/DATA_VERIFICATION.md).
 _LAST_SEASON_WITH_PACIFIC_REPORT_TIMES = 2020
-# Each personnel count, with the personnel column it reads and the position words it adds up. Through 2022 upstream
-# writes groups (`1 RB, 1 TE, 3 WR`, `4 DL, 2 LB, 5 DB`); from 2023 it lists each position (`1 C, 2 G, 1 QB, 1 RB,
-# 1 FB, ...`, `2 DE, 2 DT, 1 OLB, 1 ILB, 3 CB, 1 FS, 1 SS`). Section 2.11 of docs/DATA_VERIFICATION.md shows both
-# read the same.
+# Sums pre-2023 group strings and 2023+ individual position lists alike (section 2.11 of docs/DATA_VERIFICATION.md).
 _PERSONNEL_COUNTS = {
     "offense_rb_count": ("offense_personnel", "RB|FB"),
     "offense_te_count": ("offense_personnel", "TE"),
@@ -161,8 +150,7 @@ _PERSONNEL_COUNTS = {
     "defense_lb_count": ("defense_personnel", "LB|ILB|MLB|OLB"),
     "defense_db_count": ("defense_personnel", "DB|CB|FS|SS|S|SAF"),
 }
-# Stadiums abroad with no roof over the field, by the names schedules and play-by-play use. The schedule gives some
-# neutral-site games the roof of the home team's stadium ('dome' at the Melbourne Cricket Ground in 2026).
+# Open-air international stadiums where schedules sometimes copies the home team's roof (section 2.13 of docs/DATA_VERIFICATION.md).
 _OPEN_AIR_STADIUMS_ABROAD = (
     "Allianz Arena",
     "Arena Corinthians",
@@ -179,10 +167,9 @@ _OPEN_AIR_STADIUMS_ABROAD = (
     "Twickenham Stadium",
     "Wembley Stadium",
 )
-# Games that kicked off and were abandoned, as (season, date, team). The schedule has no row for them, but they are
-# a team's previous game when its rest is counted: Buffalo at Cincinnati was stopped in the first quarter.
+# Abandoned games absent from schedules that still count toward rest days (section 2.13 of docs/DATA_VERIFICATION.md).
 _ABANDONED_GAMES = ((2022, "2023-01-02", "BUF"), (2022, "2023-01-02", "CIN"))
-# Through 2022 upstream writes personnel on scrimmage plays only, so the counts leave these out in every season.
+# Excluded from personnel counts in all seasons; pre-2023 upstream omits special teams (section 2.11 of docs/DATA_VERIFICATION.md).
 _SPECIAL_TEAMS_PLAY_TYPES = "'kickoff', 'punt', 'extra_point', 'field_goal'"
 
 
@@ -222,8 +209,7 @@ class CoreBuildSummary:
     run_id: str
     row_counts_by_table: dict[str, int]
     report: CheckReport
-    published: bool  # False after a dry run
-    # Each table against the one published before the build, or None when there was nothing to compare with.
+    published: bool
     changes: list[TableChange] | None
 
 
@@ -298,10 +284,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             )
             GROUP BY season, home_team
         ),
-        -- Upstream fills a played game's surface late or not at all, and lists last season's for a game not yet
-        -- played. So each Home game also gets the surface of the nearest played game at its stadium that season:
-        -- the one before it, or failing that the one after. A stadium that changes surface during a season keeps
-        -- each game on the surface of its own stretch.
+        -- Nearest played Home surface per (season, stadium_id) for missing/stale upstream listings (section 2.13 of docs/DATA_VERIFICATION.md).
         played_surface AS (
             SELECT game_id,
                    last_value(surface IGNORE NULLS) OVER (
@@ -328,9 +311,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             SELECT NULL, season, CAST(gameday AS DATE), team, NULL
             FROM (VALUES {abandoned_games}) AS abandoned(season, gameday, team)
         ),
-        -- Days since the team's previous game. The schedule's own figure is kept for a team's first game of a season
-        -- (7, or 14 when its season opened a week late) and is otherwise replaced, because it is wrong after a
-        -- Saturday game or a game moved to another day.
+        -- Recount rest days; schedules is wrong after Saturday and moved games (sections 2.13 and 2.18 of docs/DATA_VERIFICATION.md).
         team_rest AS (
             SELECT game_id, team,
                    CAST(coalesce(gameday - lag(gameday) OVER (PARTITION BY season, team ORDER BY gameday), listed_rest)
@@ -442,8 +423,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             LEFT JOIN actual_qb ha ON ha.game_id = s.game_id AND ha.team = {normalize_franchise_code_sql("s.home_team")}
             LEFT JOIN actual_qb aa ON aa.game_id = s.game_id AND aa.team = {normalize_franchise_code_sql("s.away_team")}
         ),
-        -- Whether both teams have team stats whose scoring adds up to their score. Upstream merges both teams of
-        -- 16 Jacksonville home games of 2001-2002 into the visitor's row, so a consumer can leave those games out.
+        -- Upstream merges 2001-2002 Jacksonville home team stats into the visitor's row (section 2.13 of docs/DATA_VERIFICATION.md).
         box_scores AS (
             SELECT t.game_id,
                    count(*) = 2 AND bool_and(coalesce(
@@ -568,8 +548,7 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
                    {norm_td_team} AS td_team,
                    pass_touchdown, rush_touchdown, fumble, fumble_recovery_1_player_id,
                    td_player_id, interception, interception_player_id, safety,
-                   -- A safety is scored by the side whose score rose. That is nearly always the side without the
-                   -- ball; a returner downed in his own end zone after a muffed punt gives it to the punting team.
+                   -- Score delta identifies the scoring team (handles muffed punts recovered in the end zone; section 4.2 of docs/DATA_VERIFICATION.md).
                    coalesce(posteam_score_post > posteam_score, false) AS posteam_gained
             FROM read_parquet('{pbp}')
             WHERE touchdown = 1 OR safety = 1
@@ -587,8 +566,7 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
               AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)
             GROUP BY game_id, defteam
         ),
-        -- The opponent's points that DraftKings does not count as allowed by a team's defence and special teams
-        -- (catalog/draftkings.yml): touchdowns the opponent's defence scored on a pass or run play, and safeties.
+        -- Excluded per catalog/draftkings.yml and section 4.2 of docs/DATA_VERIFICATION.md.
         opponent_points_not_allowed_by_defense AS (
             SELECT game_id, team,
                    CAST(sum(defensive_td_points) AS INTEGER) AS opponent_defensive_td_points,
@@ -692,8 +670,8 @@ def _player_game_stat_selects(connection: duckdb.DuckDBPyConnection, player_stat
         stat_value = f's."{column_name}"'
         if column_type in _FLOAT_COLUMN_TYPES:
             stat_value = f"CASE WHEN isfinite({stat_value}) THEN {stat_value} END"
-        if column_name in _STAT_PLAYER_COLUMNS:
-            expression = f"coalesce({stat_value}, p.{_STAT_PLAYER_COLUMNS[column_name]})"
+        if column_name in _STAT_PLAYER_FALLBACK_COLUMNS:
+            expression = f"coalesce({stat_value}, p.{_STAT_PLAYER_FALLBACK_COLUMNS[column_name]})"
         elif column_type in _NUMERIC_COLUMN_TYPES and column_name not in _STAT_COLUMNS_EMPTY_WITHOUT_AN_ATTEMPT:
             expression = f"CASE WHEN s.player_id IS NULL THEN 0 ELSE {stat_value} END"
         else:
@@ -739,13 +717,13 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     week = "coalesce(s.week, g.week)"
     team = f"coalesce({normalize_franchise_code_sql('s.team')}, snap.team)"
     opponent = f"coalesce({normalize_franchise_code_sql('s.opponent_team')}, snap.opponent)"
-    # PFR's advanced stats name a player in a game the way PFR's snap counts do, so that PFR id comes first.
+    # Prefer snap_counts's PFR id over players.pfr_id for PFR advanced-stats joins (section 2.8 of docs/DATA_VERIFICATION.md).
     pfr_id = "coalesce(snap.pfr_id, NULLIF(p.pfr_id, ''))"
     expected_points_dir = clean_dir / "expected_fantasy_points_week"
     if any(expected_points_dir.glob("*.parquet")):
         expected_points = sql_path(expected_points_dir / "*.parquet")
         expected_points_selects = ",\n            ".join(
-            f"ep.{column}_exp AS expected_{column}" for column in _EXPECTED_POINTS_COLUMNS
+            f"ep.{column}_exp AS expected_{column}" for column in _EXPECTED_POINTS_STAT_NAMES
         )
         expected_points_join = (
             f"LEFT JOIN read_parquet('{expected_points}', union_by_name=true) ep "
@@ -753,7 +731,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
         )
     else:
         expected_points_selects = ",\n            ".join(
-            f"CAST(NULL AS DOUBLE) AS expected_{column}" for column in _EXPECTED_POINTS_COLUMNS
+            f"CAST(NULL AS DOUBLE) AS expected_{column}" for column in _EXPECTED_POINTS_STAT_NAMES
         )
         expected_points_join = ""
     query = f"""
@@ -777,8 +755,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             FROM listed_snap
             LEFT JOIN reversed_game USING (game_id)
         ),
-        -- Next Gen Stats writes four percentages from 0 to 100. They are divided by 100 so that every share and
-        -- percentage in player_game runs from 0 to 1; CPOE stays in percentage points, as passing_cpoe is.
+        -- Scale the four 0-100 NGS percentages to 0-1; CPOE stays in percentage points (section 2.12 of docs/DATA_VERIFICATION.md).
         ngs_p AS (
             SELECT season, {NGS_WEEK_AS_SCHEDULE_WEEK} AS week, player_gsis_id AS player_id,
                    attempts AS ngs_pass_attempts,
@@ -945,7 +922,7 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
     total_rows = 0
     for pbp_path in sorted((clean_dir / "pbp").glob("*.parquet")):
         season_match = re.fullmatch(r"play_by_play_(\d{4})", pbp_path.stem)
-        if season_match is None:  # the checks read every file in the folder, so a stray copy would count twice
+        if season_match is None:
             raise CoreBuildFailed(
                 [f"{pbp_path} is not a play-by-play season file; move it out of clean/pbp/ and run build-core again"]
             )
@@ -1103,9 +1080,7 @@ def _build_player_week_availability_table(
 ) -> int:
     rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
     injuries = sql_path(clean_dir / "injuries" / "*.parquet")
-    # The only record of when an injury report was last changed. Upstream stopped publishing it with the 2025
-    # season, so a lake that holds no earlier season has no such column at all. Upstream marks every value as UTC,
-    # but through the 2020 season the clock time it holds is US Pacific time, seven or eight hours behind.
+    # Upstream dropped date_modified in 2025 and stored Pacific clock time as UTC through 2020 (sections 1 and 2.7 of docs/DATA_VERIFICATION.md).
     injury_columns = connection.sql(f"SELECT * FROM read_parquet('{injuries}', union_by_name=true) LIMIT 0").columns
     report_modified = (
         f"""CASE WHEN CAST(season AS INTEGER) <= {_LAST_SEASON_WITH_PACIFIC_REPORT_TIMES}
@@ -1148,8 +1123,7 @@ def _build_player_week_availability_table(
             FROM read_parquet('{injuries}', union_by_name=true)
             WHERE CAST(season AS INTEGER) >= 2016
         ),
-        -- Upstream writes some labels several ways ('right Shoulder', 'Right Shoulder'). Each is written the way it
-        -- is written most often across the four columns, preferring a spelling that starts with a capital letter.
+        -- Unify upstream casing variants by frequency, preferring capitalized (section 2.10 of docs/DATA_VERIFICATION.md).
         injury_label AS (
             SELECT lower(label) AS label_key,
                    first(label ORDER BY regexp_matches(label, '^[A-Z]') DESC, uses DESC, label) AS spelling
@@ -1305,8 +1279,7 @@ def _build_game_depth_chart_table(connection: duckdb.DuckDBPyConnection, clean_d
             FROM read_parquet('{game_path}')
             WHERE season >= {STRICT_MIN_SEASON}
         ),
-        -- Upstream sometimes publishes a team's chart cut short (44 rows for 76, the end missing). A snapshot is used
-        -- only when it has a quarterback, a running back, a receiver and a tight end, a defence and special teams.
+        -- Skip truncated upstream snapshots (section 2.15 of docs/DATA_VERIFICATION.md).
         whole_snapshot AS (
             SELECT team, snapshot_utc
             FROM read_parquet('{snap_path}')
@@ -1380,7 +1353,6 @@ def _list_table_files(core_dir: Path, table_name: str) -> list[Path]:
     return [single_file] if single_file.exists() else []
 
 
-# In build order: a later table reads the earlier ones from staging.
 _TABLE_BUILDERS = {
     "game": _build_game_table,
     "team_game": _build_team_game_table,
@@ -1456,7 +1428,6 @@ def _publish_staged_core(
     try:
         lake.save_core_state(core_state)
     except OSError as error:
-        # core_state.json still records the previous build, so that build goes back before the error is reported.
         replace_with_retry(lake.core_dir, staged_core_dir)
         if backup_dir.exists():
             replace_with_retry(backup_dir, lake.core_dir)
@@ -1466,12 +1437,11 @@ def _publish_staged_core(
         ) from error
     try:
         lake.save_quality_report(quality_report)
-    except OSError as error:  # the build is published and recorded; only its quality report is missing
+    except OSError as error:
         logger.warning("manifest/quality_report.json could not be written (%s)", error.strerror or error)
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 
-# The columns whose share of empty values the quality report records: ones a reader is likely to filter or join on.
 _QUALITY_NULL_RATE_COLUMNS: dict[str, tuple[str, ...]] = {
     "game": (
         "kickoff_utc",
@@ -1522,7 +1492,6 @@ def _profile_core_tables(connection: duckdb.DuckDBPyConnection, core_dir: Path) 
     profiles: dict[str, TableQualityRecord] = {}
     for table_name in CORE_TABLE_NAMES:
         table_glob = core_dir / "play" / "*.parquet" if table_name == "play" else core_dir / f"{table_name}.parquet"
-        # union_by_name: one season's play file may lack a column that another season's has.
         table_sql = f"read_parquet('{sql_path(table_glob)}', union_by_name=true)"
         try:
             columns = [row[0] for row in connection.sql(f"DESCRIBE SELECT * FROM {table_sql}").fetchall()]
@@ -1621,7 +1590,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
     staged_core_dir = lake.staging_dir / run_id / "core"
 
     with lake.acquire_lock():
-        if not dry_run:  # a dry run changes nothing outside _staging/
+        if not dry_run:
             recover_interrupted_core_publish(lake)
         _require_clean_inputs(lake.clean_dir)
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
@@ -1648,7 +1617,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
                 for table_name, build_table in _TABLE_BUILDERS.items():
                     try:
                         row_counts[table_name] = build_table(connection, lake.clean_dir, staged_core_dir)
-                    except duckdb.Error as error:  # a clean file that cannot be read, or one that lost a column
+                    except duckdb.Error as error:
                         reason = str(error).partition("\n")[0]
                         raise CoreBuildFailed([f"core/{table_name} could not be built: {reason}"]) from error
                     logger.info("staged core/%s (%d rows)", table_name, row_counts[table_name])
@@ -1826,7 +1795,6 @@ def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, lis
                 errors.append(f"core/{table_name}: has {actual_rows} rows, recorded {recorded_rows}; run build-core")
         if errors:
             return checked_files, errors
-        # The checks compare core with clean, so they only mean something while core is built from this clean layer.
         changed_inputs = list_changed_clean_inputs(lake, core_state)
         if changed_inputs:
             stale_core = (

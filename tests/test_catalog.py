@@ -5,6 +5,7 @@ from conftest import STATS_DATASET_SPEC, make_catalog
 from pydantic import ValidationError
 
 from nfl_lake.catalog import Catalog, load_catalog
+from nfl_lake.cli import MAX_SEASON
 from nfl_lake.core import OPTIONAL_CLEAN_DATASETS, REQUIRED_CLEAN_DATASETS
 
 SINGLE_FILE_SPEC = {"release": "r", "file_pattern": "f.parquet", "key": ["a"]}
@@ -12,11 +13,12 @@ SINGLE_FILE_SPEC = {"release": "r", "file_pattern": "f.parquet", "key": ["a"]}
 
 def test_repo_catalog_loads_and_no_two_datasets_read_the_same_file():
     catalog = load_catalog(Path(__file__).parents[1] / "catalog" / "datasets.yml")
-    # Datasets may share a file pattern when their seasons do not overlap. 2999 is the last season --seasons takes.
     upstream_files = [
         (dataset.release, dataset.file_pattern, season)
         for dataset in catalog.select_datasets()
-        for season in (range(dataset.min_season, (dataset.max_season or 2999) + 1) if dataset.is_seasonal else [None])
+        for season in (
+            range(dataset.min_season, (dataset.max_season or MAX_SEASON) + 1) if dataset.is_seasonal else [None]
+        )
     ]
     assert len(set(upstream_files)) == len(upstream_files), "two datasets read the same upstream file"
     assert set(REQUIRED_CLEAN_DATASETS) | set(OPTIONAL_CLEAN_DATASETS) == set(catalog.datasets)
@@ -52,7 +54,7 @@ def test_repo_catalog_loads_and_no_two_datasets_read_the_same_file():
     ],
 )
 def test_invalid_entry_is_refused(dataset_name, dataset_spec):
-    make_catalog(stats=STATS_DATASET_SPEC, one=SINGLE_FILE_SPEC)  # the two entries the cases start from are valid
+    make_catalog(stats=STATS_DATASET_SPEC, one=SINGLE_FILE_SPEC)
     with pytest.raises(ValidationError):
         make_catalog(**{dataset_name: dataset_spec})
 
@@ -66,6 +68,6 @@ def test_select_takes_none_for_all_and_refuses_unknown_names():
     catalog = make_catalog(stats=STATS_DATASET_SPEC, one=SINGLE_FILE_SPEC)
     assert [dataset.name for dataset in catalog.select_datasets()] == ["stats", "one"]
     assert [dataset.name for dataset in catalog.select_datasets(["one"])] == ["one"]
-    assert catalog.select_datasets([]) == []  # an empty list is no dataset, not every dataset
+    assert catalog.select_datasets([]) == []
     with pytest.raises(ValueError):
         catalog.select_datasets(["nope"])

@@ -40,7 +40,6 @@ class _NotModified(Exception):
     """Raised when a conditional request with `If-None-Match` returns HTTP 304."""
 
 
-# What reading a release listing raises when it is not one: text that is not JSON, or JSON of another shape.
 _NOT_A_LISTING = (ValueError, LookupError, TypeError, AttributeError)
 
 
@@ -57,13 +56,17 @@ def _network() -> Iterator[None]:
         raise _Transient(str(error) or type(error).__name__) from error
 
 
+ReleaseTag = str
+Filename = str
+
+
 @dataclass(frozen=True)
 class UpstreamFile:
     release_tag: str
     filename: str
     size_bytes: int
-    upstream_updated_at: str  # ISO 8601 UTC, as upstream reports it
-    sha256: str | None  # hex digest, when upstream publishes one
+    upstream_updated_at: str
+    sha256: str | None
     download_url: str
 
 
@@ -72,11 +75,10 @@ class FetchResult(NamedTuple):
     sha256: str
 
 
-UpstreamListing = dict[str, dict[str, UpstreamFile]]  # release_tag -> filename -> file
+UpstreamListing = dict[ReleaseTag, dict[Filename, UpstreamFile]]
 
 
 class UpstreamSource(Protocol):
-    # How long a listing can go on describing a file after upstream has replaced it. 0 when a listing is always current.
     listing_lag_seconds: float
 
     def list_files(self) -> UpstreamListing: ...
@@ -150,8 +152,6 @@ class GitHubReleasesSource:
         write_cache: bool = True,
         open_url: Callable = urllib.request.urlopen,
     ):
-        # `open_url` performs every HTTP request. The tests pass one that answers from memory, because a rate limit
-        # or a dropped connection cannot be produced on demand.
         self._open_url = open_url
         self.repo = repo
         self.token = token
@@ -168,8 +168,6 @@ class GitHubReleasesSource:
             headers["If-None-Match"] = etag
         return headers
 
-    # The cache only saves a download, so no fault in it may fail a run: a file that cannot be read, or that is not
-    # in the form written below, counts as no cache, and a cache that cannot be written is not written.
     def _load_listing_cache(self) -> dict[str, dict]:
         """Release pages by URL, each {"etag": ..., "releases": [...]}."""
         if self.listing_cache_path is None:
@@ -235,7 +233,7 @@ class GitHubReleasesSource:
                     ) from http_error
                 if http_code < 500:
                     raise SourceError(f"HTTP {http_code} while {operation}") from http_error
-                raise  # 5xx propagates into _network(), which converts it to _Transient
+                raise _Transient(f"HTTP {http_code} while {operation}") from http_error
 
     def list_files(self) -> UpstreamListing:
         operation = f"listing {self.repo} releases"
@@ -266,7 +264,7 @@ class GitHubReleasesSource:
                             if not isinstance(payload, list):
                                 raise TypeError("expected a list of releases")
                             releases = [_slim_release_payload(release_payload) for release_payload in payload]
-                        except _NOT_A_LISTING as error:  # a body cut short, or a page from something in between
+                        except _NOT_A_LISTING as error:
                             raise _Transient(f"the reply is not a release listing ({type(error).__name__})") from error
                         return releases, getattr(response, "headers", {}).get("ETag")
                 except _NotModified:
@@ -297,7 +295,6 @@ class GitHubReleasesSource:
         def download_once() -> FetchResult:
             hasher = hashlib.sha256()
             with self._open_request(request, operation) as response, open(dest_path, "wb") as output_file:
-                # What this response says it will send. The listing can describe an earlier file of another size.
                 declared_length = getattr(response, "headers", {}).get("Content-Length")
                 received_bytes = 0
                 while True:
@@ -315,7 +312,7 @@ class GitHubReleasesSource:
 
         try:
             return self._retry_transient_errors(operation, download_once)
-        except OSError as error:  # only opening or writing the destination can raise one: the network raises _Transient
+        except OSError as error:
             with contextlib.suppress(OSError):
                 dest_path.unlink()
             raise SourceError(f"cannot write {dest_path}: {error}") from error

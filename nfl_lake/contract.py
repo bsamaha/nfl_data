@@ -17,8 +17,8 @@ import polars as pl
 
 from .catalog import Dataset
 
-# Bump when apply_clean_contract changes what it writes, so every clean file is republished on the next run.
 CLEAN_BUILD_VERSION = 1
+ColumnNameAndDtype = list[str]
 
 
 class ContractError(Exception):
@@ -37,7 +37,7 @@ class CleanContractResult:
     input_row_count: int
     dropped_duplicate_row_count: int
     resolved_key_conflict_count: int
-    column_schema: list[list[str]]  # [column_name, dtype] pairs, as stored in ingest_manifest.json
+    column_schema: list[ColumnNameAndDtype]
     notes: list[str]
 
     @property
@@ -155,7 +155,7 @@ def _enforce_key_rules(raw_frame: pl.DataFrame, dataset: Dataset) -> tuple[pl.Da
 
 def _guard_against_previous(
     row_count: int,
-    column_schema: list[list[str]],
+    column_schema: list[ColumnNameAndDtype],
     dataset: Dataset,
     previous_manifest_entry: dict,
     accept_schema_change: bool,

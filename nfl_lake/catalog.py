@@ -30,7 +30,6 @@ class DatasetSpec(_StrictModel):
     release: str
     file_pattern: str
     key: tuple[str, ...] = Field(min_length=1)
-    # The GitHub repository the release is in, when it is not the catalog's default_repo.
     repo: str | None = None
     min_season: int | None = None
     max_season: int | None = None
@@ -100,8 +99,6 @@ class Catalog(_StrictModel):
         ]
         if invalid_names:
             raise ValueError(f"dataset names must be lower_snake_case: {invalid_names}")
-        # Upstream files are found by release name across every repository the catalog reads, so a name may come
-        # from one repository only.
         repo_by_release: dict[str, str] = {}
         for dataset_spec in self.datasets.values():
             repo = dataset_spec.repo or self.default_repo

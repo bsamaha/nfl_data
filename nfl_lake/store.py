@@ -32,7 +32,6 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-# What every ingest_manifest.json entry holds, whichever version of the code wrote it.
 _INGEST_MANIFEST_FIELDS = frozenset(
     {
         "dataset",
@@ -55,10 +54,12 @@ _INGEST_MANIFEST_FIELDS = frozenset(
         "run_id",
     }
 )
-# Fields status expects in a complete runs.jsonl line.
 _RUN_RECORD_FIELDS = frozenset(
     {"run_id", "status", "finished_at", "targeted", "fetched", "published", "skipped", "refreshed", "errors"}
 )
+
+LakeRelativePath = str
+Sha256Hex = str
 
 
 class LakeLocked(RuntimeError):
@@ -76,7 +77,7 @@ class _CoreRecord(BaseModel):
 
 class CoreTableRecord(_CoreRecord):
     rows: int = Field(ge=0)
-    files: dict[str, str]  # path under the lake folder -> SHA-256
+    files: dict[LakeRelativePath, Sha256Hex]
 
 
 class CoreState(_CoreRecord):
@@ -84,9 +85,9 @@ class CoreState(_CoreRecord):
 
     run_id: str
     built_at: str
-    clean_inputs: dict[str, str]  # every clean file the build read: path under the lake folder -> SHA-256
+    clean_inputs: dict[LakeRelativePath, Sha256Hex]
     tables: dict[str, CoreTableRecord]
-    code_sha256: str = ""  # of the nfl_lake code that built it; empty in a core built before this was recorded
+    code_sha256: Sha256Hex = ""
 
 
 class CheckResultRecord(_CoreRecord):
@@ -103,7 +104,7 @@ class CheckResultRecord(_CoreRecord):
 class TableQualityRecord(_CoreRecord):
     season_min: int | None = None
     season_max: int | None = None
-    null_rates: dict[str, float] = Field(default_factory=dict)  # share of rows that are empty, for chosen columns
+    null_rates: dict[str, float] = Field(default_factory=dict)
 
 
 class TableChangeRecord(_CoreRecord):
@@ -145,19 +146,21 @@ def _windows_process_state(pid: int) -> tuple[bool, int | None]:
     """
     from ctypes import wintypes
 
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         # Error 87 means no process has this id. Any other refusal, such as access denied, is a running process.
         return ctypes.get_last_error() != 87, None
     try:
         exit_code = wintypes.DWORD()
-        if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != 259:  # STILL_ACTIVE
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != STILL_ACTIVE:
             return False, None
         created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
         if not kernel32.GetProcessTimes(
@@ -212,10 +215,9 @@ class LakeStore:
         self.lock_path = self.root_dir / ".lake.lock"
         self.lock_takeover_path = self.root_dir / ".lake.lock.takeover"
 
-    # paths ---------------------------------------------------------------------------------
     def raw_file_path(self, dataset_name: str, filename: str, upstream_updated_at: str, sha256: str) -> Path:
         file_path = Path(filename)
-        compact_timestamp = re.sub(r"[^0-9TZ]", "", upstream_updated_at)  # 2026-11-21T16:46:06Z -> 20261121T164606Z
+        compact_timestamp = re.sub(r"[^0-9TZ]", "", upstream_updated_at)
         return self.raw_dir / dataset_name / file_path.stem / f"{compact_timestamp}_{sha256[:12]}{file_path.suffix}"
 
     def clean_file_path(self, dataset_name: str, filename: str) -> Path:
@@ -227,9 +229,6 @@ class LakeStore:
     def relative_posix_path(self, path: Path) -> str:
         return path.relative_to(self.root_dir).as_posix()
 
-    # manifest ------------------------------------------------------------------------------
-    # A write that was killed can leave a last line of runs.jsonl with no end. The next record starts a new line so
-    # that it is not joined to it, and a line that cannot be read is passed over when loading.
     def append_run_record(self, record: dict) -> None:
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
         with open(self.manifest_dir / "runs.jsonl", "a+b") as file_handle:
@@ -261,10 +260,14 @@ class LakeStore:
             return {}
         try:
             ingest_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(ingest_manifest, dict):
+                raise TypeError("expected a JSON object")
             for file_id, entry in ingest_manifest.items():
+                if not isinstance(entry, dict):
+                    raise TypeError(f"the entry for {file_id} is not an object")
                 if missing_fields := _INGEST_MANIFEST_FIELDS - entry.keys():
                     raise ValueError(f"the entry for {file_id} lacks {', '.join(sorted(missing_fields))}")
-        except (ValueError, AttributeError) as error:  # AttributeError: not an object of objects
+        except (ValueError, TypeError) as error:
             raise ValueError(f"{manifest_path} is damaged: {error}") from error
         return ingest_manifest
 
@@ -311,7 +314,6 @@ class LakeStore:
             os.fsync(file_handle.fileno())
         replace_with_retry(temp_path, dest_path)
 
-    # lock ----------------------------------------------------------------------------------
     def _format_lock_holder(self) -> str:
         """' (pid N since T)' as written by the process holding the lock, or '' if the file does not say."""
         try:
@@ -366,7 +368,6 @@ class LakeStore:
                     "started": format_utc_iso(utc_now()),
                     "host": socket.gethostname(),
                 }
-                # With the start time, a process id that Windows gave to another program is not mistaken for this one.
                 if os.name == "nt":
                     _, created_100ns = _windows_process_state(os.getpid())
                     if created_100ns is not None:
@@ -419,8 +420,13 @@ def recover_interrupted_core_publish(lake: LakeStore) -> None:
         if _holds_recorded_core(lake, lake.core_dir) or not _holds_recorded_core(lake, lake.core_backup_dir):
             shutil.rmtree(lake.core_backup_dir, ignore_errors=True)
             return
-        unrecorded_dir = lake.staging_dir / "unrecorded_core"  # the caller empties staging next
+        unrecorded_dir = lake.staging_dir / "unrecorded_core"
         shutil.rmtree(unrecorded_dir, ignore_errors=True)
         unrecorded_dir.parent.mkdir(parents=True, exist_ok=True)
         replace_with_retry(lake.core_dir, unrecorded_dir)
+        try:
+            replace_with_retry(lake.core_backup_dir, lake.core_dir)
+        finally:
+            shutil.rmtree(unrecorded_dir, ignore_errors=True)
+        return
     replace_with_retry(lake.core_backup_dir, lake.core_dir)

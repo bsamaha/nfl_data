@@ -16,7 +16,6 @@ from nfl_lake.cli import parse_season_filter
 from nfl_lake.contract import ContractError, apply_clean_contract, count_key_violations
 
 KEY_COLUMNS = ["player_id", "game_id"]
-# Few distinct values, so that keys repeat. An empty string is a missing key, as a null is.
 player_ids = st.sampled_from(["a", "b", "c", "", None])
 game_ids = st.sampled_from(["g1", "g2", None])
 modified_times = st.none() | st.integers(0, 3)
@@ -32,9 +31,9 @@ def make_raw_frame(rows: list[tuple]) -> pl.DataFrame:
             "player_id": [row[0] for row in rows],
             "game_id": [row[1] for row in rows],
             "modified": [row[2] for row in rows],
-            "row": list(range(len(rows))),  # which raw row a clean or set-aside row came from
+            "raw_row_index": list(range(len(rows))),
         },
-        schema={"player_id": pl.String, "game_id": pl.String, "modified": pl.Int64, "row": pl.Int64},
+        schema={"player_id": pl.String, "game_id": pl.String, "modified": pl.Int64, "raw_row_index": pl.Int64},
     )
 
 
@@ -53,7 +52,7 @@ def test_clean_file_has_each_key_once_and_every_raw_row_is_accounted_for(rows, m
     dataset = make_dataset(set_aside_null_keys=True, keep_last_by="modified", max_set_aside_share=max_set_aside_share)
     keyed = {index for index, row in enumerate(rows) if has_key(row)}
     without_key = len(rows) - len(keyed)
-    if not keyed or without_key / len(rows) > max_set_aside_share:  # nothing to publish, or too much to set aside
+    if not keyed or without_key / len(rows) > max_set_aside_share:
         with pytest.raises(ContractError):
             apply_clean_contract(make_raw_frame(rows), dataset, None, False)
         return
@@ -63,12 +62,12 @@ def test_clean_file_has_each_key_once_and_every_raw_row_is_accounted_for(rows, m
     clean_rows = result.clean_frame.rows(named=True)
     clean_keys = [(clean_row["player_id"], clean_row["game_id"]) for clean_row in clean_rows]
     assert count_key_violations(result.clean_frame, KEY_COLUMNS) == (0, 0)
-    assert clean_keys == sorted({rows[index][:2] for index in keyed})  # every key once, in key order
-    set_aside = [] if result.set_aside_frame is None else result.set_aside_frame["row"].to_list()
+    assert clean_keys == sorted({rows[index][:2] for index in keyed})
+    set_aside = [] if result.set_aside_frame is None else result.set_aside_frame["raw_row_index"].to_list()
     assert sorted(set_aside) == [index for index in range(len(rows)) if index not in keyed]
     assert len(clean_rows) + len(set_aside) + result.deduped_row_count == len(rows)
     for clean_row, clean_key in zip(clean_rows, clean_keys, strict=True):
-        assert rows[clean_row["row"]] == (*clean_key, clean_row["modified"])  # a raw row, unchanged
+        assert rows[clean_row["raw_row_index"]] == (*clean_key, clean_row["modified"])
         times_for_key = [rows[index][2] for index in keyed if rows[index][:2] == clean_key]
         assert clean_row["modified"] == max((time for time in times_for_key if time is not None), default=None)
 
@@ -85,7 +84,7 @@ def test_with_no_rule_for_them_a_missing_or_repeated_key_refuses_the_file(rows):
     result = apply_clean_contract(make_raw_frame(rows), make_dataset(), None, False)
 
     assert result.set_aside_frame is None and result.deduped_row_count == 0
-    assert sorted(result.clean_frame["row"].to_list()) == list(range(len(rows)))  # the same rows
+    assert sorted(result.clean_frame["raw_row_index"].to_list()) == list(range(len(rows)))
     assert result.clean_frame.select(KEY_COLUMNS).rows() == sorted(keys)
 
 
@@ -95,16 +94,16 @@ def test_exact_copies_are_dropped_and_a_key_repeated_with_other_values_still_ref
     distinct_rows = list(dict.fromkeys(raw))
     keyed = [row for row in distinct_rows if has_key(row)]
     keys = [row[:2] for row in keyed]
-    raw_frame = make_raw_frame(raw).drop("row")  # without a row number, so that copies are equal in every column
+    raw_frame = make_raw_frame(raw).drop("raw_row_index")
     dataset = make_dataset(drop_exact_duplicates=True, set_aside_null_keys=True, max_set_aside_share=1.0)
-    if not keyed or len(set(keys)) < len(keys):  # nothing to publish, or a key with two different rows
+    if not keyed or len(set(keys)) < len(keys):
         with pytest.raises(ContractError):
             apply_clean_contract(raw_frame, dataset, None, False)
         return
 
     result = apply_clean_contract(raw_frame, dataset, None, False)
 
-    assert result.clean_frame.rows() == sorted(keyed, key=lambda row: row[:2])  # each distinct row once
+    assert result.clean_frame.rows() == sorted(keyed, key=lambda row: row[:2])
     assert result.set_aside_row_count == len(distinct_rows) - len(keyed)
     assert result.dropped_duplicate_row_count == len(raw) - len(distinct_rows)
     assert result.resolved_key_conflict_count == 0
@@ -133,12 +132,16 @@ def test_seasons_option_gives_seasons_or_a_usage_error_whatever_is_typed(option_
     assert parsed_seasons and all(1900 <= season <= 2999 for season in parsed_seasons)
 
 
-# Includes the characters a regular expression would read as syntax: in a file name they are only characters.
-name_parts = st.text(alphabet="abcxyz019_.-+()[]$^*?", max_size=8)
+filename_parts_with_regex_characters = st.text(alphabet="abcxyz019_.-+()[]$^*?", max_size=8)
 extra_characters = st.text(alphabet="abc019._", min_size=1, max_size=3)
 
 
-@given(prefix=name_parts, suffix=name_parts, season=st.integers(1000, 9999), extra=extra_characters)
+@given(
+    prefix=filename_parts_with_regex_characters,
+    suffix=filename_parts_with_regex_characters,
+    season=st.integers(1000, 9999),
+    extra=extra_characters,
+)
 def test_season_file_pattern_matches_the_files_it_describes_and_no_other_name(prefix, suffix, season, extra):
     file_pattern = f"{prefix}{{season}}{suffix}"
     dataset = make_catalog(
@@ -149,13 +152,16 @@ def test_season_file_pattern_matches_the_files_it_describes_and_no_other_name(pr
     assert dataset.match_filename(filename) == (True, season)
     assert dataset.match_filename(extra + filename) == (False, None)
     assert dataset.match_filename(filename + extra) == (False, None)
-    if prefix:  # one character of the name replaced by one the pattern does not have
+    if prefix:
         assert dataset.match_filename(f"!{prefix[1:]}{season}{suffix}") == (False, None)
     if suffix:
         assert dataset.match_filename(f"{prefix}{season}{suffix[:-1]}!") == (False, None)
 
 
-@given(filename=name_parts.filter(lambda name: name not in ("", ".", "..")), extra=extra_characters)
+@given(
+    filename=filename_parts_with_regex_characters.filter(lambda name: name not in ("", ".", "..")),
+    extra=extra_characters,
+)
 def test_single_file_dataset_matches_its_own_name_only(filename, extra):
     dataset = make_catalog(stats={"release": "r", "file_pattern": filename, "key": ["k"]}).get_dataset("stats")
 

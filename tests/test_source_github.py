@@ -19,15 +19,15 @@ from nfl_lake.source import FetchResult, GitHubReleasesSource, ReleaseRoutedSour
 from nfl_lake.store import LakeStore
 
 SAMPLE_UPDATED_AT = "2026-11-21T16:46:06Z"
+SAMPLE_PARQUET_BYTES = b"PAR1 bytes"
 SAMPLE_FILE = UpstreamFile(
     release_tag="pbp",
     filename="a.parquet",
-    size_bytes=10,
+    size_bytes=len(SAMPLE_PARQUET_BYTES),
     upstream_updated_at=SAMPLE_UPDATED_AT,
     sha256=None,
     download_url="https://github.com/o/r/releases/download/pbp/a.parquet",
 )
-SAMPLE_PARQUET_BYTES = b"PAR1 bytes"  # the 10 bytes SAMPLE_FILE lists
 
 
 def make_release_payload(release_tag, *filenames, digest="sha256:" + "ab" * 32):
@@ -119,7 +119,7 @@ def test_listing_pages_through_every_release_and_reads_the_checksum():
         sha256="ab" * 32,
         download_url="https://github.com/o/r/releases/download/pbp/play_by_play_2026.parquet",
     )
-    assert listing["old"]["b.parquet"].sha256 is None  # no checksum published for this file
+    assert listing["old"]["b.parquet"].sha256 is None
     assert "/repos/o/r/releases" in requests[0].full_url
     assert requests[0].get_header("Authorization") == "Bearer t0ken"
 
@@ -148,12 +148,11 @@ def test_listing_caches_etags_and_reuses_cached_pages_on_304(tmp_path):
     dry_source = GitHubReleasesSource("o/r", listing_cache_path=dry_cache_path, write_cache=False, open_url=open_url)
     assert dry_source.list_files() == first_listing and not dry_cache_path.exists()
 
-    # A cache page that lost a field is not used, and a cache that cannot be written is not written.
     listing_cache_path.write_text(
         json.dumps({requests[0].full_url: {"etag": '"etag-page-1"', "releases": [{"assets": []}]}})
     )
     assert source.list_files() == first_listing and requests[-1].get_header("If-none-match") is None
-    unwritable_cache_path = listing_cache_path / "listing_cache.json"  # its folder is a file
+    unwritable_cache_path = listing_cache_path / "listing_cache.json"
     unwritable_source = GitHubReleasesSource("o/r", listing_cache_path=unwritable_cache_path, open_url=open_url)
     assert unwritable_source.list_files() == first_listing
 
@@ -180,7 +179,6 @@ def test_two_repositories_keep_each_others_pages_in_the_listing_cache(tmp_path):
     second_listing = source.list_files()
 
     assert sorted(first_listing) == ["latest-data", "pbp"] and second_listing == first_listing
-    # The second listing of each repository asks only whether its pages changed.
     assert [request.get_header("If-none-match") for request in requests[2:]] == [
         '"etag-nflverse/nflverse-data"',
         '"etag-ffverse/ffopportunity"',
@@ -194,7 +192,7 @@ def test_rate_limit_is_final():
     open_url, requests = canned_opener(raise_rate_limited)
     with pytest.raises(SourceError):
         GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).list_files()
-    assert len(requests) == 1  # waiting a few seconds would not help
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -226,11 +224,10 @@ def test_download_is_retried_and_sends_no_token(tmp_path, first_response):
         size_bytes=len(SAMPLE_PARQUET_BYTES), sha256=hashlib.sha256(SAMPLE_PARQUET_BYTES).hexdigest()
     )
     assert (tmp_path / "a.parquet").read_bytes() == SAMPLE_PARQUET_BYTES and len(requests) == 2
-    assert all(request.get_header("Authorization") is None for request in requests)  # download host is not GitHub's API
+    assert all(request.get_header("Authorization") is None for request in requests)
 
 
 def test_complete_download_of_another_size_than_listed_is_left_to_the_run(tmp_path):
-    # The listing can describe an earlier file. The body is whole by its own length, so nothing is retried here.
     open_url, requests = canned_opener(lambda attempt_number, request: ResponseWithLength(b"PAR1", 4))
 
     fetched = GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).fetch(
@@ -243,11 +240,11 @@ def test_complete_download_of_another_size_than_listed_is_left_to_the_run(tmp_pa
 
 def test_download_to_a_path_that_cannot_be_opened_is_not_retried(tmp_path):
     open_url, requests = canned_opener(lambda attempt_number, request: io.BytesIO(SAMPLE_PARQUET_BYTES))
-    (tmp_path / "a.parquet").mkdir()  # a folder where the file should go
+    (tmp_path / "a.parquet").mkdir()
 
     with pytest.raises(SourceError):
         GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).fetch(SAMPLE_FILE, tmp_path / "a.parquet")
-    assert len(requests) == 1  # the disk's problem, so the download is not tried again
+    assert len(requests) == 1
 
 
 def test_download_to_a_folder_that_cannot_be_written_makes_no_request(tmp_path):
@@ -257,7 +254,7 @@ def test_download_to_a_folder_that_cannot_be_written_makes_no_request(tmp_path):
         GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).fetch(
             SAMPLE_FILE, tmp_path / "no_such_folder" / "a.parquet"
         )
-    assert requests == []  # a local problem, so nothing is downloaded or retried
+    assert requests == []
 
 
 @pytest.mark.parametrize(
@@ -284,7 +281,7 @@ def test_cli_reads_each_catalog_repo_with_a_token_cleaned_of_its_line_break(monk
     )
     lake = LakeStore(tmp_path / "lake")
     monkeypatch.delenv("NFL_LAKE_SOURCE_DIR", raising=False)
-    monkeypatch.setenv("GITHUB_TOKEN", "t0ken\n")  # as read from a file: the newline is not part of the token
+    monkeypatch.setenv("GITHUB_TOKEN", "t0ken\n")
 
     source = open_source(catalog, lake)
 
@@ -294,7 +291,7 @@ def test_cli_reads_each_catalog_repo_with_a_token_cleaned_of_its_line_break(monk
         ("ffverse/ffopportunity", "t0ken"),
     ]
 
-    monkeypatch.setenv("GITHUB_TOKEN", "s3cret\nvalue")  # not a token: refused, and not repeated in the refusal
+    monkeypatch.setenv("GITHUB_TOKEN", "s3cret\nvalue")
     with pytest.raises(ValueError) as refusal:
         open_source(catalog, lake)
     assert "s3cret" not in str(refusal.value)

@@ -22,12 +22,12 @@ class TableChange:
     rows_after: int = 0
     added_rows: int = 0
     removed_rows: int = 0
-    changed_rows: int = 0  # rows in both whose value differs in a column both have
-    changed_columns: dict[str, int] = field(default_factory=dict)  # column -> rows that differ in it
+    changed_rows: int = 0
+    changed_columns: dict[str, int] = field(default_factory=dict)
     added_columns: list[str] = field(default_factory=list)
     removed_columns: list[str] = field(default_factory=list)
     retyped_columns: list[str] = field(default_factory=list)
-    not_compared: str = ""  # why the two could not be compared; nothing above is filled in then
+    not_compared: str = ""
 
     @property
     def unchanged(self) -> bool:
@@ -71,7 +71,7 @@ def compare_table(
     changed_columns: dict[str, int] = {}
     for file_name in sorted(published_by_name.keys() | staged_by_name.keys()):
         published_path, staged_path = published_by_name.get(file_name), staged_by_name.get(file_name)
-        if published_path is None or staged_path is None:  # a file only one side has: all its rows come or go
+        if published_path is None or staged_path is None:
             if staged_path is not None:
                 row_count = _count_rows(connection, staged_path)
                 change.rows_after += row_count
@@ -119,7 +119,6 @@ def compare_table(
         )
         published_rows = f"(SELECT {published_values} FROM read_parquet('{sql_path(published_path)}'))"
         staged_rows = f"read_parquet('{sql_path(staged_path)}')"
-        # One hash per row keeps this to a pass over each file, however wide the table is.
         row_hashes = f"""
             WITH published AS (
                 SELECT {key_list}, hash({shared_list}) AS row_hash, true AS present FROM {published_rows}
