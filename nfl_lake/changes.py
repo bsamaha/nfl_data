@@ -167,14 +167,15 @@ def compare_table(
 
 def format_table_change(change: TableChange, column_limit: int = 6) -> str:
     """One line a person can scan: the row counts, then what differs."""
+    name_prefix = f"{change.table_name:<25} "
     if change.not_compared:
-        return f"{change.table_name:<22}could not be compared: {change.not_compared}"
+        return f"{name_prefix}could not be compared: {change.not_compared}"
     if change.rows_before == change.rows_after:
         row_counts = f"{change.rows_after:,} rows"
     else:
         row_counts = f"{change.rows_before:,} -> {change.rows_after:,} rows"
     if change.unchanged:
-        return f"{change.table_name:<22}{row_counts}: no change"
+        return f"{name_prefix}{row_counts}: no change"
     details: list[str] = []
     if change.added_rows:
         details.append(f"{change.added_rows:,} added")
@@ -193,4 +194,4 @@ def format_table_change(change: TableChange, column_limit: int = 6) -> str:
         details.append(f"dropped column(s) {', '.join(change.removed_columns)}")
     if change.retyped_columns:
         details.append(f"retyped {', '.join(change.retyped_columns)}")
-    return f"{change.table_name:<22}{row_counts}: {'; '.join(details)}"
+    return f"{name_prefix}{row_counts}: {'; '.join(details)}"

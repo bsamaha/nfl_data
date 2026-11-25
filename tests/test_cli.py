@@ -329,3 +329,15 @@ def test_sync_dry_run_succeeds_and_continues_past_single_dataset_failure(make_cl
     assert command_refused(sync_result, 1)
     assert (lake.clean_dir / "games" / "games.parquet").exists()
     assert not (lake.clean_dir / "stats" / STATS_FILENAME).exists()
+
+
+def test_status_aligns_long_dataset_names_with_their_counts(make_cli, upstream):
+    long_name = "expected_fantasy_points_week"
+    cli = make_cli(**{long_name: STATS_DATASET_SPEC})
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
+    assert command_succeeded(cli("update"))
+    status_result = cli("status")
+    assert command_succeeded(status_result), status_result.output
+    dataset_rows = [line for line in status_result.stdout.splitlines() if line.startswith(long_name)]
+    assert len(dataset_rows) == 1
+    assert dataset_rows[0].split()[:2] == [long_name, "1"]

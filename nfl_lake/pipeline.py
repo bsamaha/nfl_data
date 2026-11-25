@@ -861,6 +861,9 @@ def verify_lake(
     expected_clean_by_dataset: dict[str, set[str]] = {}
     expected_set_aside_by_dataset: dict[str, set[str]] = {}
     for file_id, published_entry in sorted(ingest_manifest.items()):
+        expected_clean_by_dataset.setdefault(published_entry["dataset"], set()).add(published_entry["filename"])
+        if published_entry["set_aside_rows"] or published_entry.get("set_aside_sha256"):
+            expected_set_aside_by_dataset.setdefault(published_entry["dataset"], set()).add(published_entry["filename"])
         dataset = selected_datasets_by_name.get(published_entry["dataset"])
         if dataset is None:
             if dataset_names is None:
@@ -871,9 +874,6 @@ def verify_lake(
                 )
             continue
         checked_file_count += 1
-        expected_clean_by_dataset.setdefault(dataset.name, set()).add(published_entry["filename"])
-        if published_entry["set_aside_rows"] or published_entry.get("set_aside_sha256"):
-            expected_set_aside_by_dataset.setdefault(dataset.name, set()).add(published_entry["filename"])
         clean_path = lake.clean_file_path(dataset.name, published_entry["filename"])
         if not clean_path.exists():
             errors.append(f"{file_id}: clean file is missing")
@@ -905,13 +905,20 @@ def verify_lake(
             _verify_file_checksum(set_aside_path, recorded_set_aside_sha256, f"{file_id}: set-aside file", errors)
         if deep and published_entry.get("raw_path") and not _has_stored_raw(published_entry, lake):
             errors.append(f"{file_id}: raw file {published_entry['raw_path']} is missing or damaged")
-    for dataset_name in selected_datasets_by_name:
-        for clean_disk_path in sorted((lake.clean_dir / dataset_name).glob("*.parquet")):
-            if clean_disk_path.name not in expected_clean_by_dataset.get(dataset_name, set()):
-                errors.append(f"{dataset_name}/{clean_disk_path.name}: untracked clean file on disk")
-        for set_aside_disk_path in sorted((lake.set_aside_dir / dataset_name).glob("*.parquet")):
-            if set_aside_disk_path.name not in expected_set_aside_by_dataset.get(dataset_name, set()):
-                errors.append(f"{dataset_name}/{set_aside_disk_path.name}: untracked set-aside file on disk")
+    for folder, expected_by_dataset, label in (
+        (lake.clean_dir, expected_clean_by_dataset, "clean"),
+        (lake.set_aside_dir, expected_set_aside_by_dataset, "set-aside"),
+    ):
+        candidate_dirs = (
+            [path for path in sorted(folder.iterdir()) if path.is_dir()]
+            if dataset_names is None and folder.exists()
+            else [folder / dataset_name for dataset_name in selected_datasets_by_name]
+        )
+        for dataset_dir in candidate_dirs:
+            expected_names = expected_by_dataset.get(dataset_dir.name, set())
+            for disk_path in sorted(dataset_dir.glob("*.parquet")):
+                if disk_path.name not in expected_names:
+                    errors.append(f"{dataset_dir.name}/{disk_path.name}: untracked {label} file on disk")
     if deep:  # a raw snapshot is named after its own checksum, so every one is checked, not only the newest
         for dataset_name in selected_datasets_by_name:
             for raw_path in sorted((lake.raw_dir / dataset_name).glob("*/*")):

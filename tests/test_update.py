@@ -693,12 +693,14 @@ def test_verify_reports_a_clean_or_set_aside_file_the_lake_did_not_write(upstrea
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame(8))
     run_update(catalog, upstream.source, lake)
 
-    untracked_clean = lake.clean_dir / "stats" / "untracked_2025.parquet"
-    make_stats_frame().write_parquet(untracked_clean)
-    assert verify_lake(catalog, lake).errors != []
-    untracked_clean.unlink()
-
-    untracked_set_aside = lake.set_aside_dir / "stats" / "untracked_2025.parquet"
-    untracked_set_aside.parent.mkdir(parents=True, exist_ok=True)
-    make_stats_frame().write_parquet(untracked_set_aside)
-    assert verify_lake(catalog, lake).errors != []
+    for folder in (
+        lake.clean_dir / "stats",
+        lake.clean_dir / "unknown_dataset",
+        lake.set_aside_dir / "stats",
+        lake.set_aside_dir / "unknown_dataset",
+    ):
+        stray_path = folder / "untracked_2025.parquet"
+        stray_path.parent.mkdir(parents=True, exist_ok=True)
+        make_stats_frame().write_parquet(stray_path)
+        assert verify_lake(catalog, lake).errors != []
+        stray_path.unlink()

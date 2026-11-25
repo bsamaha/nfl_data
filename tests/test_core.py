@@ -12,6 +12,7 @@ import polars as pl
 import pytest
 import yaml
 
+from nfl_lake.changes import TableChange, format_table_change
 from nfl_lake.cli import EXIT_DEFERRED, main
 from nfl_lake.core import (
     CoreBuildDeferred,
@@ -805,7 +806,7 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
                 "posteam": ["LV", "KC"],
                 "receptions": [20, 24],
                 **_filler(
-                    """pass_completions_exp pass_yards_gained_exp rec_yards_gained_exp rush_yards_gained_exp
+                    """pass_yards_gained_exp rec_yards_gained_exp rush_yards_gained_exp
                     pass_touchdown_exp rec_touchdown_exp rush_touchdown_exp pass_two_point_conv_exp
                     rec_two_point_conv_exp rush_two_point_conv_exp pass_first_down_exp rec_first_down_exp
                     rush_first_down_exp pass_interception_exp rec_interception_exp pass_fantasy_points_exp
@@ -814,6 +815,7 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
                     0.5,
                     2,
                 ),
+                "pass_completions_exp": [float("nan"), 1.0],
                 "receptions_exp": [17.4, 21.0],
                 "total_fantasy_points_exp": [31.2, 40.8],
             }
@@ -825,8 +827,10 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
     expected_points = dict(zip(player_game["gsis_id"], player_game["expected_total_fantasy_points"], strict=True))
     expected_receptions = dict(zip(player_game["gsis_id"], player_game["expected_receptions"], strict=True))
+    expected_completions = dict(zip(player_game["gsis_id"], player_game["expected_pass_completions"], strict=True))
     assert (expected_points["00-LVWR"], expected_receptions["00-LVWR"]) == (31.2, 17.4)
     assert (expected_points["00-KCWR"], expected_receptions["00-KCWR"]) == (40.8, 21.0)
+    assert expected_completions["00-LVWR"] is None and expected_completions["00-KCWR"] == 1.0
     assert expected_points["00-LVQB"] is None  # a player ffverse has no row for
 
 
@@ -1674,12 +1678,23 @@ def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: Lak
     build_core_tables(lake)
 
     snap_core = pl.read_parquet(lake.core_dir / "depth_chart_snapshot.parquet")
-    pre_k = snap_core.filter((pl.col("espn_id") == "7001") & (pl.col("dt") == "2025-09-07T15:00:00Z")).row(
-        0, named=True
-    )
+    assert "dt" not in snap_core.columns
+    pre_k = snap_core.filter(
+        (pl.col("espn_id") == "7001") & (pl.col("snapshot_utc") == datetime(2025, 9, 7, 15, 0, tzinfo=UTC))
+    ).row(0, named=True)
     assert pre_k["gsis_id"] == "00-LVK"
     assert pre_k["player_name"] == "LV K"
-    assert pre_k["pos_abb"] == "K"
+    assert pre_k["depth_position"] == "K"
+    assert pre_k["depth_rank"] == 1
+
+    week_core = pl.read_parquet(lake.core_dir / "depth_chart_week.parquet")
+    assert week_core.filter(pl.col("depth_position") == "PK").height == 0
+    assert (
+        week_core.filter(
+            (pl.col("team") == "KC") & (pl.col("formation") == "Special Teams") & (pl.col("depth_position") == "K")
+        ).height
+        == 1
+    )
 
     game_dc = pl.read_parquet(lake.core_dir / "game_depth_chart.parquet")
     lv_game_dc = game_dc.filter((pl.col("game_id") == GAME_1) & (pl.col("team") == "LV"))
@@ -1854,3 +1869,10 @@ def test_a_published_build_records_its_quality_report_and_a_dry_run_records_none
     with pytest.raises(ValueError):
         lake.load_quality_report()
     main(["status"])  # a damaged report does not stop status
+
+
+def test_format_table_change_separates_long_table_names():
+    unchanged_line = format_table_change(TableChange("player_week_availability", rows_before=495417, rows_after=495417))
+    added_line = format_table_change(TableChange("player_week_availability", rows_after=495417, added_rows=495417))
+    assert unchanged_line.split()[:3] == ["player_week_availability", "495,417", "rows:"]
+    assert added_line.split()[:4] == ["player_week_availability", "0", "->", "495,417"]

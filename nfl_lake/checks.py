@@ -60,7 +60,7 @@ CORE_TABLE_KEYS = {
     "player_game": ("game_id", "gsis_id"),
     "play": ("game_id", "play_id"),
     "player_week_availability": ("season", "week", "team", "gsis_id"),
-    "depth_chart_snapshot": ("dt", "team", "pos_id", "pos_rank"),
+    "depth_chart_snapshot": ("snapshot_utc", "team", "pos_id", "depth_rank"),
     "depth_chart_week": ("season", "week", "game_type", "team", "gsis_id", "formation", "depth_position", "depth_rank"),
     "game_depth_chart": ("game_id", "team", "formation", "depth_position", "pos_slot", "depth_rank", "player_key"),
 }
@@ -186,9 +186,10 @@ def clean_text_sql(column_expr: str) -> str:
 
 
 def depth_chart_slot_sql(depth_position_expr: str, position_expr: str) -> str:
-    """The slot a weekly depth chart lists a player in: upstream's `depth_position`, or the player's position where
-    upstream names no slot (a line break and spaces on 1.5% of rows, 2016-2024, most of them third string)."""
-    return f"coalesce({clean_text_sql(depth_position_expr)}, {position_expr})"
+    """The slot a weekly depth chart lists a player in: upstream's `depth_position` or the player's position
+    where upstream names no slot (a line break and spaces on 1.5% of rows, 2016-2024), with `'PK'` normalized to `'K'`."""
+    slot = f"coalesce({clean_text_sql(depth_position_expr)}, {position_expr})"
+    return f"CASE {slot} WHEN 'PK' THEN 'K' ELSE {slot} END"
 
 
 def normalize_franchise_code_sql(column_expr: str) -> str:
@@ -819,7 +820,10 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
         DataCheck(
             name="core_foreign_keys_hold",
             severity="error",
-            description=f"Every game_id in team_game/player_game/play exists in game, and every {STRICT_MIN_SEASON}+ player_game.gsis_id exists in player",
+            description=(
+                f"Every game_id in team_game/player_game/play/game_depth_chart and every non-null "
+                f"depth_chart_week.game_id exists in game, and every {STRICT_MIN_SEASON}+ player_game.gsis_id exists in player"
+            ),
             query=f"""
                 SELECT 'team_game.game_id' AS fk, tg.game_id AS bad_key
                 FROM read_parquet('{team_game}') tg LEFT JOIN read_parquet('{game}') g USING (game_id)
@@ -831,6 +835,14 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 UNION ALL
                 SELECT 'play.game_id', pl.game_id
                 FROM read_parquet('{play}') pl LEFT JOIN read_parquet('{game}') g USING (game_id)
+                WHERE g.game_id IS NULL
+                UNION ALL
+                SELECT 'depth_chart_week.game_id', dcw.game_id
+                FROM read_parquet('{depth_week}') dcw LEFT JOIN read_parquet('{game}') g USING (game_id)
+                WHERE dcw.game_id IS NOT NULL AND g.game_id IS NULL
+                UNION ALL
+                SELECT 'game_depth_chart.game_id', gdc.game_id
+                FROM read_parquet('{game_depth}') gdc LEFT JOIN read_parquet('{game}') g USING (game_id)
                 WHERE g.game_id IS NULL
                 UNION ALL
                 SELECT 'player_game.gsis_id', pg.gsis_id
@@ -976,6 +988,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                     UNION ALL SELECT 'player_week_availability.team', team FROM read_parquet('{player_week_availability}')
                     UNION ALL SELECT 'depth_chart_snapshot.team', team FROM read_parquet('{depth}')
                     UNION ALL SELECT 'depth_chart_week.team', team FROM read_parquet('{depth_week}')
+                    UNION ALL SELECT 'game_depth_chart.team', team FROM read_parquet('{game_depth}')
                 )
                 SELECT col_name, team_code, count(*) AS cnt
                 FROM team_vals
@@ -1470,6 +1483,24 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 HAVING count(*) >= 100 AND count(*) FILTER (WHERE c.chart_qb_id = s.qb_id) < 0.75 * count(*)
             """,
         ),
+        DataCheck(
+            name="core_depth_charts_normalize_kicker",
+            severity="error",
+            description="No depth-chart table uses 'PK' as depth_position (kickers are normalized to 'K')",
+            query=f"""
+                SELECT 'depth_chart_snapshot' AS table_name, count(*) AS pk_rows
+                FROM read_parquet('{depth}') WHERE depth_position = 'PK'
+                HAVING count(*) > 0
+                UNION ALL
+                SELECT 'depth_chart_week', count(*)
+                FROM read_parquet('{depth_week}') WHERE depth_position = 'PK'
+                HAVING count(*) > 0
+                UNION ALL
+                SELECT 'game_depth_chart', count(*)
+                FROM read_parquet('{game_depth}') WHERE depth_position = 'PK'
+                HAVING count(*) > 0
+            """,
+        ),
         # 5. Pinned real anchor games (enforced whenever those games exist in `core/game`) -----------
         # Every comparison uses `IS DISTINCT FROM` + `LEFT JOIN` from `game` so a dropped row or NULL join column
         # always fails instead of silently evaluating to SQL UNKNOWN.
@@ -1559,7 +1590,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 WHERE g.game_id = '2025_10_ARI_SEA'
                   AND NOT EXISTS (
                       SELECT 1 FROM dc
-                      WHERE dc.team = 'SEA' AND dc.pos_abb = 'QB' AND dc.pos_rank = 1
+                      WHERE dc.team = 'SEA' AND dc.depth_position = 'QB' AND dc.depth_rank = 1
                         AND dc.gsis_id = '00-0034869'
                         AND dc.snapshot_utc = (
                             SELECT max(dc2.snapshot_utc) FROM dc dc2

@@ -235,12 +235,16 @@ def _cmd_status(args: argparse.Namespace) -> None:
     lake = _open_lake()
     lake_status = get_lake_status(catalog, lake)
     print(f"lake: {lake.root_dir.resolve()}")
+    dataset_width = (
+        max([len("dataset"), *(len(dataset_status.dataset_name) for dataset_status in lake_status.datasets)]) + 2
+    )
     print(
-        f"{'dataset':<22}{'files':>6}  {'seasons':<10}{'rows':>11}{'set aside':>10}  {'upstream updated':<21}published"
+        f"{'dataset':<{dataset_width}}{'files':>6}  {'seasons':<10}{'rows':>11}{'set aside':>10}  "
+        f"{'upstream updated':<21}published"
     )
     for dataset_status in lake_status.datasets:
         print(
-            f"{dataset_status.dataset_name:<22}{dataset_status.file_count:>6}  "
+            f"{dataset_status.dataset_name:<{dataset_width}}{dataset_status.file_count:>6}  "
             f"{dataset_status.season_span:<10}{dataset_status.row_count:>11,}"
             f"{dataset_status.set_aside_row_count:>10,}  "
             f"{dataset_status.latest_upstream_updated_at:<21}{dataset_status.latest_published_at}"
@@ -260,14 +264,15 @@ def _cmd_status(args: argparse.Namespace) -> None:
             print(f"  ERROR {error_message}")
     core_state = lake.load_core_state()
     if core_state is not None:
+        core_width = max(len("core table"), *(len(name) for name in CORE_TABLE_NAMES)) + 2
         print()
-        print(f"{'core table':<26}{'files':>6}{'rows':>12}")
+        print(f"{'core table':<{core_width}}{'files':>6}{'rows':>12}")
         for table_name in CORE_TABLE_NAMES:
             table_record = core_state.tables.get(table_name)
             if table_record is None:
-                print(f"{table_name:<26}{0:>6}{0:>12}  (missing)")
+                print(f"{table_name:<{core_width}}{0:>6}{0:>12}  (missing)")
             else:
-                print(f"{table_name:<26}{len(table_record.files):>6}{table_record.rows:>12,}")
+                print(f"{table_name:<{core_width}}{len(table_record.files):>6}{table_record.rows:>12,}")
         print(f"core built {core_state.built_at} by {core_state.run_id}")
         changed_inputs = list_changed_clean_inputs(lake, core_state)
         if changed_inputs:
@@ -293,8 +298,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
 
 def _print_core_summary(summary) -> None:
     print(f"{summary.run_id}: ok" if summary.published else f"{summary.run_id}: ok (dry run, nothing published)")
+    core_width = max([len("core table"), *(len(name) for name in summary.row_counts_by_table)]) + 2
     for table_name, row_count in summary.row_counts_by_table.items():
-        print(f"  core/{table_name:<26}{row_count:>11,} rows")
+        print(f"  core/{table_name:<{core_width}}{row_count:>11,} rows")
     print(f"  checks: {len(summary.report.outcomes)} run, 0 errors, {len(summary.report.warnings)} warning(s)")
     for warning in summary.report.warnings:
         print(f"  WARN {format_check_outcome(warning)}")
