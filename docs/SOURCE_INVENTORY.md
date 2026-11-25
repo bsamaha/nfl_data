@@ -55,7 +55,8 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Grain:** one row per play. 372 columns, identical in every season from 1999 to 2026.
 - **Key:** `game_id, play_id`, unique in all 28 seasons. `play_id` is stored as a double but always holds whole numbers; the `play` table stores it as an integer, and `game_date` as a date.
 - **Links:** every `game_id` is in the schedule. Three old games (one in 1999, two in 2000) are in the schedule but have no plays.
-- **Quirks:** `posteam` is null on about 2,500 rows a season (timeouts, period ends). Team columns use current codes in every season. `time_of_day` is a string, null on 3–4% of rows in the three seasons whose values were read (2015, 2019, 2025).
+- **Quirks:** `posteam` is null on about 2,500 rows a season (timeouts, period ends). Team columns use current codes in every season. `time_of_day` is a string, null on 3–4% of rows in the three seasons whose values were read (2015, 2019, 2025). `play_id` does not always follow the order of play, much less often before 2022; `order_sequence`, empty in 1999 and 2000, does, with `play_id` breaking its few ties (section 2.16 of `docs/DATA_VERIFICATION.md`).
+- **Model columns are recomputed:** on 25 Nov 2026 upstream republished every season with `ep`, `epa` and `xpass` recomputed for 2001–2025 (`epa` changed on 80% of plays) and left as they were for 2026.
 - **Not in this file:** `offense_personnel` and `defense_personnel`. They live in the participation files.
 
 ### Player stats, weekly
@@ -65,7 +66,7 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Not a number:** from 1999 to 2008, `target_share`, `air_yards_share` and `wopr` hold NaN where the share has nothing to divide by (102,141, 76,174 and 126,778 rows), and infinity in 3 rows each of the last two. No later season has either. `player_game` holds null in their place.
 - **Key:** `player_id, game_id`, unique in all 28 seasons. `player_id` is the gsis ID.
 - **Links:** every `game_id` is in the schedule.
-- **Rows to drop:** from 2001 on, one row per week has a null `player_id`, null name and null position (21 or 22 a season).
+- **Rows to drop:** from 2001 on, one row per week has a null `player_id`, null name and null position (21 or 22 a season). It holds what upstream credits to a team rather than a player across that week's games, such as safeties, under one of those games' `game_id` and team (section 2.17 of `docs/DATA_VERIFICATION.md`).
 - **Team:** `team` is the team for that game, so traded players are handled. 89 players had more than one team in 2025.
 - **Column names differ from the frozen legacy files:** `team` (was `recent_team`), `passing_interceptions` (was `interceptions`), `sacks_suffered` (was `sacks`), `sack_yards_lost` (was `sack_yards`). `dakota` is gone.
 - **Related files:** `stats_player_reg_{Y}` and `stats_player_post_{Y}` hold season totals. They use `recent_team` and add `games`. `stats_player_regpost_{Y}` also exists; its schema was not read.

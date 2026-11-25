@@ -1125,7 +1125,9 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False) -> CoreBuildSum
                         raise CoreBuildFailed([f"core/{table_name} could not be built: {reason}"]) from error
                     logger.info("staged core/%s (%d rows)", table_name, row_counts[table_name])
 
-                core_report = run_checks(connection, build_core_checks(staged_core_dir, lake.clean_dir))
+                core_report = run_checks(
+                    connection, build_core_checks(staged_core_dir, lake.clean_dir, lake.rejects_dir)
+                )
                 table_changes = (
                     _compare_with_published(connection, lake, staged_core_dir) if core_report.passed else None
                 )
@@ -1232,7 +1234,8 @@ def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, lis
             return checked_files, [stale_core]
         report = run_checks(
             connection,
-            build_clean_health_checks(lake.clean_dir) + build_core_checks(lake.core_dir, lake.clean_dir),
+            build_clean_health_checks(lake.clean_dir)
+            + build_core_checks(lake.core_dir, lake.clean_dir, lake.rejects_dir),
         )
     finally:
         connection.close()

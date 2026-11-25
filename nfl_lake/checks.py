@@ -72,6 +72,9 @@ _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP = (
     + ", '2002_05_PHI_JAX', '2002_08_HOU_JAX', '2002_10_WAS_JAX', '2002_13_PIT_JAX', '2002_14_CLE_JAX'"
     + ", '2002_16_TEN_JAX', '2011_13_DET_NO'"
 )
+# Seasons whose participation lists hold other than 11 players on hundreds of plays: mostly 9 or 10 in 2016, and a
+# twelfth id on most plays of some teams in 2018 and 2019 (section 2.11 of docs/DATA_VERIFICATION.md).
+_SEASONS_WITH_PARTICIPATION_COUNTS_OFF = "2016, 2018, 2019"
 # The first season in which every cross-source identity holds with no exception; section 6 of
 # docs/DATA_VERIFICATION.md gives the measurements.
 STRICT_MIN_SEASON = 2016
@@ -471,8 +474,11 @@ def build_clean_health_checks(clean_dir: Path) -> list[DataCheck]:
     return checks
 
 
-def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
-    """The checks a core build must pass, run against staged or published `core/` tables."""
+def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> list[DataCheck]:
+    """The checks a core build must pass, run against staged or published `core/` tables.
+
+    `rejects_dir` holds the rows ingest set aside, which some checks count with the core tables.
+    """
     game = sql_path(core_dir / "game.parquet")
     team_game = sql_path(core_dir / "team_game.parquet")
     player = sql_path(core_dir / "player.parquet")
@@ -615,6 +621,29 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                 HAVING count(*) >= 1000
                    AND (avg((offense_rb_count = 1 AND offense_te_count = 1)::INTEGER) NOT BETWEEN 0.4 AND 0.8
                         OR avg(defense_db_count) NOT BETWEEN 4.5 AND 5.2)
+            """,
+        ),
+        # A list with a twelfth player, or only 9 or 10, misleads on-field and route features. Upstream's lists are
+        # off on hundreds of plays in three seasons; in 2017 and 2020-2025 no team-season has more than 8 such plays.
+        DataCheck(
+            name="core_participation_lists_eleven_per_side",
+            severity="warn",
+            description=f"Outside {_SEASONS_WITH_PARTICIPATION_COUNTS_OFF}, no team-season has more than 20 pass or run plays whose participation lists other than 11 players on offense or on defense",
+            query=f"""
+                WITH plays_not_eleven AS (
+                    SELECT season, posteam AS team, 'offense' AS side, count(*) AS plays
+                    FROM read_parquet('{play}')
+                    WHERE play_type IN ('pass', 'run') AND n_offense != 11
+                    GROUP BY ALL
+                    UNION ALL
+                    SELECT season, defteam, 'defense', count(*)
+                    FROM read_parquet('{play}')
+                    WHERE play_type IN ('pass', 'run') AND n_defense != 11
+                    GROUP BY ALL
+                )
+                SELECT season, team, side, plays
+                FROM plays_not_eleven
+                WHERE plays > 20 AND season NOT IN ({_SEASONS_WITH_PARTICIPATION_COUNTS_OFF})
             """,
         ),
         # Next Gen Stats publishes these four from 0 to 100 and player_game divides them by 100. A median outside
@@ -811,6 +840,27 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                 HAVING count(*) > 0
                    AND count(*) FILTER (WHERE dcw.gsis_id = sc.qb_id)
                        >= count(*) FILTER (WHERE dcw.gsis_id = sc.previous_qb_id)
+            """,
+        ),
+        # From 2022 play_id is out of the order of play on enough plays that, sorted by it, a score goes down on
+        # 227-275 plays a season. Sorted by order_sequence (filled from 2001) and then play_id, it goes down on none.
+        DataCheck(
+            name="core_scores_never_go_down_in_play_order",
+            severity="warn",
+            description="From 2001, every play has an order_sequence, and within a game, ordered by it and then play_id, no score is lower than on the play before",
+            query=f"""
+                SELECT game_id, play_id, order_sequence, total_home_score, total_away_score
+                FROM (
+                    SELECT game_id, play_id, order_sequence, total_home_score, total_away_score,
+                           lag(total_home_score) OVER in_play_order AS previous_home_score,
+                           lag(total_away_score) OVER in_play_order AS previous_away_score
+                    FROM read_parquet('{play}')
+                    WHERE season >= 2001
+                    WINDOW in_play_order AS (PARTITION BY game_id ORDER BY order_sequence, play_id)
+                )
+                WHERE order_sequence IS NULL
+                   OR total_home_score < previous_home_score
+                   OR total_away_score < previous_away_score
             """,
         ),
         # 2. Standardization -------------------------------------------------------------------------
@@ -1296,5 +1346,42 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                 """,
             ),
         ]
+
+    # From 2001 upstream adds one row a week with no player for what it credits to a team, such as a safety from a
+    # penalty in the end zone, filed under one of that week's games; ingest sets it aside. With it, safeties add up
+    # in every week from 1999 to 2026, though not in every game.
+    set_aside_player_stats_dir = rejects_dir / "stats_player_week"
+    if any(set_aside_player_stats_dir.glob("*.parquet")):
+        set_aside_player_stats = sql_path(set_aside_player_stats_dir / "*.parquet")
+        checks.append(
+            DataCheck(
+                name="core_safeties_add_up_each_week",
+                severity="warn",
+                description="Each week, team_game's safeties equal player_game's plus those of the stat rows set aside for having no player",
+                query=f"""
+                    WITH team_safeties AS (
+                        SELECT season, week, sum(coalesce(def_safeties, 0)) AS safeties
+                        FROM read_parquet('{team_game}')
+                        GROUP BY ALL
+                    ),
+                    player_safeties AS (
+                        SELECT season, week, sum(coalesce(def_safeties, 0)) AS safeties
+                        FROM read_parquet('{player_game}')
+                        GROUP BY ALL
+                    ),
+                    set_aside_safeties AS (
+                        SELECT season, week, sum(coalesce(def_safeties, 0)) AS safeties
+                        FROM read_parquet('{set_aside_player_stats}', union_by_name=true)
+                        GROUP BY ALL
+                    )
+                    SELECT t.season, t.week, t.safeties AS team_safeties, coalesce(p.safeties, 0) AS player_safeties,
+                           coalesce(s.safeties, 0) AS set_aside_safeties
+                    FROM team_safeties t
+                    LEFT JOIN player_safeties p USING (season, week)
+                    LEFT JOIN set_aside_safeties s USING (season, week)
+                    WHERE t.safeties != coalesce(p.safeties, 0) + coalesce(s.safeties, 0)
+                """,
+            )
+        )
 
     return checks

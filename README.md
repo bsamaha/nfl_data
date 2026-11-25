@@ -92,7 +92,7 @@ Datasets marked `history: all` in `catalog/datasets.yml` keep a raw snapshot of 
 uv run python -m nfl_lake build-core
 ```
 
-`build-core` builds every normalized table into `data/_staging/` first, runs the DuckDB checks (primary keys, zero join fan-out, one game per player a week, passers listed as quarterbacks on that week's roster, weekly depth charts that list the team's own players and come before their game, 32 current team codes, UTC kickoffs, cross-source boxscore and play-by-play identities for 2016+, stat bounds, and pinned real NFL anchor games), and publishes into `data/core/` only if zero hard (`error`) checks fail. Soft (`warn`) checks (such as in-season FTN/PFR charting lag) are printed without blocking the build. If any `error` check fails, nothing is published and the previous `data/core/` layer is untouched.
+`build-core` builds every normalized table into `data/_staging/` first, runs the DuckDB checks (primary keys, zero join fan-out, one game per player a week, passers listed as quarterbacks on that week's roster, weekly depth charts that list the team's own players and come before their game, 32 current team codes, UTC kickoffs, cross-source boxscore and play-by-play identities for 2016+, stat bounds, and pinned real NFL anchor games), and publishes into `data/core/` only if zero hard (`error`) checks fail. Soft (`warn`) checks, such as in-season FTN/PFR charting lag or a score that goes down in the order of play, are printed without blocking the build. If any `error` check fails, nothing is published and the previous `data/core/` layer is untouched.
 
 - **All tables or none.** Publishing swaps the staged folder in for `data/core/` as a whole. On Windows a core file that is open in another program stops the swap; the build then exits 1 and `data/core/` is as it was.
 - **A clean file the build cannot use fails it the same way.** A file that cannot be read, or that has lost a column a core table selects (as after `update --accept-schema-change`), exits 1 with the table or check that needed it.
@@ -135,6 +135,21 @@ Snap counts and PFR advanced stats name a player by Pro Football Reference (PFR)
 The participation columns of `play` (who was on the field, formation, coverage; 2016 to 2025, none yet for 2026) come from another source from 2023, and some changed what they hold. The personnel strings changed format, so filter on `offense_rb_count`, `offense_te_count`, `offense_wr_count` and the three `defense_*_count` columns, which read both formats alike. `was_pressure`, `number_of_pass_rushers`, `time_to_throw`, `route` and the coverage columns are kept on dropbacks only, as upstream has them through 2022. `offense_formation` and `route` use other words from 2023; section 2.11 of `docs/DATA_VERIFICATION.md` lists both. For shotgun against under center across seasons, use play-by-play's `shotgun` flag, filled on every pass and run play from 1999; it agrees with FTN's `ftn_qb_location` (2022 on) on 99% of plays.
 
 If querying `data/clean/` directly, join games on `game_id`, not on team codes; `docs/SOURCE_INVENTORY.md` explains why.
+
+### Known before kickoff
+
+A feature for a game may use only what was known before that game kicked off, and anything from games that kicked off earlier. Sections 2.15 to 2.18 of `docs/DATA_VERIFICATION.md` have the measurements behind these rules.
+
+- **Before kickoff:** teams, kickoff, `location`, roof, surface and division game; the spread, total and moneylines (for a past game, the last line upstream kept); that week's roster and `roster_position`; that week's injury report in `player_week_status`; and the game's weekly depth chart.
+- **Only after the game:** every stat in `player_game`, `team_game` and `play`, snaps, Next Gen Stats, PFR, FTN, participation and the `expected_*` columns; the `temp` and `wind` of a played game; and `game.home_qb_id` and `away_qb_id`, which for a played game name the quarterback who started.
+- **Play order:** sort plays by `order_sequence`, then `play_id`. `play_id` does not always follow the order of play, and from 2022 it is out of order often enough to put a lower score after a higher one. 1999 and 2000 have no `order_sequence`.
+- **Rest:** count the days from the team's previous kickoff. `home_rest` and `away_rest` are 7 in every week 1 and do not follow some games played on a Saturday or moved to another day.
+- **Depth charts:** the chart of a game in `depth_chart_week` (2016 to 2024) is the one of its own season, week, game type and team. It was made before the game; the chart of the next week already reflects it. It keeps starters who are ruled out, so read it with that week's injury report. From 2025, take the last `depth_chart_snapshot` before kickoff, whose position names differ.
+- **Participation:** in 2016, 2018 and 2019 upstream lists other than 11 players on hundreds of plays. Build on-field and route features from plays whose `n_offense` and `n_defense` are 11.
+- **Team defense:** a safety credited to the team, such as one from a penalty in the end zone, has no player, so score a DraftKings defense from `team_game`.
+- **Model columns change:** upstream recomputes `ep`, `epa`, `xpass` and the columns built on them for past seasons when its models change, and play-by-play keeps only the newest file. Note the upstream times `status` shows with each feature build.
+
+Three soft checks of `build-core` report when the play order, the participation lists or the safeties stop holding.
 
 ### The catalog
 

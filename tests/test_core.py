@@ -279,7 +279,8 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         ),
     )
 
-    # Play-by-play: sums equal stats_team_week, counting the lateral on OAK's second play.
+    # Play-by-play: sums equal stats_team_week, counting the lateral on OAK's second play, and in order of play no
+    # score goes down.
     pbp_rows = [
         (GAME_1, 1.0, 2025, 1, "OAK", "KC", "OAK", "KC", 210.0, 0.0, 0.0, 1, 0),
         (GAME_1, 2.0, 2025, 1, "OAK", "KC", "OAK", "KC", 0.0, 95.0, 10.0, 0, 1),
@@ -302,6 +303,9 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         ).with_columns(
             pl.when(pl.col("passing_yards") > 0).then(pl.lit("pass")).otherwise(pl.lit("run")).alias("play_type"),
             (pl.col("passing_yards") > 0).cast(pl.Float64).alias("qb_dropback"),
+            pl.col("play_id").alias("order_sequence"),
+            pl.Series("total_home_score", [7.0, 14.0, 14.0, 14.0, 17.0, 17.0]),
+            pl.Series("total_away_score", [0.0, 0.0, 0.0, 21.0, 0.0, 10.0]),
             pl.when(pl.col("game_id") == GAME_1)
             .then(pl.lit("2025-09-07"))
             .otherwise(pl.lit("2026-02-08"))
