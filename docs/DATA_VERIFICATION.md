@@ -19,6 +19,7 @@ This document holds the measured baseline numbers, team-code mappings, join quir
 | `snap_counts` | 14 | 2013–2026 | 339,829 | 0 | Uniform (16 cols) |
 | `injuries` | 18 | 2009–2026 | 94,231 | 0 | `season`/`week`: `Float64 -> Int32` at 2021; `+season_type`, `-date_modified` at 2025 |
 | `depth_charts` | 2 | 2025–2026 | 1,388,332 | 0 | Uniform (12 cols) |
+| `depth_charts_week` | 9 | 2016–2024 | 328,793 | 2,143 | Uniform (15 cols); 1,238 exact copies dropped |
 | `ngs_passing` | 1 | 2016–2026 | 6,299 | 0 | Single file (29 cols; 444 `week=0` season-total rows) |
 | `ngs_rushing` | 1 | 2016–2026 | 6,432 | 0 | Single file (22 cols; 558 `week=0` season-total rows) |
 | `ngs_receiving` | 1 | 2016–2026 | 15,598 | 0 | Single file (23 cols; 1,369 `week=0` season-total rows) |
@@ -71,6 +72,7 @@ In `schedules` and `stats_player_week`, the Super Bowl is `week = 21` (2016–20
 | `ngs_*.player_gsis_id` → `players.gsis_id` | — | **100.00%** (`0` misses) | Spotless |
 | `weekly_rosters.gsis_id` → `players.gsis_id` | — | `97.56%` (`12,105` misses; `97.58%` skill) | Practice-squad / camp cuts not in `players` |
 | `depth_charts` → `players` (`gsis_id`, fallback `espn_id`) | — | `98.86%` (2025), `97.57%` (2026); `393` rescued via `espn_id` | Remaining `~2%` are fringe camp/practice players |
+| `depth_charts_week.gsis_id` → `players.gsis_id` | — | **100.00%** (`5,393` of `5,393` ids, 2016–2024) | Spotless |
 | `snap_counts.pfr_player_id` → `players.pfr_id` | `99.98%` (2013–2015; `99.96%` skill) | `99.91%` (`99.85%` skill) | A few ids belong to a namesake (Section 2.8) |
 | `pfr_week_{pass,rush,rec,def}` → `players.pfr_id` | — | `99.95%–100.00%` (`pass` 100%, `rush` 99.98%, `rec` 99.95%, `def` 99.98%) | Very clean |
 | `ftn_charting` `(game_id, play_id)` → `pbp` | — | **100.00%** (`0` unmatched / 212,685 plays) | Spotless |
@@ -188,6 +190,15 @@ Measured on 24 Nov 2026 on all `21` ffopportunity files against `player_game`.
 - **Scoring:** `total_fantasy_points` is within `0.1` of `fantasy_points_ppr` on `97.7%` of rows (half-PPR or standard on `25.6%`), so the `expected_*_fantasy_points` columns are PPR points.
 - **Checks:** `core_expected_points_rows_in_player_game` fails on any row without a `player_game` row of the same team; `core_expected_points_agree_on_receptions` fails a season where receptions agree on fewer than `99.5%` of rows.
 
+### 2.15 Weekly Depth Charts (`depth_charts_week` → `depth_chart_week`)
+Measured on 25 Nov 2026 on the nine files for 2016–2024 against the published `game`, `player` and `weekly_rosters`.
+- **Rows:** the only repeated rows are exact copies, `53–207` a season (`1,238` in all), which ingest drops. The `2,143` rows of game type `SBBYE` have no week and are set aside. The other `328,793` are unique on `season, week, game_type, club_code, gsis_id, formation, depth_position, depth_team`.
+- **Slots:** `depth_position` is a line break and spaces on `4,967` rows (`1.5%`), `4,272` of them third string and `3,374` of them running backs or tight ends. Those rows take the player's `position` as their slot, the word upstream uses for the slot of those positions elsewhere (`RB` players in slot `RB` on `15,624` rows, `TE` in `TE` on `16,627`, `WR` in `WR` on `30,086`). `28` of them then repeat a row of the same player in the same slot at the same depth and are kept once, so `depth_chart_week` has `28` rows fewer than the clean files. The rule gives `9` team-weeks two QB1 rows, both listed so by upstream: Taysom Hill with no slot beside Jameis Winston (`NO`, 2022 weeks 1–7) and Aaron Rodgers with no slot beside Zach Wilson (`NYJ`, 2023 weeks 17–18).
+- **Teams and players:** `club_code` is the code of the era (`OAK`, `SD`), as in the schedule. Every chart player is on that team's weekly roster in the same season, and on that week's roster in `89%` of rows.
+- **Games:** every played team-game from 2016 to 2024 has a chart of its own week and game type, and no chart matches two games. The team-weeks whose chart has no game are `288` bye weeks, `288` charts of the regular-season week after the schedule's last (one per team and season, labelled `REG` also for the `92` teams playing a wild-card game that week), and `82` charts labelled with the next playoff round for a team that lost the round before.
+- **Timing**, measured on `depth_chart_week`: a chart reflects the team's previous game. Its QB1 started the game the chart is attached to in `89.0%` of `4,943` team-games (`85.5–91.7%` a season). In the `483` games where a team started a different quarterback than in its previous game, the chart attached to the game lists the previous starter first in `72.5%` and the new one in `23.0%`; the chart of the following week lists the new one first in `62.0%` and the previous one in `34.2%` (`474` games). So the chart of week N was made before game N, and the chart of week N+1 already knows who started it.
+- **Checks:** `core_depth_chart_week_players_on_the_team` fails on a chart player not listed with that team in `player_week_status` that season. `core_depth_chart_week_covers_every_game` fails on a played team-game without a chart. `core_depth_chart_week_made_before_its_game` fails when, over the games with a new starting quarterback, the chart lists the new starter first at least as often as the previous one.
+
 ---
 
 ## 3. Calibrated check rules
@@ -227,8 +238,8 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 
 | Family | Rule | Level | Scope | Exact Check |
 |---|---|---|---|---|
-| **Shape & Joins** | `core_keys_unique` | `error` | all | Primary key unique + non-null on all 7 core tables. |
-| **Shape & Joins** | `core_zero_join_fanout` | `error` | all | `count(game) == count(schedules)`, `count(player) == count(players)`, `count(play) == count(pbp)`, `count(depth_chart_snapshot) == count(depth_charts)`, `count(team_game) == 2 * count(played games in game)` (`2016+`). For `player_game`: rows with `has_stat_line` `== count(stats_player_week)`, and all rows `==` the stat lines plus the `snap_counts` rows whose player the build names and who have no stat line in that game (Sections 2.4 and 2.8). |
+| **Shape & Joins** | `core_keys_unique` | `error` | all | Primary key unique + non-null on every core table. |
+| **Shape & Joins** | `core_zero_join_fanout` | `error` | all | `count(game) == count(schedules)`, `count(player) == count(players)`, `count(play) == count(pbp)`, `count(depth_chart_snapshot) == count(depth_charts)`, `count(depth_chart_week) ==` the distinct `depth_charts_week` rows once a missing slot is the player's position (Section 2.15), `count(team_game) == 2 * count(played games in game)` (`2016+`). For `player_game`: rows with `has_stat_line` `== count(stats_player_week)`, and all rows `==` the stat lines plus the `snap_counts` rows whose player the build names and who have no stat line in that game (Sections 2.4 and 2.8). |
 | **Shape & Joins** | `core_one_game_per_player_week` | `error` | all | No player has `player_game` rows in two games of one week (Section 2.8). |
 | **Totals** | `core_box_scores_add_up_except_known_games` | `error` | all | Every played game has `box_scores_add_up` true except the `20` games listed in `nfl_lake/checks.py` (Section 2.13). |
 | **Standardization** | `core_weather_text_agrees_with_schedule` | `error` | all | Where the schedule has a temperature, the weather text has one for at least half of the games and agrees within 3°F for at least `95%` of them (measured: `98.8%`; Section 2.13). |
@@ -239,10 +250,13 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 | **Shape & Joins** | `core_players_bridge_ids_unique` | `error` | all | `players.pfr_id` and `players.espn_id` have `0` duplicates among non-null values. |
 | **Shape & Joins** | `core_foreign_keys_hold` | `error` | all / `2016+` | Every `game_id` in `team_game`, `player_game` and `play` exists in `game`; from 2016, `100%` of `player_game.player_id` exist in `player.gsis_id`. |
 | **Shape & Joins** | `core_snap_join_coverage` | `error` | `2016+` | `>= 99.5%` of `snap_counts` QB/RB/WR/TE rows resolve to `player.gsis_id` via `pfr_id` (measured: `99.85%`). |
+| **Shape & Joins** | `core_depth_chart_week_players_on_the_team` | `error` | `2016–2024` | Every `depth_chart_week` player is listed with that team in `player_week_status` in the same season (measured: all; Section 2.15). |
+| **Shape & Joins** | `core_depth_chart_week_covers_every_game` | `error` | seasons in `depth_chart_week` | Every played team-game has `depth_chart_week` rows with its `game_id` (measured: all; Section 2.15). |
+| **Point in time** | `core_depth_chart_week_made_before_its_game` | `error` | `2016–2024` | Over the games where a team's starting quarterback changed, the chart of the game lists the previous starter as QB1 more often than the new one (measured: `72.5%` against `23.0%`; a chart one week later: `34.2%` against `62.0%`; Section 2.15). |
 | **Shape & Joins** | `core_ngs_weekly_join_complete` | `error` | `2016+` | After dropping `week=0` and mapping SB week (`22->21`, `23->22`), `0` weekly NGS rows fail to join `player_game`. |
 | **Shape & Joins** | `core_expected_points_rows_in_player_game` | `error` | `2016+` | Every `expected_fantasy_points_week` row has a `player_game` row of the same game, player and team (measured: all `109,061`; Section 2.14). |
 | **Totals** | `core_expected_points_agree_on_receptions` | `error` | `2016+` | Per season, at least `99.5%` of `expected_fantasy_points_week` rows have `player_game`'s receptions (measured: `99.91–100%`; Section 2.14). |
-| **Standardization** | `core_only_32_current_teams` | `error` | all | Every non-null team column across all 7 core tables is in the 32 current NFL team codes (zero `OAK`, `SD`, `STL`, `LAR`, `''`). |
+| **Standardization** | `core_only_32_current_teams` | `error` | all | Every non-null team column across every core table is in the 32 current NFL team codes (zero `OAK`, `SD`, `STL`, `LAR`, `''`). |
 | **Standardization** | `core_kickoff_utc_valid` | `error` | `2000+` | `game.kickoff_utc` is non-null UTC and never falls in `04:00–12:59` UTC. |
 | **Standardization** | `core_injury_report_times_in_the_afternoon` | `error` | `2016+` | Per season, the median `player_week_status.injury_report_modified_utc` falls between `13:00` and `18:00` US Eastern (measured: `14.82–15.50`; Section 2.7). |
 | **Totals** | `core_pass_td_equals_rec_td` | `error` | all | `sum(player_game.passing_tds) == sum(player_game.receiving_tds)` per `(game_id, team)`. |
@@ -257,7 +271,7 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 | **Anchors** | `core_anchor_games_exact` | `error` | pinned | Each pinned game in Section 5 that is in `game` matches the values the check pins for it. |
 
 ### 3.4 Features (`data/features/`, not built): publish-time checks
-- **`time_travel_zero_leakage` (`error`):** For 2–3 real historical cutoffs (e.g. Week 6 2024 kickoff, Week 12 2025 kickoff), rebuild features on a truncated copy of `data/core/` with all rows having `kickoff_utc >= cutoff` and `depth_chart_snapshot.dt >= cutoff` removed. Every feature value for the target week must be **100% bit-for-bit identical** to the full-lake build.
+- **`time_travel_zero_leakage` (`error`):** For 2–3 real historical cutoffs (e.g. Week 6 2024 kickoff, Week 12 2025 kickoff), rebuild features on a truncated copy of `data/core/` with all rows having `kickoff_utc >= cutoff` and `depth_chart_snapshot.dt >= cutoff` removed, and the `depth_chart_week` rows of weeks after the target week. The chart of the target week itself was made before its games and stays; the chart of the following week already reflects them (Section 2.15). Every feature value for the target week must be **100% bit-for-bit identical** to the full-lake build.
 - **`row_order_invariant` (`error`):** Shuffle 1 full season of `data/core/` input rows, rebuild features, sort by key, and assert **100% equality** with the unshuffled build.
 - **`feature_ranges_and_finiteness` (`error`):** Zero `Inf`/`-Inf`; share/rate features in `[0.0, 1.0]`; single-game team share sums equal `1.0` (`±1e-6`); Week 5+ null rates stay under configured ceilings per column.
 - **`feature_row_preservation` (`error`):** `1:1` key match with `player_game` (plus scheduled upcoming players when running inference).

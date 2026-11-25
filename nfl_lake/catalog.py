@@ -44,7 +44,9 @@ class DatasetSpec(_StrictModel):
     # The GitHub repository the release is in, when it is not the catalog's source repository.
     repo: str | None = None
     min_season: int | None = None
+    max_season: int | None = None
     history: Literal["latest", "all"] = "latest"
+    drop_exact_duplicates: bool = False
     reject_null_keys: bool = False
     keep_last_by: str | None = None
     max_row_drop: float = Field(0.02, ge=0, le=1)
@@ -63,8 +65,10 @@ class DatasetSpec(_StrictModel):
             raise ValueError("a file pattern can contain {season} only once")
         if is_seasonal and self.min_season is None:
             raise ValueError("a file pattern containing {season} needs min_season")
-        if not is_seasonal and self.min_season is not None:
-            raise ValueError("min_season only applies to a file pattern containing {season}")
+        if not is_seasonal and (self.min_season is not None or self.max_season is not None):
+            raise ValueError("min_season and max_season only apply to a file pattern containing {season}")
+        if self.max_season is not None and self.max_season < self.min_season:
+            raise ValueError("max_season is before min_season")
         if any(not col_name or col_name.strip() != col_name for col_name in self.key):
             raise ValueError("key columns must be non-empty names with no surrounding whitespace")
         if len(set(self.key)) != len(self.key):
@@ -96,12 +100,17 @@ class Dataset(DatasetSpec):
     @property
     def contract(self) -> dict:
         """Rules that shape the clean file; stored verbatim in clean_state.json so any change forces a rebuild."""
-        return {
+        contract = {
             "build": CLEAN_BUILD_VERSION,
             "key": list(self.key),
             "reject_null_keys": self.reject_null_keys,
             "keep_last_by": self.keep_last_by,
         }
+        # Written only when on: a contract without it reads as off, so the files published before the setting
+        # existed keep their contract and are not rebuilt.
+        if self.drop_exact_duplicates:
+            contract["drop_exact_duplicates"] = True
+        return contract
 
 
 class Catalog(_StrictModel):

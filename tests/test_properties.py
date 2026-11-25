@@ -87,6 +87,26 @@ def test_with_no_rule_for_them_a_missing_or_repeated_key_refuses_the_file(rows):
     assert result.clean_frame.select(KEY_COLUMNS).rows() == sorted(keys)
 
 
+@given(rows=raw_rows(max_size=6), copies=st.lists(st.integers(1, 3), min_size=6, max_size=6))
+def test_exact_copies_are_dropped_and_a_key_repeated_with_other_values_still_refuses_the_file(rows, copies):
+    raw = [row for index, row in enumerate(rows) for _ in range(copies[index])]
+    distinct_rows = list(dict.fromkeys(raw))
+    keyed = [row for row in distinct_rows if has_key(row)]
+    keys = [row[:2] for row in keyed]
+    raw_frame = make_raw_frame(raw).drop("row")  # without a row number, so that copies are equal in every column
+    dataset = make_dataset(drop_exact_duplicates=True, reject_null_keys=True, max_reject_share=1.0)
+    if not keyed or len(set(keys)) < len(keys):  # nothing to publish, or a key with two different rows
+        with pytest.raises(ContractError):
+            build_clean(raw_frame, dataset, None, False)
+        return
+
+    result = build_clean(raw_frame, dataset, None, False)
+
+    assert result.clean_frame.rows() == sorted(keyed, key=lambda row: row[:2])  # each distinct row once
+    assert result.rejected_row_count == len(distinct_rows) - len(keyed)
+    assert result.deduped_row_count == len(raw) - len(distinct_rows)
+
+
 seasons = st.integers(1900, 2999)
 season_ranges = st.tuples(seasons, st.integers(0, 40)).map(lambda pair: (pair[0], min(pair[0] + pair[1], 2999)))
 

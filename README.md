@@ -9,7 +9,7 @@ The rebuild steps, in order:
 1. Source inventory (done): `docs/SOURCE_INVENTORY.md`.
 2. Clean project (done).
 3. Ingest (done): `python -m nfl_lake update` publishes a checked copy of each upstream file into `data/clean/`.
-4. Core tables (done): `python -m nfl_lake build-core` builds the 7 normalized core tables into `data/core/` behind publish-time checks (`docs/DATA_VERIFICATION.md`).
+4. Core tables (done): `python -m nfl_lake build-core` builds the normalized core tables into `data/core/` behind publish-time checks (`docs/DATA_VERIFICATION.md`).
 5. Features.
 6. First projection.
 7. Rebuild the app.
@@ -50,7 +50,7 @@ The first run downloads every file in the catalog, about 600 MB as of November 2
 | `update --seasons 2015-2026` | Limit seasonal datasets to these seasons (`2026`, a range, or `2024,2026`) |
 | `update --datasets pbp,schedules` | Limit the run to these datasets |
 | `update --skip weekly_rosters` | Leave datasets out, e.g. to skip one that is broken upstream for a clean exit 0 |
-| `build-core` | Build the 7 normalized core tables into `data/core/`, gated by publish-time checks, and show what changed against the tables published before |
+| `build-core` | Build the normalized core tables into `data/core/`, gated by publish-time checks, and show what changed against the tables published before |
 | `build-core --dry-run` | Build and check the core tables, show what would change, and publish nothing |
 | `status` | What is published per clean dataset and core table, how the last run ended, and whether the core tables are behind the clean layer or were built by other `nfl_lake` code |
 | `verify` | Re-check every published clean file and (when built) core table against keys and the core checks, and report core tables built from an earlier clean layer; `--deep` also re-hashes every clean, set-aside, raw snapshot, and core file |
@@ -65,7 +65,7 @@ When `verify` reports a damaged clean or set-aside file, delete that file and ru
 - **Reruns change no data.** A second run with no upstream change fetches nothing and rewrites no data file; it adds one line to the run log. When upstream republishes a file with the same rows, as it often does with only a new build time, the file is fetched but its clean and raw files are left as they are, and only its record is refreshed.
 - **Corrections land.** A season file is replaced whole from the newest upstream copy. Nothing is merged row by row.
 - **A failure stays in its dataset.** A dataset is published only if every one of its files downloaded intact and passed its contract; otherwise its clean layer stays as it was. The other datasets in the run still publish, and the run exits 1 and records the errors. Publishing goes file by file: a file's set-aside rows are moved or removed first, then its clean file is renamed. If it is interrupted, for example by a clean file that is open in another program, the error says how many files were published and the next run finishes the rest.
-- **Keys hold.** Every clean file has a unique, non-null key, as declared in the catalog.
+- **Keys hold.** Every clean file has a unique, non-null key, as declared in the catalog. A dataset marked `drop_exact_duplicates` first loses each row that repeats another row in every column, and the run counts those rows with the repeated keys it resolved.
 - **Files do not shrink or lose columns silently.** A file that loses more than 2% of its rows, drops a column or changes a column's type is refused. `--accept-schema-change` publishes a file whose columns were dropped or retyped, once downstream code is ready for it. It does not waive the row check: to accept a real drop in rows, raise that dataset's `max_row_drop` in the catalog.
 - **Types are kept.** Clean files have the same columns and types as the files nflverse publishes.
 
@@ -78,7 +78,7 @@ Everything is under `data/`, which git ignores. Set `NFL_LAKE_ROOT` to put it el
 | `data/raw/<dataset>/<file stem>/` | Raw snapshots for `history: all` datasets, named by upstream update time and checksum |
 | `data/clean/<dataset>/<file name>` | The newest version of each upstream file with its key contract applied |
 | `data/rejects/<dataset>/<file name>` | Rows set aside because their key was null, such as stat rows with no player |
-| `data/core/` | Normalized, joined core tables (`game`, `team_game`, `player`, `player_game`, `play/play_<season>`, `player_week_status`, `depth_chart_snapshot`). Query this for modeling. |
+| `data/core/` | Normalized, joined core tables (`game`, `team_game`, `player`, `player_game`, `play/play_<season>`, `player_week_status`, `depth_chart_snapshot`, `depth_chart_week`). Query this for modeling. |
 | `data/manifest/clean_state.json` | Which upstream file, checksums and contract rules each clean file was built from |
 | `data/manifest/core_state.json` | The published core build: row counts and SHA-256 checksums of its files, the checksum of every clean file it was built from, and of the `nfl_lake` code that built it |
 | `data/manifest/listing_cache.json` | The last GitHub release listing of each repository, so that an unchanged one is not downloaded again |
@@ -92,9 +92,9 @@ Datasets marked `history: all` in `catalog/datasets.yml` keep a raw snapshot of 
 uv run python -m nfl_lake build-core
 ```
 
-`build-core` builds all 7 normalized tables into `data/_staging/` first, runs the DuckDB checks (primary keys, zero join fan-out, one game per player a week, passers listed as quarterbacks on that week's roster, 32 current team codes, UTC kickoffs, cross-source boxscore and play-by-play identities for 2016+, stat bounds, and pinned real NFL anchor games), and publishes into `data/core/` only if zero hard (`error`) checks fail. Soft (`warn`) checks (such as in-season FTN/PFR charting lag) are printed without blocking the build. If any `error` check fails, nothing is published and the previous `data/core/` layer is untouched.
+`build-core` builds every normalized table into `data/_staging/` first, runs the DuckDB checks (primary keys, zero join fan-out, one game per player a week, passers listed as quarterbacks on that week's roster, weekly depth charts that list the team's own players and come before their game, 32 current team codes, UTC kickoffs, cross-source boxscore and play-by-play identities for 2016+, stat bounds, and pinned real NFL anchor games), and publishes into `data/core/` only if zero hard (`error`) checks fail. Soft (`warn`) checks (such as in-season FTN/PFR charting lag) are printed without blocking the build. If any `error` check fails, nothing is published and the previous `data/core/` layer is untouched.
 
-- **All seven tables or none.** Publishing swaps the staged folder in for `data/core/` as a whole. On Windows a core file that is open in another program stops the swap; the build then exits 1 and `data/core/` is as it was.
+- **All tables or none.** Publishing swaps the staged folder in for `data/core/` as a whole. On Windows a core file that is open in another program stops the swap; the build then exits 1 and `data/core/` is as it was.
 - **A clean file the build cannot use fails it the same way.** A file that cannot be read, or that has lost a column a core table selects (as after `update --accept-schema-change`), exits 1 with the table or check that needed it.
 - **A played game must be in every feed.** The build refuses while a game with a final score is missing from play-by-play, player stats, team stats or snap counts, and `data/core/` stays at its previous build. Expect that between a final score reaching the schedule and the next update of the other files; whether and for how long it happens has not been observed.
 - **Core does not follow `update` on its own.** Run `build-core` after an `update` that changed anything. Until then `status` says the core tables are behind and `verify` exits 1.

@@ -11,8 +11,13 @@ SINGLE_FILE_SPEC = {"release": "r", "file": "f.parquet", "key": ["a"]}
 
 def test_repo_catalog_loads_and_no_two_datasets_read_the_same_file():
     catalog = load_catalog(Path(__file__).parents[1] / "catalog" / "datasets.yml")
-    upstream_sources = [(dataset.release, dataset.file) for dataset in catalog.select_datasets()]
-    assert len(set(upstream_sources)) == len(upstream_sources), "two datasets read the same upstream file"
+    # Datasets may share a file pattern when their seasons do not overlap. 2999 is the last season --seasons takes.
+    upstream_files = [
+        (dataset.release, dataset.file, season)
+        for dataset in catalog.select_datasets()
+        for season in (range(dataset.min_season, (dataset.max_season or 2999) + 1) if dataset.is_seasonal else [None])
+    ]
+    assert len(set(upstream_files)) == len(upstream_files), "two datasets read the same upstream file"
 
 
 @pytest.mark.parametrize(

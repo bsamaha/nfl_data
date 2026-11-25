@@ -3,18 +3,20 @@
 # Unknown settings are rejected when the catalog loads.
 #
 # Per dataset:
-#   release           release the files live in; a release name may come from one repository only
-#   repo              GitHub repository of the release, when it is not source.repo below (owner/name)
-#   file              file name; {season} marks one file per season
-#   min_season        first season to ingest (required with {season})
-#   key               columns that identify a row; must be unique and non-null in the clean layer
-#   history           latest (default, clean file only) or all (also keep a raw snapshot of every upstream version
-#                     whose rows differ from the one before). Changing all to latest stops new snapshots; the ones
-#                     already under raw/<dataset>/ stay until you delete them.
-#   reject_null_keys  set aside rows whose key is null or empty instead of failing the run
-#   keep_last_by      when a key repeats, keep the row with the highest value of this column
-#   max_row_drop      fail if a rebuilt file loses more than this share of rows (default 0.02)
-#   max_reject_share  fail if more than this share of rows is set aside (default 0.01)
+#   release                release the files live in; a release name may come from one repository only
+#   repo                   GitHub repository of the release, when it is not source.repo below (owner/name)
+#   file                   file name; {season} marks one file per season
+#   min_season             first season to ingest (required with {season})
+#   max_season             last season to ingest (with {season}; default: every later season)
+#   key                    columns that identify a row; must be unique and non-null in the clean layer
+#   history                latest (default, clean file only) or all (also keep a raw snapshot of every upstream
+#                          version whose rows differ from the one before). Changing all to latest stops new
+#                          snapshots; the ones already under raw/<dataset>/ stay until you delete them.
+#   drop_exact_duplicates  drop each row that repeats another row in every column, before the key is checked
+#   reject_null_keys       set aside rows whose key is null or empty instead of failing the run
+#   keep_last_by           when a key repeats, keep the row with the highest value of this column
+#   max_row_drop           fail if a rebuilt file loses more than this share of rows (default 0.02)
+#   max_reject_share       fail if more than this share of rows is set aside (default 0.01)
 
 source:
   repo: nflverse/nflverse-data
@@ -83,12 +85,23 @@ datasets:
     history: all
 
   # Timestamped snapshots, 2025 on. The file itself holds every snapshot, so no raw history is kept.
-  # The week-based files for 2001-2024 have no unique key and are not ingested.
   depth_charts:
     release: depth_charts
     file: "depth_charts_{season}.parquet"
     min_season: 2025
     key: [dt, team, pos_id, pos_rank]
+
+  # The same release's files before 2025: one chart per team, week and game type. Each season from 2016 repeats 53
+  # to 207 rows exactly, and with those dropped the key holds. Rows of game type SBBYE have no week and are set
+  # aside, 0.6% of rows. Ingest starts in 2016, as weekly_rosters does.
+  depth_charts_week:
+    release: depth_charts
+    file: "depth_charts_{season}.parquet"
+    min_season: 2016
+    max_season: 2024
+    key: [season, week, game_type, club_code, gsis_id, formation, depth_position, depth_team]
+    drop_exact_duplicates: true
+    reject_null_keys: true
 
   ngs_passing:
     release: nextgen_stats

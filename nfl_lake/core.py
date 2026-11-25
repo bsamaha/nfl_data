@@ -1,4 +1,4 @@
-"""Build the 7 normalized core tables into `data/core/`, publishing only if every check passes.
+"""Build the normalized core tables into `data/core/`, publishing only if every check passes.
 
 Tables built from `data/clean/`:
 - `game.parquet`                  key: game_id
@@ -8,6 +8,8 @@ Tables built from `data/clean/`:
 - `play/play_<season>.parquet`    key: game_id, play_id (partitioned by season for low RAM and fast reads)
 - `player_week_status.parquet`    key: season, week, team, gsis_id (2016+)
 - `depth_chart_snapshot.parquet`  key: dt, team, pos_id, pos_rank (2025+)
+- `depth_chart_week.parquet`      key: season, week, game_type, team, gsis_id, formation, depth_position, depth_team
+                                  (2016-2024)
 
 Every table is built into `_staging/<run_id>/core/` first. Only if every `error` check passes is that
 folder swapped in for `core/` as a whole and recorded in `manifest/core_state.json`, together with the checksum of
@@ -36,6 +38,8 @@ from .checks import (
     CheckReport,
     build_clean_health_checks,
     build_core_checks,
+    clean_text_sql,
+    depth_chart_slot_sql,
     format_check_outcome,
     normalize_team_sql,
     run_checks,
@@ -87,6 +91,7 @@ REQUIRED_CLEAN_DATASETS = (
     "snap_counts",
     "injuries",
     "depth_charts",
+    "depth_charts_week",
     "ngs_passing",
     "ngs_rushing",
     "ngs_receiving",
@@ -184,17 +189,12 @@ def _open_utc_duckdb() -> duckdb.DuckDBPyConnection:
     return connection
 
 
-def _clean_text_sql(column_expr: str) -> str:
-    """The text without the spaces, tabs and line breaks around it, and NULL where nothing is left."""
-    return f"NULLIF(trim({column_expr}, ' ' || chr(9) || chr(10) || chr(13)), '')"
-
-
 def _quote_name(column_name: str) -> str:
     return '"' + column_name.replace('"', '""') + '"'
 
 
 def _copy_query_to_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
-    """Write the rows of `query` to `dest_path` with every text column cleaned by `_clean_text_sql`.
+    """Write the rows of `query` to `dest_path` with every text column cleaned by `clean_text_sql`.
 
     Upstream pads a few values (`'grass '`, a line break as a practice status) and writes `''` for some empty ones,
     and either splits one value into two groups, so no core table holds them.
@@ -202,7 +202,7 @@ def _copy_query_to_parquet(connection: duckdb.DuckDBPyConnection, query: str, de
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     relation = connection.sql(query)
     selects = ", ".join(
-        f"{_clean_text_sql(_quote_name(column_name))} AS {_quote_name(column_name)}"
+        f"{clean_text_sql(_quote_name(column_name))} AS {_quote_name(column_name)}"
         if str(column_type) == "VARCHAR"
         else _quote_name(column_name)
         for column_name, column_type in zip(relation.columns, relation.types, strict=True)
@@ -857,11 +857,11 @@ def _build_player_week_status_table(
                 {normalize_team_sql("team")} AS team,
                 gsis_id,
                 position,
-                {_clean_text_sql("report_primary_injury")} AS report_primary_injury,
-                {_clean_text_sql("report_secondary_injury")} AS report_secondary_injury,
+                {clean_text_sql("report_primary_injury")} AS report_primary_injury,
+                {clean_text_sql("report_secondary_injury")} AS report_secondary_injury,
                 report_status,
-                {_clean_text_sql("practice_primary_injury")} AS practice_primary_injury,
-                {_clean_text_sql("practice_secondary_injury")} AS practice_secondary_injury,
+                {clean_text_sql("practice_primary_injury")} AS practice_primary_injury,
+                {clean_text_sql("practice_secondary_injury")} AS practice_secondary_injury,
                 practice_status,
                 {report_modified} AS injury_report_modified_utc
             FROM read_parquet('{injuries}', union_by_name=true)
@@ -942,6 +942,54 @@ def _build_depth_chart_snapshot_table(
     return _copy_query_to_parquet(connection, query, staged_core_dir / "depth_chart_snapshot.parquet")
 
 
+def _build_depth_chart_week_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
+    """One row per player and slot of a team's weekly depth chart, with the game the chart was published before.
+
+    That game is the team's game of the chart's week and game type. The chart reflects the team's previous game, so
+    a feature for a game reads the chart of that game, never a later one. The chart of a bye week, of the
+    regular-season week after the schedule's last, or of a playoff round the team did not reach has no game. Where
+    upstream names no slot, the player's position is the slot, and a player it then lists twice in one slot at one
+    depth has one row. Section 2.15 of docs/DATA_VERIFICATION.md has the measurements.
+    """
+    depth_charts = sql_path(clean_dir / "depth_charts_week" / "*.parquet")
+    game_path = sql_path(staged_core_dir / "game.parquet")
+    query = f"""
+        WITH team_game_week AS (
+            SELECT game_id, season, week, game_type, home_team AS team FROM read_parquet('{game_path}')
+            UNION ALL
+            SELECT game_id, season, week, game_type, away_team FROM read_parquet('{game_path}')
+        ),
+        dc AS (
+            SELECT *,
+                   {normalize_team_sql("club_code")} AS team,
+                   {depth_chart_slot_sql("depth_position", "position")} AS slot
+            FROM read_parquet('{depth_charts}', union_by_name=true)
+        )
+        SELECT DISTINCT
+            dc.season,
+            dc.week,
+            dc.game_type,
+            dc.team,
+            tgw.game_id,
+            dc.formation,
+            dc.slot AS depth_position,
+            CAST(dc.depth_team AS INTEGER) AS depth_team,
+            dc.gsis_id,
+            dc.position,
+            CAST(dc.jersey_number AS INTEGER) AS jersey_number,
+            dc.full_name,
+            dc.first_name,
+            dc.last_name,
+            dc.football_name,
+            dc.elias_id
+        FROM dc
+        LEFT JOIN team_game_week tgw
+          ON tgw.season = dc.season AND tgw.week = dc.week AND tgw.game_type = dc.game_type AND tgw.team = dc.team
+        ORDER BY season, week, game_type, team, formation, depth_position, depth_team, gsis_id
+    """
+    return _copy_query_to_parquet(connection, query, staged_core_dir / "depth_chart_week.parquet")
+
+
 def _list_table_files(core_dir: Path, table_name: str) -> list[Path]:
     if table_name == "play":
         return sorted((core_dir / "play").glob("*.parquet"))
@@ -958,6 +1006,7 @@ _TABLE_BUILDERS = {
     "play": _build_play_tables,
     "player_week_status": _build_player_week_status_table,
     "depth_chart_snapshot": _build_depth_chart_snapshot_table,
+    "depth_chart_week": _build_depth_chart_week_table,
 }
 CORE_TABLE_NAMES = tuple(_TABLE_BUILDERS)
 
@@ -1045,7 +1094,7 @@ def _compare_with_published(
 
 
 def build_core_tables(lake: LakeStore, *, dry_run: bool = False) -> CoreBuildSummary:
-    """Build all 7 core tables into staging, run the checks, and publish only if all errors pass.
+    """Build every core table into staging, run the checks, and publish only if all errors pass.
 
     A dry run builds and checks the same way and stops before publishing. It holds the lock while it runs,
     because it builds in the lake's staging folder.

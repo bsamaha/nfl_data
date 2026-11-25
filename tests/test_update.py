@@ -534,16 +534,21 @@ def test_earlier_file_put_back_upstream_keeps_the_raw_file_the_record_points_at(
     assert verify_lake(catalog, lake, deep=True) == (1, [])
 
 
-def test_seasons_before_min_season_or_outside_the_filter_are_not_built(upstream, lake):
-    catalog = build_catalog(stats=STATS_DATASET_SPEC)  # min_season 2020
+def test_each_dataset_builds_only_the_seasons_in_its_range_and_the_filter(upstream, lake):
+    # Two datasets share one release's files and split them by season, as depth_charts and depth_charts_week do.
+    catalog = build_catalog(
+        stats={**STATS_DATASET_SPEC, "max_season": 2024},  # min_season 2020
+        stats_later={**STATS_DATASET_SPEC, "min_season": 2025},
+    )
     for season in (2019, 2024, 2025):
         upstream.put("stats_player", f"stats_player_week_{season}.parquet", make_stats_frame())
 
     assert run_update(catalog, upstream.source, lake, season_filter={2025}).rebuilt_file_ids == [
-        "stats/stats_player_week_2025.parquet"
+        "stats_later/stats_player_week_2025.parquet"
     ]
     assert run_update(catalog, upstream.source, lake).rebuilt_file_ids == [STATS_FILE_ID]  # 2025 is already published
     assert not lake.clean_file_path("stats", "stats_player_week_2019.parquet").exists()
+    assert not lake.clean_file_path("stats", "stats_player_week_2025.parquet").exists()
 
 
 def test_second_update_cannot_start_while_one_holds_the_lock(upstream, lake):

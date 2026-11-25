@@ -333,7 +333,7 @@ def _build_parser() -> argparse.ArgumentParser:
     build_core_parser = add_command(
         "build-core",
         _cmd_build_core,
-        "Build the 7 normalized core tables into data/core/, publishing only if every check passes.",
+        "Build the normalized core tables into data/core/, publishing only if every check passes.",
     )
     build_core_parser.add_argument(
         "--dry-run",

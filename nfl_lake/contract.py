@@ -1,10 +1,10 @@
 """Turn one raw file into its clean version, or raise ContractError saying why it cannot be published.
 
-The clean file keeps the raw columns and types, sorted by key. Rows with a null or empty key are set
-aside when the catalog allows it, and repeated keys are resolved by `keep_last_by`. The build fails if
-the key is still not unique and non-null, or if, against the published version, the file lost more
-than `max_row_drop` of its rows, lost a column or changed a column type (the last two pass with
-accept_schema_change).
+The clean file keeps the raw columns and types, sorted by key. Rows that repeat another row in every column
+are dropped when the catalog says so, rows with a null or empty key are set aside when it allows it, and
+repeated keys are resolved by `keep_last_by`. The build fails if the key is still not unique and non-null,
+or if, against the published version, the file lost more than `max_row_drop` of its rows, lost a column or
+changed a column type (the last two pass with accept_schema_change).
 """
 
 from __future__ import annotations
@@ -80,7 +80,9 @@ def _enforce_key_rules(raw_frame: pl.DataFrame, dataset: Dataset) -> tuple[pl.Da
     if missing_key_columns:
         raise ContractError(f"key column(s) missing from the file: {', '.join(missing_key_columns)}")
 
-    clean_frame = _normalize_blank_key_strings(raw_frame, key_columns)
+    clean_frame = raw_frame.unique(maintain_order=True) if dataset.drop_exact_duplicates else raw_frame
+    deduped_row_count = raw_frame.height - clean_frame.height
+    clean_frame = _normalize_blank_key_strings(clean_frame, key_columns)
     null_key_mask = clean_frame.select(_any_key_is_null_expr(key_columns)).to_series()
     null_key_row_count = int(null_key_mask.sum())
     rejected_frame: pl.DataFrame | None = None
@@ -99,14 +101,13 @@ def _enforce_key_rules(raw_frame: pl.DataFrame, dataset: Dataset) -> tuple[pl.Da
         rejected_frame = clean_frame.filter(null_key_mask)
         clean_frame = clean_frame.filter(~null_key_mask)
 
-    deduped_row_count = 0
     order_column = dataset.keep_last_by
     if order_column and order_column in clean_frame.columns:
         row_count_before_dedup = clean_frame.height
         clean_frame = clean_frame.sort(order_column, nulls_last=False, maintain_order=True).unique(
             subset=key_columns, keep="last", maintain_order=True
         )
-        deduped_row_count = row_count_before_dedup - clean_frame.height
+        deduped_row_count += row_count_before_dedup - clean_frame.height
     else:
         duplicate_key_rows = _count_duplicate_keys(clean_frame.select(key_columns))
         if duplicate_key_rows:

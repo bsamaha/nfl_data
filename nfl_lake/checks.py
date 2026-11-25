@@ -60,6 +60,7 @@ CORE_TABLE_KEYS = {
     "play": ("game_id", "play_id"),
     "player_week_status": ("season", "week", "team", "gsis_id"),
     "depth_chart_snapshot": ("dt", "team", "pos_id", "pos_rank"),
+    "depth_chart_week": ("season", "week", "game_type", "team", "gsis_id", "formation", "depth_position", "depth_team"),
 }
 _HISTORICAL_PLAYLESS_GAMES = "'1999_01_BAL_STL', '2000_03_SD_KC', '2000_06_BUF_MIA'"
 # Played games whose team stats do not add up to the score: the three above have none, upstream merges both teams of
@@ -172,6 +173,17 @@ def format_check_outcome(outcome: CheckOutcome) -> str:
         for row in outcome.sample_rows
     )
     return f"{outcome.name} ({outcome.failure_count} failing): {outcome.description} [{samples}]"
+
+
+def clean_text_sql(column_expr: str) -> str:
+    """The text without the spaces, tabs and line breaks around it, and NULL where nothing is left."""
+    return f"NULLIF(trim({column_expr}, ' ' || chr(9) || chr(10) || chr(13)), '')"
+
+
+def depth_chart_slot_sql(depth_position_expr: str, position_expr: str) -> str:
+    """The slot a weekly depth chart lists a player in: upstream's `depth_position`, or the player's position where
+    upstream names no slot (a line break and spaces on 1.5% of rows, 2016-2024, most of them third string)."""
+    return f"coalesce({clean_text_sql(depth_position_expr)}, {position_expr})"
 
 
 def normalize_team_sql(column_expr: str) -> str:
@@ -468,6 +480,7 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
     play = sql_path(core_dir / "play" / "*.parquet")
     status = sql_path(core_dir / "player_week_status.parquet")
     depth = sql_path(core_dir / "depth_chart_snapshot.parquet")
+    depth_week = sql_path(core_dir / "depth_chart_week.parquet")
     table_paths = {
         "game": game,
         "team_game": team_game,
@@ -476,11 +489,13 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
         "play": play,
         "player_week_status": status,
         "depth_chart_snapshot": depth,
+        "depth_chart_week": depth_week,
     }
 
     clean_schedules = sql_path(clean_dir / "schedules" / "games.parquet")
     clean_players = sql_path(clean_dir / "players" / "players.parquet")
     clean_depth = sql_path(clean_dir / "depth_charts" / "*.parquet")
+    clean_depth_week = sql_path(clean_dir / "depth_charts_week" / "*.parquet")
     clean_pbp = sql_path(clean_dir / "pbp" / "*.parquet")
     clean_player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
     clean_snaps = sql_path(clean_dir / "snap_counts" / "*.parquet")
@@ -493,7 +508,7 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
         DataCheck(
             name="core_keys_unique",
             severity="error",
-            description="Primary keys are unique and non-null on all 7 core tables",
+            description="Primary keys are unique and non-null on every core table",
             query=" UNION ALL ".join(
                 f"""
                 SELECT '{table_name}' AS table_name,
@@ -540,6 +555,15 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                     SELECT 'depth_chart_snapshot',
                            (SELECT count(*) FROM read_parquet('{depth}')),
                            (SELECT count(*) FROM read_parquet('{clean_depth}'))
+                    UNION ALL
+                    -- a player listed twice in one slot at one depth, once with no slot named, has one row
+                    SELECT 'depth_chart_week',
+                           (SELECT count(*) FROM read_parquet('{depth_week}')),
+                           (SELECT count(*) FROM (
+                                SELECT DISTINCT season, week, game_type, club_code, gsis_id, formation, depth_team,
+                                       {depth_chart_slot_sql("depth_position", "position")}
+                                FROM read_parquet('{clean_depth_week}')
+                           ))
                     UNION ALL
                     SELECT 'team_game_strict_era',
                            (SELECT count(*) FROM read_parquet('{team_game}') WHERE season >= {STRICT_MIN_SEASON}),
@@ -718,11 +742,82 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                 WHERE total_rows > 0 AND 1.0 * matched_rows / total_rows < 0.995
             """,
         ),
+        # A chart listed under the wrong team would show here. Measured 2016-2024: every player of every weekly chart
+        # is on that team's weekly roster in the same season.
+        DataCheck(
+            name="core_depth_chart_week_players_on_the_team",
+            severity="error",
+            description="Every depth_chart_week player is listed with that team in player_week_status in the same season",
+            query=f"""
+                SELECT dcw.season, dcw.team, dcw.gsis_id, count(*) AS chart_rows
+                FROM read_parquet('{depth_week}') dcw
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM read_parquet('{status}') s
+                    WHERE s.season = dcw.season AND s.team = dcw.team AND s.gsis_id = dcw.gsis_id
+                )
+                GROUP BY ALL
+            """,
+        ),
+        DataCheck(
+            name="core_depth_chart_week_covers_every_game",
+            severity="error",
+            description="In the seasons depth_chart_week holds, every played team-game has a chart of its own week and game type",
+            query=f"""
+                WITH played AS (
+                    SELECT game_id, season, home_team AS team FROM read_parquet('{game}') WHERE home_score IS NOT NULL
+                    UNION ALL
+                    SELECT game_id, season, away_team FROM read_parquet('{game}') WHERE home_score IS NOT NULL
+                )
+                SELECT played.game_id, played.team
+                FROM played
+                WHERE played.season IN (SELECT DISTINCT season FROM read_parquet('{depth_week}'))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM read_parquet('{depth_week}') dcw
+                      WHERE dcw.game_id = played.game_id AND dcw.team = played.team
+                  )
+            """,
+        ),
+        # The weekly files carry no time, so the order is read from the quarterbacks: when a team starts a new one,
+        # the chart of that game still lists the previous starter first (2016-2024: 72.5% of 483 such games, the new
+        # starter 23.0%). The chart of the following week, made after the game, lists the new starter first (62.0%
+        # against 34.2%), so a join that gave a game a later chart would fail here.
+        DataCheck(
+            name="core_depth_chart_week_made_before_its_game",
+            severity="error",
+            description="Where a team's starting QB changed, the chart of that game lists the previous starter as QB1 more often than the new one",
+            query=f"""
+                WITH starts AS (
+                    SELECT game_id, season, week, home_team AS team, home_qb_id AS qb_id
+                    FROM read_parquet('{game}') WHERE home_score IS NOT NULL
+                    UNION ALL
+                    SELECT game_id, season, week, away_team, away_qb_id
+                    FROM read_parquet('{game}') WHERE home_score IS NOT NULL
+                ),
+                starter_changes AS (
+                    SELECT * FROM (
+                        SELECT game_id, team, qb_id,
+                               lag(qb_id) OVER (PARTITION BY season, team ORDER BY week) AS previous_qb_id
+                        FROM starts
+                    )
+                    WHERE qb_id != previous_qb_id
+                )
+                SELECT count(*) AS starter_changes,
+                       count(*) FILTER (WHERE dcw.gsis_id = sc.qb_id) AS chart_lists_new_starter,
+                       count(*) FILTER (WHERE dcw.gsis_id = sc.previous_qb_id) AS chart_lists_previous_starter
+                FROM starter_changes sc
+                JOIN read_parquet('{depth_week}') dcw
+                  ON dcw.game_id = sc.game_id AND dcw.team = sc.team
+                 AND dcw.formation = 'Offense' AND dcw.depth_position = 'QB' AND dcw.depth_team = 1
+                HAVING count(*) > 0
+                   AND count(*) FILTER (WHERE dcw.gsis_id = sc.qb_id)
+                       >= count(*) FILTER (WHERE dcw.gsis_id = sc.previous_qb_id)
+            """,
+        ),
         # 2. Standardization -------------------------------------------------------------------------
         DataCheck(
             name="core_only_32_current_teams",
             severity="error",
-            description="Every non-null team column across all 7 core tables uses only the 32 current NFL team codes",
+            description="Every non-null team column across every core table uses only the 32 current NFL team codes",
             query=f"""
                 WITH team_vals AS (
                     SELECT 'game.home_team' AS col_name, home_team AS team_code FROM read_parquet('{game}')
@@ -739,6 +834,7 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                     UNION ALL SELECT 'play.defteam', defteam FROM read_parquet('{play}')
                     UNION ALL SELECT 'player_week_status.team', team FROM read_parquet('{status}')
                     UNION ALL SELECT 'depth_chart_snapshot.team', team FROM read_parquet('{depth}')
+                    UNION ALL SELECT 'depth_chart_week.team', team FROM read_parquet('{depth_week}')
                 )
                 SELECT col_name, team_code, count(*) AS cnt
                 FROM team_vals

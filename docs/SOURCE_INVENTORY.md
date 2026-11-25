@@ -28,7 +28,7 @@ The file listing comes from the GitHub releases API. Schemas come from the Parqu
 | Rosters, weekly | `weekly_rosters/roster_weekly_{Y}.parquet` | 2002–2026 | 31k–52k | `season, week, game_type, team, gsis_id` (unique from 2016 once rows with no `gsis_id` are set aside) |
 | Snap counts | `snap_counts/snap_counts_{Y}.parquet` | 2013–2026 | 24k–27k | `game_id, pfr_player_id` |
 | Injuries | `injuries/injuries_{Y}.parquet` | 2009–2026 | 4.5k–6.2k | `season, game_type, week, team, gsis_id` (2 repeated-key rows in 2024) |
-| Depth charts, week-based | `depth_charts/depth_charts_{Y}.parquet` | 2001–2024 | 29k–39k | none that is unique |
+| Depth charts, week-based | `depth_charts/depth_charts_{Y}.parquet` | 2001–2024 | 29k–39k | `season, week, game_type, club_code, gsis_id, formation, depth_position, depth_team` (unique from 2016 once exact copies are dropped and rows with no week set aside) |
 | Depth charts, snapshot | same pattern | 2025–2026 | about 2.5k per snapshot | `dt, team, pos_id, pos_rank` |
 | Next Gen Stats | `nextgen_stats/ngs_{passing,rushing,receiving}.parquet` | 2016–2026 | 6k, 6k, 15k total | `season, season_type, week, player_gsis_id` |
 | Participation | `pbp_participation/pbp_participation_{Y}.parquet` | 2016–2025 | 45k–51k | `nflverse_game_id, play_id` |
@@ -110,7 +110,10 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 
 ### Depth charts
 
-- **Week-based layout, 2001–2024:** one row per player per position per week, with `season`, `club_code`, `week`, `game_type`, `formation`, `depth_team`. No combination of columns tested is unique: on the fullest key tried, every season has between 6 and 201 duplicate rows, and 2001 has 1,627. `week` is null for the `SBBYE` game type, and those rows are not in the counts.
+- **Week-based layout, 2001–2024:** one row per player per position per week, with `season`, `club_code` (the code of the era), `week`, `game_type`, `formation` (`Offense`, `Defense`, `Special Teams`), `depth_position`, `depth_team` (`1` to `3`, as text), `gsis_id`, `jersey_number` (as text) and the player's names. `week` is null for the `SBBYE` game type, 0.6% of rows from 2016.
+- **Week-based key, 2016–2024:** the only repeated rows are exact copies, 53 to 207 a season. Without them `season, week, game_type, club_code, gsis_id, formation, depth_position, depth_team` is unique, and no part of it is null outside `SBBYE`. `depth_position` names no slot on 1.5% of rows: it is a line break and spaces there, which the key treats as a value. Every `gsis_id` is in `players`, and every player of a chart is on that team's weekly roster in the same season. Seasons before 2016 were not measured against this key; a key tried there earlier repeated on 1,627 rows of 2001.
+- **Week-based timing:** the chart labelled week N was made before the team's game of week N, and it reflects the team's previous game. From 2016 to 2024 its QB1 started that game in 89.0% of team-games (85.5–91.7% a season). When a team started a new quarterback, the chart of that game still listed the previous starter first in 72.5% of 483 such games and the new one in 23.0%; the chart of week N+1 listed the new one first in 62.0%. So a feature for game N reads the chart of week N, and the chart of week N+1 would leak who started.
+- **Week-based weeks:** each season has one more regular-season week than the schedule, a chart after the last regular-season game. So in the week of the wild-card round each team that played in it has both a `REG` and a `WC` chart (92 team-weeks, 2016–2024). Every played team-game from 2016 to 2024 has a chart of its own week and game type.
 - **Snapshot layout, 2025 on:** timestamped snapshots with `dt`, `team`, position columns, `pos_slot`, `pos_rank`, `gsis_id` and `espn_id`. There is no `season` or `week`.
 - **Snapshot key:** `dt, team, pos_id, pos_rank`, unique in both files. Every snapshot covers all 32 teams.
 - **History is kept upstream:** the 2025 file holds 221 snapshots from 3 Aug 2025 to 14 Mar 2026, and the 2026 file held 310 from 22 Mar 2026 to 21 Nov 2026. Point-in-time depth charts therefore exist from August 2025 without self-snapshotting.
@@ -209,10 +212,11 @@ Built into `data/core/` by `python -m nfl_lake build-core`, gated by publish-tim
 | `play/play_<season>.parquet` | `game_id, play_id` | Play-by-play partitioned per season with normalized teams, plus participation (`2016+`), plus FTN charting (`2022+`) |
 | `player_week_status.parquet` | `season, week, team, gsis_id` | `FULL OUTER JOIN` of `weekly_rosters` (`2016+`) and `injuries` (`2016+`) so injury-only rows are preserved. `injury_report_modified_utc` is the injuries `date_modified` in UTC (seasons through 2020 converted from Pacific clock time), which upstream publishes through 2024 only |
 | `depth_chart_snapshot.parquet` | `dt, team, pos_id, pos_rank` | Snapshot depth charts (`2025+`), parsed `snapshot_utc`, and missing `gsis_id` values rescued via `players.espn_id` |
+| `depth_chart_week.parquet` | `season, week, game_type, team, gsis_id, formation, depth_position, depth_team` | Week-based depth charts (`2016–2024`) without their exact copies, teams in current codes, `depth_team` and `jersey_number` as numbers, the player's `position` as `depth_position` where upstream names no slot (a player this lists twice in one slot at one depth has one row), and the `game_id` of the team's game of that week and game type, which the chart was made before (empty for a bye week, for the regular-season week after the schedule's last, and for a playoff round the team did not reach) |
 
 In every core table, text has no spaces or line breaks around it and empty text is null.
 
-Week-based depth charts and weekly rosters before 2016 need a deduplication rule before they can be loaded. Decide whether they are worth it once the first features exist.
+Week-based depth charts before 2016 were not measured, and weekly rosters before 2016 need a deduplication rule before they can be loaded. Decide whether they are worth it once the first features exist.
 
 ## Open questions
 

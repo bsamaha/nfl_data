@@ -180,7 +180,10 @@ def plan_ingest_targets(
         matched_assets: list[tuple[UpstreamAsset, int | None]] = []
         for asset in release_assets.values():
             is_match, season = dataset.match_asset_filename(asset.filename)
-            if is_match and (season is None or season >= dataset.min_season):
+            if is_match and (
+                season is None
+                or (season >= dataset.min_season and (dataset.max_season is None or season <= dataset.max_season))
+            ):
                 matched_assets.append((asset, season))
         if not matched_assets:
             errors.append(f"{dataset.name}: no upstream file matches {dataset.file!r} in release {dataset.release!r}")
@@ -199,7 +202,7 @@ def plan_ingest_targets(
         if deselected_published_filenames:
             errors.append(
                 f"{dataset.name}: {_format_name_sample(deselected_published_filenames)} is published but the catalog "
-                "no longer selects it (min_season or file changed); restore the catalog entry, or delete the file "
+                "no longer selects it (its seasons or file changed); restore the catalog entry, or delete the file "
                 "from clean/ and rejects/ and its entry from manifest/clean_state.json"
             )
             continue

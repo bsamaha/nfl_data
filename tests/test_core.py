@@ -380,6 +380,29 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         ),
     )
 
+    # Weekly depth charts: each team's QB1 before its game, and OAK's chart of week 2, after its last game here. The
+    # last two rows name no slot, as upstream writes it: a KC tight end, and OAK's QB1 listed a second time.
+    _write_clean(
+        lake,
+        "depth_charts_week",
+        "depth_charts_2025.parquet",
+        pl.DataFrame(
+            {
+                "season": pl.Series([2025] * 7, dtype=pl.Int32),
+                "club_code": ["OAK", "KC", "BUF", "LAR", "OAK", "KC", "OAK"],
+                "week": pl.Series([1, 1, 22, 22, 2, 1, 1], dtype=pl.Int32),
+                "game_type": ["REG", "REG", "SB", "SB", "REG", "REG", "REG"],
+                "depth_team": ["1", "1", "1", "1", "1", "3", "1"],
+                "formation": ["Offense"] * 7,
+                "depth_position": ["QB", "QB", "QB", "QB", "QB", "\n    ", "\n    "],
+                "gsis_id": ["00-LVQB", "00-KCQB", "00-BUFQB", "00-LAQB", "00-LVQB", "00-INJONLY", "00-LVQB"],
+                "jersey_number": ["4", "15", "17", "9", "4", "88", "4"],
+                "position": ["QB", "QB", "QB", "QB", "QB", "TE", "QB"],
+                **_filler("last_name first_name football_name full_name elias_id", "x", 7),
+            }
+        ),
+    )
+
     # Next Gen Stats: a regular-season week, the Super Bowl as week 23, and a week 0 season total.
     _write_clean(
         lake,
@@ -486,11 +509,16 @@ def _rewrite_clean(lake: LakeStore, dataset_name: str, filename: str, *changes: 
 
 
 def _add_unplayed_game(lake: LakeStore, game_id: str) -> None:
-    """Put one more game on the schedule. A game not yet played needs no stats or plays, so no check minds it."""
+    """Put one more game on the schedule, in the week and between the teams its id names. A game not yet played needs
+    no stats or plays, so no check minds it."""
     sched_path = lake.clean_file_path("schedules", "games.parquet")
     games = pl.read_parquet(sched_path)
+    _, week, away_team, home_team = game_id.split("_")
     unplayed_game = games.tail(1).with_columns(
         pl.lit(game_id).alias("game_id"),
+        pl.lit(int(week), dtype=games.schema["week"]).alias("week"),
+        pl.lit(away_team).alias("away_team"),
+        pl.lit(home_team).alias("home_team"),
         pl.lit(None, dtype=games.schema["home_score"]).alias("home_score"),
         pl.lit(None, dtype=games.schema["away_score"]).alias("away_score"),
     )
@@ -501,7 +529,7 @@ def _hash_core_files(lake: LakeStore) -> dict[Path, str]:
     return {path: compute_file_sha256(path) for path in sorted(lake.core_dir.rglob("*.parquet"))}
 
 
-def test_build_core_publishes_all_seven_tables_and_normalizes_sources(lake: LakeStore):
+def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore):
     _populate_valid_clean_lake(lake)
 
     summary = build_core_tables(lake)
@@ -517,6 +545,7 @@ def test_build_core_publishes_all_seven_tables_and_normalizes_sources(lake: Lake
         "play": 6,
         "player_week_status": 6,
         "depth_chart_snapshot": 2,
+        "depth_chart_week": 6,  # OAK's QB1 listed twice has one row
     }
 
     # game: normalized teams + EDT/EST -> UTC kickoffs
@@ -604,7 +633,19 @@ def test_build_core_publishes_all_seven_tables_and_normalizes_sources(lake: Lake
     assert rescued["gsis_id"].item() == "00-RESCUE"
     assert rescued["team"].item() == "LV"
 
-    assert verify_core_tables(lake, deep=True) == (7, [])
+    # depth_chart_week: the game each chart came before, none for a chart after the team's last game, and the
+    # player's position where upstream names no slot
+    depth_week = pl.read_parquet(lake.core_dir / "depth_chart_week.parquet").sort("week", "team", "depth_position")
+    assert depth_week.select("week", "team", "depth_position", "depth_team", "game_id").rows() == [
+        (1, "KC", "QB", 1, GAME_1),
+        (1, "KC", "TE", 3, GAME_1),
+        (1, "LV", "QB", 1, GAME_1),
+        (2, "LV", "QB", 1, None),
+        (22, "BUF", "QB", 1, GAME_2),
+        (22, "LA", "QB", 1, GAME_2),
+    ]
+
+    assert verify_core_tables(lake, deep=True) == (8, [])
 
 
 def test_dry_run_reports_what_a_build_would_change_and_publishes_nothing(lake: LakeStore, monkeypatch):
@@ -1150,7 +1191,7 @@ def test_verify_core_reports_core_built_from_an_earlier_clean_layer(lake: LakeSt
     assert errors
 
     build_core_tables(lake)
-    assert verify_core_tables(lake) == (7, [])
+    assert verify_core_tables(lake) == (8, [])
 
 
 def test_verify_core_reports_core_files_that_have_no_record(lake: LakeStore):
