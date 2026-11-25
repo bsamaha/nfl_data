@@ -27,7 +27,7 @@ from .core import (
     verify_core_tables,
 )
 from .pipeline import UpdateFailed, get_lake_status, run_update, verify_lake
-from .source import CombinedSource, GitHubReleasesSource, LocalDirSource, SourceError, UpstreamSource
+from .source import GitHubReleasesSource, LocalFolderSource, ReleaseRoutedSource, SourceError, UpstreamSource
 from .store import LakeLocked, LakeStore
 
 
@@ -65,18 +65,18 @@ def open_source(catalog: Catalog, lake: LakeStore, *, dry_run: bool = False) -> 
     local mirror instead."""
     local_source_dir = os.getenv("NFL_LAKE_SOURCE_DIR")
     if local_source_dir:
-        return LocalDirSource(local_source_dir)
+        return LocalFolderSource(local_source_dir)
     # A token read from a file often ends in a newline. Sent as it is, the HTTP library refuses the header and
     # quotes the token in its error, so the value is cleaned here and never printed.
     token = os.getenv("GITHUB_TOKEN", "").strip()
     if not (token.isascii() and token.isprintable() and " " not in token):
         raise ValueError("GITHUB_TOKEN holds a space, a line break or another character a token cannot have")
-    return CombinedSource(
+    return ReleaseRoutedSource(
         [
             GitHubReleasesSource(
                 repo,
                 token=token or None,
-                cache_path=lake.manifest_dir / "listing_cache.json",
+                listing_cache_path=lake.manifest_dir / "listing_cache.json",
                 write_cache=not dry_run,
             )
             for repo in catalog.repositories()
@@ -131,7 +131,7 @@ def _exit_with_errors(error_lines: list[str]) -> NoReturn:
 
 @contextmanager
 def _handle_cli_errors() -> Iterator[None]:
-    """Turn a failure the user can act on into ERROR lines and exit code 1, with no traceback."""
+    """Turn a failure the user can act on into ERROR lines and exit code 1 (or 3 when deferred), with no traceback."""
     try:
         yield
     except UpdateFailed as error:
@@ -144,7 +144,7 @@ def _handle_cli_errors() -> Iterator[None]:
         for reason in error.reasons:
             print(f"DEFERRED {reason}", file=sys.stderr)
         print("core build deferred until recent games land; existing core layer is unchanged", file=sys.stderr)
-        raise SystemExit(2) from None
+        raise SystemExit(3) from None
     except CoreBuildFailed as error:
         _exit_with_errors(error.errors + ["nothing was published; the core layer is unchanged"])
     except (LakeLocked, SourceError, ValueError, OSError, yaml.YAMLError) as error:
@@ -158,7 +158,7 @@ def _print_update_summary(summary, lake: LakeStore) -> None:
             print(
                 f"dry run: {summary.target_file_count} files in {summary.dataset_count} datasets; "
                 f"would fetch {len(summary.fetched_file_ids)} ({fetched_megabytes:.1f} MB) "
-                f"and rebuild {len(summary.rebuilt_file_ids)}"
+                f"and publish {len(summary.published_file_ids)}"
             )
             for file_id in summary.fetched_file_ids:
                 print(f"  fetch {file_id}")
@@ -169,17 +169,23 @@ def _print_update_summary(summary, lake: LakeStore) -> None:
     print(
         f"  {summary.target_file_count} files in {summary.dataset_count} datasets: "
         f"fetched {len(summary.fetched_file_ids)} ({fetched_megabytes:.1f} MB), "
-        f"rebuilt {len(summary.rebuilt_file_ids)}, unchanged {summary.unchanged_file_count}"
+        f"published {len(summary.published_file_ids)}, refreshed {summary.refreshed_file_count}, "
+        f"skipped {summary.skipped_file_count}"
     )
-    if summary.rejected_rows_by_file:
+    if summary.set_aside_rows_by_file:
         print(
-            f"  rows set aside for a null key: {sum(summary.rejected_rows_by_file.values())} "
-            f"in {len(summary.rejected_rows_by_file)} file(s), see {lake.rejects_dir}"
+            f"  rows set aside for a null key: {sum(summary.set_aside_rows_by_file.values())} "
+            f"in {len(summary.set_aside_rows_by_file)} file(s), see {lake.set_aside_dir}"
         )
-    if summary.deduped_rows_by_file:
+    if summary.dropped_duplicate_rows_by_file:
         print(
-            f"  repeated keys resolved: {sum(summary.deduped_rows_by_file.values())} row(s) "
-            f"in {len(summary.deduped_rows_by_file)} file(s)"
+            f"  exact duplicate rows dropped: {sum(summary.dropped_duplicate_rows_by_file.values())} row(s) "
+            f"in {len(summary.dropped_duplicate_rows_by_file)} file(s)"
+        )
+    if summary.resolved_key_conflicts_by_file:
+        print(
+            f"  repeated keys resolved: {sum(summary.resolved_key_conflicts_by_file.values())} row(s) "
+            f"in {len(summary.resolved_key_conflicts_by_file)} file(s)"
         )
     for note in summary.notes:
         print(f"  note: {note}")
@@ -213,13 +219,15 @@ def _cmd_status(args: argparse.Namespace) -> None:
     lake = _open_lake()
     lake_status = get_lake_status(catalog, lake)
     print(f"lake: {lake.root_dir.resolve()}")
-    print(f"{'dataset':<20}{'files':>6}  {'seasons':<10}{'rows':>11}{'set aside':>10}  {'upstream updated':<21}built")
+    print(
+        f"{'dataset':<22}{'files':>6}  {'seasons':<10}{'rows':>11}{'set aside':>10}  {'upstream updated':<21}published"
+    )
     for dataset_status in lake_status.datasets:
         print(
-            f"{dataset_status.dataset_name:<20}{dataset_status.file_count:>6}  "
+            f"{dataset_status.dataset_name:<22}{dataset_status.file_count:>6}  "
             f"{dataset_status.season_span:<10}{dataset_status.row_count:>11,}"
-            f"{dataset_status.rejected_row_count:>10,}  "
-            f"{dataset_status.latest_upstream_updated_at:<21}{dataset_status.latest_built_at}"
+            f"{dataset_status.set_aside_row_count:>10,}  "
+            f"{dataset_status.latest_upstream_updated_at:<21}{dataset_status.latest_published_at}"
         )
     if any(dataset_status.season_span.endswith("*") for dataset_status in lake_status.datasets):
         print("* not every season in the range is published")
@@ -229,20 +237,21 @@ def _cmd_status(args: argparse.Namespace) -> None:
     else:
         print(
             f"last run {last_run['run_id']}: {last_run['status']} at {last_run['finished_at']}, "
-            f"fetched {last_run['fetched']}, rebuilt {last_run['built']}"
+            f"fetched {last_run['fetched']}, published {last_run['published']}, "
+            f"refreshed {last_run['refreshed']}, skipped {last_run['skipped']}"
         )
         for error_message in last_run["errors"]:
             print(f"  ERROR {error_message}")
     core_state = lake.load_core_state()
     if core_state is not None:
         print()
-        print(f"{'core table':<22}{'files':>6}{'rows':>12}")
+        print(f"{'core table':<26}{'files':>6}{'rows':>12}")
         for table_name in CORE_TABLE_NAMES:
             table_record = core_state.tables.get(table_name)
             if table_record is None:
-                print(f"{table_name:<22}{0:>6}{0:>12}  (missing)")
+                print(f"{table_name:<26}{0:>6}{0:>12}  (missing)")
             else:
-                print(f"{table_name:<22}{len(table_record.files):>6}{table_record.rows:>12,}")
+                print(f"{table_name:<26}{len(table_record.files):>6}{table_record.rows:>12,}")
         print(f"core built {core_state.built_at} by {core_state.run_id}")
         changed_inputs = list_changed_clean_inputs(lake, core_state)
         if changed_inputs:
@@ -255,7 +264,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
             print(f"quality: {error}")
         else:
             if quality_report is None or quality_report.run_id != core_state.run_id:
-                print("quality: no scorecard for this core build; run build-core")
+                print("quality: no quality report for this core build; run build-core")
             else:
                 outcome_label = "passed" if quality_report.passed else "failed"
                 report_path = lake.manifest_dir / "quality_report.json"
@@ -265,15 +274,15 @@ def _cmd_status(args: argparse.Namespace) -> None:
                     f"see {report_path}"
                 )
                 for check in quality_report.checks:
-                    if check.status != "pass":
-                        tag = check.status.upper()
+                    if check.outcome != "pass":
+                        tag = check.outcome.upper()
                         print(f"  {tag} {check.name} ({check.failure_count} failing): {check.description}")
 
 
 def _print_core_summary(summary) -> None:
     print(f"{summary.run_id}: ok" if summary.published else f"{summary.run_id}: ok (dry run, nothing published)")
     for table_name, row_count in summary.row_counts_by_table.items():
-        print(f"  core/{table_name:<22}{row_count:>11,} rows")
+        print(f"  core/{table_name:<26}{row_count:>11,} rows")
     print(f"  checks: {len(summary.report.outcomes)} run, 0 errors, {len(summary.report.warnings)} warning(s)")
     for warning in summary.report.warnings:
         print(f"  WARN {format_check_outcome(warning)}")
@@ -320,13 +329,13 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             print(
                 f"dry run: {update_summary.target_file_count} files in {update_summary.dataset_count} datasets; "
                 f"would fetch {len(update_summary.fetched_file_ids)} ({fetched_megabytes:.1f} MB) "
-                f"and rebuild {len(update_summary.rebuilt_file_ids)}"
+                f"and publish {len(update_summary.published_file_ids)}"
             )
             for file_id in update_summary.fetched_file_ids:
                 print(f"  fetch {file_id}")
             update_errors.extend(update_summary.plan_errors)
         rebuild_reason = core_needs_rebuild(lake)
-        if update_summary is not None and update_summary.rebuilt_file_ids:
+        if update_summary is not None and update_summary.published_file_ids:
             print("core: would rebuild (clean files would change)")
         elif rebuild_reason is not None:
             print(f"core: would rebuild ({rebuild_reason})")
@@ -339,7 +348,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
     if update_summary is not None:
         _print_update_summary(update_summary, lake)
     rebuild_reason = core_needs_rebuild(lake)
-    if rebuild_reason is not None or (update_summary is not None and update_summary.rebuilt_file_ids):
+    if rebuild_reason is not None or (update_summary is not None and update_summary.published_file_ids):
         try:
             core_summary = build_core_tables(lake)
         except CoreBuildDeferred as deferred:
@@ -348,7 +357,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             print("core build deferred until recent games land; existing core layer is unchanged", file=sys.stderr)
             if update_errors:
                 _exit_with_errors(update_errors)
-            raise SystemExit(2) from None
+            raise SystemExit(3) from None
         except CoreBuildFailed as core_error:
             _exit_with_errors(
                 update_errors + core_error.errors + ["nothing was published; the core layer is unchanged"]
@@ -370,6 +379,11 @@ def _cmd_verify(args: argparse.Namespace) -> None:
         core_checked_count, core_errors = verify_core_tables(lake, deep=args.deep)
         checked_file_count += core_checked_count
         errors.extend(core_errors)
+    elif args.datasets is not None and lake.core_dir.exists():
+        print(
+            "NOTE core tables skipped because --datasets was given; run `verify` without --datasets to check core",
+            file=sys.stderr,
+        )
     if errors:
         _exit_with_errors(errors)
     print(f"verified {checked_file_count} file(s): ok")
@@ -390,23 +404,31 @@ def _build_parser() -> argparse.ArgumentParser:
     # Option names must be written in full: a shortened one would change meaning when a new option is added.
     parser = argparse.ArgumentParser(
         prog="python -m nfl_lake",
-        description="Ingest nflverse files into the local lake.",
+        description="Ingest nflverse and ffverse files into the local lake and build core tables.",
         allow_abbrev=False,
     )
-    parser.add_argument("--catalog", default="catalog/datasets.yml", help="Path to the dataset catalog.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     def add_command(
-        name: str, handler: Callable[[argparse.Namespace], None], help_text: str
+        name: str,
+        handler: Callable[[argparse.Namespace], None],
+        help_text: str,
+        *,
+        uses_catalog: bool = False,
     ) -> argparse.ArgumentParser:
         command_parser = subparsers.add_parser(name, help=help_text, allow_abbrev=False)
         command_parser.set_defaults(handler=handler)
+        if uses_catalog:
+            command_parser.add_argument(
+                "--catalog", default="catalog/datasets.yml", help="Path to the dataset catalog."
+            )
         return command_parser
 
     update_parser = add_command(
         "update",
         _cmd_update,
-        "Fetch what changed upstream, rebuild the clean layer, and publish each passing dataset.",
+        "Fetch what changed upstream, heal damaged files, apply clean contracts, and publish each passing dataset.",
+        uses_catalog=True,
     )
     update_parser.add_argument(
         "--datasets", type=_parse_dataset_names, help="Comma-separated dataset names. Default: every dataset."
@@ -429,7 +451,7 @@ def _build_parser() -> argparse.ArgumentParser:
     update_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Show what would be fetched and rebuilt, and change nothing.",
+        help="Show what would be fetched and published, and change nothing.",
     )
     update_parser.add_argument("--workers", type=_parse_workers, default=8, help="Parallel downloads (1-16).")
 
@@ -448,6 +470,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "sync",
         _cmd_sync,
         "Run update (with self-healing) and rebuild core tables whenever needed, holding core on recent upstream lag.",
+        uses_catalog=True,
     )
     sync_parser.add_argument(
         "--accept-schema-change",
@@ -462,16 +485,22 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument("--workers", type=_parse_workers, default=8, help="Parallel downloads (1-16).")
 
     add_command(
-        "status", _cmd_status, "Show what is published per dataset (and core table), and how the last run ended."
+        "status",
+        _cmd_status,
+        "Show what is published per dataset (and core table), and how the last run ended.",
+        uses_catalog=True,
     )
 
     verify_parser = add_command(
         "verify",
         _cmd_verify,
-        "Re-check every published clean file and (when built) core table: present, row count, keys, and the core checks.",
+        "Re-check every published clean file and (when built, unless --datasets is given) core table.",
+        uses_catalog=True,
     )
     verify_parser.add_argument(
-        "--datasets", type=_parse_dataset_names, help="Comma-separated dataset names. Default: every dataset."
+        "--datasets",
+        type=_parse_dataset_names,
+        help="Comma-separated dataset names (skips core checks). Default: every dataset and core.",
     )
     verify_parser.add_argument(
         "--deep",
@@ -482,7 +511,7 @@ def _build_parser() -> argparse.ArgumentParser:
     add_command(
         "unlock",
         _cmd_unlock,
-        "Clear the lock left behind by an update that was killed. Only use when no update is running.",
+        "Clear the lock left behind by an update or core build that was killed. Only use when none is running.",
     )
     return parser
 

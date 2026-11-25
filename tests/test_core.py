@@ -23,8 +23,7 @@ from nfl_lake.core import (
     core_was_built_by_this_code,
     verify_core_tables,
 )
-from nfl_lake.source import compute_file_sha256
-from nfl_lake.store import LakeLocked, LakeStore
+from nfl_lake.store import LakeLocked, LakeStore, compute_file_sha256
 
 GAME_1 = "2025_01_KC_OAK"
 GAME_2 = "2025_22_LAR_BUF"
@@ -411,7 +410,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
     # Depth charts: the second row has no gsis_id and must be found through players.espn_id.
     _write_clean(
         lake,
-        "depth_charts",
+        "depth_charts_snapshot",
         "depth_charts_2025.parquet",
         pl.DataFrame(
             {
@@ -594,7 +593,7 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
         "player": 46,
         "player_game": 44,  # 12 stat lines and 32 linemen who only have snaps
         "play": 6,
-        "player_week_status": 6,
+        "player_week_availability": 6,
         "depth_chart_snapshot": 2,
         "depth_chart_week": 6,  # OAK's QB1 listed twice has one row
         "game_depth_chart": 6,
@@ -614,9 +613,9 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
     team_game = pl.read_parquet(lake.core_dir / "team_game.parquet")
     oak_game = team_game.filter((pl.col("game_id") == GAME_1) & (pl.col("team") == "LV"))
     kc_game = team_game.filter((pl.col("game_id") == GAME_1) & (pl.col("team") == "KC"))
-    assert oak_game["is_home"].item() is True
+    assert oak_game["is_designated_home"].item() is True
     assert oak_game["favored_by"].item() == -3.5
-    assert kc_game["is_home"].item() is False
+    assert kc_game["is_designated_home"].item() is False
     assert kc_game["favored_by"].item() == 3.5
     # the Super Bowl has a home team on paper and is played at a neutral site
     assert team_game.filter(pl.col("game_id") == GAME_2)["location"].to_list() == ["Neutral", "Neutral"]
@@ -632,8 +631,8 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
 
     # player_game: snaps, NGS (including SB week 23 -> 22), and PFR advanced stats joined cleanly
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
-    buf_qb_sb = player_game.filter((pl.col("game_id") == GAME_2) & (pl.col("player_id") == "00-BUFQB"))
-    lv_qb_w1 = player_game.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-LVQB"))
+    buf_qb_sb = player_game.filter((pl.col("game_id") == GAME_2) & (pl.col("gsis_id") == "00-BUFQB"))
+    lv_qb_w1 = player_game.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVQB"))
     assert buf_qb_sb["has_stat_line"].item() is True
     assert buf_qb_sb["offense_snaps"].item() == 60
     assert buf_qb_sb["ngs_pass_attempts"].item() == 30
@@ -644,23 +643,24 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
     assert lv_qb_w1["roster_position"].item() == "QB"  # the position on that week's roster
 
     # player_game: a player with snaps and no stat line still has a row, with zeros where a stat line has them
-    snaps_only = player_game.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-OAKOL1"))
+    snaps_only = player_game.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-OAKOL1"))
     assert snaps_only["has_stat_line"].item() is False
     assert snaps_only["offense_snaps"].item() == 60
     assert snaps_only["targets"].item() == 0
     assert snaps_only["season_type"].item() == "REG"
     assert snaps_only["team"].item() == "LV"
-    assert snaps_only["is_home"].item() is True
-    assert snaps_only["position"].item() == "OL"
+    assert snaps_only["is_designated_home"].item() is True
+    assert snaps_only["career_position"].item() == "OL"
 
     # player_game: snap_counts lists Game 2 under the other team, and a player who is only there still gets the right one
-    la_lineman = player_game.filter((pl.col("game_id") == GAME_2) & (pl.col("player_id") == "00-LAROL1"))
+    la_lineman = player_game.filter((pl.col("game_id") == GAME_2) & (pl.col("gsis_id") == "00-LAROL1"))
     assert la_lineman["team"].item() == "LA"
     assert la_lineman["opponent"].item() == "BUF"
-    assert la_lineman["is_home"].item() is False
+    assert la_lineman["is_designated_home"].item() is False
 
-    # play: blank posteam -> NULL, teams normalized, participation & FTN attached
+    # play: blank posteam -> NULL, teams normalized, participation & FTN attached, game_stadium dropped
     plays = pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet").sort("game_id", "play_id")
+    assert "game_stadium" not in plays.columns
     play_one = plays.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 1.0))
     play_three = plays.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 3.0))
     assert play_one["posteam"].item() == "LV"
@@ -671,9 +671,9 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
     assert plays.schema["play_id"].is_integer() and plays.schema["game_date"] == pl.Date
     assert games.schema["gameday"] == pl.Date
 
-    # player_week_status: FULL OUTER JOIN preserves injury-only row
-    status_frame = pl.read_parquet(lake.core_dir / "player_week_status.parquet")
-    injury_only = status_frame.filter(pl.col("gsis_id") == "00-INJONLY")
+    # player_week_availability: FULL OUTER JOIN preserves injury-only row
+    availability_frame = pl.read_parquet(lake.core_dir / "player_week_availability.parquet")
+    injury_only = availability_frame.filter(pl.col("gsis_id") == "00-INJONLY")
     assert injury_only.height == 1
     assert injury_only["report_status"].item() == "Out"
     assert injury_only["roster_status"].item() is None
@@ -688,7 +688,7 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
     # depth_chart_week: the game each chart came before, none for a chart after the team's last game, and the
     # player's position where upstream names no slot
     depth_week = pl.read_parquet(lake.core_dir / "depth_chart_week.parquet").sort("week", "team", "depth_position")
-    assert depth_week.select("week", "team", "depth_position", "depth_team", "game_id").rows() == [
+    assert depth_week.select("week", "team", "depth_position", "depth_rank", "game_id").rows() == [
         (1, "KC", "QB", 1, GAME_1),
         (1, "KC", "TE", 3, GAME_1),
         (1, "LV", "QB", 1, GAME_1),
@@ -721,7 +721,7 @@ def test_dry_run_reports_what_a_build_would_change_and_publishes_nothing(lake: L
     game_change = changes.pop("game")
     assert (game_change.added_rows, game_change.removed_rows, game_change.changed_rows) == (1, 0, 2)
     assert game_change.changed_columns == {"stadium": 2}
-    assert changes.pop("play").changed_columns == {"game_stadium": 6, "stadium": 6}
+    assert changes.pop("play").changed_columns == {"stadium": 6}
     assert all(change.unchanged for change in changes.values())
     assert not summary.published and _hash_core_files(lake) == published
 
@@ -784,7 +784,7 @@ def test_a_share_upstream_could_not_compute_is_empty_in_player_game(lake: LakeSt
     build_core_tables(lake)
 
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
-    target_shares = dict(zip(player_game["player_id"], player_game["target_share"], strict=True))
+    target_shares = dict(zip(player_game["gsis_id"], player_game["target_share"], strict=True))
     assert target_shares["00-LVQB"] is None
     assert target_shares["00-LVRB"] is None
     assert target_shares["00-LVWR"] == 0.25
@@ -824,8 +824,8 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
     build_core_tables(lake)
 
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
-    expected_points = dict(zip(player_game["player_id"], player_game["expected_total_fantasy_points"], strict=True))
-    expected_receptions = dict(zip(player_game["player_id"], player_game["expected_receptions"], strict=True))
+    expected_points = dict(zip(player_game["gsis_id"], player_game["expected_total_fantasy_points"], strict=True))
+    expected_receptions = dict(zip(player_game["gsis_id"], player_game["expected_receptions"], strict=True))
     assert (expected_points["00-LVWR"], expected_receptions["00-LVWR"]) == (31.2, 17.4)
     assert (expected_points["00-KCWR"], expected_receptions["00-KCWR"]) == (40.8, 21.0)
     assert expected_points["00-LVQB"] is None  # a player ffverse has no row for
@@ -882,7 +882,7 @@ def test_an_injury_label_upstream_spells_two_ways_is_written_one_way(lake: LakeS
 
     build_core_tables(lake)
 
-    status_frame = pl.read_parquet(lake.core_dir / "player_week_status.parquet")
+    status_frame = pl.read_parquet(lake.core_dir / "player_week_availability.parquet")
     assert status_frame["report_primary_injury"].drop_nulls().unique().to_list() == ["Right Shoulder"]
 
 
@@ -967,8 +967,8 @@ def test_a_pfr_id_given_to_a_namesake_reaches_the_player_on_that_weeks_roster(la
     build_core_tables(lake)
 
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
-    assert player_game.filter(pl.col("player_id") == "00-KCOL1")["offense_snaps"].to_list() == [60]
-    assert player_game.filter(pl.col("player_id") == "00-NAMESAKE").is_empty()
+    assert player_game.filter(pl.col("gsis_id") == "00-KCOL1")["offense_snaps"].to_list() == [60]
+    assert player_game.filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
 
 
 def test_a_pfr_id_that_only_a_retired_namesake_holds_puts_no_snaps_on_him(lake: LakeStore):
@@ -980,7 +980,7 @@ def test_a_pfr_id_that_only_a_retired_namesake_holds_puts_no_snaps_on_him(lake: 
     build_core_tables(lake)
 
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
-    assert player_game.filter(pl.col("player_id") == "00-NAMESAKE").is_empty()
+    assert player_game.filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
 
 
 def test_snaps_refused_for_a_namesake_reach_the_player_of_that_name_with_a_stat_line(lake: LakeStore):
@@ -1014,9 +1014,9 @@ def test_snaps_refused_for_a_namesake_reach_the_player_of_that_name_with_a_stat_
     build_core_tables(lake)
 
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
-    lineman = player_game.filter(pl.col("player_id") == "00-KCOL1")
+    lineman = player_game.filter(pl.col("gsis_id") == "00-KCOL1")
     assert lineman.select("has_stat_line", "offense_snaps").rows() == [(True, 60)]
-    assert player_game.filter(pl.col("player_id") == "00-NAMESAKE").is_empty()
+    assert player_game.filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
 
 
 def test_injury_report_times_through_2020_are_read_as_pacific_clock_time(lake: LakeStore):
@@ -1039,7 +1039,7 @@ def test_injury_report_times_through_2020_are_read_as_pacific_clock_time(lake: L
 
     build_core_tables(lake)
 
-    status_2020 = pl.read_parquet(lake.core_dir / "player_week_status.parquet").filter(pl.col("season") == 2020)
+    status_2020 = pl.read_parquet(lake.core_dir / "player_week_availability.parquet").filter(pl.col("season") == 2020)
     assert status_2020.sort("week")["injury_report_modified_utc"].to_list() == [
         datetime(2020, 9, 11, 19, 0, tzinfo=UTC),
         datetime(2020, 11, 13, 20, 0, tzinfo=UTC),
@@ -1204,29 +1204,29 @@ def _delete_a_table(lake: LakeStore) -> None:
 
 
 @pytest.mark.parametrize(
-    "damage, quick_verify_notices",
+    "damage, default_verify_notices",
     [(_change_a_value_no_check_reads, False), (_drop_rows, True), (_delete_a_table, True)],
     ids=["changed value: only --deep", "lost rows", "missing file"],
 )
-def test_verify_core_reports_a_damaged_core_file(lake: LakeStore, damage, quick_verify_notices):
+def test_verify_core_reports_a_damaged_core_file(lake: LakeStore, damage, default_verify_notices):
     _populate_valid_clean_lake(lake)
     build_core_tables(lake)
 
     damage(lake)
 
-    _, quick_errors = verify_core_tables(lake)
+    _, default_errors = verify_core_tables(lake)
     _, deep_errors = verify_core_tables(lake, deep=True)
-    assert bool(quick_errors) is quick_verify_notices
+    assert bool(default_errors) is default_verify_notices
     assert deep_errors
 
 
-def test_verify_core_detects_stray_play_parquet(lake: LakeStore):
+def test_verify_core_detects_untracked_play_parquet(lake: LakeStore):
     _populate_valid_clean_lake(lake)
     build_core_tables(lake)
 
-    # An empty stray file does not change row count, so verify must still flag it as untracked.
-    stray_path = lake.core_dir / "play" / "play_1998.parquet"
-    pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet").clear().write_parquet(stray_path)
+    # An empty untracked file does not change row count, so verify must still flag it as untracked.
+    untracked_path = lake.core_dir / "play" / "play_1998.parquet"
+    pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet").clear().write_parquet(untracked_path)
 
     _, errors = verify_core_tables(lake, deep=False)
     assert errors
@@ -1385,10 +1385,10 @@ def test_cross_side_pfr_collision_refused_and_roster_name_rescues_snap(lake: Lak
     build_core_tables(lake)
 
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
-    assert pg.filter(pl.col("player_id") == "00-DEFCB").is_empty()
-    assert pg.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-OAKOL1"))[
-        "offense_snaps"
-    ].to_list() == [60]
+    assert pg.filter(pl.col("gsis_id") == "00-DEFCB").is_empty()
+    assert pg.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-OAKOL1"))["offense_snaps"].to_list() == [
+        60
+    ]
 
 
 def test_wind_outliers_broad_weather_text_and_missing_home_surface_are_fixed(lake: LakeStore):
@@ -1464,10 +1464,10 @@ def test_snap_pct_above_one_clamped_and_zero_snap_rows_dropped(lake: LakeStore):
     build_core_tables(lake)
 
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
-    assert pg.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-LVQB"))["st_pct"].item() == 1.0
-    assert pg.filter(pl.col("player_id") == "00-RESCUE").is_empty()
+    assert pg.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVQB"))["st_pct"].item() == 1.0
+    assert pg.filter(pl.col("gsis_id") == "00-RESCUE").is_empty()
     # A player with a stat line and no snap row keeps NULL snap shares (not clamped to 1.0).
-    no_snap_row = pg.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-INJONLY"))
+    no_snap_row = pg.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-INJONLY"))
     assert no_snap_row.select("offense_pct", "defense_pct", "st_pct").rows() == [(None, None, None)]
 
 
@@ -1522,7 +1522,7 @@ def test_depth_chart_week_dedup_casts_and_expected_nan_guarded(lake: LakeStore):
     assert summary.row_counts_by_table["depth_chart_week"] == 6
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
     assert (
-        pg.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-LVWR"))[
+        pg.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVWR"))[
             "expected_total_fantasy_points"
         ].item()
         is None
@@ -1539,8 +1539,8 @@ def test_interrupted_core_backup_is_recovered_and_untracked_root_file_flagged(la
     build_core_tables(lake)
     assert lake.core_dir.exists() and not lake.core_backup_dir.exists()
 
-    stray_path = lake.core_dir / "stray.parquet"
-    pl.read_parquet(lake.core_dir / "game.parquet").head(1).write_parquet(stray_path)
+    untracked_path = lake.core_dir / "untracked.parquet"
+    pl.read_parquet(lake.core_dir / "game.parquet").head(1).write_parquet(untracked_path)
     _, errors = verify_core_tables(lake, deep=False)
     assert errors
 
@@ -1556,17 +1556,17 @@ def test_vegas_implied_totals_and_vig_free_probabilities(lake: LakeStore):
     expected_home_prob = raw_home / (raw_home + raw_away)
     assert game1["home_implied_total"] == pytest.approx(21.0)
     assert game1["away_implied_total"] == pytest.approx(24.5)
-    assert game1["home_win_prob_novig"] == pytest.approx(expected_home_prob)
-    assert game1["away_win_prob_novig"] == pytest.approx(1.0 - expected_home_prob)
+    assert game1["home_vig_free_win_probability"] == pytest.approx(expected_home_prob)
+    assert game1["away_vig_free_win_probability"] == pytest.approx(1.0 - expected_home_prob)
 
     team_games = pl.read_parquet(lake.core_dir / "team_game.parquet")
     lv_row = team_games.filter((pl.col("game_id") == GAME_1) & (pl.col("team") == "LV")).row(0, named=True)
     assert lv_row["team_implied_total"] == pytest.approx(21.0)
     assert lv_row["opponent_implied_total"] == pytest.approx(24.5)
-    assert lv_row["team_win_prob_novig"] == pytest.approx(expected_home_prob)
+    assert lv_row["team_vig_free_win_probability"] == pytest.approx(expected_home_prob)
 
 
-def test_fumble_recovery_td_split_and_dst_points_allowed_components(lake: LakeStore):
+def test_fumble_recovery_td_split_and_opponent_non_defense_scoring_components(lake: LakeStore):
     _populate_valid_clean_lake(lake)
 
     sched_path = lake.clean_file_path("schedules", "games.parquet")
@@ -1623,19 +1623,19 @@ def test_fumble_recovery_td_split_and_dst_points_allowed_components(lake: LakeSt
     build_core_tables(lake)
 
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
-    kc_wr = pg.filter(pl.col("player_id") == "00-KCWR").row(0, named=True)
-    lv_rb = pg.filter(pl.col("player_id") == "00-LVRB").row(0, named=True)
+    kc_wr = pg.filter(pl.col("gsis_id") == "00-KCWR").row(0, named=True)
+    lv_rb = pg.filter(pl.col("gsis_id") == "00-LVRB").row(0, named=True)
     assert (kc_wr["offensive_fumble_recovery_tds"], kc_wr["defensive_fumble_recovery_tds"]) == (1, 0)
     assert (lv_rb["offensive_fumble_recovery_tds"], lv_rb["defensive_fumble_recovery_tds"]) == (0, 1)
 
     tg = pl.read_parquet(lake.core_dir / "team_game.parquet").filter(pl.col("game_id") == GAME_1)
     kc_team = tg.filter(pl.col("team") == "KC").row(0, named=True)
     lv_team = tg.filter(pl.col("team") == "LV").row(0, named=True)
-    assert kc_team["opp_def_td_points"] == 6
-    assert kc_team["opp_def_td_pat_points"] == 1
-    assert kc_team["def_fumble_recovery_tds"] == 0
-    assert lv_team["def_fumble_recovery_tds"] == 1
-    assert lv_team["opp_def_td_points"] == 0
+    assert kc_team["opponent_defensive_td_points"] == 6
+    assert kc_team["opponent_defensive_td_pat_points"] == 1
+    assert kc_team["defensive_fumble_recovery_tds"] == 0
+    assert lv_team["defensive_fumble_recovery_tds"] == 1
+    assert lv_team["opponent_defensive_td_points"] == 0
 
 
 def test_depth_chart_snapshot_rescue_and_unified_game_depth_chart(lake: LakeStore):
@@ -1667,7 +1667,7 @@ def test_depth_chart_snapshot_rescue_and_unified_game_depth_chart(lake: LakeStor
     )
     pl.concat([rosters, kicker_roster], how="vertical_relaxed").write_parquet(roster_path)
 
-    snap_path = lake.clean_file_path("depth_charts", "depth_charts_2025.parquet")
+    snap_path = lake.clean_file_path("depth_charts_snapshot", "depth_charts_2025.parquet")
     snaps = pl.read_parquet(snap_path)
     extra_snaps = pl.DataFrame(
         {
@@ -1680,7 +1680,7 @@ def test_depth_chart_snapshot_rescue_and_unified_game_depth_chart(lake: LakeStor
             "pos_grp": ["Special Teams", "Special Teams"],
             "pos_id": ["30", "30"],
             "pos_name": ["Placekicker", "Placekicker"],
-            "pos_abb": ["K", "K"],
+            "pos_abb": ["PK", "PK"],
             "pos_slot": [1, 1],
             "pos_rank": [1, 1],
         }
@@ -1710,7 +1710,7 @@ def test_depth_chart_snapshot_rescue_and_unified_game_depth_chart(lake: LakeStor
     )
     assert pre_k["gsis_id"] == "00-LVK"
     assert pre_k["player_name"] == "LV K"
-    assert pre_k["pos_abb"] == "PK"
+    assert pre_k["pos_abb"] == "K"
 
     game_dc = pl.read_parquet(lake.core_dir / "game_depth_chart.parquet")
     lv_game_dc = game_dc.filter((pl.col("game_id") == GAME_1) & (pl.col("team") == "LV"))
@@ -1761,7 +1761,7 @@ def test_play_gates_was_pressure_and_ftn_read_thrown_and_cleans_injury_labels(la
     assert pass_play["ftn_read_thrown"] == "x"
 
     lv_status = (
-        pl.read_parquet(lake.core_dir / "player_week_status.parquet")
+        pl.read_parquet(lake.core_dir / "player_week_availability.parquet")
         .filter(pl.col("gsis_id") == "00-LVQB")
         .row(0, named=True)
     )
@@ -1796,7 +1796,7 @@ def test_recent_missing_game_defers_core_build_and_leaves_published_core_untouch
     assert _hash_core_files(lake) == published_hashes
 
 
-def test_sync_heals_damaged_core_and_defers_with_exit_2_on_recent_lag(lake: LakeStore, tmp_path: Path, monkeypatch):
+def test_sync_heals_damaged_core_and_defers_with_exit_3_on_recent_lag(lake: LakeStore, tmp_path: Path, monkeypatch):
     _populate_valid_clean_lake(lake)
     upstream_dir = tmp_path / "upstream"
     (upstream_dir / "schedules").mkdir(parents=True)
@@ -1807,9 +1807,9 @@ def test_sync_heals_damaged_core_and_defers_with_exit_2_on_recent_lag(lake: Lake
     catalog_path.write_text(
         yaml.safe_dump(
             {
-                "source": {"repo": "example/repo"},
+                "default_repo": "example/repo",
                 "datasets": {
-                    "schedules": {"release": "schedules", "file": "games.parquet", "key": ["game_id"]},
+                    "schedules": {"release": "schedules", "file_pattern": "games.parquet", "key": ["game_id"]},
                 },
             }
         )
@@ -1818,13 +1818,13 @@ def test_sync_heals_damaged_core_and_defers_with_exit_2_on_recent_lag(lake: Lake
     monkeypatch.setenv("NFL_LAKE_SOURCE_DIR", str(upstream_dir))
     monkeypatch.delenv("LOG_LEVEL", raising=False)
 
-    main(["--catalog", str(catalog_path), "sync"])
+    main(["sync", "--catalog", str(catalog_path)])
     assert core_needs_rebuild(lake) is None
     assert verify_core_tables(lake) == (9, [])
 
     (lake.core_dir / "game.parquet").unlink()
     assert core_needs_rebuild(lake) is not None
-    main(["--catalog", str(catalog_path), "sync"])
+    main(["sync", "--catalog", str(catalog_path)])
     assert core_needs_rebuild(lake) is None
     assert verify_core_tables(lake) == (9, [])
 
@@ -1843,8 +1843,8 @@ def test_sync_heals_damaged_core_and_defers_with_exit_2_on_recent_lag(lake: Lake
 
     published_hashes = _hash_core_files(lake)
     with pytest.raises(SystemExit) as exit_info:
-        main(["--catalog", str(catalog_path), "sync"])
-    assert exit_info.value.code == 2
+        main(["sync", "--catalog", str(catalog_path)])
+    assert exit_info.value.code == 3
     assert _hash_core_files(lake) == published_hashes
 
 
@@ -1868,18 +1868,19 @@ def test_build_core_writes_quality_report_and_dry_run_does_not(lake: LakeStore, 
     assert report.checks_run == len(first_summary.report.outcomes)
     assert report.error_count == 0
     assert report.warning_count == 0
-    assert set(report.tables) == set(first_summary.row_counts_by_table)
-    assert report.tables["game"].rows == 2
-    assert report.tables["game"].season_min == 2025
-    assert report.tables["game"].season_max == 2025
-    assert report.tables["game"].null_rates["kickoff_utc"] == 0.0
-    assert report.changes is None
+    assert all(check.outcome == "pass" for check in report.checks)
+    assert set(report.table_profiles) == set(first_summary.row_counts_by_table)
+    assert report.table_profiles["game"].rows == 2
+    assert report.table_profiles["game"].season_min == 2025
+    assert report.table_profiles["game"].season_max == 2025
+    assert report.table_profiles["game"].null_rates["kickoff_utc"] == 0.0
+    assert report.table_changes is None
 
     build_core_tables(lake)
     second_report = lake.load_quality_report()
-    assert second_report is not None and second_report.changes is not None
-    assert set(second_report.changes) == set(first_summary.row_counts_by_table)
-    assert all(change.changed_rows == 0 for change in second_report.changes.values())
+    assert second_report is not None and second_report.table_changes is not None
+    assert set(second_report.table_changes) == set(first_summary.row_counts_by_table)
+    assert all(change.changed_rows == 0 for change in second_report.table_changes.values())
 
     capsys.readouterr()
     main(["status"])

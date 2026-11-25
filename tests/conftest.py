@@ -1,6 +1,6 @@
 """Shared fixtures: a fake nflverse on disk, an empty lake, and a catalog builder.
 
-The tests check what a run did: which files are on disk, what was fetched and built, which exit code came back.
+The tests check what a run did: which files are on disk, what was fetched and published, which exit code came back.
 None of them matches the wording of a message, so each bad input has exactly one fault.
 """
 
@@ -13,7 +13,7 @@ import pytest
 from hypothesis import settings
 
 from nfl_lake.catalog import Catalog
-from nfl_lake.source import LocalDirSource
+from nfl_lake.source import LocalFolderSource
 from nfl_lake.store import LakeStore
 
 # Hypothesis fails an example that runs long. The first polars call in a process does, so the limit is off.
@@ -69,17 +69,17 @@ class FakeUpstream:
         frame: pl.DataFrame,
         metadata: dict[str, str] | None = None,
     ) -> Path:
-        asset_path = self.root_dir / release_tag / filename
-        asset_path.parent.mkdir(parents=True, exist_ok=True)
-        frame.write_parquet(asset_path, metadata=metadata)
-        return asset_path
+        file_path = self.root_dir / release_tag / filename
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        frame.write_parquet(file_path, metadata=metadata)
+        return file_path
 
     def remove(self, release_tag: str, filename: str) -> None:
         (self.root_dir / release_tag / filename).unlink()
 
     @property
-    def source(self) -> LocalDirSource:
-        return LocalDirSource(self.root_dir)
+    def source(self) -> LocalFolderSource:
+        return LocalFolderSource(self.root_dir)
 
 
 @pytest.fixture
@@ -92,14 +92,14 @@ def lake(tmp_path: Path) -> LakeStore:
     return LakeStore(tmp_path / "lake")
 
 
-def build_catalog(**datasets: dict) -> Catalog:
-    return Catalog.model_validate({"source": {"repo": "example/repo"}, "datasets": datasets})
+def make_catalog(**datasets: dict) -> Catalog:
+    return Catalog.model_validate({"default_repo": "example/repo", "datasets": datasets})
 
 
 # A seasonal dataset shaped like nflverse player stats.
 STATS_DATASET_SPEC = {
     "release": "stats_player",
-    "file": "stats_player_week_{season}.parquet",
+    "file_pattern": "stats_player_week_{season}.parquet",
     "min_season": 2020,
     "key": ["player_id", "game_id"],
 }
@@ -107,7 +107,7 @@ STATS_FILENAME = "stats_player_week_2024.parquet"
 STATS_FILE_ID = f"stats/{STATS_FILENAME}"
 
 # A single-file dataset shaped like the nflverse schedule.
-GAMES_DATASET_SPEC = {"release": "schedules", "file": "games.parquet", "key": ["game_id"]}
+GAMES_DATASET_SPEC = {"release": "schedules", "file_pattern": "games.parquet", "key": ["game_id"]}
 GAMES_FILE_ID = "games/games.parquet"
 
 

@@ -1,9 +1,9 @@
-"""Turn one raw file into its clean version, or raise ContractError saying why it cannot be published.
+"""Apply a dataset's clean contract to one raw file, or raise ContractError saying why it cannot be published.
 
 The clean file keeps the raw columns and types, sorted by key. Rows that repeat another row in every column
 are dropped when the catalog says so, rows with a null or empty key are set aside when it allows it, and
-repeated keys are resolved by `keep_last_by`. The build fails if the key is still not unique and non-null,
-or if, against the published version, the file lost more than `max_row_drop` of its rows, lost a column or
+repeated keys are resolved by `keep_last_by`. The contract fails if the key is still not unique and non-null,
+or if, against the published version, the file lost more than `max_row_drop_share` of its rows, lost a column or
 changed a column type (the last two pass with accept_schema_change).
 """
 
@@ -17,6 +17,9 @@ import polars as pl
 
 from .catalog import Dataset
 
+# Bump when apply_clean_contract changes what it writes, so every clean file is republished on the next run.
+CLEAN_BUILD_VERSION = 1
+
 
 class ContractError(Exception):
     pass
@@ -28,17 +31,35 @@ class KeyViolationCounts(NamedTuple):
 
 
 @dataclass
-class CleanBuildResult:
+class CleanContractResult:
     clean_frame: pl.DataFrame
-    rejected_frame: pl.DataFrame | None
+    set_aside_frame: pl.DataFrame | None
     input_row_count: int
-    deduped_row_count: int
-    column_schema: list[list[str]]  # [column_name, dtype] pairs, as stored in clean_state.json
+    dropped_duplicate_row_count: int
+    resolved_key_conflict_count: int
+    column_schema: list[list[str]]  # [column_name, dtype] pairs, as stored in ingest_manifest.json
     notes: list[str]
 
     @property
-    def rejected_row_count(self) -> int:
-        return 0 if self.rejected_frame is None else self.rejected_frame.height
+    def set_aside_row_count(self) -> int:
+        return 0 if self.set_aside_frame is None else self.set_aside_frame.height
+
+    @property
+    def deduped_row_count(self) -> int:
+        return self.dropped_duplicate_row_count + self.resolved_key_conflict_count
+
+
+def dataset_clean_contract(dataset: Dataset) -> dict:
+    """Rules that shape the clean file; stored in ingest_manifest.json so any change forces a republish."""
+    contract = {
+        "clean_build_version": CLEAN_BUILD_VERSION,
+        "key": list(dataset.key),
+        "set_aside_null_keys": dataset.set_aside_null_keys,
+        "keep_last_by": dataset.keep_last_by,
+    }
+    if dataset.drop_exact_duplicates:
+        contract["drop_exact_duplicates"] = True
+    return contract
 
 
 def _any_key_is_null_expr(key_columns: Sequence[str]) -> pl.Expr:
@@ -73,41 +94,45 @@ def count_key_violations(frame: pl.DataFrame, key_columns: Sequence[str]) -> Key
     )
 
 
-def _enforce_key_rules(raw_frame: pl.DataFrame, dataset: Dataset) -> tuple[pl.DataFrame, pl.DataFrame | None, int]:
-    """Enforce null-key handling and deduplication. Returns (clean_frame, rejected_frame, deduped_count)."""
-    key_columns = dataset.key_columns
+def _enforce_key_rules(raw_frame: pl.DataFrame, dataset: Dataset) -> tuple[pl.DataFrame, pl.DataFrame | None, int, int]:
+    """Enforce null-key handling and deduplication.
+
+    Returns (clean_frame, set_aside_frame, dropped_duplicate_row_count, resolved_key_conflict_count).
+    """
+    key_columns = dataset.key
     missing_key_columns = [col_name for col_name in key_columns if col_name not in raw_frame.columns]
     if missing_key_columns:
         raise ContractError(f"key column(s) missing from the file: {', '.join(missing_key_columns)}")
 
     clean_frame = raw_frame.unique(maintain_order=True) if dataset.drop_exact_duplicates else raw_frame
-    deduped_row_count = raw_frame.height - clean_frame.height
+    dropped_duplicate_row_count = raw_frame.height - clean_frame.height
     clean_frame = _normalize_blank_key_strings(clean_frame, key_columns)
     null_key_mask = clean_frame.select(_any_key_is_null_expr(key_columns)).to_series()
     null_key_row_count = int(null_key_mask.sum())
-    rejected_frame: pl.DataFrame | None = None
+    set_aside_frame: pl.DataFrame | None = None
     if null_key_row_count:
-        if not dataset.reject_null_keys:
+        if not dataset.set_aside_null_keys:
             raise ContractError(
                 f"{null_key_row_count} row(s) have a null key column ({', '.join(key_columns)}). "
-                "Set reject_null_keys in the catalog if such rows should be set aside."
+                "Set set_aside_null_keys in the catalog if such rows should be set aside."
             )
-        rejected_row_share = null_key_row_count / raw_frame.height
-        if rejected_row_share > dataset.max_reject_share:
+        set_aside_share = null_key_row_count / raw_frame.height
+        if set_aside_share > dataset.max_set_aside_share:
             raise ContractError(
-                f"{null_key_row_count} of {raw_frame.height} rows ({rejected_row_share:.1%}) have a null key, "
-                f"above the {dataset.max_reject_share:.1%} limit"
+                f"{null_key_row_count} of {raw_frame.height} rows ({set_aside_share:.1%}) have a null key, "
+                f"above the {dataset.max_set_aside_share:.1%} limit"
             )
-        rejected_frame = clean_frame.filter(null_key_mask)
+        set_aside_frame = clean_frame.filter(null_key_mask)
         clean_frame = clean_frame.filter(~null_key_mask)
 
     order_column = dataset.keep_last_by
+    resolved_key_conflict_count = 0
     if order_column and order_column in clean_frame.columns:
         row_count_before_dedup = clean_frame.height
         clean_frame = clean_frame.sort(order_column, nulls_last=False, maintain_order=True).unique(
             subset=key_columns, keep="last", maintain_order=True
         )
-        deduped_row_count += row_count_before_dedup - clean_frame.height
+        resolved_key_conflict_count = row_count_before_dedup - clean_frame.height
     else:
         duplicate_key_rows = _count_duplicate_keys(clean_frame.select(key_columns))
         if duplicate_key_rows:
@@ -125,25 +150,25 @@ def _enforce_key_rules(raw_frame: pl.DataFrame, dataset: Dataset) -> tuple[pl.Da
     if clean_frame.height == 0:
         raise ContractError("no rows left to publish")
 
-    return clean_frame.sort(key_columns), rejected_frame, deduped_row_count
+    return clean_frame.sort(key_columns), set_aside_frame, dropped_duplicate_row_count, resolved_key_conflict_count
 
 
-def _check_against_previous(
+def _guard_against_previous(
     row_count: int,
     column_schema: list[list[str]],
     dataset: Dataset,
-    previous_clean_state: dict,
+    previous_manifest_entry: dict,
     accept_schema_change: bool,
 ) -> list[str]:
-    """Compare rebuilt rows and schema against the previously published version. Returns schema notes."""
-    previous_row_count = previous_clean_state["rows"]
-    if row_count < previous_row_count * (1 - dataset.max_row_drop):
+    """Compare clean rows and schema against the previously published version. Returns schema notes."""
+    previous_row_count = previous_manifest_entry["clean_rows"]
+    if row_count < previous_row_count * (1 - dataset.max_row_drop_share):
         raise ContractError(
             f"rows fell from {previous_row_count} to {row_count}, more than the "
-            f"{dataset.max_row_drop:.1%} allowed. Upstream may have published a truncated file."
+            f"{dataset.max_row_drop_share:.1%} allowed. Upstream may have published a truncated file."
         )
 
-    previous_column_types = dict(previous_clean_state["columns"])
+    previous_column_types = dict(previous_manifest_entry["columns"])
     current_column_types = dict(column_schema)
     removed_columns = [col_name for col_name in previous_column_types if col_name not in current_column_types]
     retyped_columns = [
@@ -175,28 +200,33 @@ def _check_against_previous(
     return notes
 
 
-def build_clean(
+def apply_clean_contract(
     raw_frame: pl.DataFrame,
     dataset: Dataset,
-    previous_clean_state: dict | None,
+    previous_manifest_entry: dict | None,
     accept_schema_change: bool,
-) -> CleanBuildResult:
+) -> CleanContractResult:
     """Apply a dataset's contract to one raw frame.
 
-    `previous_clean_state` is the clean_state.json record of the currently published version, if one exists.
+    `previous_manifest_entry` is the ingest_manifest.json record of the currently published version, if one exists.
     """
-    clean_frame, rejected_frame, deduped_row_count = _enforce_key_rules(raw_frame, dataset)
+    clean_frame, set_aside_frame, dropped_duplicate_row_count, resolved_key_conflict_count = _enforce_key_rules(
+        raw_frame, dataset
+    )
     column_schema = [[col_name, str(dtype)] for col_name, dtype in clean_frame.schema.items()]
     notes = (
-        _check_against_previous(clean_frame.height, column_schema, dataset, previous_clean_state, accept_schema_change)
-        if previous_clean_state
+        _guard_against_previous(
+            clean_frame.height, column_schema, dataset, previous_manifest_entry, accept_schema_change
+        )
+        if previous_manifest_entry
         else []
     )
-    return CleanBuildResult(
+    return CleanContractResult(
         clean_frame=clean_frame,
-        rejected_frame=rejected_frame,
+        set_aside_frame=set_aside_frame,
         input_row_count=raw_frame.height,
-        deduped_row_count=deduped_row_count,
+        dropped_duplicate_row_count=dropped_duplicate_row_count,
+        resolved_key_conflict_count=resolved_key_conflict_count,
         column_schema=column_schema,
         notes=notes,
     )

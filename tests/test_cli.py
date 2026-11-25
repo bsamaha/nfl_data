@@ -12,13 +12,15 @@ from conftest import (
     GAMES_DATASET_SPEC,
     STATS_DATASET_SPEC,
     STATS_FILENAME,
-    build_catalog,
+    make_catalog,
     make_stats_frame,
 )
 
 from nfl_lake.cli import main
 from nfl_lake.pipeline import run_update
 from nfl_lake.store import LakeLocked, LakeStore
+
+CATALOG_COMMANDS = {"update", "sync", "status", "verify"}
 
 
 @dataclass(frozen=True)
@@ -34,11 +36,11 @@ class CliResult:
 
 @pytest.fixture
 def make_cli(tmp_path, upstream, lake, monkeypatch, capsys):
-    """Build a CLI caller for a catalog of the given datasets, pointed at the test lake and upstream."""
+    """Build a CLI runner for a catalog of the given datasets, pointed at the test lake and upstream."""
 
-    def create_caller(**datasets):
+    def create_cli(**datasets):
         catalog_path = tmp_path / "datasets.yml"
-        catalog_path.write_text(yaml.safe_dump(build_catalog(**datasets).model_dump(mode="json")))
+        catalog_path.write_text(yaml.safe_dump(make_catalog(**datasets).model_dump(mode="json")))
         monkeypatch.setenv("NFL_LAKE_ROOT", str(lake.root_dir))
         monkeypatch.setenv("NFL_LAKE_SOURCE_DIR", str(upstream.root_dir))
         monkeypatch.delenv("LOG_LEVEL", raising=False)  # the developer's own setting must not decide a test
@@ -46,8 +48,11 @@ def make_cli(tmp_path, upstream, lake, monkeypatch, capsys):
         def invoke(*args: str) -> CliResult:
             capsys.readouterr()
             exit_code = 0
+            cli_args = list(args)
+            if cli_args and cli_args[0] in CATALOG_COMMANDS and "--catalog" not in cli_args:
+                cli_args = [cli_args[0], "--catalog", str(catalog_path), *cli_args[1:]]
             try:
-                main(["--catalog", str(catalog_path), *args])
+                main(cli_args)
             except SystemExit as exit_signal:
                 exit_code = exit_signal.code if isinstance(exit_signal.code, int) else 1
             captured = capsys.readouterr()
@@ -55,7 +60,7 @@ def make_cli(tmp_path, upstream, lake, monkeypatch, capsys):
 
         return invoke
 
-    return create_caller
+    return create_cli
 
 
 @pytest.fixture
@@ -90,7 +95,7 @@ def test_progress_still_reaches_stderr_after_a_command_has_finished(cli, upstrea
         assert command_succeeded(cli("update", "--dry-run"))
     temporary_stderr.close()
 
-    run_update(build_catalog(stats=STATS_DATASET_SPEC), upstream.source, lake)  # logs its progress
+    run_update(make_catalog(stats=STATS_DATASET_SPEC), upstream.source, lake)  # logs its progress
 
     progress = capsys.readouterr().err
     assert progress and "Traceback" not in progress
@@ -117,11 +122,14 @@ def test_run_log_line_cut_short_by_a_kill_costs_only_that_line(cli, upstream, la
     assert [run["fetched"] for run in lake.load_run_records()] == [1, 0]
 
 
-@pytest.mark.parametrize("damaged_state", ["[]", '{"stats/a.parquet": {}}'], ids=["not entries", "an emptied entry"])
-def test_clean_state_of_the_wrong_shape_is_refused_by_every_command_that_reads_it(cli, upstream, lake, damaged_state):
+@pytest.mark.parametrize("damaged_manifest", ["[]", '{"stats/a.parquet": {}}'], ids=["not entries", "an emptied entry"])
+def test_ingest_manifest_of_the_wrong_shape_is_refused_by_every_command_that_reads_it(
+    cli, upstream, lake, damaged_manifest
+):
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
     assert command_succeeded(cli("update"))
-    (lake.manifest_dir / "clean_state.json").write_text(damaged_state)  # valid JSON, as a slip in a hand edit leaves it
+    # valid JSON, as a slip in a hand edit leaves it
+    (lake.manifest_dir / "ingest_manifest.json").write_text(damaged_manifest)
     for command in (("status",), ("verify",), ("update", "--dry-run"), ("update",)):
         result = cli(*command)
         assert command_refused(result), (command, result.output)
@@ -154,8 +162,10 @@ def test_bad_arguments_are_refused(cli, upstream, lake):
         ("update", "--skip", " "),
         ("update", "--workers", "0"),
         ("verify", "--datasets", ","),
+        ("build-core", "--catalog", "catalog/datasets.yml"),
+        ("unlock", "--catalog", "catalog/datasets.yml"),
     ]
-    # no command, a shortened option, not a season, out-of-range workers, and empty options
+    # no command, a shortened option, not a season, out-of-range workers, empty options, and --catalog on non-catalog cmds
     for args in invalid_invocations:
         result = cli(*args)
         assert command_refused(result, exit_code=2), (args, result.output)
@@ -228,7 +238,7 @@ def test_verify_exits_1_on_damage(cli, upstream, lake):
 
 
 @pytest.mark.parametrize(
-    "corrupt_catalog",
+    "damaged_catalog",
     [
         lambda catalog_path: catalog_path.unlink(),
         lambda catalog_path: catalog_path.write_text("datasets: [unclosed"),
@@ -236,9 +246,9 @@ def test_verify_exits_1_on_damage(cli, upstream, lake):
     ],
     ids=["no such file", "not YAML", "an unknown setting"],
 )
-def test_unreadable_catalog_stops_every_command_that_reads_it(make_cli, tmp_path, lake, corrupt_catalog):
+def test_unreadable_catalog_stops_every_command_that_reads_it(make_cli, tmp_path, lake, damaged_catalog):
     cli = make_cli(stats=STATS_DATASET_SPEC)
-    corrupt_catalog(tmp_path / "datasets.yml")
+    damaged_catalog(tmp_path / "datasets.yml")
     for command in ("update", "status", "verify"):
         result = cli(command)
         assert command_refused(result), (command, result.output)
@@ -294,7 +304,7 @@ def test_dead_pid_lock_is_auto_cleared_while_live_pid_is_refused(lake: LakeStore
 
 
 def test_sync_dry_run_succeeds_and_continues_past_single_dataset_failure(make_cli, upstream, lake):
-    caller = make_cli(stats=STATS_DATASET_SPEC, games=GAMES_DATASET_SPEC)
+    cli = make_cli(stats=STATS_DATASET_SPEC, games=GAMES_DATASET_SPEC)
     upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
     upstream.put(
         "schedules",
@@ -302,10 +312,10 @@ def test_sync_dry_run_succeeds_and_continues_past_single_dataset_failure(make_cl
         pl.DataFrame({"game_id": ["2024_01_BUF_MIA"], "season": [2024], "week": [1]}),
     )
 
-    dry_result = caller("sync", "--dry-run")
+    dry_result = cli("sync", "--dry-run")
     assert command_succeeded(dry_result), dry_result.output
 
-    sync_result = caller("sync")
+    sync_result = cli("sync")
     assert command_refused(sync_result, 1)
     assert (lake.clean_dir / "games" / "games.parquet").exists()
     assert not (lake.clean_dir / "stats" / STATS_FILENAME).exists()

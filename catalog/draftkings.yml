@@ -5,32 +5,32 @@
 # Points for offensive players. The same in classic, showdown and best ball.
 offense:
   passing_yards: 0.04  # per yard
-  passing_td: 4
-  passing_300_bonus: {threshold: 300, points: 3}
-  interception: -1
+  passing_tds: 4
+  passing_300_yards_bonus: {threshold: 300, points: 3}
+  passing_interceptions: -1
   rushing_yards: 0.1  # per yard
-  rushing_td: 6
-  rushing_100_bonus: {threshold: 100, points: 3}
+  rushing_tds: 6
+  rushing_100_yards_bonus: {threshold: 100, points: 3}
   receiving_yards: 0.1  # per yard
-  receiving_td: 6
-  receiving_100_bonus: {threshold: 100, points: 3}
-  reception: 1
-  fumble_lost: -1
-  two_point_conversion: 2  # pass, run or catch
-  return_td: 6  # punt, kickoff or field goal return
-  offensive_fumble_recovery_td: 6
+  receiving_tds: 6
+  receiving_100_yards_bonus: {threshold: 100, points: 3}
+  receptions: 1
+  fumbles_lost: -1
+  two_point_conversions: 2  # pass, run or catch
+  return_tds: 6  # punt, kickoff or field goal return
+  offensive_fumble_recovery_tds: 6
 
 # Team defense and special teams. Used in classic and showdown.
 dst:
-  sack: 1
-  interception: 2
-  fumble_recovery: 2
-  safety: 2
-  defensive_td: 6
-  blocked_kick: 2
-  kick_punt_return_td: 6
-  two_point_return: 2
-  points_allowed:
+  sacks: 1
+  interceptions: 2
+  fumble_recoveries: 2
+  safeties: 2
+  defensive_tds: 6
+  blocked_kicks: 2
+  kick_punt_return_tds: 6
+  two_point_returns: 2
+  points_allowed_brackets:
     "0": 10
     "1-6": 7
     "7-13": 4
@@ -44,23 +44,23 @@ kicker:
   fg_0_39: 3
   fg_40_49: 4
   fg_50_plus: 5
-  pat: 1
+  pat_made: 1
 
-contests:
+contest_formats:
   classic:
     salary_cap: 50000
-    slots: {QB: 1, RB: 2, WR: 3, TE: 1, FLEX: 1, DST: 1}
+    lineup_slots: {QB: 1, RB: 2, WR: 3, TE: 1, FLEX: 1, DST: 1}
     flex_positions: [RB, WR, TE]
 
   showdown:
     salary_cap: 50000
     captain_multiplier: {points: 1.5, salary: 1.5}
-    slots: {CPT: 1, FLEX: 5}
+    lineup_slots: {CPT: 1, FLEX: 5}
     flex_positions: [QB, RB, WR, TE, K, DST]  # CPT takes the same positions
 
   bestball:
     roster_size: 20
-    slots: {QB: 1, RB: 2, WR: 3, TE: 1, FLEX: 1}  # the weekly starters
+    starter_slots: {QB: 1, RB: 2, WR: 3, TE: 1, FLEX: 1}  # the weekly starters
     flex_positions: [RB, WR, TE]
     # A scoring period runs Thursday through the following Wednesday. If a team plays twice in a period,
     # only the first full game counts.
@@ -81,7 +81,6 @@ contests:
       - highest cumulative score through all completed rounds
       - earliest draft slot
     draft_limits:  # as labelled 2025-04; not verified
-      min_teams: 2
-      max_qb: 5
-      max_te: 5
-      auto_draft_caps: {QB: 3, RB: 6, WR: 8, TE: 3}
+      min_nfl_teams: 2
+      position_caps: {QB: 5, TE: 5}
+      auto_draft_position_caps: {QB: 3, RB: 6, WR: 8, TE: 3}

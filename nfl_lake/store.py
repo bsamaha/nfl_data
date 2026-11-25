@@ -1,22 +1,23 @@
 """Where things live on disk, and the manifest that records them.
 
-<root>/raw/<dataset>/<file stem>/<upstream time>_<sha12>.parquet   raw snapshots, kept only for `history: all` datasets
+<root>/raw/<dataset>/<file stem>/<upstream time>_<sha12>.parquet   raw snapshots, kept only for `raw_history: all` datasets
 <root>/clean/<dataset>/<file name>                                 latest version, contract applied
-<root>/rejects/<dataset>/<file name>                               rows set aside for a null key
+<root>/set_aside/<dataset>/<file name>                             rows set aside for a null key
 <root>/core/                                                       joined, normalized core tables
-<root>/manifest/clean_state.json                                   what each clean file was built from
+<root>/manifest/ingest_manifest.json                               what each clean file was built from
 <root>/manifest/core_state.json                                    the published core build: tables, checksums, clean inputs
-<root>/manifest/quality_report.json                                cached checks, table profiles, and diffs from the last core build
+<root>/manifest/quality_report.json                                cached checks, table profiles, and table changes from the last core build
 <root>/manifest/listing_cache.json                                 cached GitHub release pages with ETags
 <root>/manifest/runs.jsonl                                         one line per update run
-<root>/_staging/<run_id>/                                          files being fetched and built; removed after the run
-<root>/.update.lock                                                present while an update or core build runs
+<root>/_staging/<run_id>/                                          files being fetched and staged; removed after the run
+<root>/.lake.lock                                                  present while an update or core build runs
 """
 
 from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -30,30 +31,42 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-# What every clean_state.json entry holds, whichever version of the code wrote it.
-_CLEAN_STATE_FIELDS = frozenset(
+# What every ingest_manifest.json entry holds, whichever version of the code wrote it.
+_INGEST_MANIFEST_FIELDS = frozenset(
     {
         "dataset",
-        "asset",
+        "filename",
         "season",
-        "rows",
-        "rejected_rows",
+        "clean_rows",
+        "raw_rows",
+        "set_aside_rows",
         "deduped_rows",
         "columns",
         "contract",
         "clean_sha256",
+        "set_aside_sha256",
         "raw_sha256",
         "raw_size",
+        "raw_path",
         "upstream_updated_at",
-        "built_at",
+        "upstream_built_at",
+        "published_at",
+        "run_id",
     }
 )
 # Fields status expects in a complete runs.jsonl line.
-_RUN_RECORD_FIELDS = frozenset({"run_id", "status", "finished_at", "fetched", "built", "errors"})
+_RUN_RECORD_FIELDS = frozenset(
+    {"run_id", "status", "finished_at", "targeted", "fetched", "published", "skipped", "refreshed", "errors"}
+)
 
 
 class LakeLocked(RuntimeError):
     pass
+
+
+def compute_file_sha256(file_path: Path) -> str:
+    with open(file_path, "rb") as file_handle:
+        return hashlib.file_digest(file_handle, "sha256").hexdigest()
 
 
 class _CoreRecord(BaseModel):
@@ -78,7 +91,7 @@ class CoreState(_CoreRecord):
 class CheckResultRecord(_CoreRecord):
     name: str
     severity: str
-    status: str  # 'pass', 'warn', or 'fail'
+    outcome: str  # 'pass', 'warn', or 'fail'
     description: str
     failure_count: int = Field(ge=0)
     sample_rows: list[dict[str, bool | int | float | str | None]] = Field(default_factory=list)
@@ -108,19 +121,18 @@ class TableChangeRecord(_CoreRecord):
 
 
 class QualityReport(_CoreRecord):
-    """What `manifest/quality_report.json` holds: the checks, table profiles, and diff of the last core build."""
+    """What `manifest/quality_report.json` holds: the checks, table profiles, and table changes of the last core build."""
 
     run_id: str
     generated_at: str
-    core_built_at: str
     code_sha256: str
     passed: bool
     checks_run: int = Field(ge=0)
     error_count: int = Field(ge=0)
     warning_count: int = Field(ge=0)
     checks: list[CheckResultRecord]
-    tables: dict[str, TableQualityRecord]
-    changes: dict[str, TableChangeRecord] | None = None
+    table_profiles: dict[str, TableQualityRecord]
+    table_changes: dict[str, TableChangeRecord] | None = None
 
 
 def utc_now() -> datetime:
@@ -131,25 +143,47 @@ def format_utc_iso(timestamp: datetime) -> str:
     return timestamp.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class _Win32FileTime(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+def _win32_kernel32() -> ctypes.WinDLL:
+    """Return kernel32 with explicit 64-bit HANDLE signatures so ctypes never truncates process handles."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+    kernel32.GetProcessTimes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_Win32FileTime),
+        ctypes.POINTER(_Win32FileTime),
+        ctypes.POINTER(_Win32FileTime),
+        ctypes.POINTER(_Win32FileTime),
+    ]
+    kernel32.GetProcessTimes.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return kernel32
+
+
+def _win32_process_created_100ns(kernel32: ctypes.WinDLL, handle: int) -> int | None:
+    created, exited, kernel, user = _Win32FileTime(), _Win32FileTime(), _Win32FileTime(), _Win32FileTime()
+    if not kernel32.GetProcessTimes(
+        handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)
+    ):
+        return None
+    return (created.dwHighDateTime << 32) | created.dwLowDateTime
+
+
 def _current_process_created_100ns() -> int | None:
     """Process creation timestamp in 100ns ticks on Windows so PID reuse cannot fool lock checks."""
     if os.name != "nt":
         return None
-
-    class _FileTime(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    created, exited, kernel, user = _FileTime(), _FileTime(), _FileTime(), _FileTime()
-    if not kernel32.GetProcessTimes(
-        kernel32.GetCurrentProcess(),
-        ctypes.byref(created),
-        ctypes.byref(exited),
-        ctypes.byref(kernel),
-        ctypes.byref(user),
-    ):
-        return None
-    return (created.dwHighDateTime << 32) | created.dwLowDateTime
+    kernel32 = _win32_kernel32()
+    return _win32_process_created_100ns(kernel32, kernel32.GetCurrentProcess())
 
 
 def is_local_process_alive(lock_info: dict) -> bool:
@@ -161,11 +195,7 @@ def is_local_process_alive(lock_info: dict) -> bool:
     if isinstance(host, str) and host and host != socket.gethostname():
         return True
     if os.name == "nt":
-
-        class _FileTime(ctypes.Structure):
-            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = _win32_kernel32()
         handle = kernel32.OpenProcess(0x1000, False, pid)
         if not handle:
             return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER -> dead PID; access denied -> alive
@@ -175,13 +205,9 @@ def is_local_process_alive(lock_info: dict) -> bool:
                 return False
             recorded_created = lock_info.get("process_created_100ns")
             if isinstance(recorded_created, int) and not isinstance(recorded_created, bool):
-                created, exited, kernel, user = _FileTime(), _FileTime(), _FileTime(), _FileTime()
-                if kernel32.GetProcessTimes(
-                    handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)
-                ):
-                    actual_created = (created.dwHighDateTime << 32) | created.dwLowDateTime
-                    if actual_created != recorded_created:
-                        return False
+                actual_created = _win32_process_created_100ns(kernel32, handle)
+                if actual_created is not None and actual_created != recorded_created:
+                    return False
             return True
         finally:
             kernel32.CloseHandle(handle)
@@ -204,26 +230,26 @@ class LakeStore:
         self.root_dir = Path(root_dir)
         self.raw_dir = self.root_dir / "raw"
         self.clean_dir = self.root_dir / "clean"
-        self.rejects_dir = self.root_dir / "rejects"
+        self.set_aside_dir = self.root_dir / "set_aside"
         self.core_dir = self.root_dir / "core"
         self.manifest_dir = self.root_dir / "manifest"
         self.staging_dir = self.root_dir / "_staging"
         self.core_backup_dir = self.root_dir / "_core_backup"
         self.quarantine_dir = self.root_dir / "_quarantine"
-        self.lock_path = self.root_dir / ".update.lock"
+        self.lock_path = self.root_dir / ".lake.lock"
         self._is_lock_holder_alive = is_lock_holder_alive or is_local_process_alive
 
     # paths ---------------------------------------------------------------------------------
-    def raw_file_path(self, dataset_name: str, asset_filename: str, updated_at: str, sha256: str) -> Path:
-        asset_path = Path(asset_filename)
-        compact_timestamp = re.sub(r"[^0-9TZ]", "", updated_at)  # 2026-11-21T16:46:06Z -> 20261121T164606Z
-        return self.raw_dir / dataset_name / asset_path.stem / f"{compact_timestamp}_{sha256[:12]}{asset_path.suffix}"
+    def raw_file_path(self, dataset_name: str, filename: str, upstream_updated_at: str, sha256: str) -> Path:
+        file_path = Path(filename)
+        compact_timestamp = re.sub(r"[^0-9TZ]", "", upstream_updated_at)  # 2026-11-21T16:46:06Z -> 20261121T164606Z
+        return self.raw_dir / dataset_name / file_path.stem / f"{compact_timestamp}_{sha256[:12]}{file_path.suffix}"
 
-    def clean_file_path(self, dataset_name: str, asset_filename: str) -> Path:
-        return self.clean_dir / dataset_name / asset_filename
+    def clean_file_path(self, dataset_name: str, filename: str) -> Path:
+        return self.clean_dir / dataset_name / filename
 
-    def rejects_file_path(self, dataset_name: str, asset_filename: str) -> Path:
-        return self.rejects_dir / dataset_name / asset_filename
+    def set_aside_file_path(self, dataset_name: str, filename: str) -> Path:
+        return self.set_aside_dir / dataset_name / filename
 
     def relative_posix_path(self, path: Path) -> str:
         return path.relative_to(self.root_dir).as_posix()
@@ -255,22 +281,22 @@ class LakeStore:
                         run_records.append(record)
         return run_records
 
-    def load_clean_state(self) -> dict[str, dict]:
+    def load_ingest_manifest(self) -> dict[str, dict]:
         """The record of every published file. Hand edits are expected, so its shape is checked, not only its JSON."""
-        state_path = self.manifest_dir / "clean_state.json"
-        if not state_path.exists():
+        manifest_path = self.manifest_dir / "ingest_manifest.json"
+        if not manifest_path.exists():
             return {}
         try:
-            clean_state = json.loads(state_path.read_text(encoding="utf-8"))
-            for file_id, entry in clean_state.items():
-                if missing_fields := _CLEAN_STATE_FIELDS - entry.keys():
+            ingest_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for file_id, entry in ingest_manifest.items():
+                if missing_fields := _INGEST_MANIFEST_FIELDS - entry.keys():
                     raise ValueError(f"the entry for {file_id} lacks {', '.join(sorted(missing_fields))}")
         except (ValueError, AttributeError) as error:  # AttributeError: not an object of objects
-            raise ValueError(f"{state_path} is damaged: {error}") from error
-        return clean_state
+            raise ValueError(f"{manifest_path} is damaged: {error}") from error
+        return ingest_manifest
 
-    def save_clean_state(self, clean_state: dict[str, dict]) -> None:
-        self._write_json_manifest("clean_state.json", clean_state)
+    def save_ingest_manifest(self, ingest_manifest: dict[str, dict]) -> None:
+        self._write_json_manifest("ingest_manifest.json", ingest_manifest)
 
     def load_core_state(self) -> CoreState | None:
         """The record of the published core build, or None when core tables have not been built."""
@@ -288,7 +314,7 @@ class LakeStore:
         self._write_json_manifest("core_state.json", core_state.model_dump())
 
     def load_quality_report(self) -> QualityReport | None:
-        """The scorecard written by the last published core build, or None when absent."""
+        """The quality report written by the last published core build, or None when absent."""
         report_path = self.manifest_dir / "quality_report.json"
         if not report_path.exists():
             return None
@@ -296,7 +322,7 @@ class LakeStore:
             return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
         except ValueError as error:
             raise ValueError(
-                f"{report_path} is not a quality scorecard written by build-core; run build-core to replace it"
+                f"{report_path} is not a quality report written by build-core; run build-core to replace it"
             ) from error
 
     def save_quality_report(self, quality_report: QualityReport) -> None:
@@ -305,7 +331,7 @@ class LakeStore:
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = self.manifest_dir / filename
-        if filename == "clean_state.json" and dest_path.exists():
+        if filename == "ingest_manifest.json" and dest_path.exists():
             backup_tmp = self.manifest_dir / f"{filename}.bak.tmp"
             shutil.copy2(dest_path, backup_tmp)
             replace_with_retry(backup_tmp, self.manifest_dir / f"{filename}.bak")
@@ -318,7 +344,7 @@ class LakeStore:
 
     # lock ----------------------------------------------------------------------------------
     def _format_lock_holder(self) -> str:
-        """' (pid N since T)' as written by the update holding the lock, or '' if the file does not say."""
+        """' (pid N since T)' as written by the process holding the lock, or '' if the file does not say."""
         try:
             lock_info = json.loads(self.lock_path.read_text(encoding="utf-8"))
             return f" (pid {lock_info['pid']} since {lock_info['started']})"
@@ -337,7 +363,7 @@ class LakeStore:
             return False
         if self._is_lock_holder_alive(lock_info):
             return False
-        stale_path = self.lock_path.with_name(f".update.lock.stale.{uuid.uuid4().hex[:6]}")
+        stale_path = self.lock_path.with_name(f".lake.lock.stale.{uuid.uuid4().hex[:6]}")
         try:
             os.replace(self.lock_path, stale_path)
         except OSError:
@@ -357,20 +383,20 @@ class LakeStore:
                 if attempt == 0 and self._try_clear_stale_lock():
                     continue
                 raise LakeLocked(
-                    f"{self.lock_path} exists{self._format_lock_holder()}: another update is running, or one was killed. "
-                    "If none is running, clear it with `python -m nfl_lake unlock`."
+                    f"{self.lock_path} exists{self._format_lock_holder()}: another update or core build is running, "
+                    "or one was killed. If none is running, clear it with `python -m nfl_lake unlock`."
                 ) from None
         assert lock_fd is not None
         try:
-            payload: dict[str, object] = {
-                "pid": os.getpid(),
-                "started": format_utc_iso(utc_now()),
-                "host": socket.gethostname(),
-            }
-            created_100ns = _current_process_created_100ns()
-            if created_100ns is not None:
-                payload["process_created_100ns"] = created_100ns
             with os.fdopen(lock_fd, "w") as lock_file:
+                payload: dict[str, object] = {
+                    "pid": os.getpid(),
+                    "started": format_utc_iso(utc_now()),
+                    "host": socket.gethostname(),
+                }
+                created_100ns = _current_process_created_100ns()
+                if created_100ns is not None:
+                    payload["process_created_100ns"] = created_100ns
                 lock_file.write(json.dumps(payload))
             yield
         finally:

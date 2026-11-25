@@ -1,76 +1,75 @@
 # Source contracts for the nflverse and ffverse files this lake ingests.
 # Keys and season ranges come from docs/SOURCE_INVENTORY.md; ingest enforces each key on every run.
-# Unknown settings are rejected when the catalog loads.
+# Unknown settings are refused when the catalog loads.
 #
 # Per dataset:
 #   release                release the files live in; a release name may come from one repository only
-#   repo                   GitHub repository of the release, when it is not source.repo below (owner/name)
-#   file                   file name; {season} marks one file per season
+#   repo                   GitHub repository of the release, when it is not default_repo below (owner/name)
+#   file_pattern           file name; {season} marks one file per season
 #   min_season             first season to ingest (required with {season})
 #   max_season             last season to ingest (with {season}; default: every later season)
 #   key                    columns that identify a row; must be unique and non-null in the clean layer
-#   history                latest (default, clean file only) or all (also keep a raw snapshot of every upstream
-#                          version whose rows differ from the one before). Changing all to latest stops new
+#   raw_history            none (default, clean file only) or all (also keep a raw snapshot of every upstream
+#                          version whose rows differ from the one before). Changing all to none stops new
 #                          snapshots; the ones already under raw/<dataset>/ stay until you delete them.
 #   drop_exact_duplicates  drop each row that repeats another row in every column, before the key is checked
-#   reject_null_keys       set aside rows whose key is null or empty instead of failing the run
+#   set_aside_null_keys    set aside rows whose key is null or empty instead of failing the run
 #   keep_last_by           when a key repeats, keep the row with the highest value of this column
-#   max_row_drop           fail if a rebuilt file loses more than this share of rows (default 0.02)
-#   max_reject_share       fail if more than this share of rows is set aside (default 0.01)
+#   max_row_drop_share     fail if a rebuilt file loses more than this share of rows (default 0.02)
+#   max_set_aside_share    fail if more than this share of rows is set aside (default 0.01)
 
-source:
-  repo: nflverse/nflverse-data
+default_repo: nflverse/nflverse-data
 
 datasets:
   # One row per game, played or scheduled. Lines for upcoming games change, so every version is kept.
   schedules:
     release: schedules
-    file: games.parquet
+    file_pattern: games.parquet
     key: [game_id]
-    history: all
+    raw_history: all
 
   pbp:
     release: pbp
-    file: "play_by_play_{season}.parquet"
+    file_pattern: "play_by_play_{season}.parquet"
     min_season: 1999
     key: [game_id, play_id]
 
   # One row per player per game, all positions. From 2001 on, one row per week has no player; those rows are set aside.
   stats_player_week:
     release: stats_player
-    file: "stats_player_week_{season}.parquet"
+    file_pattern: "stats_player_week_{season}.parquet"
     min_season: 1999
     key: [player_id, game_id]
-    reject_null_keys: true
+    set_aside_null_keys: true
 
   # One row per team per game. 1999 has one row with no team.
   stats_team_week:
     release: stats_team
-    file: "stats_team_week_{season}.parquet"
+    file_pattern: "stats_team_week_{season}.parquet"
     min_season: 1999
     key: [team, game_id]
-    reject_null_keys: true
+    set_aside_null_keys: true
 
   players:
     release: players
-    file: players.parquet
+    file_pattern: players.parquet
     key: [gsis_id]
-    history: all
+    raw_history: all
 
   # Every season before 2016 has hundreds of duplicate rows or more, so ingest starts in 2016.
   # A few rows a season have a null or empty gsis_id; they are set aside.
   weekly_rosters:
     release: weekly_rosters
-    file: "roster_weekly_{season}.parquet"
+    file_pattern: "roster_weekly_{season}.parquet"
     min_season: 2016
     key: [season, week, game_type, team, gsis_id]
-    reject_null_keys: true
-    history: all
+    set_aside_null_keys: true
+    raw_history: all
 
   # The 2012 file is empty upstream. Players carry a PFR id only.
   snap_counts:
     release: snap_counts
-    file: "snap_counts_{season}.parquet"
+    file_pattern: "snap_counts_{season}.parquet"
     min_season: 2013
     key: [game_id, pfr_player_id]
 
@@ -78,16 +77,16 @@ datasets:
   # From 2025 upstream has no timestamp, so every version is kept.
   injuries:
     release: injuries
-    file: "injuries_{season}.parquet"
+    file_pattern: "injuries_{season}.parquet"
     min_season: 2009
     key: [season, game_type, week, team, gsis_id]
     keep_last_by: date_modified
-    history: all
+    raw_history: all
 
   # Timestamped snapshots, 2025 on. The file itself holds every snapshot, so no raw history is kept.
-  depth_charts:
+  depth_charts_snapshot:
     release: depth_charts
-    file: "depth_charts_{season}.parquet"
+    file_pattern: "depth_charts_{season}.parquet"
     min_season: 2025
     key: [dt, team, pos_id, pos_rank]
 
@@ -96,62 +95,62 @@ datasets:
   # aside, 0.6% of rows. Ingest starts in 2016, as weekly_rosters does.
   depth_charts_week:
     release: depth_charts
-    file: "depth_charts_{season}.parquet"
+    file_pattern: "depth_charts_{season}.parquet"
     min_season: 2016
     max_season: 2024
     key: [season, week, game_type, club_code, gsis_id, formation, depth_position, depth_team]
     drop_exact_duplicates: true
-    reject_null_keys: true
+    set_aside_null_keys: true
 
   ngs_passing:
     release: nextgen_stats
-    file: ngs_passing.parquet
+    file_pattern: ngs_passing.parquet
     key: [season, season_type, week, player_gsis_id]
 
   ngs_rushing:
     release: nextgen_stats
-    file: ngs_rushing.parquet
+    file_pattern: ngs_rushing.parquet
     key: [season, season_type, week, player_gsis_id]
 
   ngs_receiving:
     release: nextgen_stats
-    file: ngs_receiving.parquet
+    file_pattern: ngs_receiving.parquet
     key: [season, season_type, week, player_gsis_id]
 
   # Published only after the postseason, so the season in progress has no file.
   pbp_participation:
     release: pbp_participation
-    file: "pbp_participation_{season}.parquet"
+    file_pattern: "pbp_participation_{season}.parquet"
     min_season: 2016
     key: [nflverse_game_id, play_id]
 
   ftn_charting:
     release: ftn_charting
-    file: "ftn_charting_{season}.parquet"
+    file_pattern: "ftn_charting_{season}.parquet"
     min_season: 2022
     key: [nflverse_game_id, nflverse_play_id]
 
   pfr_week_pass:
     release: pfr_advstats
-    file: "advstats_week_pass_{season}.parquet"
+    file_pattern: "advstats_week_pass_{season}.parquet"
     min_season: 2018
     key: [game_id, pfr_player_id]
 
   pfr_week_rush:
     release: pfr_advstats
-    file: "advstats_week_rush_{season}.parquet"
+    file_pattern: "advstats_week_rush_{season}.parquet"
     min_season: 2018
     key: [game_id, pfr_player_id]
 
   pfr_week_rec:
     release: pfr_advstats
-    file: "advstats_week_rec_{season}.parquet"
+    file_pattern: "advstats_week_rec_{season}.parquet"
     min_season: 2018
     key: [game_id, pfr_player_id]
 
   pfr_week_def:
     release: pfr_advstats
-    file: "advstats_week_def_{season}.parquet"
+    file_pattern: "advstats_week_def_{season}.parquet"
     min_season: 2018
     key: [game_id, pfr_player_id]
 
@@ -161,8 +160,8 @@ datasets:
   expected_fantasy_points_week:
     repo: ffverse/ffopportunity
     release: latest-data
-    file: "ep_weekly_{season}.parquet"
+    file_pattern: "ep_weekly_{season}.parquet"
     min_season: 2016
     key: [game_id, player_id]
-    reject_null_keys: true
-    max_reject_share: 0.10
+    set_aside_null_keys: true
+    max_set_aside_share: 0.10
