@@ -378,28 +378,32 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 "week": [1, 23, 0],
                 "player_gsis_id": ["00-LVQB", "00-BUFQB", "00-LVQB"],
                 "attempts": [30, 30, 500],
+                # Next Gen Stats writes its percentages from 0 to 100.
+                "aggressiveness": [15.0, 15.0, 15.0],
+                "expected_completion_percentage": [65.0, 65.0, 65.0],
                 **_filler(
                     """avg_time_to_throw avg_completed_air_yards avg_intended_air_yards avg_air_yards_differential
-                    aggressiveness max_completed_air_distance avg_air_yards_to_sticks expected_completion_percentage
-                    completion_percentage_above_expectation avg_air_distance max_air_distance""",
+                    max_completed_air_distance avg_air_yards_to_sticks completion_percentage_above_expectation
+                    avg_air_distance max_air_distance""",
                     1.5,
                     3,
                 ),
             }
         ),
     )
-    for dataset_name, player_ids, stat_columns in [
+    for dataset_name, player_ids, percentage_column, stat_columns in [
         (
             "ngs_rushing",
             ["00-LVRB", "00-BUFRB"],
-            """efficiency percent_attempts_gte_eight_defenders avg_time_to_los expected_rush_yards
-            rush_yards_over_expected rush_yards_over_expected_per_att rush_pct_over_expected""",
+            "percent_attempts_gte_eight_defenders",
+            """efficiency avg_time_to_los expected_rush_yards rush_yards_over_expected rush_yards_over_expected_per_att
+            rush_pct_over_expected""",
         ),
         (
             "ngs_receiving",
             ["00-LVWR", "00-BUFWR"],
-            """avg_cushion avg_separation avg_intended_air_yards percent_share_of_intended_air_yards avg_yac
-            avg_expected_yac avg_yac_above_expectation""",
+            "percent_share_of_intended_air_yards",
+            "avg_cushion avg_separation avg_intended_air_yards avg_yac avg_expected_yac avg_yac_above_expectation",
         ),
     ]:
         _write_clean(
@@ -412,6 +416,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                     "season_type": ["REG", "POST"],
                     "week": [1, 23],
                     "player_gsis_id": player_ids,
+                    percentage_column: [25.0, 25.0],
                     **_filler(stat_columns, 1.5, 2),
                 }
             ),
@@ -536,6 +541,7 @@ def test_build_core_publishes_all_seven_tables_and_normalizes_sources(lake: Lake
     assert buf_qb_sb["has_stat_line"].item() is True
     assert buf_qb_sb["offense_snaps"].item() == 60
     assert buf_qb_sb["ngs_pass_attempts"].item() == 30
+    assert buf_qb_sb["ngs_pass_expected_completion_pct"].item() == 0.65  # 0 to 1, like every share in player_game
     assert buf_qb_sb["pfr_pass_drops"].item() == 2
     assert lv_qb_w1["team"].item() == "LV"
     assert lv_qb_w1["ngs_pass_attempts"].item() == 30

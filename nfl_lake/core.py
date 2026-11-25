@@ -377,6 +377,8 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             FROM listed_snap
             LEFT JOIN reversed_game USING (game_id)
         ),
+        -- Next Gen Stats writes four percentages from 0 to 100. They are divided by 100 so that every share and
+        -- percentage in player_game runs from 0 to 1; CPOE stays in percentage points, as passing_cpoe is.
         ngs_p AS (
             SELECT season, {NGS_WEEK_AS_SCHEDULE_WEEK} AS week, player_gsis_id AS player_id,
                    attempts AS ngs_pass_attempts,
@@ -384,10 +386,10 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
                    avg_completed_air_yards AS ngs_pass_avg_completed_air_yards,
                    avg_intended_air_yards AS ngs_pass_avg_intended_air_yards,
                    avg_air_yards_differential AS ngs_pass_avg_air_yards_differential,
-                   aggressiveness AS ngs_pass_aggressiveness,
+                   aggressiveness / 100 AS ngs_pass_aggressiveness,
                    max_completed_air_distance AS ngs_pass_max_completed_air_distance,
                    avg_air_yards_to_sticks AS ngs_pass_avg_air_yards_to_sticks,
-                   expected_completion_percentage AS ngs_pass_expected_completion_pct,
+                   expected_completion_percentage / 100 AS ngs_pass_expected_completion_pct,
                    completion_percentage_above_expectation AS ngs_pass_cpoe,
                    avg_air_distance AS ngs_pass_avg_air_distance,
                    max_air_distance AS ngs_pass_max_air_distance
@@ -396,7 +398,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
         ngs_ru AS (
             SELECT season, {NGS_WEEK_AS_SCHEDULE_WEEK} AS week, player_gsis_id AS player_id,
                    efficiency AS ngs_rush_efficiency,
-                   percent_attempts_gte_eight_defenders AS ngs_rush_pct_8_box,
+                   percent_attempts_gte_eight_defenders / 100 AS ngs_rush_pct_8_box,
                    avg_time_to_los AS ngs_rush_avg_time_to_los,
                    expected_rush_yards AS ngs_rush_expected_yards,
                    rush_yards_over_expected AS ngs_rush_ryoe,
@@ -409,7 +411,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
                    avg_cushion AS ngs_rec_avg_cushion,
                    avg_separation AS ngs_rec_avg_separation,
                    avg_intended_air_yards AS ngs_rec_avg_intended_air_yards,
-                   percent_share_of_intended_air_yards AS ngs_rec_intended_air_yards_share,
+                   percent_share_of_intended_air_yards / 100 AS ngs_rec_intended_air_yards_share,
                    avg_yac AS ngs_rec_avg_yac,
                    avg_expected_yac AS ngs_rec_avg_expected_yac,
                    avg_yac_above_expectation AS ngs_rec_avg_yac_above_expectation

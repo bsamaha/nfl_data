@@ -120,7 +120,7 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Grain:** one row per player per week, in three files for passing, rushing and receiving. All seasons are in each file.
 - **Key:** `season, season_type, week, player_gsis_id`, unique.
 - **Rows to drop:** `week = 0` rows are season totals (444, 558 and 1,369 rows).
-- **Quirks:** team column is `team_abbr` and uses `LAR` instead of `LA`. Because Next Gen Stats counts the Pro Bowl bye week, Super Bowl rows are numbered one week higher than `schedules` and `stats_player_week` (`week = 22` in 2016–2020 and `week = 23` in 2021+); subtract 1 for Super Bowl rows before joining. The files hold far fewer players than player stats do (704 distinct receivers across all seasons), so treat a missing row as "not published", not as zero.
+- **Quirks:** team column is `team_abbr` and uses `LAR` instead of `LA`. Because Next Gen Stats counts the Pro Bowl bye week, Super Bowl rows are numbered one week higher than `schedules` and `stats_player_week` (`week = 22` in 2016–2020 and `week = 23` in 2021+); subtract 1 for Super Bowl rows before joining. The files hold far fewer players than player stats do (704 distinct receivers across all seasons), so treat a missing row as "not published", not as zero. `aggressiveness`, `expected_completion_percentage`, `percent_attempts_gte_eight_defenders` and `percent_share_of_intended_air_yards` run from 0 to 100, where `rush_pct_over_expected` runs from 0 to 1; `player_game` divides the four by 100.
 
 ### Participation and FTN charting
 

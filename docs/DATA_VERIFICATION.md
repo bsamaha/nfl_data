@@ -166,6 +166,12 @@ Participation comes from another source from the 2023 season on (FTN, as the lic
 - **Not unified:** `offense_formation` is `SHOTGUN`, `SINGLEBACK`, `I_FORM`, `EMPTY`, `PISTOL`, `JUMBO` or `WILDCAT` through 2022 and `SHOTGUN`, `UNDER CENTER` or `PISTOL` from 2023, and `route` changes words too. That `SINGLEBACK`, `I_FORM` and `JUMBO` are under-center formations is an inference, so no shared column is built. `ngs_air_yards` has no values from 2023, and no participation file exists for 2026 yet.
 - **Check:** `core_personnel_counts_steady_across_seasons` fails when, in a season with `1,000` or more pass and run plays with personnel, 1 RB and 1 TE are on less than `40%` or more than `80%` of them, or defenses average fewer than `4.5` or more than `5.2` defensive backs.
 
+### 2.12 Shares, Percentages and Signs in `player_game`
+- **Scale:** snap shares, `target_share`, `air_yards_share`, `fg_pct`, the `pfr_*_pct` columns and `ngs_rush_pct_over_expected` run from 0 to 1. Next Gen Stats writes `aggressiveness`, `expected_completion_percentage`, `percent_attempts_gte_eight_defenders` and `percent_share_of_intended_air_yards` from 0 to 100 (medians `15.2`, `64.5`, `20.0` and `26.1`), and `player_game` divides them by 100. `passing_cpoe` and `ngs_pass_cpoe` stay in percentage points.
+- **Check:** `core_ngs_percentages_from_0_to_1` fails when the median of one of those four leaves `0.05–1`, as it would if upstream changed their scale.
+- **Past 0 and 1:** `air_yards_share` runs from `-3.0` to `4.0` (`10,914` rows outside 0–1, `6,921` of them from 2016) and `wopr` from `-1.82` to `2.90`, because a team's air yards can be near zero or negative. `ngs_rec_intended_air_yards_share` runs from `-0.22` to `1.49`, and `pfr_pass_times_pressured_pct` and `pfr_def_completion_pct` exceed 1 on one row each.
+- **Sign:** `sack_yards_lost` holds `-91` to `0`, the yards play-by-play gives the sacks (Cleveland's three sacks in `2024_13_CLE_DEN` total `-22` in both). `def_sack_yards` is positive.
+
 ---
 
 ## 3. Calibrated check rules
@@ -207,6 +213,7 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 | **Shape & Joins** | `core_keys_unique` | `error` | all | Primary key unique + non-null on all 7 core tables. |
 | **Shape & Joins** | `core_zero_join_fanout` | `error` | all | `count(game) == count(schedules)`, `count(player) == count(players)`, `count(play) == count(pbp)`, `count(depth_chart_snapshot) == count(depth_charts)`, `count(team_game) == 2 * count(played games in game)` (`2016+`). For `player_game`: rows with `has_stat_line` `== count(stats_player_week)`, and all rows `==` the stat lines plus the `snap_counts` rows whose player the build names and who have no stat line in that game (Sections 2.4 and 2.8). |
 | **Shape & Joins** | `core_one_game_per_player_week` | `error` | all | No player has `player_game` rows in two games of one week (Section 2.8). |
+| **Standardization** | `core_ngs_percentages_from_0_to_1` | `error` | all | The median of each of the four Next Gen Stats percentages in `player_game` lies in `0.05–1` (measured: `0.152`, `0.645`, `0.200`, `0.261`; Section 2.12). |
 | **Standardization** | `core_personnel_counts_steady_across_seasons` | `error` | seasons with participation | 1 RB and 1 TE on `40–80%` of pass and run plays, and `4.5–5.2` defensive backs on average (measured: `58.8–64.7%`, `4.77–4.89`; Section 2.11). |
 | **Shape & Joins** | `core_passers_are_quarterbacks_on_the_roster` | `error` | `2016+` | At least `99%` of `player_game` rows with `10` or more pass attempts have `roster_position` `QB` (measured: `100%`; Section 2.9). |
 | **Shape & Joins** | `core_team_game_symmetry` | `error` | `2016+` | Every played game has exactly 2 `team_game` rows (1 home, 1 away) with matching reciprocal `opponent`. |

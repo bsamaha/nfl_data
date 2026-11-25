@@ -540,6 +540,25 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                         OR avg(defense_db_count) NOT BETWEEN 4.5 AND 5.2)
             """,
         ),
+        # Next Gen Stats publishes these four from 0 to 100 and player_game divides them by 100. A median outside
+        # 0.05-1 means upstream changed the scale (measured medians 0.152, 0.645, 0.200 and 0.261).
+        DataCheck(
+            name="core_ngs_percentages_from_0_to_1",
+            severity="error",
+            description="The median of each Next Gen Stats percentage in player_game lies between 0.05 and 1",
+            query=f"""
+                SELECT *
+                FROM (
+                    SELECT median(ngs_pass_aggressiveness) AS pass_aggressiveness,
+                           median(ngs_pass_expected_completion_pct) AS pass_expected_completion,
+                           median(ngs_rush_pct_8_box) AS rush_8_in_the_box,
+                           median(ngs_rec_intended_air_yards_share) AS receiving_intended_air_yards_share
+                    FROM read_parquet('{player_game}')
+                )
+                WHERE NOT (pass_aggressiveness BETWEEN 0.05 AND 1 AND pass_expected_completion BETWEEN 0.05 AND 1
+                           AND rush_8_in_the_box BETWEEN 0.05 AND 1 AND receiving_intended_air_yards_share BETWEEN 0.05 AND 1)
+            """,
+        ),
         DataCheck(
             name="core_team_game_symmetry",
             severity="error",
