@@ -85,7 +85,7 @@ NGS_WEEK_AS_SCHEDULE_WEEK = (
 )
 # Play-by-play's weather text, such as 'Cloudy Temp: 59° F, Humidity: 77%, Wind: SSE 8 mph': degrees and mph.
 TEMPERATURE_IN_WEATHER_TEXT = r"Temp: (-?\d+)"
-WIND_IN_WEATHER_TEXT = r"Wind: [A-Za-z]* ?(\d+) ?mph"
+WIND_IN_WEATHER_TEXT = r"Wind:\s*(?:[A-Za-z/-]+(?:\s+[A-Za-z/-]+)*\s+)?(\d+)(?:\s*-\s*\d+)?\s*(?:gusts?[^,]*?)?\s*mph"
 _SAMPLE_ROW_LIMIT = 5  # failing rows kept from each check to show what failed
 
 
@@ -186,7 +186,7 @@ def clean_text_sql(column_expr: str) -> str:
 def depth_chart_slot_sql(depth_position_expr: str, position_expr: str) -> str:
     """The slot a weekly depth chart lists a player in: upstream's `depth_position`, or the player's position where
     upstream names no slot (a line break and spaces on 1.5% of rows, 2016-2024, most of them third string)."""
-    return f"coalesce({clean_text_sql(depth_position_expr)}, {position_expr})"
+    return f"coalesce({clean_text_sql(depth_position_expr)}, {clean_text_sql(position_expr)})"
 
 
 def normalize_team_sql(column_expr: str) -> str:
@@ -228,13 +228,15 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
                    {normalize_team_sql("sn.team")} AS team,
                    {normalize_team_sql("sn.opponent")} AS opponent,
                    sn.offense_snaps, sn.offense_pct, sn.defense_snaps, sn.defense_pct, sn.st_snaps, sn.st_pct,
-                   sn.player AS snap_name
+                   sn.player AS snap_name, sn.position AS snap_pos
             FROM read_parquet('{snaps}') sn
             JOIN read_parquet('{game}') g USING (game_id)
+            WHERE coalesce(sn.offense_snaps, 0) + coalesce(sn.defense_snaps, 0) + coalesce(sn.st_snaps, 0) > 0
         ),
         roster AS (
             SELECT CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week, {normalize_team_sql("team")} AS team,
-                   NULLIF(gsis_id, '') AS gsis_id, NULLIF(pfr_id, '') AS pfr_id, status
+                   NULLIF(gsis_id, '') AS gsis_id, NULLIF(pfr_id, '') AS pfr_id, status,
+                   NULLIF(trim(full_name), '') AS full_name
             FROM read_parquet('{rosters}', union_by_name=true)
             WHERE NULLIF(gsis_id, '') IS NOT NULL
         ),
@@ -256,10 +258,22 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
                                  WHERE r.season = listing.season AND r.week = listing.week AND r.gsis_id = p.gsis_id
                                    AND r.team IN (listing.team, listing.opponent)
                              )
-                             OR NOT EXISTS (
-                                 SELECT 1 FROM roster r
-                                 WHERE r.season = listing.season AND r.week = listing.week AND r.gsis_id = p.gsis_id
-                                   AND r.status IS DISTINCT FROM 'CUT'
+                             OR (
+                                 NOT EXISTS (
+                                     SELECT 1 FROM roster r
+                                     WHERE r.season = listing.season AND r.week = listing.week AND r.gsis_id = p.gsis_id
+                                       AND r.status IS DISTINCT FROM 'CUT'
+                                 )
+                                 AND NOT (
+                                     listing.season >= {STRICT_MIN_SEASON}
+                                     AND listing.snap_pos IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
+                                     AND p.position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
+                                 )
+                                 AND NOT (
+                                     listing.season >= {STRICT_MIN_SEASON}
+                                     AND listing.snap_pos IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
+                                     AND p.position IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
+                                 )
                              )
                          )
                         THEN p.gsis_id
@@ -283,10 +297,31 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
               )
             QUALIFY count(*) OVER (PARTITION BY named.game_id, named.pfr_id) = 1
                 AND count(*) OVER (PARTITION BY named.game_id, s.player_id) = 1
+        ),
+        after_stat AS (
+            SELECT named.*, coalesce(named.player_id, rescued.player_id) AS resolved_player_id
+            FROM named
+            LEFT JOIN rescued USING (game_id, pfr_id)
+        ),
+        rescued_roster AS (
+            SELECT a.game_id, a.pfr_id, r.gsis_id AS player_id
+            FROM after_stat a
+            JOIN roster r
+              ON r.season = a.season AND r.week = a.week AND r.team = a.team
+             AND lower(r.full_name) = lower(trim(a.snap_name))
+            WHERE a.resolved_player_id IS NULL
+              AND r.full_name IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM after_stat other
+                  WHERE other.game_id = a.game_id AND other.resolved_player_id = r.gsis_id
+              )
+            QUALIFY count(*) OVER (PARTITION BY a.game_id, a.pfr_id) = 1
+                AND count(*) OVER (PARTITION BY a.game_id, r.gsis_id) = 1
         )
-        SELECT named.* EXCLUDE (snap_name, player_id), coalesce(named.player_id, rescued.player_id) AS player_id
-        FROM named
-        LEFT JOIN rescued USING (game_id, pfr_id)
+        SELECT after_stat.* EXCLUDE (snap_name, snap_pos, player_id, resolved_player_id),
+               coalesce(after_stat.resolved_player_id, rescued_roster.player_id) AS player_id
+        FROM after_stat
+        LEFT JOIN rescued_roster USING (game_id, pfr_id)
     """
 
 
@@ -757,14 +792,21 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
         DataCheck(
             name="core_snap_join_coverage",
             severity="error",
-            description=f"At least 99.5% of {STRICT_MIN_SEASON}+ skill-position snap_counts rows resolve to player.gsis_id via pfr_id",
+            description=f"At least 99.5% of {STRICT_MIN_SEASON}+ skill-position snap_counts rows resolve to player.gsis_id",
             query=f"""
-                WITH stats AS (
+                WITH mapped AS (
+                    SELECT game_id, pfr_id, player_id
+                    FROM ({snap_counts_with_player_sql(clean_dir, core_dir)})
+                ),
+                stats AS (
                     SELECT count(*) AS total_rows,
-                           count(*) FILTER (WHERE p.gsis_id IS NOT NULL) AS matched_rows
+                           count(*) FILTER (WHERE m.player_id IS NOT NULL) AS matched_rows
                     FROM read_parquet('{clean_snaps}') sn
-                    LEFT JOIN read_parquet('{player}') p ON NULLIF(sn.pfr_player_id, '') = NULLIF(p.pfr_id, '')
-                    WHERE sn.season >= {STRICT_MIN_SEASON} AND sn.position IN ('QB', 'RB', 'WR', 'TE')
+                    LEFT JOIN mapped m
+                      ON m.game_id = sn.game_id AND m.pfr_id = NULLIF(sn.pfr_player_id, '')
+                    WHERE sn.season >= {STRICT_MIN_SEASON}
+                      AND sn.position IN ('QB', 'RB', 'WR', 'TE')
+                      AND coalesce(sn.offense_snaps, 0) + coalesce(sn.defense_snaps, 0) + coalesce(sn.st_snaps, 0) > 0
                 )
                 SELECT total_rows, matched_rows, round(100.0 * matched_rows / NULLIF(total_rows, 0), 3) AS match_pct
                 FROM stats
@@ -1100,10 +1142,10 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
         DataCheck(
             name="core_stat_ranges_valid",
             severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, completions <= attempts, receptions <= targets, and key stats are non-null and within realistic NFL bounds",
+            description=f"For {STRICT_MIN_SEASON}+, completions <= attempts, receptions <= targets, snap shares in [0, 1], and key stats within realistic NFL bounds",
             query=f"""
                 SELECT game_id, player_id, completions, attempts, receptions, targets,
-                       passing_yards, rushing_yards, receiving_yards, offense_pct
+                       passing_yards, rushing_yards, receiving_yards, offense_pct, defense_pct, st_pct
                 FROM read_parquet('{player_game}')
                 WHERE season >= {STRICT_MIN_SEASON}
                   AND (
@@ -1112,11 +1154,159 @@ def build_core_checks(core_dir: Path, clean_dir: Path, rejects_dir: Path) -> lis
                       OR completions < 0 OR attempts < 0 OR carries < 0 OR receptions < 0 OR targets < 0
                       OR completions > attempts
                       OR receptions > targets
+                      OR fg_made > fg_att
+                      OR pat_made > pat_att
+                      OR sack_yards_lost > 0
+                      OR def_sack_yards < 0
                       OR passing_yards < -50 OR passing_yards > 650
                       OR rushing_yards < -60 OR rushing_yards > 350
                       OR receiving_yards < -50 OR receiving_yards > 380
                       OR (offense_pct IS NOT NULL AND (offense_pct < 0 OR offense_pct > 1))
+                      OR (defense_pct IS NOT NULL AND (defense_pct < 0 OR defense_pct > 1))
+                      OR (st_pct IS NOT NULL AND (st_pct < 0 OR st_pct > 1))
+                      OR (NOT has_stat_line AND coalesce(offense_snaps, 0) + coalesce(defense_snaps, 0) + coalesce(st_snaps, 0) = 0)
                   )
+            """,
+        ),
+        DataCheck(
+            name="core_starting_qb_played",
+            severity="error",
+            description=f"For {STRICT_MIN_SEASON}+, every played game's home_qb_id and away_qb_id played at least one offensive snap",
+            query=f"""
+                WITH starters AS (
+                    SELECT game_id, home_team AS team, home_qb_id AS qb_id
+                    FROM read_parquet('{game}')
+                    WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NOT NULL
+                    UNION ALL
+                    SELECT game_id, away_team, away_qb_id
+                    FROM read_parquet('{game}')
+                    WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NOT NULL
+                )
+                SELECT s.game_id, s.team, s.qb_id, pg.offense_snaps
+                FROM starters s
+                LEFT JOIN read_parquet('{player_game}') pg
+                  ON pg.game_id = s.game_id AND pg.team = s.team AND pg.player_id = s.qb_id
+                WHERE s.qb_id IS NULL OR coalesce(pg.offense_snaps, 0) = 0
+            """,
+        ),
+        DataCheck(
+            name="core_rest_days_match_gameday",
+            severity="error",
+            description=f"For {STRICT_MIN_SEASON}+, home_rest and away_rest equal days since the team's previous game in the season",
+            query=f"""
+                WITH team_games AS (
+                    SELECT game_id, season, gameday, home_team AS team, home_rest AS rest
+                    FROM read_parquet('{game}')
+                    WHERE season >= {STRICT_MIN_SEASON}
+                    UNION ALL
+                    SELECT game_id, season, gameday, away_team, away_rest
+                    FROM read_parquet('{game}')
+                    WHERE season >= {STRICT_MIN_SEASON}
+                ),
+                expected AS (
+                    SELECT game_id, team, rest,
+                           gameday - lag(gameday) OVER (PARTITION BY season, team ORDER BY gameday) AS days_since_last
+                    FROM team_games
+                )
+                SELECT game_id, team, rest, days_since_last
+                FROM expected
+                WHERE days_since_last IS NOT NULL AND rest IS DISTINCT FROM days_since_last
+            """,
+        ),
+        DataCheck(
+            name="core_weather_bounds_valid",
+            severity="error",
+            description="Every game's temp lies in [-25, 125] F and wind lies in [0, 55] mph",
+            query=f"""
+                SELECT game_id, season, temp, wind
+                FROM read_parquet('{game}')
+                WHERE (temp IS NOT NULL AND temp NOT BETWEEN -25 AND 125)
+                   OR (wind IS NOT NULL AND wind NOT BETWEEN 0 AND 55)
+            """,
+        ),
+        DataCheck(
+            name="core_wind_text_agrees_with_schedule",
+            severity="error",
+            description="Where the schedule has a valid wind, the weather text has one for at least 75% of games and agrees within 5 mph for at least 95% of those",
+            query=f"""
+                WITH both_sources AS (
+                    SELECT s.wind AS schedule_wind,
+                           TRY_CAST(regexp_extract(w.weather, '{WIND_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_wind
+                    FROM read_parquet('{clean_schedules}') s
+                    JOIN (SELECT game_id, min(weather) AS weather FROM read_parquet('{clean_pbp}') GROUP BY game_id) w
+                      USING (game_id)
+                    WHERE s.wind IS NOT NULL AND s.wind BETWEEN 0 AND 55
+                )
+                SELECT count(*) AS games_with_schedule_wind, count(text_wind) AS with_text_wind,
+                       count(*) FILTER (WHERE abs(schedule_wind - text_wind) <= 5) AS within_5_mph
+                FROM both_sources
+                HAVING count(*) >= 100
+                   AND (count(text_wind) < 0.75 * count(*)
+                        OR count(*) FILTER (WHERE abs(schedule_wind - text_wind) <= 5) < 0.95 * count(text_wind))
+            """,
+        ),
+        DataCheck(
+            name="core_home_surface_consistent",
+            severity="error",
+            description=f"For {STRICT_MIN_SEASON}+, played Home games have a surface and each (season, stadium_id) has one surface (except 2020 KAN00)",
+            query=f"""
+                SELECT game_id, season, stadium_id, surface
+                FROM read_parquet('{game}')
+                WHERE season >= {STRICT_MIN_SEASON} AND location = 'Home' AND home_score IS NOT NULL AND surface IS NULL
+                UNION ALL
+                SELECT NULL AS game_id, season, stadium_id, string_agg(DISTINCT surface, ', ' ORDER BY surface) AS surface
+                FROM read_parquet('{game}')
+                WHERE season >= {STRICT_MIN_SEASON} AND location = 'Home' AND surface IS NOT NULL
+                  AND NOT (season = 2020 AND stadium_id = 'KAN00')
+                GROUP BY season, stadium_id
+                HAVING count(DISTINCT surface) > 1
+            """,
+        ),
+        DataCheck(
+            name="core_play_stadium_matches_game",
+            severity="error",
+            description="Every play's stadium and game_stadium match its game's stadium",
+            query=f"""
+                SELECT p.game_id, count(*) AS mismatched_plays,
+                       min(p.stadium) AS play_stadium, min(p.game_stadium) AS play_game_stadium, min(g.stadium) AS game_stadium
+                FROM read_parquet('{play}') p
+                JOIN read_parquet('{game}') g USING (game_id)
+                WHERE p.stadium IS DISTINCT FROM g.stadium OR p.game_stadium IS DISTINCT FROM g.stadium
+                GROUP BY p.game_id
+            """,
+        ),
+        DataCheck(
+            name="core_no_nonfinite_floats_in_player_game",
+            severity="error",
+            description="No NaN or Infinity values appear in player_game share, snap, NGS, or expected columns",
+            query=f"""
+                SELECT game_id, player_id
+                FROM read_parquet('{player_game}')
+                WHERE (target_share IS NOT NULL AND NOT isfinite(target_share))
+                   OR (air_yards_share IS NOT NULL AND NOT isfinite(air_yards_share))
+                   OR (wopr IS NOT NULL AND NOT isfinite(wopr))
+                   OR (offense_pct IS NOT NULL AND NOT isfinite(offense_pct))
+                   OR (defense_pct IS NOT NULL AND NOT isfinite(defense_pct))
+                   OR (st_pct IS NOT NULL AND NOT isfinite(st_pct))
+                   OR (expected_total_fantasy_points IS NOT NULL AND NOT isfinite(expected_total_fantasy_points))
+                   OR (expected_receptions IS NOT NULL AND NOT isfinite(expected_receptions))
+                   OR (ngs_pass_cpoe IS NOT NULL AND NOT isfinite(ngs_pass_cpoe))
+                   OR (ngs_rush_ryoe IS NOT NULL AND NOT isfinite(ngs_rush_ryoe))
+                   OR (ngs_rec_avg_separation IS NOT NULL AND NOT isfinite(ngs_rec_avg_separation))
+            """,
+        ),
+        DataCheck(
+            name="core_snap_only_position_compatible",
+            severity="error",
+            description=f"For {STRICT_MIN_SEASON}+, snap-only players off the week's roster with >= 20 offensive snaps do not map to defensive players",
+            query=f"""
+                SELECT game_id, player_id, player_display_name, position, offense_snaps
+                FROM read_parquet('{player_game}')
+                WHERE season >= {STRICT_MIN_SEASON}
+                  AND NOT has_stat_line
+                  AND roster_position IS NULL
+                  AND coalesce(offense_snaps, 0) >= 20
+                  AND position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
             """,
         ),
         # 5. Pinned real anchor games (enforced whenever those games exist in `core/game`) -----------

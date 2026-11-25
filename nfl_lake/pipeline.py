@@ -21,7 +21,6 @@ import concurrent.futures as concurrent_futures
 import dataclasses
 import hashlib
 import logging
-import os
 import re
 import shutil
 import time
@@ -35,7 +34,13 @@ import polars as pl
 from .catalog import Catalog, Dataset
 from .contract import ContractError, build_clean, count_key_violations
 from .source import ListingMismatch, SourceError, UpstreamAsset, UpstreamListing, UpstreamSource, compute_file_sha256
-from .store import LakeStore, format_utc_iso, utc_now
+from .store import (
+    LakeStore,
+    format_utc_iso,
+    recover_interrupted_core_publish,
+    replace_with_retry,
+    utc_now,
+)
 
 logger = logging.getLogger("nfl_lake")
 # How many times a dataset lists upstream again when a download does not match the listing: straight away, then twice
@@ -130,6 +135,7 @@ class LakeStatus(NamedTuple):
 class TargetDiskState(NamedTuple):
     published_files_exist: bool
     has_stored_raw: bool
+    damaged_raw_path: Path | None = None
 
 
 TargetAction = Literal["skip", "rebuild_from_raw", "fetch"]
@@ -228,9 +234,40 @@ def _upstream_changed(target: IngestTarget, published_entry: dict) -> bool:
     )
 
 
+def _file_matches_sha256(file_path: Path, expected_sha256: str | None) -> bool:
+    if not expected_sha256 or not file_path.exists():
+        return False
+    try:
+        return compute_file_sha256(file_path) == expected_sha256
+    except OSError:
+        return False
+
+
+def _is_valid_raw_snapshot(raw_path: Path) -> bool:
+    """Verify a stored raw snapshot against the 12-hex checksum in its name and Parquet footer readability.
+
+    Metadata-only upstream refreshes update `raw_sha256` in clean_state.json without writing a second raw file, so
+    raw snapshots are always checked against the checksum embedded in their own filename.
+    """
+    if not raw_path.exists():
+        return False
+    _, separator, named_checksum = raw_path.stem.rpartition("_")
+    if not separator or not re.fullmatch("[0-9a-f]{12}", named_checksum):
+        return False
+    try:
+        if compute_file_sha256(raw_path)[:12] != named_checksum:
+            return False
+        pl.read_parquet_metadata(raw_path)
+    except UNREADABLE_PARQUET_ERRORS:
+        return False
+    return True
+
+
 def _has_stored_raw(published_entry: dict | None, lake: LakeStore) -> bool:
     return bool(
-        published_entry and published_entry.get("raw_path") and (lake.root_dir / published_entry["raw_path"]).exists()
+        published_entry
+        and published_entry.get("raw_path")
+        and _is_valid_raw_snapshot(lake.root_dir / published_entry["raw_path"])
     )
 
 
@@ -239,12 +276,21 @@ def _probe_target_files(published_entry: dict | None, lake: LakeStore) -> Target
     if published_entry is None:
         return TargetDiskState(published_files_exist=False, has_stored_raw=False)
     dataset_name, filename = published_entry["dataset"], published_entry["asset"]
-    published_files_exist = lake.clean_file_path(dataset_name, filename).exists() and (
-        not published_entry["rejected_rows"] or lake.rejects_file_path(dataset_name, filename).exists()
+    clean_path = lake.clean_file_path(dataset_name, filename)
+    rejects_path = lake.rejects_file_path(dataset_name, filename)
+    clean_ok = _file_matches_sha256(clean_path, published_entry.get("clean_sha256"))
+    expects_rejects = bool(published_entry["rejected_rows"] or published_entry.get("rejects_sha256"))
+    rejects_ok = (not expects_rejects and not rejects_path.exists()) or (
+        expects_rejects and _file_matches_sha256(rejects_path, published_entry.get("rejects_sha256"))
     )
+    raw_rel = published_entry.get("raw_path")
+    raw_path = (lake.root_dir / raw_rel) if raw_rel else None
+    raw_ok = bool(raw_path and _is_valid_raw_snapshot(raw_path))
+    damaged_raw = raw_path if (raw_path is not None and raw_path.exists() and not raw_ok) else None
     return TargetDiskState(
-        published_files_exist=published_files_exist,
-        has_stored_raw=_has_stored_raw(published_entry, lake),
+        published_files_exist=clean_ok and rejects_ok,
+        has_stored_raw=raw_ok,
+        damaged_raw_path=damaged_raw,
     )
 
 
@@ -538,17 +584,27 @@ def _publish_staged_files(
             if staged_file.staged_raw_path is not None:
                 final_raw_path = lake.root_dir / staged_file.clean_state_entry["raw_path"]
                 final_raw_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(staged_file.staged_raw_path, final_raw_path)
+                replace_with_retry(staged_file.staged_raw_path, final_raw_path)
             # The rejects file goes first, so a file counts as published only once its clean copy is in place.
             final_rejects_path = lake.rejects_file_path(target.dataset.name, target.asset.filename)
+            rejects_backup_path = final_rejects_path.with_suffix(".parquet.prev")
+            rejects_backup_path.unlink(missing_ok=True)
+            if final_rejects_path.exists():
+                replace_with_retry(final_rejects_path, rejects_backup_path)
             if staged_file.staged_rejects_path:
                 final_rejects_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(staged_file.staged_rejects_path, final_rejects_path)
-            else:
-                final_rejects_path.unlink(missing_ok=True)
+                replace_with_retry(staged_file.staged_rejects_path, final_rejects_path)
             final_clean_path = lake.clean_file_path(target.dataset.name, target.asset.filename)
             final_clean_path.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(staged_file.staged_clean_path, final_clean_path)
+            try:
+                replace_with_retry(staged_file.staged_clean_path, final_clean_path)
+            except OSError:
+                final_rejects_path.unlink(missing_ok=True)
+                if rejects_backup_path.exists():
+                    replace_with_retry(rejects_backup_path, final_rejects_path)
+                raise
+            finally:
+                rejects_backup_path.unlink(missing_ok=True)
             clean_state[target.file_id] = {
                 **staged_file.clean_state_entry,
                 "built_at": published_at,
@@ -614,6 +670,12 @@ def _execute_update(
         dataset_staging = staging_dir / dataset_name
         rebuilt_before = len(summary.rebuilt_file_ids)
         try:
+            for target in dataset_targets:
+                damaged_raw_path = disk_state_by_file_id[target.file_id].damaged_raw_path
+                if damaged_raw_path is not None and damaged_raw_path.exists():
+                    quarantine_path = lake.quarantine_dir / damaged_raw_path.relative_to(lake.root_dir)
+                    quarantine_path.parent.mkdir(parents=True, exist_ok=True)
+                    replace_with_retry(damaged_raw_path, quarantine_path)
             if dataset_to_fetch:
                 dataset_to_build, fetched_by_file_id = _fetch_with_rechecks(
                     source, lake, dataset_to_build, dataset_to_fetch, dataset_staging, summary, workers
@@ -691,6 +753,7 @@ def run_update(
         return summary
 
     with lake.acquire_lock():
+        recover_interrupted_core_publish(lake)
         # Under the lock nothing else uses staging, so whatever a killed run left there is removed first.
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:
@@ -734,6 +797,8 @@ def verify_lake(
     selected_datasets_by_name = {dataset.name: dataset for dataset in catalog.select_datasets(dataset_names)}
     checked_file_count = 0
     errors: list[str] = []
+    expected_clean_by_dataset: dict[str, set[str]] = {}
+    expected_rejects_by_dataset: dict[str, set[str]] = {}
     for file_id, published_entry in sorted(clean_state.items()):
         dataset = selected_datasets_by_name.get(published_entry["dataset"])
         if dataset is None:
@@ -745,6 +810,9 @@ def verify_lake(
                 )
             continue
         checked_file_count += 1
+        expected_clean_by_dataset.setdefault(dataset.name, set()).add(published_entry["asset"])
+        if published_entry["rejected_rows"] or published_entry.get("rejects_sha256"):
+            expected_rejects_by_dataset.setdefault(dataset.name, set()).add(published_entry["asset"])
         clean_path = lake.clean_file_path(dataset.name, published_entry["asset"])
         if not clean_path.exists():
             errors.append(f"{file_id}: clean file is missing")
@@ -775,7 +843,14 @@ def verify_lake(
         elif deep and recorded_rejects_sha256:
             _verify_file_checksum(rejects_path, recorded_rejects_sha256, f"{file_id}: set-aside file", errors)
         if deep and published_entry.get("raw_path") and not _has_stored_raw(published_entry, lake):
-            errors.append(f"{file_id}: raw file {published_entry['raw_path']} is missing")
+            errors.append(f"{file_id}: raw file {published_entry['raw_path']} is missing or damaged")
+    for dataset_name in selected_datasets_by_name:
+        for clean_disk_path in sorted((lake.clean_dir / dataset_name).glob("*.parquet")):
+            if clean_disk_path.name not in expected_clean_by_dataset.get(dataset_name, set()):
+                errors.append(f"{dataset_name}/{clean_disk_path.name}: untracked clean file on disk")
+        for rejects_disk_path in sorted((lake.rejects_dir / dataset_name).glob("*.parquet")):
+            if rejects_disk_path.name not in expected_rejects_by_dataset.get(dataset_name, set()):
+                errors.append(f"{dataset_name}/{rejects_disk_path.name}: untracked set-aside file on disk")
     if deep:  # a raw snapshot is named after its own checksum, so every one is checked, not only the newest
         for dataset_name in selected_datasets_by_name:
             for raw_path in sorted((lake.raw_dir / dataset_name).glob("*/*")):

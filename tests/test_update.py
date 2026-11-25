@@ -21,7 +21,7 @@ from polars.testing import assert_frame_equal
 
 from nfl_lake.pipeline import UpdateFailed, run_update, verify_lake
 from nfl_lake.source import CombinedSource, FetchResult, LocalDirSource, SourceError
-from nfl_lake.store import LakeLocked
+from nfl_lake.store import LakeLocked, LakeStore
 
 
 def read_clean_frame(lake, dataset_name="stats", filename=STATS_FILENAME) -> pl.DataFrame:
@@ -631,3 +631,71 @@ def test_verify_notices_a_changed_contract_and_a_dataset_dropped_from_the_catalo
     verification = verify_lake(catalog_without_games, lake)
     assert verification.checked_file_count == 1 and len(verification.errors) == 1
     assert verify_lake(catalog_without_games, lake, dataset_names=["stats"]) == (1, [])  # asked about stats only
+
+
+def test_corrupted_clean_and_rejects_auto_heal_on_update(upstream, lake):
+    catalog = build_catalog(stats={**STATS_DATASET_SPEC, "history": "all", "reject_null_keys": True})
+    player_ids = [None, *(f"p{index:03}" for index in range(199))]
+    frame = pl.DataFrame({"player_id": player_ids, "game_id": ["g1"] * 200})
+    upstream.put("stats_player", STATS_FILENAME, frame, metadata={"nflverse_timestamp": "2026-11-21 10:00:00 UTC"})
+    run_update(catalog, upstream.source, lake)
+
+    # Corrupt clean file on disk: next update heals it from the intact raw snapshot without re-fetching.
+    clean_path = lake.clean_file_path("stats", STATS_FILENAME)
+    clean_path.write_bytes(b"corrupted")
+    healed_from_raw = run_update(catalog, upstream.source, lake)
+    assert healed_from_raw.fetched_file_ids == []
+    assert healed_from_raw.rebuilt_file_ids == [STATS_FILE_ID]
+    assert verify_lake(catalog, lake, deep=True) == (1, [])
+
+    # Corrupt clean file during a metadata-only upstream refresh: must still rebuild, not skip.
+    clean_path.write_bytes(b"corrupted again")
+    upstream.put("stats_player", STATS_FILENAME, frame, metadata={"nflverse_timestamp": "2026-11-22 10:00:00 UTC"})
+    healed_on_refresh = run_update(catalog, upstream.source, lake)
+    assert healed_on_refresh.rebuilt_file_ids == [STATS_FILE_ID]
+    assert verify_lake(catalog, lake, deep=True) == (1, [])
+
+    # Corrupt clean file on history=latest: re-fetches from upstream and heals.
+    latest_catalog = build_catalog(stats=STATS_DATASET_SPEC)
+    latest_lake = LakeStore(lake.root_dir.parent / "lake_latest")
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
+    run_update(latest_catalog, upstream.source, latest_lake)
+    latest_lake.clean_file_path("stats", STATS_FILENAME).write_bytes(b"corrupted latest")
+    healed_latest = run_update(latest_catalog, upstream.source, latest_lake)
+    assert healed_latest.fetched_file_ids == [STATS_FILE_ID]
+    assert healed_latest.rebuilt_file_ids == [STATS_FILE_ID]
+    assert verify_lake(latest_catalog, latest_lake, deep=True) == (1, [])
+
+
+def test_corrupted_raw_snapshot_is_quarantined_and_refetched(upstream, lake):
+    catalog = build_catalog(stats={**STATS_DATASET_SPEC, "history": "all"})
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame(8))
+    run_update(catalog, upstream.source, lake)
+
+    (raw_path,) = stored_raw_paths(lake)
+    raw_path.write_bytes(b"corrupted raw")
+    lake.clean_file_path("stats", STATS_FILENAME).write_bytes(b"corrupted clean")
+
+    summary = run_update(catalog, upstream.source, lake)
+    assert summary.fetched_file_ids == [STATS_FILE_ID]
+    assert verify_lake(catalog, lake, deep=True) == (1, [])
+    assert list(lake.quarantine_dir.rglob("*.parquet"))
+
+
+def test_clean_state_backup_and_untracked_clean_rejects_detection(upstream, lake):
+    catalog = build_catalog(stats=STATS_DATASET_SPEC)
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame(8))
+    run_update(catalog, upstream.source, lake)
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame(10))
+    run_update(catalog, upstream.source, lake)
+    assert (lake.manifest_dir / "clean_state.json.bak").exists()
+
+    stray_clean = lake.clean_dir / "stats" / "stray_2025.parquet"
+    make_stats_frame().write_parquet(stray_clean)
+    assert verify_lake(catalog, lake).errors != []
+    stray_clean.unlink()
+
+    stray_rejects = lake.rejects_dir / "stats" / "stray_2025.parquet"
+    stray_rejects.parent.mkdir(parents=True, exist_ok=True)
+    make_stats_frame().write_parquet(stray_rejects)
+    assert verify_lake(catalog, lake).errors != []

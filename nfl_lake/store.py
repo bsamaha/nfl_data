@@ -18,7 +18,9 @@ import contextlib
 import json
 import os
 import re
-from collections.abc import Iterator
+import shutil
+import time
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -86,6 +88,8 @@ class LakeStore:
         self.core_dir = self.root_dir / "core"
         self.manifest_dir = self.root_dir / "manifest"
         self.staging_dir = self.root_dir / "_staging"
+        self.core_backup_dir = self.root_dir / "_core_backup"
+        self.quarantine_dir = self.root_dir / "_quarantine"
         self.lock_path = self.root_dir / ".update.lock"
 
     # paths ---------------------------------------------------------------------------------
@@ -164,12 +168,17 @@ class LakeStore:
 
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = self.manifest_dir / filename
+        if filename == "clean_state.json" and dest_path.exists():
+            backup_tmp = self.manifest_dir / f"{filename}.bak.tmp"
+            shutil.copy2(dest_path, backup_tmp)
+            replace_with_retry(backup_tmp, self.manifest_dir / f"{filename}.bak")
         temp_path = self.manifest_dir / f"{filename}.tmp"
         with open(temp_path, "w", encoding="utf-8") as file_handle:
             file_handle.write(json.dumps(payload, indent=1, sort_keys=True))
             file_handle.flush()
             os.fsync(file_handle.fileno())
-        os.replace(temp_path, self.manifest_dir / filename)
+        replace_with_retry(temp_path, dest_path)
 
     # lock ----------------------------------------------------------------------------------
     def _format_lock_holder(self) -> str:
@@ -196,3 +205,24 @@ class LakeStore:
             yield
         finally:
             self.lock_path.unlink(missing_ok=True)
+
+
+def replace_with_retry(src: Path, dst: Path, delays: Sequence[float] = (0.1, 0.3, 0.8)) -> None:
+    """Move `src` onto `dst`, retrying briefly on transient Windows sharing locks (`PermissionError`)."""
+    for delay in delays:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
+def recover_interrupted_core_publish(lake: LakeStore) -> bool:
+    """Restore a backed-up `core/` folder if a previous `build-core` died mid-swap, or remove a finished backup."""
+    if not lake.core_dir.exists() and lake.core_backup_dir.exists():
+        replace_with_retry(lake.core_backup_dir, lake.core_dir)
+        return True
+    if lake.core_dir.exists() and lake.core_backup_dir.exists():
+        shutil.rmtree(lake.core_backup_dir, ignore_errors=True)
+    return False

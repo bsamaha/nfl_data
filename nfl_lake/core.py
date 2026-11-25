@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import re
 import shutil
 import uuid
@@ -47,7 +46,15 @@ from .checks import (
     sql_path,
 )
 from .source import compute_file_sha256
-from .store import CoreState, CoreTableRecord, LakeStore, format_utc_iso, utc_now
+from .store import (
+    CoreState,
+    CoreTableRecord,
+    LakeStore,
+    format_utc_iso,
+    recover_interrupted_core_publish,
+    replace_with_retry,
+    utc_now,
+)
 
 logger = logging.getLogger("nfl_lake")
 
@@ -232,6 +239,9 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
     """
     schedules = sql_path(clean_dir / "schedules" / "games.parquet")
     pbp = sql_path(clean_dir / "pbp" / "*.parquet")
+    player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
+    players = sql_path(clean_dir / "players" / "players.parquet")
+    rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
     open_air_stadiums = ", ".join(f"'{stadium}'" for stadium in _OPEN_AIR_STADIUMS_ABROAD)
     team_stats = sql_path(clean_dir / "stats_team_week" / "*.parquet")
     query = f"""
@@ -250,20 +260,135 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             )
             GROUP BY season, home_team
         ),
+        stadium_surface AS (
+            SELECT season, stadium_id,
+                   CASE WHEN count(DISTINCT {clean_text_sql("surface")}) FILTER (WHERE home_score IS NOT NULL) = 1
+                        THEN min({clean_text_sql("surface")}) FILTER (WHERE home_score IS NOT NULL)
+                   END AS played_surface,
+                   CASE WHEN count(DISTINCT {clean_text_sql("surface")}) = 1
+                        THEN min({clean_text_sql("surface")})
+                   END AS any_surface
+            FROM read_parquet('{schedules}')
+            WHERE location = 'Home' AND NULLIF(stadium_id, '') IS NOT NULL
+            GROUP BY season, stadium_id
+        ),
+        team_dates AS (
+            SELECT game_id, season, CAST(gameday AS DATE) AS gameday, {normalize_team_sql("home_team")} AS team
+            FROM read_parquet('{schedules}')
+            UNION ALL
+            SELECT game_id, season, CAST(gameday AS DATE) AS gameday, {normalize_team_sql("away_team")} AS team
+            FROM read_parquet('{schedules}')
+        ),
+        team_rest AS (
+            SELECT game_id, team,
+                   CAST(coalesce(gameday - lag(gameday) OVER (PARTITION BY season, team ORDER BY gameday), 7) AS INTEGER)
+                       AS rest_days
+            FROM team_dates
+        ),
+        qb_roster AS (
+            SELECT DISTINCT CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week,
+                   {normalize_team_sql("team")} AS team, NULLIF(gsis_id, '') AS gsis_id
+            FROM read_parquet('{rosters}', union_by_name=true)
+            WHERE position = 'QB' AND NULLIF(gsis_id, '') IS NOT NULL
+        ),
+        player_qb AS (
+            SELECT gsis_id, display_name, position
+            FROM read_parquet('{players}')
+        ),
+        pbp_first_qb AS (
+            SELECT q.game_id, q.team, arg_min(q.pid, (q.order_sequence, q.play_id)) AS qb_id
+            FROM (
+                SELECT p.game_id, p.season, p.week, {normalize_team_sql("p.posteam")} AS team,
+                       p.order_sequence, p.play_id,
+                       coalesce(NULLIF(p.passer_player_id, ''), NULLIF(p.rusher_player_id, '')) AS pid
+                FROM read_parquet('{pbp}') p
+                WHERE NULLIF(p.posteam, '') IS NOT NULL
+                  AND coalesce(NULLIF(p.passer_player_id, ''), NULLIF(p.rusher_player_id, '')) IS NOT NULL
+            ) q
+            LEFT JOIN qb_roster r
+              ON r.season = q.season AND r.week = q.week AND r.team = q.team AND r.gsis_id = q.pid
+            LEFT JOIN player_qb pq ON pq.gsis_id = q.pid
+            WHERE r.gsis_id IS NOT NULL OR (q.season < 2016 AND pq.position = 'QB')
+            GROUP BY q.game_id, q.team
+        ),
+        stat_qb AS (
+            SELECT st.game_id, {normalize_team_sql("st.team")} AS team,
+                   arg_max(
+                       st.player_id,
+                       (coalesce(st.attempts, 0), coalesce(st.passing_yards, 0), coalesce(st.carries, 0), st.player_id)
+                   ) AS qb_id,
+                   max(coalesce(st.attempts, 0)) AS max_qb_attempts
+            FROM read_parquet('{player_stats}') st
+            LEFT JOIN qb_roster r
+              ON r.season = st.season AND r.week = st.week
+             AND r.team = {normalize_team_sql("st.team")} AND r.gsis_id = st.player_id
+            LEFT JOIN player_qb pq ON pq.gsis_id = st.player_id
+            WHERE r.gsis_id IS NOT NULL OR (st.season < 2016 AND pq.position = 'QB') OR st.attempts > 0
+            GROUP BY st.game_id, {normalize_team_sql("st.team")}
+        ),
+        actual_qb AS (
+            SELECT coalesce(p.game_id, s.game_id) AS game_id,
+                   coalesce(p.team, s.team) AS team,
+                   coalesce(p.qb_id, s.qb_id) AS qb_id,
+                   coalesce(pq.display_name, pq.gsis_id) AS qb_name,
+                   coalesce(s.max_qb_attempts, 0) AS max_qb_attempts
+            FROM pbp_first_qb p
+            FULL OUTER JOIN stat_qb s USING (game_id, team)
+            LEFT JOIN player_qb pq ON pq.gsis_id = coalesce(p.qb_id, s.qb_id)
+        ),
         listed AS (
-            SELECT s.* EXCLUDE (stadium_id, stadium, roof, surface),
+            SELECT s.* EXCLUDE (stadium_id, stadium, roof, surface, home_rest, away_rest, home_qb_id, away_qb_id, home_qb_name, away_qb_name),
                    (s.location = 'Neutral' AND s.game_type != 'SB' AND s.stadium_id = usual.stadium_id)
                        AS at_home_stadium_on_paper,
                    s.stadium_id AS listed_stadium_id,
                    s.stadium AS listed_stadium,
                    s.roof AS listed_roof,
                    s.surface AS listed_surface,
+                   ss.played_surface,
+                   ss.any_surface,
+                   hr.rest_days AS home_rest,
+                   ar.rest_days AS away_rest,
+                   CASE
+                       WHEN s.home_score IS NOT NULL
+                        AND (hs.player_id IS NULL OR (coalesce(hs.attempts, 0) = 0 AND ha.max_qb_attempts > 0))
+                        AND ha.qb_id IS NOT NULL
+                       THEN ha.qb_id ELSE s.home_qb_id
+                   END AS home_qb_id,
+                   CASE
+                       WHEN s.home_score IS NOT NULL
+                        AND (aws.player_id IS NULL OR (coalesce(aws.attempts, 0) = 0 AND aa.max_qb_attempts > 0))
+                        AND aa.qb_id IS NOT NULL
+                       THEN aa.qb_id ELSE s.away_qb_id
+                   END AS away_qb_id,
+                   CASE
+                       WHEN s.home_score IS NOT NULL
+                        AND (hs.player_id IS NULL OR (coalesce(hs.attempts, 0) = 0 AND ha.max_qb_attempts > 0))
+                        AND ha.qb_id IS NOT NULL
+                       THEN coalesce(ha.qb_name, s.home_qb_name) ELSE s.home_qb_name
+                   END AS home_qb_name,
+                   CASE
+                       WHEN s.home_score IS NOT NULL
+                        AND (aws.player_id IS NULL OR (coalesce(aws.attempts, 0) = 0 AND aa.max_qb_attempts > 0))
+                        AND aa.qb_id IS NOT NULL
+                       THEN coalesce(aa.qb_name, s.away_qb_name) ELSE s.away_qb_name
+                   END AS away_qb_name,
                    play_venue.stadium AS play_stadium,
                    TRY_CAST(regexp_extract(play_venue.weather, '{TEMPERATURE_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_temp,
                    TRY_CAST(regexp_extract(play_venue.weather, '{WIND_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_wind
             FROM read_parquet('{schedules}') s
             LEFT JOIN usual_stadium usual USING (season, home_team)
+            LEFT JOIN stadium_surface ss ON ss.season = s.season AND ss.stadium_id = s.stadium_id
             LEFT JOIN play_venue USING (game_id)
+            LEFT JOIN team_rest hr ON hr.game_id = s.game_id AND hr.team = {normalize_team_sql("s.home_team")}
+            LEFT JOIN team_rest ar ON ar.game_id = s.game_id AND ar.team = {normalize_team_sql("s.away_team")}
+            LEFT JOIN read_parquet('{player_stats}') hs
+              ON hs.game_id = s.game_id AND {normalize_team_sql("hs.team")} = {normalize_team_sql("s.home_team")}
+             AND hs.player_id = NULLIF(s.home_qb_id, '')
+            LEFT JOIN read_parquet('{player_stats}') aws
+              ON aws.game_id = s.game_id AND {normalize_team_sql("aws.team")} = {normalize_team_sql("s.away_team")}
+             AND aws.player_id = NULLIF(s.away_qb_id, '')
+            LEFT JOIN actual_qb ha ON ha.game_id = s.game_id AND ha.team = {normalize_team_sql("s.home_team")}
+            LEFT JOIN actual_qb aa ON aa.game_id = s.game_id AND aa.team = {normalize_team_sql("s.away_team")}
         ),
         -- Whether both teams have team stats whose scoring adds up to their score. Upstream merges both teams of
         -- 16 Jacksonville home games of 2001-2002 into the visitor's row, so a consumer can leave those games out.
@@ -294,9 +419,11 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
                              IN ({open_air_stadiums}) THEN 'outdoors'
                         WHEN at_home_stadium_on_paper THEN NULL
                         ELSE listed_roof END AS roof,
-                   CASE WHEN at_home_stadium_on_paper THEN NULL ELSE listed_surface END AS surface,
+                   CASE WHEN at_home_stadium_on_paper THEN NULL
+                        WHEN location = 'Home' THEN coalesce(played_surface, {clean_text_sql("listed_surface")}, any_surface)
+                        ELSE listed_surface END AS surface,
                    temp AS listed_temp,
-                   wind AS listed_wind
+                   CASE WHEN wind BETWEEN 0 AND 55 THEN wind END AS listed_wind
             FROM listed
         )
         SELECT
@@ -335,7 +462,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             roof,
             surface,
             coalesce(listed_temp, CASE WHEN roof IN ('outdoors', 'open') THEN text_temp END) AS temp,
-            coalesce(listed_wind, CASE WHEN roof IN ('outdoors', 'open') THEN text_wind END) AS wind,
+            coalesce(listed_wind, CASE WHEN roof IN ('outdoors', 'open') AND text_wind BETWEEN 0 AND 55 THEN text_wind END) AS wind,
             home_qb_id,
             away_qb_id,
             home_qb_name,
@@ -488,7 +615,8 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     if any(expected_points_dir.glob("*.parquet")):
         expected_points = sql_path(expected_points_dir / "*.parquet")
         expected_points_selects = ",\n            ".join(
-            f"ep.{column}_exp AS expected_{column}" for column in _EXPECTED_POINTS_COLUMNS
+            f"CASE WHEN isfinite(ep.{column}_exp) THEN ep.{column}_exp END AS expected_{column}"
+            for column in _EXPECTED_POINTS_COLUMNS
         )
         expected_points_join = (
             f"LEFT JOIN read_parquet('{expected_points}', union_by_name=true) ep "
@@ -584,11 +712,11 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             rw.roster_position,
             {_player_game_stat_selects(connection, player_stats)},
             CAST(snap.offense_snaps AS INTEGER) AS offense_snaps,
-            snap.offense_pct,
+            CASE WHEN snap.offense_pct > 1.0 THEN 1.0 ELSE snap.offense_pct END AS offense_pct,
             CAST(snap.defense_snaps AS INTEGER) AS defense_snaps,
-            snap.defense_pct,
+            CASE WHEN snap.defense_pct > 1.0 THEN 1.0 ELSE snap.defense_pct END AS defense_pct,
             CAST(snap.st_snaps AS INTEGER) AS st_snaps,
-            snap.st_pct,
+            CASE WHEN snap.st_pct > 1.0 THEN 1.0 ELSE snap.st_pct END AS st_pct,
             ngs_p.* EXCLUDE (season, week, player_id),
             ngs_ru.* EXCLUDE (season, week, player_id),
             ngs_re.* EXCLUDE (season, week, player_id),
@@ -794,6 +922,7 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
                     REPLACE (
                         CAST(p.play_id AS INTEGER) AS play_id,
                         CAST(p.game_date AS DATE) AS game_date,
+                        g.stadium AS stadium,
                         g.stadium AS game_stadium,
                         g.stadium_id AS stadium_id,
                         g.roof AS roof,
@@ -965,7 +1094,7 @@ def _build_depth_chart_week_table(connection: duckdb.DuckDBPyConnection, clean_d
                    {depth_chart_slot_sql("depth_position", "position")} AS slot
             FROM read_parquet('{depth_charts}', union_by_name=true)
         )
-        SELECT DISTINCT
+        SELECT
             dc.season,
             dc.week,
             dc.game_type,
@@ -973,10 +1102,10 @@ def _build_depth_chart_week_table(connection: duckdb.DuckDBPyConnection, clean_d
             tgw.game_id,
             dc.formation,
             dc.slot AS depth_position,
-            CAST(dc.depth_team AS INTEGER) AS depth_team,
+            CAST({clean_text_sql("dc.depth_team")} AS INTEGER) AS depth_team,
             dc.gsis_id,
             dc.position,
-            CAST(dc.jersey_number AS INTEGER) AS jersey_number,
+            TRY_CAST({clean_text_sql("dc.jersey_number")} AS INTEGER) AS jersey_number,
             dc.full_name,
             dc.first_name,
             dc.last_name,
@@ -985,6 +1114,12 @@ def _build_depth_chart_week_table(connection: duckdb.DuckDBPyConnection, clean_d
         FROM dc
         LEFT JOIN team_game_week tgw
           ON tgw.season = dc.season AND tgw.week = dc.week AND tgw.game_type = dc.game_type AND tgw.team = dc.team
+        QUALIFY row_number() OVER (
+            PARTITION BY dc.season, dc.week, dc.game_type, dc.team, dc.gsis_id, dc.formation, dc.slot,
+                         CAST({clean_text_sql("dc.depth_team")} AS INTEGER)
+            ORDER BY ({clean_text_sql("dc.depth_position")} IS NOT NULL) DESC,
+                     TRY_CAST({clean_text_sql("dc.jersey_number")} AS INTEGER) NULLS LAST
+        ) = 1
         ORDER BY season, week, game_type, team, formation, depth_position, depth_team, gsis_id
     """
     return _copy_query_to_parquet(connection, query, staged_core_dir / "depth_chart_week.parquet")
@@ -1047,17 +1182,19 @@ def _publish_staged_core(lake: LakeStore, staged_core_dir: Path, core_state: Cor
     """Swap the staged folder in for core/ as a whole, so that core/ never holds tables from two builds.
 
     Windows refuses to move a folder while a file in it is open, so a core file that is open in another program
-    fails the first move, before anything has changed.
+    fails the first move, before anything has changed. The previous core folder sits in `_core_backup/` outside
+    `_staging/` until `core_state.json` is saved, so a crash mid-swap is recovered before staging is cleared.
     """
-    retired_core_dir = staged_core_dir.with_name("retired_core")
+    backup_dir = lake.core_backup_dir
+    shutil.rmtree(backup_dir, ignore_errors=True)
     try:
         if lake.core_dir.exists():
-            os.replace(lake.core_dir, retired_core_dir)
+            replace_with_retry(lake.core_dir, backup_dir)
         try:
-            os.replace(staged_core_dir, lake.core_dir)
+            replace_with_retry(staged_core_dir, lake.core_dir)
         except OSError:
-            if retired_core_dir.exists():
-                os.replace(retired_core_dir, lake.core_dir)
+            if backup_dir.exists():
+                replace_with_retry(backup_dir, lake.core_dir)
             raise
     except OSError as error:
         reason = error.strerror or error
@@ -1065,6 +1202,7 @@ def _publish_staged_core(lake: LakeStore, staged_core_dir: Path, core_state: Cor
             [f"{lake.core_dir} could not be replaced ({reason}); close any program using a core file and try again"]
         ) from error
     lake.save_core_state(core_state)
+    shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def _compare_with_published(
@@ -1104,6 +1242,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False) -> CoreBuildSum
     staged_core_dir = lake.staging_dir / run_id / "core"
 
     with lake.acquire_lock():
+        recover_interrupted_core_publish(lake)
         _require_clean_inputs(lake.clean_dir)
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:
@@ -1175,6 +1314,16 @@ def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, lis
         return 0, []
     errors: list[str] = []
     checked_files = 0
+    expected_root_files = {
+        lake.relative_posix_path(lake.core_dir / f"{table_name}.parquet")
+        for table_name in CORE_TABLE_NAMES
+        if table_name != "play"
+    }
+    if lake.core_dir.exists():
+        for root_parquet in sorted(lake.core_dir.glob("*.parquet")):
+            rel_root_path = lake.relative_posix_path(root_parquet)
+            if rel_root_path not in expected_root_files:
+                errors.append(f"{rel_root_path}: untracked core file on disk; run build-core to clean up")
     for table_name in CORE_TABLE_NAMES:
         table_record = core_state.tables.get(table_name)
         if table_record is None or not table_record.files:

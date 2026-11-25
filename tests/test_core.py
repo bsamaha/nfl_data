@@ -62,15 +62,20 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 "away_score": [21, 10],
                 "spread_line": [-3.5, 2.5],
                 "location": ["Home", "Neutral"],
+                "home_qb_id": ["00-LVQB", "00-BUFQB"],
+                "away_qb_id": ["00-KCQB", "00-LAQB"],
+                "home_qb_name": ["LV QB", "BUF QB"],
+                "away_qb_name": ["KC QB", "LA QB"],
+                "home_rest": [7, 7],
+                "away_rest": [7, 7],
                 **_filler(
-                    """weekday roof surface home_qb_id away_qb_id home_qb_name away_qb_name home_coach
-                    away_coach referee stadium_id stadium old_game_id pfr espn""",
+                    "weekday roof surface home_coach away_coach referee stadium_id stadium old_game_id pfr espn",
                     "x",
                     2,
                 ),
                 **_filler(
                     """result total overtime div_game total_line home_moneyline away_moneyline home_spread_odds
-                    away_spread_odds over_odds under_odds home_rest away_rest temp wind""",
+                    away_spread_odds over_odds under_odds temp wind""",
                     0,
                     2,
                 ),
@@ -106,7 +111,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 "fg_made": [0, 0, 1, 1],
                 "pat_made": [2, 3, 2, 1],
                 **_filler(
-                    """def_tds special_teams_tds fumble_recovery_tds rushing_2pt_conversions
+                    """fg_att pat_att def_tds special_teams_tds fumble_recovery_tds rushing_2pt_conversions
                     receiving_2pt_conversions def_2pt_made def_safeties def_sacks def_interceptions""",
                     0,
                     4,
@@ -145,11 +150,13 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         ).with_columns(
             pl.col("player_id").str.slice(-2).alias("position"),  # QB, RB or WR
             pl.col("player_id").alias("player_display_name"),
+            *[pl.lit(0.0).alias(column_name) for column_name in _names("target_share air_yards_share wopr")],
             *[
                 pl.lit(0).alias(column_name)
                 for column_name in _names(
-                    """fg_made pat_made passing_2pt_conversions rushing_fumbles_lost fg_made_0_19 fg_made_20_29
-                    fg_made_30_39 fg_made_40_49 fg_made_50_59 fg_made_60_"""
+                    """fg_made fg_att pat_made pat_att passing_2pt_conversions rushing_fumbles_lost
+                    sack_yards_lost def_sack_yards fg_made_0_19 fg_made_20_29 fg_made_30_39 fg_made_40_49
+                    fg_made_50_59 fg_made_60_"""
                 )
             ],
         ),
@@ -213,6 +220,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 "game_type": ["REG", "REG", "REG", "SB", "SB"],
                 "team": ["OAK", "OAK", "KC", "BUF", "LAR"],
                 "gsis_id": ["00-LVQB", "00-LVQB", "00-KCQB", "00-BUFQB", "00-LAQB"],
+                "full_name": ["LV QB", "LV QB", "KC QB", "BUF QB", "LA QB"],
                 "pfr_id": ["LvQb00", "LvQb00", "KcQb00", "BufQb00", "LaQb00"],
                 "position": ["QB", "QB", "QB", "QB", "QB"],
                 "depth_chart_position": ["QB", "QB", "QB", "QB", "QB"],
@@ -303,6 +311,19 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         ).with_columns(
             pl.when(pl.col("passing_yards") > 0).then(pl.lit("pass")).otherwise(pl.lit("run")).alias("play_type"),
             (pl.col("passing_yards") > 0).cast(pl.Float64).alias("qb_dropback"),
+            pl.when(pl.col("passing_yards") > 0)
+            .then(
+                pl.when(pl.col("posteam") == "OAK")
+                .then(pl.lit("00-LVQB"))
+                .when(pl.col("posteam") == "KC")
+                .then(pl.lit("00-KCQB"))
+                .when(pl.col("posteam") == "BUF")
+                .then(pl.lit("00-BUFQB"))
+                .otherwise(pl.lit("00-LAQB"))
+            )
+            .otherwise(pl.lit(None, dtype=pl.String))
+            .alias("passer_player_id"),
+            pl.lit(None, dtype=pl.String).alias("rusher_player_id"),
             pl.col("play_id").alias("order_sequence"),
             pl.Series("total_home_score", [7.0, 14.0, 14.0, 14.0, 17.0, 17.0]),
             pl.Series("total_away_score", [0.0, 0.0, 0.0, 21.0, 0.0, 10.0]),
@@ -673,7 +694,7 @@ def test_dry_run_reports_what_a_build_would_change_and_publishes_nothing(lake: L
     game_change = changes.pop("game")
     assert (game_change.added_rows, game_change.removed_rows, game_change.changed_rows) == (1, 0, 2)
     assert game_change.changed_columns == {"stadium": 2}
-    assert changes.pop("play").changed_columns == {"game_stadium": 6}  # every play carries its game's stadium
+    assert changes.pop("play").changed_columns == {"game_stadium": 6, "stadium": 6}
     assert all(change.unchanged for change in changes.values())
     assert not summary.published and _hash_core_files(lake) == published
 
@@ -1143,7 +1164,7 @@ def test_core_file_open_in_another_program_fails_the_build_and_leaves_core_as_it
 
 def _change_a_value_no_check_reads(lake: LakeStore) -> None:
     game_path = lake.core_dir / "game.parquet"
-    pl.read_parquet(game_path).with_columns(pl.lit("Tampered Stadium").alias("stadium")).write_parquet(game_path)
+    pl.read_parquet(game_path).with_columns(pl.lit("Tampered Referee").alias("referee")).write_parquet(game_path)
 
 
 def _drop_rows(lake: LakeStore) -> None:
@@ -1253,3 +1274,245 @@ def test_core_state_in_the_form_an_earlier_build_core_wrote_is_refused(lake: Lak
     )
     with pytest.raises(ValueError):
         lake.load_core_state()
+
+
+def test_stale_starting_qb_and_wrong_rest_are_fixed_in_game(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # Upstream schedule lists an inactive player as home QB of Game 1 and gives a second KC game wrong rest.
+    _rewrite_clean(
+        lake,
+        "schedules",
+        "games.parquet",
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit("00-INJONLY"))
+        .otherwise(pl.col("home_qb_id"))
+        .alias("home_qb_id"),
+    )
+    sched_path = lake.clean_file_path("schedules", "games.parquet")
+    games = pl.read_parquet(sched_path)
+    week_2 = games.filter(pl.col("game_id") == GAME_1).with_columns(
+        pl.lit("2025_02_KC_BUF").alias("game_id"),
+        pl.lit(2, dtype=games.schema["week"]).alias("week"),
+        pl.lit("2025-09-14").alias("gameday"),
+        pl.lit("BUF").alias("home_team"),
+        pl.lit("KC").alias("away_team"),
+        pl.lit(None, dtype=games.schema["home_score"]).alias("home_score"),
+        pl.lit(None, dtype=games.schema["away_score"]).alias("away_score"),
+        pl.lit(3, dtype=games.schema["away_rest"]).alias("away_rest"),
+    )
+    pl.concat([games, week_2]).write_parquet(sched_path)
+
+    build_core_tables(lake)
+
+    built_games = pl.read_parquet(lake.core_dir / "game.parquet")
+    g1 = built_games.filter(pl.col("game_id") == GAME_1)
+    g2_wk2 = built_games.filter(pl.col("game_id") == "2025_02_KC_BUF")
+    assert g1["home_qb_id"].item() == "00-LVQB"
+    assert g1["home_qb_name"].item() == "LV QB"
+    assert g2_wk2["away_rest"].item() == 7
+
+
+def test_cross_side_pfr_collision_refused_and_roster_name_rescues_snap(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # Give KC OL 1's PFR id to a defensive player off the week's roster (CB vs G), and drop OAK OL 1's PFR id
+    # from players while placing OAK OL 1 on that week's roster by full_name.
+    players_path = lake.clean_file_path("players", "players.parquet")
+    players = pl.read_parquet(players_path)
+    def_player = players.filter(pl.col("gsis_id") == "00-KCOL1").with_columns(
+        pl.lit("00-DEFCB").alias("gsis_id"),
+        pl.lit("Def CB").alias("display_name"),
+        pl.lit("CB").alias("position"),
+        pl.lit(None, dtype=pl.String).alias("espn_id"),
+    )
+    players = pl.concat([players, def_player]).with_columns(
+        pl.when(pl.col("gsis_id").is_in(["00-KCOL1", "00-OAKOL1"]))
+        .then(pl.lit(None, dtype=pl.String))
+        .otherwise(pl.col("pfr_id"))
+        .alias("pfr_id")
+    )
+    players.write_parquet(players_path)
+
+    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    rosters = pl.read_parquet(rosters_path)
+    oak_ol = (
+        rosters.filter(pl.col("gsis_id") == "00-LVQB")
+        .head(1)
+        .with_columns(
+            pl.lit("00-OAKOL1").alias("gsis_id"),
+            pl.lit("OAK OL 1").alias("full_name"),
+            pl.lit("OL").alias("position"),
+            pl.lit(None, dtype=pl.String).alias("pfr_id"),
+        )
+    )
+    pl.concat([rosters, oak_ol]).write_parquet(rosters_path)
+    _rewrite_clean(
+        lake,
+        "snap_counts",
+        "snap_counts_2025.parquet",
+        pl.when(pl.col("pfr_player_id") == "OAKOl01")
+        .then(pl.lit("OAK OL 1"))
+        .otherwise(pl.col("player"))
+        .alias("player"),
+    )
+
+    build_core_tables(lake)
+
+    pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    assert pg.filter(pl.col("player_id") == "00-DEFCB").is_empty()
+    assert pg.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-OAKOL1"))[
+        "offense_snaps"
+    ].to_list() == [60]
+
+
+def test_wind_outliers_broad_weather_text_and_missing_home_surface_are_fixed(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    _rewrite_clean(
+        lake,
+        "schedules",
+        "games.parquet",
+        pl.when(pl.col("game_id") == GAME_1).then(pl.lit("open")).otherwise(pl.lit("outdoors")).alias("roof"),
+        pl.when(pl.col("game_id") == GAME_1).then(pl.lit(70)).otherwise(pl.lit(71)).alias("wind"),
+        pl.when(pl.col("game_id") == GAME_1).then(pl.lit("grass")).otherwise(pl.lit("a_turf")).alias("surface"),
+    )
+    sched_path = lake.clean_file_path("schedules", "games.parquet")
+    games = pl.read_parquet(sched_path)
+    unplayed_home = games.filter(pl.col("game_id") == GAME_1).with_columns(
+        pl.lit("2025_02_KC_OAK").alias("game_id"),
+        pl.lit(2, dtype=games.schema["week"]).alias("week"),
+        pl.lit("2025-09-14").alias("gameday"),
+        pl.lit(None, dtype=games.schema["home_score"]).alias("home_score"),
+        pl.lit(None, dtype=games.schema["away_score"]).alias("away_score"),
+        pl.lit("a_turf").alias("surface"),
+    )
+    pl.concat([games, unplayed_home]).write_parquet(sched_path)
+    _rewrite_clean(
+        lake,
+        "pbp",
+        "play_by_play_2025.parquet",
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit("Cloudy Temp: 65° F, Wind: N/A 21 mph"))
+        .otherwise(pl.lit("Cloudy Temp: 43° F, Wind: From SSE 71 mph"))
+        .alias("weather"),
+    )
+
+    build_core_tables(lake)
+
+    built_games = pl.read_parquet(lake.core_dir / "game.parquet")
+    assert built_games.filter(pl.col("game_id") == GAME_1)["wind"].item() == 21
+    assert built_games.filter(pl.col("game_id") == GAME_2)["wind"].item() is None
+    assert built_games.filter(pl.col("game_id") == "2025_02_KC_OAK")["surface"].item() == "grass"
+
+
+def test_snap_pct_above_one_clamped_and_zero_snap_rows_dropped(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    stats_path = lake.clean_file_path("stats_player_week", "stats_player_week_2025.parquet")
+    stats = pl.read_parquet(stats_path)
+    zero_cols = _names(
+        """completions attempts passing_yards passing_tds passing_interceptions carries rushing_yards rushing_tds
+        receptions targets receiving_yards receiving_tds"""
+    )
+    stat_only_row = stats.filter(pl.col("player_id") == "00-KCRB").with_columns(
+        pl.lit("00-INJONLY").alias("player_id"),
+        pl.lit("Injury Only").alias("player_display_name"),
+        pl.lit("TE").alias("position"),
+        *[pl.lit(0, dtype=stats.schema[name]).alias(name) for name in zero_cols],
+    )
+    pl.concat([stats, stat_only_row]).write_parquet(stats_path)
+    snaps_path = lake.clean_file_path("snap_counts", "snap_counts_2025.parquet")
+    snaps = pl.read_parquet(snaps_path)
+    zero_row = snaps.head(1).with_columns(
+        pl.lit("Rescu00").alias("pfr_player_id"),
+        pl.lit("Rescued Player").alias("player"),
+        pl.lit(0, dtype=snaps.schema["offense_snaps"]).alias("offense_snaps"),
+        pl.lit(0.0).alias("offense_pct"),
+        pl.lit(0, dtype=snaps.schema["defense_snaps"]).alias("defense_snaps"),
+        pl.lit(0.0).alias("defense_pct"),
+        pl.lit(0, dtype=snaps.schema["st_snaps"]).alias("st_snaps"),
+        pl.lit(0.0).alias("st_pct"),
+    )
+    pl.concat([snaps, zero_row]).with_columns(
+        pl.when(pl.col("pfr_player_id") == "LvQb00").then(pl.lit(1.01)).otherwise(pl.col("st_pct")).alias("st_pct")
+    ).write_parquet(snaps_path)
+
+    build_core_tables(lake)
+
+    pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    assert pg.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-LVQB"))["st_pct"].item() == 1.0
+    assert pg.filter(pl.col("player_id") == "00-RESCUE").is_empty()
+    # A player with a stat line and no snap row keeps NULL snap shares (not clamped to 1.0).
+    no_snap_row = pg.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-INJONLY"))
+    assert no_snap_row.select("offense_pct", "defense_pct", "st_pct").rows() == [(None, None, None)]
+
+
+def test_depth_chart_week_dedup_casts_and_expected_nan_guarded(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    dc_path = lake.clean_file_path("depth_charts_week", "depth_charts_2025.parquet")
+    dc = pl.read_parquet(dc_path)
+    # Give the second 00-LVQB row a different non-key column and whitespace in jersey_number/position.
+    dc.with_columns(
+        pl.when(pl.col("depth_position") == "\n    ")
+        .then(pl.lit("alt_name"))
+        .otherwise(pl.col("football_name"))
+        .alias("football_name"),
+        pl.when(pl.col("depth_position") == "\n    ")
+        .then(pl.lit(" 4 "))
+        .otherwise(pl.col("jersey_number"))
+        .alias("jersey_number"),
+        pl.when(pl.col("depth_position") == "\n    ")
+        .then(pl.lit(" QB "))
+        .otherwise(pl.col("position"))
+        .alias("position"),
+    ).write_parquet(dc_path)
+    _write_clean(
+        lake,
+        "expected_fantasy_points_week",
+        "ep_weekly_2025.parquet",
+        pl.DataFrame(
+            {
+                "season": ["2025"],
+                "week": [1.0],
+                "game_id": [GAME_1],
+                "player_id": ["00-LVWR"],
+                "posteam": ["LV"],
+                "receptions": [20],
+                **_filler(
+                    """pass_completions_exp receptions_exp pass_yards_gained_exp rec_yards_gained_exp
+                    rush_yards_gained_exp pass_touchdown_exp rec_touchdown_exp rush_touchdown_exp
+                    pass_two_point_conv_exp rec_two_point_conv_exp rush_two_point_conv_exp pass_first_down_exp
+                    rec_first_down_exp rush_first_down_exp pass_interception_exp rec_interception_exp
+                    pass_fantasy_points_exp rec_fantasy_points_exp rush_fantasy_points_exp total_yards_gained_exp
+                    total_touchdown_exp total_first_down_exp""",
+                    0.5,
+                    1,
+                ),
+                "total_fantasy_points_exp": [float("nan")],
+            }
+        ),
+    )
+
+    summary = build_core_tables(lake)
+
+    assert summary.row_counts_by_table["depth_chart_week"] == 6
+    pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    assert (
+        pg.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-LVWR"))[
+            "expected_total_fantasy_points"
+        ].item()
+        is None
+    )
+
+
+def test_interrupted_core_backup_is_recovered_and_untracked_root_file_flagged(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    build_core_tables(lake)
+    os.replace(lake.core_dir, lake.core_backup_dir)
+    assert not lake.core_dir.exists()
+
+    # Next build recovers the backup before clearing staging and publishes cleanly.
+    build_core_tables(lake)
+    assert lake.core_dir.exists() and not lake.core_backup_dir.exists()
+
+    stray_path = lake.core_dir / "stray.parquet"
+    pl.read_parquet(lake.core_dir / "game.parquet").head(1).write_parquet(stray_path)
+    _, errors = verify_core_tables(lake, deep=False)
+    assert errors
