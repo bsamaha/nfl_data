@@ -507,6 +507,20 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                 HAVING count(*) > 1
             """,
         ),
+        # A team whose rows miss the roster, or a roster week joined to the wrong game, would show here: every
+        # passer with 10 or more attempts from 2016 to 2026 is a QB on that week's roster (6,045 of 6,045).
+        DataCheck(
+            name="core_passers_are_quarterbacks_on_the_roster",
+            severity="error",
+            description=f"For {STRICT_MIN_SEASON}+, at least 99% of player_game rows with 10 or more pass attempts have roster_position QB",
+            query=f"""
+                SELECT count(*) AS passer_rows,
+                       count(*) FILTER (WHERE roster_position IS DISTINCT FROM 'QB') AS not_quarterback_on_roster
+                FROM read_parquet('{player_game}')
+                WHERE season >= {STRICT_MIN_SEASON} AND attempts >= 10
+                HAVING count(*) FILTER (WHERE roster_position IS DISTINCT FROM 'QB') > 0.01 * count(*)
+            """,
+        ),
         DataCheck(
             name="core_team_game_symmetry",
             severity="error",

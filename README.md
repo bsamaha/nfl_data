@@ -92,7 +92,7 @@ Datasets marked `history: all` in `catalog/datasets.yml` keep a raw snapshot of 
 uv run python -m nfl_lake build-core
 ```
 
-`build-core` builds all 7 normalized tables into `data/_staging/` first, runs the DuckDB checks (primary keys, zero join fan-out, one game per player a week, 32 current team codes, UTC kickoffs, cross-source boxscore and play-by-play identities for 2016+, stat bounds, and pinned real NFL anchor games), and publishes into `data/core/` only if zero hard (`error`) checks fail. Soft (`warn`) checks (such as in-season FTN/PFR charting lag) are printed without blocking the build. If any `error` check fails, nothing is published and the previous `data/core/` layer is untouched.
+`build-core` builds all 7 normalized tables into `data/_staging/` first, runs the DuckDB checks (primary keys, zero join fan-out, one game per player a week, passers listed as quarterbacks on that week's roster, 32 current team codes, UTC kickoffs, cross-source boxscore and play-by-play identities for 2016+, stat bounds, and pinned real NFL anchor games), and publishes into `data/core/` only if zero hard (`error`) checks fail. Soft (`warn`) checks (such as in-season FTN/PFR charting lag) are printed without blocking the build. If any `error` check fails, nothing is published and the previous `data/core/` layer is untouched.
 
 - **All seven tables or none.** Publishing swaps the staged folder in for `data/core/` as a whole. On Windows a core file that is open in another program stops the swap; the build then exits 1 and `data/core/` is as it was.
 - **A clean file the build cannot use fails it the same way.** A file that cannot be read, or that has lost a column a core table selects (as after `update --accept-schema-change`), exits 1 with the table or check that needed it.
@@ -116,7 +116,9 @@ print(
 )
 ```
 
-In `data/core/`, every team column uses the 32 current NFL team codes (`LV`, `LAC`, `LA`), `game.kickoff_utc` is UTC, `team_game.favored_by` is positive when that team is favored, `game.spread_line` is upstream's and is positive when the home team is favored, and `player_game` already includes snaps, Next Gen Stats (with Super Bowl week offsets fixed), and PFR advanced stats.
+In `data/core/`, every team column uses the 32 current NFL team codes (`LV`, `LAC`, `LA`), `game.kickoff_utc` is UTC, `team_game.favored_by` is positive when that team is favored, `game.spread_line` is upstream's and is positive when the home team is favored, and `player_game` already includes snaps, Next Gen Stats (with Super Bowl week offsets fixed), and PFR advanced stats. `is_home` marks the home team on paper even at a neutral site, so `team_game` and `player_game` also carry the game's `location`: `Neutral` for every Super Bowl and for games away from both teams' stadiums, such as those abroad. Upstream marks four of the Bills' six Toronto games (2009 to 2012) `Home`.
+
+`player_game.position` is upstream's label for the player today, applied to every season he played; `roster_position` is his position on that week's roster of his team, from 2016 on. Group by `roster_position` for anything that should know only what was known at the time. The `player` table is likewise as of its last update: `latest_team`, `status`, `jersey_number` and `years_of_experience` are today's.
 
 `player_game` has a row for every player who has a stat line or played a snap in the game. Upstream player stats leave out a player who played without recording a stat, such as a tight end who blocked all game; from 2013, the first season with snap counts, that game is here with `has_stat_line` false, 0 in every counting stat and the snaps played. An average over a player's rows therefore counts the games with nothing in them. Before 2013 a game without a stat has no row. A share that upstream publishes as NaN or infinity (1999 to 2008 only) is null here.
 

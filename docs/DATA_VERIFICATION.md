@@ -133,6 +133,14 @@ The weekly roster pairs a PFR id with a gsis id for each player-week from 2016. 
 - **PFR advanced stats** are matched on the PFR id of the player's snap row, the id PFR uses for him in that game, and on `players.pfr_id` for a player with no snap row.
 - **Check:** `core_one_game_per_player_week` fails when a player has rows in two games of one week. Joined on `players.pfr_id` alone, `3` player-weeks fail it.
 
+### 2.9 Position at the Time of the Game (`weekly_rosters` → `player_game.roster_position`)
+`stats_player_week.position` is the player's position today, written into every season he played. Cordarrelle Patterson is `RB` in every season from 2013 to 2024; the weekly rosters list him as `WR` through 2020 and `RB` from 2021.
+
+- **How often it matters, `2016–2026`:** `2,578` of `75,269` QB, RB, WR, TE and FB rows (`3.4%`) carry a position other than that week's roster position. `1,853` of them are `FB` against the roster's `RB`; the other `725` are real changes, led by `TE` against `WR` (`181`) and `TE` against `QB` (`116`).
+- **Coverage:** `roster_position` is filled on `268,190` of the `268,192` rows from 2016, postseason included.
+- **What it means:** every passer with `10` or more attempts from 2016 to 2026 is a `QB` on that week's roster (`6,045` of `6,045`). Kickers with a field goal attempt are `K` in `99.44%` of games and punters with a punt `P` in `99.45%`; the rest are emergency kicks and punts.
+- **Check:** `core_passers_are_quarterbacks_on_the_roster` fails when fewer than `99%` of passers with `10` or more attempts are `QB` on that week's roster. A week of rosters not yet published costs `0.53%` of those rows; a team whose rows miss the roster costs about `3%`.
+
 ---
 
 ## 3. Calibrated check rules
@@ -174,6 +182,7 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 | **Shape & Joins** | `core_keys_unique` | `error` | all | Primary key unique + non-null on all 7 core tables. |
 | **Shape & Joins** | `core_zero_join_fanout` | `error` | all | `count(game) == count(schedules)`, `count(player) == count(players)`, `count(play) == count(pbp)`, `count(depth_chart_snapshot) == count(depth_charts)`, `count(team_game) == 2 * count(played games in game)` (`2016+`). For `player_game`: rows with `has_stat_line` `== count(stats_player_week)`, and all rows `==` the stat lines plus the `snap_counts` rows whose player the build names and who have no stat line in that game (Sections 2.4 and 2.8). |
 | **Shape & Joins** | `core_one_game_per_player_week` | `error` | all | No player has `player_game` rows in two games of one week (Section 2.8). |
+| **Shape & Joins** | `core_passers_are_quarterbacks_on_the_roster` | `error` | `2016+` | At least `99%` of `player_game` rows with `10` or more pass attempts have `roster_position` `QB` (measured: `100%`; Section 2.9). |
 | **Shape & Joins** | `core_team_game_symmetry` | `error` | `2016+` | Every played game has exactly 2 `team_game` rows (1 home, 1 away) with matching reciprocal `opponent`. |
 | **Shape & Joins** | `core_players_bridge_ids_unique` | `error` | all | `players.pfr_id` and `players.espn_id` have `0` duplicates among non-null values. |
 | **Shape & Joins** | `core_foreign_keys_hold` | `error` | all / `2016+` | Every `game_id` in `team_game`, `player_game` and `play` exists in `game`; from 2016, `100%` of `player_game.player_id` exist in `player.gsis_id`. |

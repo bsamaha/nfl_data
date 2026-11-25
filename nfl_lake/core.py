@@ -209,6 +209,7 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
             t.season_type,
             g.kickoff_utc,
             ({norm_team} = g.home_team) AS is_home,
+            g.location,
             CASE WHEN {norm_team} = g.home_team THEN g.home_score ELSE g.away_score END AS points_scored,
             CASE WHEN {norm_team} = g.home_team THEN g.away_score ELSE g.home_score END AS points_allowed,
             CASE WHEN {norm_team} = g.home_team THEN g.spread_line ELSE -g.spread_line END AS favored_by,
@@ -293,12 +294,16 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
 
     snap_counts names players by PFR id, and `snap_counts_with_player_sql` says which player each id is.
 
+    `position` comes from upstream player stats, which label every season with the player's position today.
+    `roster_position` is the position on that week's roster of his team (2016 on), the one known at the time.
+
     snap_counts lists every player of a few games under the other team. The stat lines of the same game show
     which games, and those are turned back, so a player who is only in snap_counts gets the right team.
     """
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
     game_path = sql_path(staged_core_dir / "game.parquet")
     player_path = sql_path(staged_core_dir / "player.parquet")
+    rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
     ngs_pass = sql_path(clean_dir / "ngs_passing" / "ngs_passing.parquet")
     ngs_rush = sql_path(clean_dir / "ngs_rushing" / "ngs_rushing.parquet")
     ngs_rec = sql_path(clean_dir / "ngs_receiving" / "ngs_receiving.parquet")
@@ -372,6 +377,14 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
                    avg_expected_yac AS ngs_rec_avg_expected_yac,
                    avg_yac_above_expectation AS ngs_rec_avg_yac_above_expectation
             FROM read_parquet('{ngs_rec}') WHERE week > 0
+        ),
+        roster_week AS (
+            SELECT CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week,
+                   {normalize_team_sql("team")} AS team, NULLIF(gsis_id, '') AS player_id,
+                   min(NULLIF(position, '')) AS roster_position
+            FROM read_parquet('{rosters}', union_by_name=true)
+            WHERE NULLIF(gsis_id, '') IS NOT NULL
+            GROUP BY ALL
         )
         SELECT
             {game_id} AS game_id,
@@ -384,7 +397,9 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             {team} AS team,
             {opponent} AS opponent,
             ({team} = g.home_team) AS is_home,
+            g.location,
             (s.player_id IS NOT NULL) AS has_stat_line,
+            rw.roster_position,
             {_player_game_stat_selects(connection, player_stats)},
             snap.offense_snaps,
             snap.offense_pct,
@@ -435,6 +450,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
         FULL OUTER JOIN snap ON s.game_id = snap.game_id AND s.player_id = snap.player_id
         JOIN read_parquet('{game_path}') g ON g.game_id = {game_id}
         LEFT JOIN read_parquet('{player_path}') p ON p.gsis_id = {player_id}
+        LEFT JOIN roster_week rw ON rw.season = {season} AND rw.week = {week} AND rw.team = {team} AND rw.player_id = {player_id}
         LEFT JOIN ngs_p ON ngs_p.season = {season} AND ngs_p.week = {week} AND ngs_p.player_id = {player_id}
         LEFT JOIN ngs_ru ON ngs_ru.season = {season} AND ngs_ru.week = {week} AND ngs_ru.player_id = {player_id}
         LEFT JOIN ngs_re ON ngs_re.season = {season} AND ngs_re.week = {week} AND ngs_re.player_id = {player_id}

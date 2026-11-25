@@ -61,8 +61,9 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 "home_score": [14, 17],
                 "away_score": [21, 10],
                 "spread_line": [-3.5, 2.5],
+                "location": ["Home", "Neutral"],
                 **_filler(
-                    """weekday location roof surface home_qb_id away_qb_id home_qb_name away_qb_name home_coach
+                    """weekday roof surface home_qb_id away_qb_id home_qb_name away_qb_name home_coach
                     away_coach referee stadium_id stadium old_game_id pfr espn""",
                     "x",
                     2,
@@ -195,26 +196,26 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         ).with_columns(pl.lit(2020).alias("rookie_season"), pl.lit(2025).alias("last_season")),
     )
 
-    # Weekly rosters: 00-LVQB has weeks 1 and 2, so the newer sleeper_id and yahoo_id must win.
+    # Weekly rosters: the four quarterbacks, and 00-LVQB in weeks 1 and 2, so the newer sleeper_id and yahoo_id must win.
     _write_clean(
         lake,
         "weekly_rosters",
         "roster_weekly_2025.parquet",
         pl.DataFrame(
             {
-                "season": [2025, 2025, 2025],
-                "week": [1, 2, 1],
-                "game_type": ["REG", "REG", "REG"],
-                "team": ["OAK", "OAK", "KC"],
-                "gsis_id": ["00-LVQB", "00-LVQB", "00-KCQB"],
-                "pfr_id": ["LvQb00", "LvQb00", "KcQb00"],
-                "position": ["QB", "QB", "QB"],
-                "depth_chart_position": ["QB", "QB", "QB"],
-                "status": ["ACT", "ACT", "ACT"],
-                "status_description_abbr": ["A01", "A01", "A01"],
-                "jersey_number": [4, 4, 15],
-                "sleeper_id": ["OLD_SLP", "NEW_SLP", "KC_SLP"],
-                "yahoo_id": ["OLD_YAH", "NEW_YAH", "KC_YAH"],
+                "season": [2025, 2025, 2025, 2025, 2025],
+                "week": [1, 2, 1, 22, 22],
+                "game_type": ["REG", "REG", "REG", "SB", "SB"],
+                "team": ["OAK", "OAK", "KC", "BUF", "LAR"],
+                "gsis_id": ["00-LVQB", "00-LVQB", "00-KCQB", "00-BUFQB", "00-LAQB"],
+                "pfr_id": ["LvQb00", "LvQb00", "KcQb00", "BufQb00", "LaQb00"],
+                "position": ["QB", "QB", "QB", "QB", "QB"],
+                "depth_chart_position": ["QB", "QB", "QB", "QB", "QB"],
+                "status": ["ACT", "ACT", "ACT", "ACT", "ACT"],
+                "status_description_abbr": ["A01", "A01", "A01", "A01", "A01"],
+                "jersey_number": [4, 4, 15, 17, 9],
+                "sleeper_id": ["OLD_SLP", "NEW_SLP", "KC_SLP", "BUF_SLP", "LA_SLP"],
+                "yahoo_id": ["OLD_YAH", "NEW_YAH", "KC_YAH", "BUF_YAH", "LA_YAH"],
             }
         ),
     )
@@ -492,7 +493,7 @@ def test_build_core_publishes_all_seven_tables_and_normalizes_sources(lake: Lake
         "player": 46,
         "player_game": 44,  # 12 stat lines and 32 linemen who only have snaps
         "play": 6,
-        "player_week_status": 4,
+        "player_week_status": 6,
         "depth_chart_snapshot": 2,
     }
 
@@ -513,6 +514,8 @@ def test_build_core_publishes_all_seven_tables_and_normalizes_sources(lake: Lake
     assert oak_game["favored_by"].item() == -3.5
     assert kc_game["is_home"].item() is False
     assert kc_game["favored_by"].item() == 3.5
+    # the Super Bowl has a home team on paper and is played at a neutral site
+    assert team_game.filter(pl.col("game_id") == GAME_2)["location"].to_list() == ["Neutral", "Neutral"]
 
     # player: latest sleeper_id & yahoo_id from weekly_rosters + normalized draft_team (STL -> LA)
     players = pl.read_parquet(lake.core_dir / "player.parquet")
@@ -533,6 +536,7 @@ def test_build_core_publishes_all_seven_tables_and_normalizes_sources(lake: Lake
     assert buf_qb_sb["pfr_pass_drops"].item() == 2
     assert lv_qb_w1["team"].item() == "LV"
     assert lv_qb_w1["ngs_pass_attempts"].item() == 30
+    assert lv_qb_w1["roster_position"].item() == "QB"  # the position on that week's roster
 
     # player_game: a player with snaps and no stat line still has a row, with zeros where a stat line has them
     snaps_only = player_game.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-OAKOL1"))
