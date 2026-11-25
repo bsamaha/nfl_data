@@ -13,13 +13,14 @@ from conftest import (
     STATS_DATASET_SPEC,
     STATS_FILE_ID,
     STATS_FILENAME,
+    FakeUpstream,
     build_catalog,
     make_stats_frame,
 )
 from polars.testing import assert_frame_equal
 
 from nfl_lake.pipeline import UpdateFailed, run_update, verify_lake
-from nfl_lake.source import FetchResult, LocalDirSource, SourceError
+from nfl_lake.source import CombinedSource, FetchResult, LocalDirSource, SourceError
 from nfl_lake.store import LakeLocked
 
 
@@ -58,6 +59,26 @@ def test_first_run_publishes_and_an_identical_second_run_changes_nothing(upstrea
     assert second_summary.unchanged_file_count == 1
     assert (clean_file_path.read_bytes(), clean_file_path.stat().st_mtime_ns) == clean_before
     assert [run["status"] for run in lake.load_run_records()] == ["ok", "ok"]
+
+
+def test_datasets_of_two_upstreams_are_each_fetched_from_their_own(tmp_path, lake):
+    nflverse, ffverse = FakeUpstream(tmp_path / "nflverse"), FakeUpstream(tmp_path / "ffverse")
+    nflverse.put("stats_player", STATS_FILENAME, make_stats_frame())
+    ffverse.put("latest-data", "ep_weekly_2024.parquet", make_stats_frame(targets=11))
+    catalog = build_catalog(
+        stats=STATS_DATASET_SPEC,
+        expected={
+            **STATS_DATASET_SPEC,
+            "repo": "ffverse/ffopportunity",
+            "release": "latest-data",
+            "file": "ep_weekly_{season}.parquet",
+        },
+    )
+
+    summary = run_update(catalog, CombinedSource([nflverse.source, ffverse.source]), lake)
+
+    assert sorted(summary.rebuilt_file_ids) == ["expected/ep_weekly_2024.parquet", STATS_FILE_ID]
+    assert read_clean_frame(lake, "expected", "ep_weekly_2024.parquet")["targets"].to_list() == [11, 3]
 
 
 def test_correction_replaces_the_clean_file_and_history_decides_which_raw_versions_stay(upstream, lake):

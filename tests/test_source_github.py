@@ -1,4 +1,4 @@
-"""GitHubReleasesSource against canned responses. No test here touches the network.
+"""GitHubReleasesSource, alone and combined, against canned responses. No test here touches the network.
 
 The source takes the function that performs its HTTP requests as an argument, and these tests pass one that answers
 from memory: a rate limit, a server error and a dropped connection cannot be produced on demand any other way.
@@ -15,7 +15,7 @@ import pytest
 from conftest import build_catalog
 
 from nfl_lake.cli import open_source
-from nfl_lake.source import FetchResult, GitHubReleasesSource, SourceError, UpstreamAsset
+from nfl_lake.source import CombinedSource, FetchResult, GitHubReleasesSource, SourceError, UpstreamAsset
 from nfl_lake.store import LakeStore
 
 SAMPLE_UPDATED_AT = "2026-11-21T16:46:06Z"
@@ -156,6 +156,35 @@ def test_listing_caches_etags_and_reuses_cached_pages_on_304(tmp_path):
     assert unwritable_source.list_assets() == first_listing
 
 
+def test_two_repositories_keep_each_others_pages_in_the_listing_cache(tmp_path):
+    cache_path = tmp_path / "manifest" / "listing_cache.json"
+    release_pages = {
+        "nflverse/nflverse-data": [make_release_payload("pbp", "play_by_play_2026.parquet")],
+        "ffverse/ffopportunity": [make_release_payload("latest-data", "ep_weekly_2026.parquet")],
+    }
+
+    def respond(attempt_number, request):
+        repo = next(repo for repo in release_pages if f"/repos/{repo}/releases" in request.full_url)
+        if request.get_header("If-none-match") == f'"etag-{repo}"':
+            raise make_http_error(304)
+        return ResponseWithHeaders(json.dumps(release_pages[repo]).encode(), {"ETag": f'"etag-{repo}"'})
+
+    open_url, requests = canned_opener(respond)
+    source = CombinedSource(
+        [GitHubReleasesSource(repo, cache_path=cache_path, open_url=open_url) for repo in release_pages]
+    )
+
+    first_listing = source.list_assets()
+    second_listing = source.list_assets()
+
+    assert sorted(first_listing) == ["latest-data", "pbp"] and second_listing == first_listing
+    # The second listing of each repository asks only whether its pages changed.
+    assert [request.get_header("If-none-match") for request in requests[2:]] == [
+        '"etag-nflverse/nflverse-data"',
+        '"etag-ffverse/ffopportunity"',
+    ]
+
+
 def test_rate_limit_is_final():
     def raise_rate_limited(attempt_number, request):
         raise make_http_error(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1795300000"})
@@ -241,16 +270,22 @@ def test_listing_reply_that_is_not_a_release_listing_is_tried_again_and_then_ref
     assert len(requests) == 2
 
 
-def test_cli_reads_github_with_the_catalog_repo_and_a_token_cleaned_of_its_line_break(monkeypatch, tmp_path):
-    catalog = build_catalog(pbp={"release": "pbp", "file": "a.parquet", "key": ["play_id"]})
+def test_cli_reads_each_catalog_repo_with_a_token_cleaned_of_its_line_break(monkeypatch, tmp_path):
+    catalog = build_catalog(
+        pbp={"release": "pbp", "file": "a.parquet", "key": ["play_id"]},
+        expected={"repo": "ffverse/ffopportunity", "release": "latest-data", "file": "b.parquet", "key": ["id"]},
+    )
     lake = LakeStore(tmp_path / "lake")
     monkeypatch.delenv("NFL_LAKE_SOURCE_DIR", raising=False)
     monkeypatch.setenv("GITHUB_TOKEN", "t0ken\n")  # as read from a file: the newline is not part of the token
 
     source = open_source(catalog, lake)
 
-    assert isinstance(source, GitHubReleasesSource)
-    assert (source.repo, source.token) == ("example/repo", "t0ken")
+    assert isinstance(source, CombinedSource)
+    assert [(github.repo, github.token) for github in source.sources] == [
+        ("example/repo", "t0ken"),
+        ("ffverse/ffopportunity", "t0ken"),
+    ]
 
     monkeypatch.setenv("GITHUB_TOKEN", "s3cret\nvalue")  # not a token: refused, and not repeated in the refusal
     with pytest.raises(ValueError) as refusal:

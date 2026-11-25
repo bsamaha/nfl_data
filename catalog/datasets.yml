@@ -1,9 +1,10 @@
-# Source contracts for the nflverse files this lake ingests.
+# Source contracts for the nflverse and ffverse files this lake ingests.
 # Keys and season ranges come from docs/SOURCE_INVENTORY.md; ingest enforces each key on every run.
 # Unknown settings are rejected when the catalog loads.
 #
 # Per dataset:
-#   release           nflverse-data release the files live in
+#   release           release the files live in; a release name may come from one repository only
+#   repo              GitHub repository of the release, when it is not source.repo below (owner/name)
 #   file              file name; {season} marks one file per season
 #   min_season        first season to ingest (required with {season})
 #   key               columns that identify a row; must be unique and non-null in the clean layer
@@ -140,3 +141,15 @@ datasets:
     file: "advstats_week_def_{season}.parquet"
     min_season: 2018
     key: [game_id, pfr_player_id]
+
+  # Expected fantasy points per player per game, from ffverse's model over play-by-play. Rows with no player, which
+  # carry plays credited to no one, are set aside: 6.2% of rows from 2016 on, at most 7.2% in a season (2023).
+  # Before 2016 one player id belongs to two players in two 2013 games, so the key would not hold.
+  expected_fantasy_points_week:
+    repo: ffverse/ffopportunity
+    release: latest-data
+    file: "ep_weekly_{season}.parquet"
+    min_season: 2016
+    key: [game_id, player_id]
+    reject_null_keys: true
+    max_reject_share: 0.10

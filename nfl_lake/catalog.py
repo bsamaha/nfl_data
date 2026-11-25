@@ -21,13 +21,17 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+def _check_repo_name(repo: str) -> None:
+    if not _REPO_PATTERN.fullmatch(repo):
+        raise ValueError("repo must have the form owner/name")
+
+
 class SourceSpec(_StrictModel):
     repo: str
 
     @model_validator(mode="after")
     def _validate_repo(self) -> SourceSpec:
-        if not _REPO_PATTERN.fullmatch(self.repo):
-            raise ValueError("repo must have the form owner/name")
+        _check_repo_name(self.repo)
         return self
 
 
@@ -37,6 +41,8 @@ class DatasetSpec(_StrictModel):
     release: str
     file: str
     key: tuple[str, ...] = Field(min_length=1)
+    # The GitHub repository the release is in, when it is not the catalog's source repository.
+    repo: str | None = None
     min_season: int | None = None
     history: Literal["latest", "all"] = "latest"
     reject_null_keys: bool = False
@@ -46,6 +52,8 @@ class DatasetSpec(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_spec_consistency(self) -> DatasetSpec:
+        if self.repo is not None:
+            _check_repo_name(self.repo)
         if not _RELEASE_PATTERN.fullmatch(self.release) or self.release in (".", ".."):
             raise ValueError("release must be a single release tag with no path separators or whitespace")
         if not self.file or "/" in self.file or "\\" in self.file or self.file in (".", ".."):
@@ -107,7 +115,25 @@ class Catalog(_StrictModel):
         ]
         if invalid_names:
             raise ValueError(f"dataset names must be lower_snake_case: {invalid_names}")
+        # Upstream files are found by release name across every repository the catalog reads, so a name may come
+        # from one repository only.
+        repo_by_release: dict[str, str] = {}
+        for dataset_spec in self.datasets.values():
+            repo = dataset_spec.repo or self.source.repo
+            if repo_by_release.setdefault(dataset_spec.release, repo) != repo:
+                raise ValueError(
+                    f"release {dataset_spec.release!r} is named in two repositories, "
+                    f"{repo_by_release[dataset_spec.release]} and {repo}"
+                )
         return self
+
+    def repositories(self) -> list[str]:
+        """Every GitHub repository the catalog reads, the source repository first."""
+        repos = [self.source.repo]
+        for dataset_spec in self.datasets.values():
+            if dataset_spec.repo and dataset_spec.repo not in repos:
+                repos.append(dataset_spec.repo)
+        return repos
 
     def _require_known(self, dataset_names: list[str]) -> None:
         unknown_names = [dataset_name for dataset_name in dataset_names if dataset_name not in self.datasets]

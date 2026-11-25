@@ -697,6 +697,47 @@ def test_a_share_upstream_could_not_compute_is_empty_in_player_game(lake: LakeSt
     assert target_shares["00-LVWR"] == 0.25
 
 
+def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_player(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # As ffverse publishes it: season as text, week as a decimal number, teams in today's codes.
+    _write_clean(
+        lake,
+        "expected_fantasy_points_week",
+        "ep_weekly_2025.parquet",
+        pl.DataFrame(
+            {
+                "season": ["2025", "2025"],
+                "week": [1.0, 1.0],
+                "game_id": [GAME_1, GAME_1],
+                "player_id": ["00-LVWR", "00-KCWR"],
+                "posteam": ["LV", "KC"],
+                "receptions": [20, 24],
+                **_filler(
+                    """pass_completions_exp pass_yards_gained_exp rec_yards_gained_exp rush_yards_gained_exp
+                    pass_touchdown_exp rec_touchdown_exp rush_touchdown_exp pass_two_point_conv_exp
+                    rec_two_point_conv_exp rush_two_point_conv_exp pass_first_down_exp rec_first_down_exp
+                    rush_first_down_exp pass_interception_exp rec_interception_exp pass_fantasy_points_exp
+                    rec_fantasy_points_exp rush_fantasy_points_exp total_yards_gained_exp total_touchdown_exp
+                    total_first_down_exp""",
+                    0.5,
+                    2,
+                ),
+                "receptions_exp": [17.4, 21.0],
+                "total_fantasy_points_exp": [31.2, 40.8],
+            }
+        ),
+    )
+
+    build_core_tables(lake)
+
+    player_game = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
+    expected_points = dict(zip(player_game["player_id"], player_game["expected_total_fantasy_points"], strict=True))
+    expected_receptions = dict(zip(player_game["player_id"], player_game["expected_receptions"], strict=True))
+    assert (expected_points["00-LVWR"], expected_receptions["00-LVWR"]) == (31.2, 17.4)
+    assert (expected_points["00-KCWR"], expected_receptions["00-KCWR"]) == (40.8, 21.0)
+    assert expected_points["00-LVQB"] is None  # a player ffverse has no row for
+
+
 def test_padded_and_blank_text_from_upstream_is_trimmed_or_empty_in_core(lake: LakeStore):
     _populate_valid_clean_lake(lake)
     # As upstream writes 'grass ' for 93 games of 2021, and a line break with spaces as a practice status.

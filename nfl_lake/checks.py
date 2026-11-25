@@ -288,6 +288,7 @@ def build_clean_health_checks(clean_dir: Path) -> list[DataCheck]:
     pfr_rush = sql_path(clean_dir / "pfr_week_rush" / "*.parquet")
     pfr_rec = sql_path(clean_dir / "pfr_week_rec" / "*.parquet")
     pfr_def = sql_path(clean_dir / "pfr_week_def" / "*.parquet")
+    expected_points = sql_path(clean_dir / "expected_fantasy_points_week" / "*.parquet")
 
     checks = [
         DataCheck(
@@ -417,6 +418,23 @@ def build_clean_health_checks(clean_dir: Path) -> list[DataCheck]:
                     FROM read_parquet('{sched}') g
                     LEFT JOIN (SELECT DISTINCT nflverse_game_id AS game_id FROM read_parquet('{ftn}')) f USING (game_id)
                     WHERE g.season >= 2022 AND g.home_score IS NOT NULL AND f.game_id IS NULL
+                    ORDER BY g.season, g.week, g.game_id
+                """,
+            )
+        )
+
+    if any((clean_dir / "expected_fantasy_points_week").glob("*.parquet")):
+        checks.append(
+            DataCheck(
+                name="clean_expected_points_in_season_lag",
+                severity="warn",
+                description="Played games since 2016 not yet in expected_fantasy_points_week",
+                query=f"""
+                    SELECT g.game_id, g.season, g.week
+                    FROM read_parquet('{sched}') g
+                    LEFT JOIN (SELECT DISTINCT game_id FROM read_parquet('{expected_points}', union_by_name=true)) e
+                        USING (game_id)
+                    WHERE g.season >= 2016 AND g.home_score IS NOT NULL AND e.game_id IS NULL
                     ORDER BY g.season, g.week, g.game_id
                 """,
             )
@@ -1149,5 +1167,38 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                 """,
             )
         )
+
+    # Expected points come from another project's own read of play-by-play, so its rows must name the same
+    # players, games and teams as player_game, and its actual stats must agree with ours. Measured 2016-2026: every
+    # row has a player_game row, the team agrees on all 109,061, and receptions agree on 99.91-100% a season.
+    expected_points_dir = clean_dir / "expected_fantasy_points_week"
+    if any(expected_points_dir.glob("*.parquet")):
+        clean_expected_points = sql_path(expected_points_dir / "*.parquet")
+        checks += [
+            DataCheck(
+                name="core_expected_points_rows_in_player_game",
+                severity="error",
+                description="Every expected_fantasy_points_week row has a player_game row of the same player, game and team",
+                query=f"""
+                    SELECT ep.game_id, ep.player_id, ep.posteam, pg.team
+                    FROM read_parquet('{clean_expected_points}', union_by_name=true) ep
+                    LEFT JOIN read_parquet('{player_game}') pg USING (game_id, player_id)
+                    WHERE pg.player_id IS NULL OR {normalize_team_sql("ep.posteam")} IS DISTINCT FROM pg.team
+                """,
+            ),
+            DataCheck(
+                name="core_expected_points_agree_on_receptions",
+                severity="error",
+                description="Per season, at least 99.5% of expected_fantasy_points_week rows have player_game's receptions",
+                query=f"""
+                    SELECT pg.season, count(*) AS matched_rows,
+                           count(*) FILTER (WHERE ep.receptions IS DISTINCT FROM pg.receptions) AS receptions_differ
+                    FROM read_parquet('{clean_expected_points}', union_by_name=true) ep
+                    JOIN read_parquet('{player_game}') pg USING (game_id, player_id)
+                    GROUP BY pg.season
+                    HAVING count(*) FILTER (WHERE ep.receptions IS DISTINCT FROM pg.receptions) > 0.005 * count(*)
+                """,
+            ),
+        ]
 
     return checks

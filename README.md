@@ -1,6 +1,6 @@
 # Local NFL Data Lake
 
-A local lake of the public nflverse files: Parquet on disk, queried with DuckDB or polars, with a YAML catalog that holds one contract per dataset.
+A local lake of the public nflverse files, plus ffverse's expected fantasy points: Parquet on disk, queried with DuckDB or polars, with a YAML catalog that holds one contract per dataset.
 
 ## Status
 
@@ -81,7 +81,7 @@ Everything is under `data/`, which git ignores. Set `NFL_LAKE_ROOT` to put it el
 | `data/core/` | Normalized, joined core tables (`game`, `team_game`, `player`, `player_game`, `play/play_<season>`, `player_week_status`, `depth_chart_snapshot`). Query this for modeling. |
 | `data/manifest/clean_state.json` | Which upstream file, checksums and contract rules each clean file was built from |
 | `data/manifest/core_state.json` | The published core build: row counts and SHA-256 checksums of its files, the checksum of every clean file it was built from, and of the `nfl_lake` code that built it |
-| `data/manifest/listing_cache.json` | The last GitHub release listing, so that an unchanged one is not downloaded again |
+| `data/manifest/listing_cache.json` | The last GitHub release listing of each repository, so that an unchanged one is not downloaded again |
 | `data/manifest/runs.jsonl` | One line per update run: status, errors, counts |
 
 Datasets marked `history: all` in `catalog/datasets.yml` keep a raw snapshot of every upstream version whose rows differ from the one before; the rest keep only the clean file. A download is kept only when its dataset publishes, so a dataset that fails fetches its files again next time, and a changed rule on a dataset with no raw snapshot fetches its files again to rebuild them.
@@ -116,7 +116,7 @@ print(
 )
 ```
 
-In `data/core/`, no text value has spaces or line breaks around it and an empty one is null, `play_id`, snap counts and the PFR counts are integers, `game.gameday`, `play.game_date` and `player.birth_date` are dates, every team column uses the 32 current NFL team codes (`LV`, `LAC`, `LA`), `game.kickoff_utc` is UTC, `team_game.favored_by` is positive when that team is favored, `game.spread_line` is upstream's and is positive when the home team is favored, and `player_game` already includes snaps, Next Gen Stats (with Super Bowl week offsets fixed), and PFR advanced stats. `is_home` marks the home team on paper even at a neutral site, so `team_game` and `player_game` also carry the game's `location`: `Neutral` for every Super Bowl and for games away from both teams' stadiums, such as those abroad. Upstream marks four of the Bills' six Toronto games (2009 to 2012) `Home`.
+In `data/core/`, no text value has spaces or line breaks around it and an empty one is null, `play_id`, snap counts and the PFR counts are integers, `game.gameday`, `play.game_date` and `player.birth_date` are dates, every team column uses the 32 current NFL team codes (`LV`, `LAC`, `LA`), `game.kickoff_utc` is UTC, `team_game.favored_by` is positive when that team is favored, `game.spread_line` is upstream's and is positive when the home team is favored, and `player_game` already includes snaps, Next Gen Stats (with Super Bowl week offsets fixed), PFR advanced stats, and from 2016 ffverse's expected fantasy points. `is_home` marks the home team on paper even at a neutral site, so `team_game` and `player_game` also carry the game's `location`: `Neutral` for every Super Bowl and for games away from both teams' stadiums, such as those abroad. Upstream marks four of the Bills' six Toronto games (2009 to 2012) `Home`.
 
 `game.box_scores_add_up` is false for the 20 played games whose team stats do not add up to the score, all from 1999 to 2011. In 16 Jacksonville home games of 2001 and 2002 upstream files both teams' stats, and every Jacksonville player, under the visitor; leave games with `box_scores_add_up` false out of anything built on team or player stats.
 
@@ -138,14 +138,14 @@ If querying `data/clean/` directly, join games on `game_id`, not on team codes; 
 
 ### The catalog
 
-`catalog/datasets.yml` defines each dataset: the nflverse release and file name, the first season to ingest, the key, how much raw history to keep, and any rule for rows that would break the key. The header of the file documents every per-dataset setting, and an unknown setting is an error. To add a dataset, add an entry and run `update --datasets <name>`; the run fails with the reason if the key does not hold.
+`catalog/datasets.yml` defines each dataset: the release and file name, the GitHub repository when it is not nflverse's, the first season to ingest, the key, how much raw history to keep, and any rule for rows that would break the key. The header of the file documents every per-dataset setting, and an unknown setting is an error. To add a dataset, add an entry and run `update --datasets <name>`; the run fails with the reason if the key does not hold.
 
 ### Settings
 
 | Variable | Effect |
 |---|---|
 | `NFL_LAKE_ROOT` | Folder for the lake. Default: `data` |
-| `GITHUB_TOKEN` | Optional. A run makes one GitHub API call, and a few more when a download does not match the listing; without a token the limit is 60 an hour |
+| `GITHUB_TOKEN` | Optional. A run makes one GitHub API call for each repository the catalog reads, and a few more when a download does not match the listing; without a token the limit is 60 an hour |
 | `NFL_LAKE_SOURCE_DIR` | Read files from a local folder of `<release>/<file>` instead of GitHub |
 | `LOG_LEVEL` | Progress detail on stderr. Default: `INFO` |
 
@@ -168,3 +168,5 @@ The commands need the repo as their working directory, which `uv run --directory
 ## Data licence
 
 The nflverse-data files are published under CC BY 4.0, so anything published from this lake must credit nflverse. Two datasets come from FTN under different terms: `ftn_charting`, and `pbp_participation` from the 2023 season on, are CC BY-SA 4.0 and must be credited to "FTN Data via nflverse". Checked on 21 Nov 2026 against the licence file in `nflverse/nflverse-data` and the nflreadr documentation for the two FTN datasets.
+
+`expected_fantasy_points_week` comes from `ffverse/ffopportunity`, whose repository is licensed GPL-3.0; it states no separate licence for its data files. Credit ffverse's ffopportunity when publishing anything built on it. Checked on 25 Nov 2026 against the repository's licence as GitHub reports it.

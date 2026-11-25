@@ -25,7 +25,7 @@ from .core import (
     verify_core_tables,
 )
 from .pipeline import UpdateFailed, get_lake_status, run_update, verify_lake
-from .source import GitHubReleasesSource, LocalDirSource, SourceError, UpstreamSource
+from .source import CombinedSource, GitHubReleasesSource, LocalDirSource, SourceError, UpstreamSource
 from .store import LakeLocked, LakeStore
 
 
@@ -59,7 +59,8 @@ def _open_lake() -> LakeStore:
 
 
 def open_source(catalog: Catalog, lake: LakeStore, *, dry_run: bool = False) -> UpstreamSource:
-    """Upstream source: NFL_LAKE_SOURCE_DIR reads a local mirror instead of GitHub."""
+    """Upstream source: the releases of every GitHub repository the catalog names, or with NFL_LAKE_SOURCE_DIR a
+    local mirror instead."""
     local_source_dir = os.getenv("NFL_LAKE_SOURCE_DIR")
     if local_source_dir:
         return LocalDirSource(local_source_dir)
@@ -68,11 +69,16 @@ def open_source(catalog: Catalog, lake: LakeStore, *, dry_run: bool = False) -> 
     token = os.getenv("GITHUB_TOKEN", "").strip()
     if not (token.isascii() and token.isprintable() and " " not in token):
         raise ValueError("GITHUB_TOKEN holds a space, a line break or another character a token cannot have")
-    return GitHubReleasesSource(
-        catalog.source.repo,
-        token=token or None,
-        cache_path=lake.manifest_dir / "listing_cache.json",
-        write_cache=not dry_run,
+    return CombinedSource(
+        [
+            GitHubReleasesSource(
+                repo,
+                token=token or None,
+                cache_path=lake.manifest_dir / "listing_cache.json",
+                write_cache=not dry_run,
+            )
+            for repo in catalog.repositories()
+        ]
     )
 
 

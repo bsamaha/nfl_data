@@ -180,6 +180,14 @@ Participation comes from another source from the 2023 season on (FTN, as the lic
 - **Box scores:** `game.box_scores_add_up` says whether both teams have team stats whose scoring adds up to their score. It is false for `20` played games, `1999–2011`: the `3` with no plays, the `16` Jacksonville home games of 2001–2002 that upstream files under the visitor (all `1,026` player rows of those games carry the visitor's team), and `2011_13_DET_NO`, where each team's rushing touchdowns are counted twice. `core_box_scores_add_up_except_known_games` fails on any other.
 - **Check:** `core_weather_text_agrees_with_schedule` fails when the text has a temperature for fewer than half of the games where the schedule has one, or agrees within 3°F for fewer than `95%` of them, as it would if the text changed form.
 
+### 2.14 Expected Fantasy Points (`expected_fantasy_points_week` → `player_game.expected_*`)
+Measured on 24 Nov 2026 on all `21` ffopportunity files against `player_game`.
+- **Rows:** from 2016, every one of the rows with a player has a `player_game` row with the same `game_id` and `player_id`; none is left over. The rows with no player (`6.2%`, at most `7.2%` a season) are set aside at ingest.
+- **Team:** `posteam` (today's codes) equals `player_game.team` on all `109,061` matched rows, `2016–2026`.
+- **Actual stats:** per season, receptions agree on `99.91–100%` of rows, rushing yards on `99.91–99.98%`, receiving yards on `99.57–99.89%`.
+- **Scoring:** `total_fantasy_points` is within `0.1` of `fantasy_points_ppr` on `97.7%` of rows (half-PPR or standard on `25.6%`), so the `expected_*_fantasy_points` columns are PPR points.
+- **Checks:** `core_expected_points_rows_in_player_game` fails on any row without a `player_game` row of the same team; `core_expected_points_agree_on_receptions` fails a season where receptions agree on fewer than `99.5%` of rows.
+
 ---
 
 ## 3. Calibrated check rules
@@ -211,6 +219,7 @@ This side-by-side comparison explains why **`2016+` is dramatically cleaner** fo
 | `clean_no_orphan_game_ids`, `clean_participation_no_orphan_game_ids`, `clean_ftn_no_orphan_game_ids` | `error` | `0` `game_id`s in `pbp`, `stats_player_week`, `stats_team_week`, `snap_counts`, `pfr_week_*`, `pbp_participation`, `ftn_charting` missing from `schedules`. | None (`0` orphans across all 10 sources). |
 | `clean_played_games_in_core_feeds` | `error` | Every played game in `schedules` appears in `pbp`, `stats_player_week`, `stats_team_week`, and from 2013 `snap_counts`. | `1999_01_BAL_STL`, `2000_03_SD_KC`, `2000_06_BUF_MIA` missing from `pbp`/`stats_*`. Expected to fail between a final score reaching `schedules` and the next update of the other feeds; that has not been observed or timed. |
 | `clean_ftn_in_season_lag`, `clean_pfr_in_season_lag` | `warn` | Played games since 2022 not yet in `ftn_charting`, and since 2018 not yet in `pfr_week_pass`. | On the measurement date: 1 game and 12 games. |
+| `clean_expected_points_in_season_lag` | `warn` | Played games since 2016 not yet in `expected_fantasy_points_week`. | None on 24 Nov 2026. |
 
 ### 3.3 Core tables (`data/core/`): publish-time checks
 
@@ -231,6 +240,8 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 | **Shape & Joins** | `core_foreign_keys_hold` | `error` | all / `2016+` | Every `game_id` in `team_game`, `player_game` and `play` exists in `game`; from 2016, `100%` of `player_game.player_id` exist in `player.gsis_id`. |
 | **Shape & Joins** | `core_snap_join_coverage` | `error` | `2016+` | `>= 99.5%` of `snap_counts` QB/RB/WR/TE rows resolve to `player.gsis_id` via `pfr_id` (measured: `99.85%`). |
 | **Shape & Joins** | `core_ngs_weekly_join_complete` | `error` | `2016+` | After dropping `week=0` and mapping SB week (`22->21`, `23->22`), `0` weekly NGS rows fail to join `player_game`. |
+| **Shape & Joins** | `core_expected_points_rows_in_player_game` | `error` | `2016+` | Every `expected_fantasy_points_week` row has a `player_game` row of the same game, player and team (measured: all `109,061`; Section 2.14). |
+| **Totals** | `core_expected_points_agree_on_receptions` | `error` | `2016+` | Per season, at least `99.5%` of `expected_fantasy_points_week` rows have `player_game`'s receptions (measured: `99.91–100%`; Section 2.14). |
 | **Standardization** | `core_only_32_current_teams` | `error` | all | Every non-null team column across all 7 core tables is in the 32 current NFL team codes (zero `OAK`, `SD`, `STL`, `LAR`, `''`). |
 | **Standardization** | `core_kickoff_utc_valid` | `error` | `2000+` | `game.kickoff_utc` is non-null UTC and never falls in `04:00–12:59` UTC. |
 | **Standardization** | `core_injury_report_times_in_the_afternoon` | `error` | `2016+` | Per season, the median `player_week_status.injury_report_modified_utc` falls between `13:00` and `18:00` US Eastern (measured: `14.82–15.50`; Section 2.7). |

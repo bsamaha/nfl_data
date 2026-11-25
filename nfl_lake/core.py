@@ -48,7 +48,35 @@ from .store import CoreState, CoreTableRecord, LakeStore, format_utc_iso, utc_no
 logger = logging.getLogger("nfl_lake")
 
 # Joined in where a season has a file; a season without one gets empty columns.
-OPTIONAL_CLEAN_DATASETS = ("pbp_participation", "ftn_charting")
+OPTIONAL_CLEAN_DATASETS = ("pbp_participation", "ftn_charting", "expected_fantasy_points_week")
+# The expected values of expected_fantasy_points_week that player_game carries, each as `expected_<name>` without
+# the `_exp` ending, which would read as experience. The file's actual values repeat player stats, and its `_team`
+# columns are sums over the team.
+_EXPECTED_POINTS_COLUMNS = (
+    "pass_completions",
+    "receptions",
+    "pass_yards_gained",
+    "rec_yards_gained",
+    "rush_yards_gained",
+    "pass_touchdown",
+    "rec_touchdown",
+    "rush_touchdown",
+    "pass_two_point_conv",
+    "rec_two_point_conv",
+    "rush_two_point_conv",
+    "pass_first_down",
+    "rec_first_down",
+    "rush_first_down",
+    "pass_interception",
+    "rec_interception",
+    "pass_fantasy_points",
+    "rec_fantasy_points",
+    "rush_fantasy_points",
+    "total_yards_gained",
+    "total_touchdown",
+    "total_first_down",
+    "total_fantasy_points",
+)
 REQUIRED_CLEAN_DATASETS = (
     "schedules",
     "pbp",
@@ -433,6 +461,9 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
 
     snap_counts lists every player of a few games under the other team. The stat lines of the same game show
     which games, and those are turned back, so a player who is only in snap_counts gets the right team.
+
+    The `expected_` columns are ffverse's expected fantasy points (PPR scoring) and their parts, from 2016; they
+    are empty for a game it has not published yet.
     """
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
     game_path = sql_path(staged_core_dir / "game.parquet")
@@ -453,6 +484,21 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     opponent = f"coalesce({normalize_team_sql('s.opponent_team')}, snap.opponent)"
     # PFR's advanced stats name a player in a game the way PFR's snap counts do, so that PFR id comes first.
     pfr_id = "coalesce(snap.pfr_id, NULLIF(p.pfr_id, ''))"
+    expected_points_dir = clean_dir / "expected_fantasy_points_week"
+    if any(expected_points_dir.glob("*.parquet")):
+        expected_points = sql_path(expected_points_dir / "*.parquet")
+        expected_points_selects = ",\n            ".join(
+            f"ep.{column}_exp AS expected_{column}" for column in _EXPECTED_POINTS_COLUMNS
+        )
+        expected_points_join = (
+            f"LEFT JOIN read_parquet('{expected_points}', union_by_name=true) ep "
+            f"ON ep.game_id = g.game_id AND ep.player_id = {player_id}"
+        )
+    else:
+        expected_points_selects = ",\n            ".join(
+            f"CAST(NULL AS DOUBLE) AS expected_{column}" for column in _EXPECTED_POINTS_COLUMNS
+        )
+        expected_points_join = ""
     query = f"""
         WITH listed_snap AS (
             SELECT * EXCLUDE (season, week)
@@ -581,7 +627,8 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             CAST(pd.def_pressures AS INTEGER) AS pfr_def_pressures,
             CAST(pd.def_tackles_combined AS INTEGER) AS pfr_def_tackles_combined,
             CAST(pd.def_missed_tackles AS INTEGER) AS pfr_def_missed_tackles,
-            pd.def_missed_tackle_pct AS pfr_def_missed_tackle_pct
+            pd.def_missed_tackle_pct AS pfr_def_missed_tackle_pct,
+            {expected_points_selects}
         FROM read_parquet('{player_stats}') s
         FULL OUTER JOIN snap ON s.game_id = snap.game_id AND s.player_id = snap.player_id
         JOIN read_parquet('{game_path}') g ON g.game_id = {game_id}
@@ -598,6 +645,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             ON pre.game_id = g.game_id AND {pfr_id} = NULLIF(pre.pfr_player_id, '')
         LEFT JOIN read_parquet('{pfr_def}') pd
             ON pd.game_id = g.game_id AND {pfr_id} = NULLIF(pd.pfr_player_id, '')
+        {expected_points_join}
         ORDER BY game_id, player_id
     """
     return _copy_query_to_parquet(connection, query, staged_core_dir / "player_game.parquet")

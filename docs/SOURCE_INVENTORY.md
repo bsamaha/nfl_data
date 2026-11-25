@@ -136,6 +136,19 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Lag:** one played 2026 game was missing.
 - **Season files:** four files with all seasons. All use `pfr_id` where the weekly files use `pfr_player_id`; the rush, rec and def files also use `tm` and `pos`, and the pass file uses `team` and has no position column.
 
+### Expected fantasy points (`ffverse/ffopportunity`)
+
+Outside `nflverse-data`: release `latest-data` of `ffverse/ffopportunity`, file `ep_weekly_{Y}.parquet`, ingested as `expected_fantasy_points_week`. Measured on 24 Nov 2026 on all 21 files (2006–2026).
+
+- **Grain:** one row per player per game with a target, carry or pass: the actual stats from play-by-play, what a model expects of those plays (`_exp`), their difference (`_diff`), and the same summed over the team (`_team`). Key `game_id, player_id`, where `player_id` is the gsis ID.
+- **Rows with no player:** 6,634 rows have no player, name or position, and average 1.9 attempts: plays credited to no one. They are 6.2% of rows from 2016 on, and at most 7.2% in a season (2023). Ingest sets them aside.
+- **Key:** unique from 2016. In 2013 one player ID, `00-0028079`, is given to two players in two games, so ingest starts in 2016.
+- **Links:** from 2016, every row with a player has a `player_game` row, and the team (`posteam`, today's codes) agrees on all 109,061. Its actual stats agree with player stats: receptions on 99.98% of rows (99.91–100% a season), rushing yards on 99.95% and receiving yards on 99.74%.
+- **Scoring:** `total_fantasy_points` is within 0.1 of `fantasy_points_ppr` on 97.7% of rows, so the expected points are PPR points. The expected parts (receptions, yards, touchdowns, first downs) can be scored for DraftKings.
+- **Types:** `season` is text and `week` a decimal number.
+- **Checksums:** 2 of the 21 files carry a GitHub checksum, so ingest notices most changes by size and update time.
+- **In-season:** the 2026 file was updated at 16:25 UTC on 24 Nov 2026 and had every played game.
+
 ## Other files, schema checked only
 
 | Dataset | File | Rows | Notes |
@@ -149,10 +162,9 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 | ESPN QBR | `espn_data/qbr_{week,season}_level.parquet` | 11,012 and 1,583 | ESPN player ID |
 | Legacy player stats | `player_stats/…` | 5,597 in 2024 | Seasons 1999–2024. Frozen since May 2025; do not use |
 
-Two useful sources sit outside `nflverse-data`:
+One more useful source sits outside `nflverse-data`:
 
 - **`ff_playerids`** (`dynastyprocess/data`, `files/db_playerids.csv`): maps gsis to Sleeper, Yahoo, ESPN, FantasyPros, MFL and others. It has no DraftKings ID. Only the header was checked.
-- **`ffopportunity`** (`ffverse/ffopportunity`, release `latest-data`): expected fantasy points per player-week in `ep_weekly_{Y}.parquet`, through 2026, updated 20 Nov 2026. Only the file listing was checked.
 
 ## Rules that apply across sources
 
@@ -193,7 +205,7 @@ Built into `data/core/` by `python -m nfl_lake build-core`, gated by publish-tim
 | `game.parquet` | `game_id` | Schedules: kickoff in UTC (`kickoff_utc`), teams in current 32 codes, lines, rest, roof, surface, venue and weather corrected from play-by-play, and `box_scores_add_up` (false where the team stats do not add up to the score) |
 | `team_game.parquet` | `game_id, team` | Team stats joined to `game` for opponent, `is_home`, `location` (`Neutral` at a neutral site), `points_scored`/`points_allowed`, `favored_by` (+ if team is favored), and `total_line` |
 | `player.parquet` | `gsis_id` | Players with normalized `latest_team`/`draft_team`, enriched with latest `sleeper_id` and `yahoo_id` from `weekly_rosters` |
-| `player_game.parquet` | `game_id, player_id` | Every player with a stat line or a snap in the game: player stats, plus snaps named through that week's roster or `players.pfr_id`, plus Next Gen Stats (with Super Bowl week `22→21` / `23→22` alignment), plus PFR advanced stats where present, matched on the PFR ID of the snap row. `location` comes from `game`, and `roster_position` is the player's position on that week's roster (2016 on), where `position` is upstream's label for him today. A player with snaps and no stat line (2013 on) has `has_stat_line` false, the values of an empty stat line, and the right team even in a game that `snap_counts` lists under the other team. A share upstream publishes as NaN or infinity is null |
+| `player_game.parquet` | `game_id, player_id` | Every player with a stat line or a snap in the game: player stats, plus snaps named through that week's roster or `players.pfr_id`, plus Next Gen Stats (with Super Bowl week `22→21` / `23→22` alignment), plus PFR advanced stats where present, matched on the PFR ID of the snap row. `location` comes from `game`, and `roster_position` is the player's position on that week's roster (2016 on), where `position` is upstream's label for him today. A player with snaps and no stat line (2013 on) has `has_stat_line` false, the values of an empty stat line, and the right team even in a game that `snap_counts` lists under the other team. A share upstream publishes as NaN or infinity is null. The `expected_` columns are ffopportunity's expected values (2016 on), empty where it has no row |
 | `play/play_<season>.parquet` | `game_id, play_id` | Play-by-play partitioned per season with normalized teams, plus participation (`2016+`), plus FTN charting (`2022+`) |
 | `player_week_status.parquet` | `season, week, team, gsis_id` | `FULL OUTER JOIN` of `weekly_rosters` (`2016+`) and `injuries` (`2016+`) so injury-only rows are preserved. `injury_report_modified_utc` is the injuries `date_modified` in UTC (seasons through 2020 converted from Pacific clock time), which upstream publishes through 2024 only |
 | `depth_chart_snapshot.parquet` | `dt, team, pos_id, pos_rank` | Snapshot depth charts (`2025+`), parsed `snapshot_utc`, and missing `gsis_id` values rescued via `players.espn_id` |

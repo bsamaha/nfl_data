@@ -1,7 +1,8 @@
 """Where upstream files come from.
 
-`GitHubReleasesSource` reads the public nflverse-data releases. `LocalDirSource` reads a folder laid out
-as `<release>/<file>`; the tests use it, and it also works as an offline mirror.
+`GitHubReleasesSource` reads the public releases of one GitHub repository, and `CombinedSource` reads several as
+one. `LocalDirSource` reads a folder laid out as `<release>/<file>`; the tests use it, and it also works as an
+offline mirror.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import os
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -197,9 +198,14 @@ class GitHubReleasesSource:
             return {}
         return cache
 
-    def _save_etag_cache(self, cache: dict[str, dict]) -> None:
+    def _is_own_page(self, page_url: str) -> bool:
+        return page_url.startswith(f"https://api.github.com/repos/{self.repo}/releases?")
+
+    def _save_etag_cache(self, own_pages: dict[str, dict], cached_pages: dict[str, dict]) -> None:
+        """Write this repository's pages, keeping the pages of the other repositories that share the file."""
         if self.cache_path is None or not self.write_cache:
             return
+        cache = {url: page for url, page in cached_pages.items() if not self._is_own_page(url)} | own_pages
         with contextlib.suppress(OSError):
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             temp_path = self.cache_path.with_suffix(".json.tmp")
@@ -287,8 +293,9 @@ class GitHubReleasesSource:
                 release_tag = release_payload["tag_name"]
                 listing.setdefault(release_tag, {}).update(_parse_release_assets(release_tag, release_payload))
             if len(release_page) < 100:
-                if updated_cache != cached_pages and updated_cache:
-                    self._save_etag_cache(updated_cache)
+                own_cached_pages = {url: page for url, page in cached_pages.items() if self._is_own_page(url)}
+                if updated_cache != own_cached_pages and updated_cache:
+                    self._save_etag_cache(updated_cache, cached_pages)
                 return listing
             page += 1
 
@@ -329,6 +336,35 @@ class GitHubReleasesSource:
             with contextlib.suppress(OSError):
                 dest_path.unlink()
             raise
+
+
+class CombinedSource:
+    """Several upstreams read as one, such as the releases of two GitHub repositories.
+
+    A release name may be listed by one of them only, since datasets find their files by release name.
+    """
+
+    def __init__(self, sources: Sequence[UpstreamSource]):
+        self.sources = tuple(sources)
+        self.listing_lag_seconds = max((source.listing_lag_seconds for source in self.sources), default=0.0)
+        self._source_by_release: dict[str, UpstreamSource] = {}
+
+    def list_assets(self) -> UpstreamListing:
+        listing: UpstreamListing = {}
+        source_by_release: dict[str, UpstreamSource] = {}
+        for source in self.sources:
+            for release_tag, assets_by_filename in source.list_assets().items():
+                if release_tag in listing:
+                    raise SourceError(f"two upstream repositories have a release named {release_tag!r}")
+                listing[release_tag] = assets_by_filename
+                source_by_release[release_tag] = source
+        self._source_by_release = source_by_release
+        return listing
+
+    def fetch(self, asset: UpstreamAsset, dest_path: Path) -> FetchResult:
+        if asset.release_tag not in self._source_by_release:
+            raise SourceError(f"release {asset.release_tag!r} is not in the last listing")
+        return self._source_by_release[asset.release_tag].fetch(asset, dest_path)
 
 
 class LocalDirSource:
