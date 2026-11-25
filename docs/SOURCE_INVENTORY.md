@@ -202,7 +202,7 @@ Seasons compared across the other sources: 2015, 2019 and 2025. In 2019 the same
 
 ## Core tables
 
-Built into `data/core/` by `python -m nfl_lake build-core`, gated by publish-time checks (`docs/DATA_VERIFICATION.md`):
+Built into `data/core/` by `python -m nfl_lake build-core`, gated by publish-time checks (`docs/DATA_VERIFICATION.md`), which also writes a cached quality scorecard and key-column null-rate profile to `data/manifest/quality_report.json` for `python -m nfl_lake status` to inspect without re-running checks:
 
 | Table | Key | Built from |
 |---|---|---|

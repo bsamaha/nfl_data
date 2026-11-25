@@ -2,7 +2,7 @@
 
 Measured on 24 Nov 2026 (through week 11 of the 2026 season) against the full local lake (`185` files, `426.4 MB`, `18` datasets in `data/clean/`, verified clean with `python -m nfl_lake verify --deep`).
 
-This document holds the measured baseline numbers, team-code mappings, join quirks, the totals that must agree across sources, DraftKings scoring deltas, and pinned real NFL anchor games behind the publish-time checks. The rules for the **clean layer** and the **core tables** are enforced by `nfl_lake/checks.py` on every `build-core` and `verify`. The rules for **features** and **projections and DraftKings scoring** are measured here and no code runs them yet.
+This document holds the measured baseline numbers, team-code mappings, join quirks, the totals that must agree across sources, DraftKings scoring deltas, and pinned real NFL anchor games behind the publish-time checks. The rules for the **clean layer** and the **core tables** are enforced by `nfl_lake/checks.py` on every `build-core` and `verify`, and each published `build-core` records its check results, key-column null rates, table row/season spans, and diffs in `data/manifest/quality_report.json` so `python -m nfl_lake status` surfaces the scorecard without re-running the checks. The rules for **features** and **projections and DraftKings scoring** are measured here and no code runs them yet.
 
 ---
 

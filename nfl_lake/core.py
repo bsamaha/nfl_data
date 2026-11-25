@@ -10,10 +10,12 @@ Tables built from `data/clean/`:
 - `depth_chart_snapshot.parquet`  key: dt, team, pos_id, pos_rank (2025+)
 - `depth_chart_week.parquet`      key: season, week, game_type, team, gsis_id, formation, depth_position, depth_team
                                   (2016-2024)
+- `game_depth_chart.parquet`      key: game_id, team, formation, depth_position, pos_slot, depth_rank, player_key
+                                  (2016+)
 
 Every table is built into `_staging/<run_id>/core/` first. Only if every `error` check passes is that
-folder swapped in for `core/` as a whole and recorded in `manifest/core_state.json`, together with the checksum of
-every clean file the build read.
+folder swapped in for `core/` as a whole and recorded in `manifest/core_state.json` and `manifest/quality_report.json`,
+together with the checksum of every clean file the build read.
 """
 
 from __future__ import annotations
@@ -49,9 +51,13 @@ from .checks import (
 )
 from .source import compute_file_sha256
 from .store import (
+    CheckResultRecord,
     CoreState,
     CoreTableRecord,
     LakeStore,
+    QualityReport,
+    TableChangeRecord,
+    TableQualityRecord,
     format_utc_iso,
     recover_interrupted_core_publish,
     replace_with_retry,
@@ -1397,7 +1403,9 @@ def core_was_built_by_this_code(core_state: CoreState) -> bool:
     return core_state.code_sha256 == hash_lake_code()
 
 
-def _publish_staged_core(lake: LakeStore, staged_core_dir: Path, core_state: CoreState) -> None:
+def _publish_staged_core(
+    lake: LakeStore, staged_core_dir: Path, core_state: CoreState, quality_report: QualityReport
+) -> None:
     """Swap the staged folder in for core/ as a whole, so that core/ never holds tables from two builds.
 
     Windows refuses to move a folder while a file in it is open, so a core file that is open in another program
@@ -1421,7 +1429,143 @@ def _publish_staged_core(lake: LakeStore, staged_core_dir: Path, core_state: Cor
             [f"{lake.core_dir} could not be replaced ({reason}); close any program using a core file and try again"]
         ) from error
     lake.save_core_state(core_state)
+    lake.save_quality_report(quality_report)
     shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+_QUALITY_NULL_RATE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "game": (
+        "kickoff_utc",
+        "spread_line",
+        "total_line",
+        "home_implied_total",
+        "home_win_prob_novig",
+        "temp",
+        "wind",
+        "surface",
+        "home_qb_id",
+    ),
+    "team_game": ("team_implied_total", "team_win_prob_novig", "opp_def_td_points", "surface", "wind"),
+    "player": ("pfr_id", "espn_id", "sleeper_id", "yahoo_id", "birth_date"),
+    "player_game": (
+        "roster_position",
+        "offense_snaps",
+        "expected_total_fantasy_points",
+        "ngs_rec_avg_separation",
+        "pfr_pass_times_pressured",
+    ),
+    "play": ("order_sequence", "epa", "offense_rb_count", "was_pressure", "ftn_read_thrown"),
+    "player_week_status": ("roster_status", "report_status", "practice_status", "injury_report_modified_utc"),
+    "depth_chart_snapshot": ("gsis_id", "player_name", "snapshot_utc"),
+    "depth_chart_week": ("game_id", "depth_position", "jersey_number"),
+    "game_depth_chart": ("gsis_id", "player_name", "snapshot_utc", "lead_hours"),
+}
+
+
+def _json_scalar(value: object) -> bool | int | float | str | None:
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    return str(value)
+
+
+def _profile_core_tables(connection: duckdb.DuckDBPyConnection, core_dir: Path) -> dict[str, TableQualityRecord]:
+    profiles: dict[str, TableQualityRecord] = {}
+    for table_name in CORE_TABLE_NAMES:
+        table_files = _list_table_files(core_dir, table_name)
+        if not table_files:
+            profiles[table_name] = TableQualityRecord(rows=0, files=0, columns=[])
+            continue
+        table_glob = core_dir / "play" / "*.parquet" if table_name == "play" else core_dir / f"{table_name}.parquet"
+        glob_sql = sql_path(table_glob)
+        columns = [row[0] for row in connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{glob_sql}')").fetchall()]
+        tracked_columns = [col for col in _QUALITY_NULL_RATE_COLUMNS.get(table_name, ()) if col in columns]
+        season_exprs = "min(season), max(season)" if "season" in columns else "NULL, NULL"
+        null_exprs = "".join(f', avg(CASE WHEN "{col}" IS NULL THEN 1.0 ELSE 0.0 END)' for col in tracked_columns)
+        metrics_row = connection.sql(
+            f"SELECT count(*), {season_exprs}{null_exprs} FROM read_parquet('{glob_sql}')"
+        ).fetchall()[0]
+        row_count = int(metrics_row[0])
+        season_min = int(metrics_row[1]) if metrics_row[1] is not None else None
+        season_max = int(metrics_row[2]) if metrics_row[2] is not None else None
+        null_rates = {
+            col: round(float(rate), 4)
+            for col, rate in zip(tracked_columns, metrics_row[3:], strict=True)
+            if rate is not None
+        }
+        profiles[table_name] = TableQualityRecord(
+            rows=row_count,
+            files=len(table_files),
+            season_min=season_min,
+            season_max=season_max,
+            columns=columns,
+            null_rates=null_rates,
+        )
+    return profiles
+
+
+def _build_quality_report(
+    run_id: str,
+    built_at: str,
+    code_sha256: str,
+    report: CheckReport,
+    table_profiles: dict[str, TableQualityRecord],
+    table_changes: list[TableChange] | None,
+) -> QualityReport:
+    checks: list[CheckResultRecord] = []
+    for outcome in report.outcomes:
+        if outcome.query_error or (outcome.severity == "error" and outcome.failure_count > 0):
+            status = "fail"
+        elif outcome.severity == "warn" and outcome.failure_count > 0:
+            status = "warn"
+        else:
+            status = "pass"
+        sample_rows = [
+            {col: _json_scalar(val) for col, val in zip(outcome.columns, row, strict=True)}
+            for row in outcome.sample_rows
+        ]
+        checks.append(
+            CheckResultRecord(
+                name=outcome.name,
+                severity=outcome.severity,
+                status=status,
+                description=outcome.description,
+                failure_count=outcome.failure_count,
+                sample_rows=sample_rows,
+                query_error=outcome.query_error,
+            )
+        )
+    changes_record = (
+        {
+            change.table_name: TableChangeRecord(
+                rows_before=int(change.rows_before),
+                rows_after=int(change.rows_after),
+                added_rows=int(change.added_rows),
+                removed_rows=int(change.removed_rows),
+                changed_rows=int(change.changed_rows),
+                changed_columns={col: int(count) for col, count in change.changed_columns.items()},
+                added_columns=list(change.added_columns),
+                removed_columns=list(change.removed_columns),
+                retyped_columns=list(change.retyped_columns),
+                not_compared=change.not_compared,
+            )
+            for change in table_changes
+        }
+        if table_changes is not None
+        else None
+    )
+    return QualityReport(
+        run_id=run_id,
+        generated_at=built_at,
+        core_built_at=built_at,
+        code_sha256=code_sha256,
+        passed=report.passed,
+        checks_run=len(report.outcomes),
+        error_count=len(report.errors),
+        warning_count=len(report.warnings),
+        checks=checks,
+        tables=table_profiles,
+        changes=changes_record,
+    )
 
 
 def _compare_with_published(
@@ -1496,6 +1640,9 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
                 table_changes = (
                     _compare_with_published(connection, lake, staged_core_dir) if core_report.passed else None
                 )
+                table_profiles = (
+                    _profile_core_tables(connection, staged_core_dir) if core_report.passed and not dry_run else None
+                )
             finally:
                 connection.close()
 
@@ -1507,9 +1654,11 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
             if dry_run:
                 return CoreBuildSummary(run_id, row_counts, combined_report, published=False, changes=table_changes)
 
+            built_at = format_utc_iso(utc_now())
+            code_sha256 = hash_lake_code()
             core_state = CoreState(
                 run_id=run_id,
-                built_at=format_utc_iso(utc_now()),
+                built_at=built_at,
                 clean_inputs=clean_inputs,
                 tables={
                     table_name: CoreTableRecord(
@@ -1523,9 +1672,13 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
                     )
                     for table_name in CORE_TABLE_NAMES
                 },
-                code_sha256=hash_lake_code(),
+                code_sha256=code_sha256,
             )
-            _publish_staged_core(lake, staged_core_dir, core_state)
+            assert table_profiles is not None
+            quality_report = _build_quality_report(
+                run_id, built_at, code_sha256, combined_report, table_profiles, table_changes
+            )
+            _publish_staged_core(lake, staged_core_dir, core_state, quality_report)
             return CoreBuildSummary(run_id, row_counts, combined_report, published=True, changes=table_changes)
         finally:
             shutil.rmtree(lake.staging_dir, ignore_errors=True)

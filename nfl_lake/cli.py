@@ -249,6 +249,25 @@ def _cmd_status(args: argparse.Namespace) -> None:
             print(f"core is behind clean: {len(changed_inputs)} clean file(s) changed since; run build-core")
         if not core_was_built_by_this_code(core_state):
             print("core was built by other nfl_lake code than this checkout's; build-core --dry-run shows what changes")
+        try:
+            quality_report = lake.load_quality_report()
+        except ValueError as error:
+            print(f"quality: {error}")
+        else:
+            if quality_report is None or quality_report.run_id != core_state.run_id:
+                print("quality: no scorecard for this core build; run build-core")
+            else:
+                outcome_label = "passed" if quality_report.passed else "failed"
+                report_path = lake.manifest_dir / "quality_report.json"
+                print(
+                    f"quality: {outcome_label} ({quality_report.checks_run} checks, "
+                    f"{quality_report.error_count} errors, {quality_report.warning_count} warning(s)); "
+                    f"see {report_path}"
+                )
+                for check in quality_report.checks:
+                    if check.status != "pass":
+                        tag = check.status.upper()
+                        print(f"  {tag} {check.name} ({check.failure_count} failing): {check.description}")
 
 
 def _print_core_summary(summary) -> None:

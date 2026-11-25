@@ -6,6 +6,7 @@
 <root>/core/                                                       joined, normalized core tables
 <root>/manifest/clean_state.json                                   what each clean file was built from
 <root>/manifest/core_state.json                                    the published core build: tables, checksums, clean inputs
+<root>/manifest/quality_report.json                                cached checks, table profiles, and diffs from the last core build
 <root>/manifest/listing_cache.json                                 cached GitHub release pages with ETags
 <root>/manifest/runs.jsonl                                         one line per update run
 <root>/_staging/<run_id>/                                          files being fetched and built; removed after the run
@@ -72,6 +73,54 @@ class CoreState(_CoreRecord):
     clean_inputs: dict[str, str]  # every clean file the build read: path under the lake folder -> SHA-256
     tables: dict[str, CoreTableRecord]
     code_sha256: str = ""  # of the nfl_lake code that built it; empty in a core built before this was recorded
+
+
+class CheckResultRecord(_CoreRecord):
+    name: str
+    severity: str
+    status: str  # 'pass', 'warn', or 'fail'
+    description: str
+    failure_count: int = Field(ge=0)
+    sample_rows: list[dict[str, bool | int | float | str | None]] = Field(default_factory=list)
+    query_error: str | None = None
+
+
+class TableQualityRecord(_CoreRecord):
+    rows: int = Field(ge=0)
+    files: int = Field(ge=0)
+    season_min: int | None = None
+    season_max: int | None = None
+    columns: list[str]
+    null_rates: dict[str, float] = Field(default_factory=dict)
+
+
+class TableChangeRecord(_CoreRecord):
+    rows_before: int = Field(ge=0)
+    rows_after: int = Field(ge=0)
+    added_rows: int = Field(ge=0)
+    removed_rows: int = Field(ge=0)
+    changed_rows: int = Field(ge=0)
+    changed_columns: dict[str, int] = Field(default_factory=dict)
+    added_columns: list[str] = Field(default_factory=list)
+    removed_columns: list[str] = Field(default_factory=list)
+    retyped_columns: list[str] = Field(default_factory=list)
+    not_compared: str = ""
+
+
+class QualityReport(_CoreRecord):
+    """What `manifest/quality_report.json` holds: the checks, table profiles, and diff of the last core build."""
+
+    run_id: str
+    generated_at: str
+    core_built_at: str
+    code_sha256: str
+    passed: bool
+    checks_run: int = Field(ge=0)
+    error_count: int = Field(ge=0)
+    warning_count: int = Field(ge=0)
+    checks: list[CheckResultRecord]
+    tables: dict[str, TableQualityRecord]
+    changes: dict[str, TableChangeRecord] | None = None
 
 
 def utc_now() -> datetime:
@@ -237,6 +286,21 @@ class LakeStore:
 
     def save_core_state(self, core_state: CoreState) -> None:
         self._write_json_manifest("core_state.json", core_state.model_dump())
+
+    def load_quality_report(self) -> QualityReport | None:
+        """The scorecard written by the last published core build, or None when absent."""
+        report_path = self.manifest_dir / "quality_report.json"
+        if not report_path.exists():
+            return None
+        try:
+            return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(
+                f"{report_path} is not a quality scorecard written by build-core; run build-core to replace it"
+            ) from error
+
+    def save_quality_report(self, quality_report: QualityReport) -> None:
+        self._write_json_manifest("quality_report.json", quality_report.model_dump())
 
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
         self.manifest_dir.mkdir(parents=True, exist_ok=True)

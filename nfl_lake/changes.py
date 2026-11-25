@@ -12,6 +12,7 @@ from pathlib import Path
 import duckdb
 
 from .checks import sql_path
+from .source import compute_file_sha256
 
 
 @dataclass
@@ -79,6 +80,18 @@ def compare_table(
                 row_count = _count_rows(connection, published_path)
                 change.rows_before += row_count
                 change.removed_rows += row_count
+            continue
+
+        try:
+            same_bytes = published_path.stat().st_size == staged_path.stat().st_size and compute_file_sha256(
+                published_path
+            ) == compute_file_sha256(staged_path)
+        except OSError:
+            same_bytes = False
+        if same_bytes:
+            row_count = _count_rows(connection, staged_path)
+            change.rows_before += row_count
+            change.rows_after += row_count
             continue
 
         published_types, staged_types = (

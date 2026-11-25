@@ -54,7 +54,7 @@ The first run downloads every file in the catalog, about 600 MB as of November 2
 | `build-core --dry-run` | Build and check the core tables, show what would change, and publish nothing |
 | `sync` | Run `update` (healing damaged files and continuing past single-dataset failures) and rebuild `data/core/` whenever clean inputs changed or core needs repair; defers with exit code 2 on recent (<48h) upstream lag |
 | `sync --dry-run` | Show what `update` and `build-core` would do, and change nothing |
-| `status` | What is published per clean dataset and core table, how the last run ended, and whether the core tables are behind the clean layer or were built by other `nfl_lake` code |
+| `status` | What is published per clean dataset and core table, how the last run ended, whether the core tables are behind the clean layer or were built by other `nfl_lake` code, and the cached data-quality scorecard from the last core build |
 | `verify` | Re-check every published clean file and (when built) core table against keys and the core checks, and report core tables built from an earlier clean layer; `--deep` also re-hashes every clean, set-aside, raw snapshot, and core file |
 | `unlock` | Clear the lock left by an update or core build that was killed |
 
@@ -83,6 +83,7 @@ Everything is under `data/`, which git ignores. Set `NFL_LAKE_ROOT` to put it el
 | `data/core/` | Normalized, joined core tables (`game`, `team_game`, `player`, `player_game`, `play/play_<season>`, `player_week_status`, `depth_chart_snapshot`, `depth_chart_week`, `game_depth_chart`). Query this for modeling. |
 | `data/manifest/clean_state.json` | Which upstream file, checksums and contract rules each clean file was built from |
 | `data/manifest/core_state.json` | The published core build: row counts and SHA-256 checksums of its files, the checksum of every clean file it was built from, and of the `nfl_lake` code that built it |
+| `data/manifest/quality_report.json` | Persistent data-quality scorecard written by each published core build: check results, failing sample rows, table profiles with key-column null rates, and table diffs |
 | `data/manifest/listing_cache.json` | The last GitHub release listing of each repository, so that an unchanged one is not downloaded again |
 | `data/manifest/runs.jsonl` | One line per update run: status, errors, counts |
 
@@ -100,7 +101,7 @@ uv run python -m nfl_lake build-core
 - **A clean file the build cannot use fails it the same way.** A file that cannot be read, or that has lost a column a core table selects (as after `update --accept-schema-change`), exits 1 with the table or check that needed it.
 - **A played game must be in every feed.** The build refuses with exit `1` when a game with a final score older than 48 hours is missing from play-by-play, player stats, team stats or snap counts, and defers with exit `2` when a game played within the last 48 hours of the latest season is still lagging upstream; in both cases `data/core/` stays at its previous build.
 - **Core follows `sync` automatically.** Run `sync` for daily updates and repairs, or run `build-core` manually after an `update` that changed anything. Until then `status` says the core tables are behind and `verify` exits 1.
-- **Every build says what it changed.** After the checks, each table is compared on its key with the one published before: rows added, removed and changed, the columns the changed rows differ in, and columns that came or went. The checks decide whether a build publishes; this report is for you to read. `--dry-run` builds and checks the same way, prints the same report and publishes nothing. It holds the lock while it runs, because it builds in `data/_staging/`.
+- **Every build says what it changed.** After the checks, each table is compared on its key with the one published before (skipping the row-by-row comparison for files whose size and SHA-256 checksum match): rows added, removed and changed, the columns the changed rows differ in, and columns that came or went. The checks decide whether a build publishes; this report is for you to read, and published builds record the scorecard in `data/manifest/quality_report.json` so `status` can show it without re-running the checks. `--dry-run` builds and checks the same way, prints the same report and publishes nothing. It holds the lock while it runs, because it builds in `data/_staging/`.
 
 ### Querying
 

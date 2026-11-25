@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import os
+import shutil
 from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import duckdb
 import polars as pl
 import pytest
 import yaml
 
+from nfl_lake.changes import compare_table
 from nfl_lake.cli import main
 from nfl_lake.core import (
     CoreBuildDeferred,
@@ -1843,3 +1846,77 @@ def test_sync_heals_damaged_core_and_defers_with_exit_2_on_recent_lag(lake: Lake
         main(["--catalog", str(catalog_path), "sync"])
     assert exit_info.value.code == 2
     assert _hash_core_files(lake) == published_hashes
+
+
+def test_build_core_writes_quality_report_and_dry_run_does_not(lake: LakeStore, monkeypatch, capsys):
+    _populate_valid_clean_lake(lake)
+    monkeypatch.setenv("NFL_LAKE_ROOT", str(lake.root_dir))
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+
+    build_core_tables(lake, dry_run=True)
+    assert lake.load_quality_report() is None
+    assert not (lake.manifest_dir / "quality_report.json").exists()
+
+    first_summary = build_core_tables(lake)
+    core_state = lake.load_core_state()
+    assert core_state is not None
+    report = lake.load_quality_report()
+    assert report is not None
+    assert report.run_id == first_summary.run_id == core_state.run_id
+    assert report.code_sha256 == core_state.code_sha256
+    assert report.passed is True
+    assert report.checks_run == len(first_summary.report.outcomes)
+    assert report.error_count == 0
+    assert report.warning_count == 0
+    assert set(report.tables) == set(first_summary.row_counts_by_table)
+    assert report.tables["game"].rows == 2
+    assert report.tables["game"].season_min == 2025
+    assert report.tables["game"].season_max == 2025
+    assert report.tables["game"].null_rates["kickoff_utc"] == 0.0
+    assert report.changes is None
+
+    build_core_tables(lake)
+    second_report = lake.load_quality_report()
+    assert second_report is not None and second_report.changes is not None
+    assert set(second_report.changes) == set(first_summary.row_counts_by_table)
+    assert all(change.changed_rows == 0 for change in second_report.changes.values())
+
+    capsys.readouterr()
+    main(["status"])
+    status_out = capsys.readouterr().out
+    assert "quality_report.json" in status_out
+
+    (lake.manifest_dir / "quality_report.json").write_text("{damaged", encoding="utf-8")
+    with pytest.raises(ValueError):
+        lake.load_quality_report()
+    main(["status"])
+    assert "quality_report.json" in capsys.readouterr().out
+
+
+def test_compare_table_skips_identical_files_by_sha256_and_detects_edits(lake: LakeStore, tmp_path: Path):
+    _populate_valid_clean_lake(lake)
+    build_core_tables(lake)
+
+    published_file = lake.core_dir / "game.parquet"
+    copy_dir = tmp_path / "copied_core"
+    copy_dir.mkdir()
+    copied_file = copy_dir / "game.parquet"
+    shutil.copy2(published_file, copied_file)
+
+    connection = duckdb.connect()
+    try:
+        identical = compare_table(connection, "game", ("game_id",), [published_file], [copied_file])
+        assert identical.unchanged
+        assert identical.rows_before == 2
+        assert identical.rows_after == 2
+
+        pl.read_parquet(published_file).with_columns(
+            pl.when(pl.col("game_id") == GAME_1).then(pl.lit(77)).otherwise(pl.col("temp")).alias("temp")
+        ).write_parquet(copied_file)
+
+        edited = compare_table(connection, "game", ("game_id",), [published_file], [copied_file])
+        assert not edited.unchanged
+        assert edited.changed_rows == 1
+        assert edited.changed_columns == {"temp": 1}
+    finally:
+        connection.close()
