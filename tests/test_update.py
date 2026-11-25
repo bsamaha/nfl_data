@@ -682,10 +682,62 @@ def test_damaged_raw_snapshot_is_quarantined_and_refetched(upstream, lake):
     raw_path.write_bytes(b"damaged raw")
     lake.clean_file_path("stats", STATS_FILENAME).write_bytes(b"damaged clean")
 
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame().head(1))
+    with pytest.raises(UpdateFailed):
+        run_update(catalog, upstream.source, lake)
+    assert raw_path.exists()
+    assert not lake.quarantine_dir.exists()
+
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame(8))
     summary = run_update(catalog, upstream.source, lake)
     assert summary.fetched_file_ids == [STATS_FILE_ID]
     assert verify_lake(catalog, lake, deep=True) == (1, [])
     assert list(lake.quarantine_dir.rglob("*.parquet"))
+
+
+def test_failed_clean_publish_restores_previous_set_aside_file(upstream, lake):
+    catalog = make_catalog(stats={**STATS_DATASET_SPEC, "set_aside_null_keys": True})
+    initial_frame = pl.DataFrame(
+        {
+            "player_id": [None, "", *(f"p{index:03}" for index in range(198))],
+            "game_id": ["g1"] * 200,
+        }
+    )
+    upstream.put("stats_player", STATS_FILENAME, initial_frame)
+    run_update(catalog, upstream.source, lake)
+
+    set_aside_path = lake.set_aside_file_path("stats", STATS_FILENAME)
+    assert pl.read_parquet(set_aside_path).height == 2
+
+    updated_frame = pl.DataFrame(
+        {
+            "player_id": [None, *(f"p{index:03}" for index in range(199))],
+            "game_id": ["g1"] * 200,
+        }
+    )
+    upstream.put("stats_player", STATS_FILENAME, updated_frame)
+    clean_path = lake.clean_file_path("stats", STATS_FILENAME)
+    clean_path.unlink()
+    clean_path.mkdir()
+
+    with pytest.raises(UpdateFailed):
+        run_update(catalog, upstream.source, lake)
+    assert pl.read_parquet(set_aside_path).height == 2
+    assert not set_aside_path.with_suffix(".parquet.prev").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move a folder that holds an open file")
+def test_locked_core_backup_records_a_note_without_stopping_clean_update(upstream, lake):
+    lake.core_backup_dir.mkdir(parents=True)
+    (lake.core_backup_dir / "game.parquet").write_bytes(b"locked")
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
+
+    with open(lake.core_backup_dir / "game.parquet", "rb"):
+        summary = run_update(make_catalog(stats=STATS_DATASET_SPEC), upstream.source, lake)
+
+    assert summary.published_file_ids == [STATS_FILE_ID]
+    assert len(summary.notes) == 1
+    assert lake.load_run_records()[-1]["status"] == "ok"
 
 
 def test_verify_reports_a_clean_or_set_aside_file_the_lake_did_not_write(upstream, lake):

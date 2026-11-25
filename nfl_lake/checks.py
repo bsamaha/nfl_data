@@ -52,7 +52,6 @@ NFL_FRANCHISE_CODES = (
     "WAS",
 )
 _TEAM_SQL_LIST = ", ".join(f"'{code}'" for code in NFL_FRANCHISE_CODES)
-# The columns that identify a row of each core table.
 CORE_TABLE_KEYS = {
     "game": ("game_id",),
     "team_game": ("game_id", "team"),
@@ -65,8 +64,7 @@ CORE_TABLE_KEYS = {
     "game_depth_chart": ("game_id", "team", "formation", "depth_position", "pos_slot", "depth_rank", "player_key"),
 }
 _HISTORICAL_PLAYLESS_GAMES = "'1999_01_BAL_STL', '2000_03_SD_KC', '2000_06_BUF_MIA'"
-# Played games whose team stats do not add up to the score: the three above have none, upstream merges both teams of
-# 16 Jacksonville home games into the visitor's row, and 2011_13_DET_NO counts each team's rushing touchdowns twice.
+# Upstream merges both teams of 16 Jacksonville home games (2001-2002) into the visitor's row and double-counts rushing TDs in 2011_13_DET_NO (section 2.13 of docs/DATA_VERIFICATION.md).
 _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP = (
     _HISTORICAL_PLAYLESS_GAMES
     + ", '2001_01_PIT_JAX', '2001_02_TEN_JAX', '2001_03_CLE_JAX', '2001_06_BUF_JAX', '2001_09_CIN_JAX'"
@@ -74,13 +72,12 @@ _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP = (
     + ", '2002_05_PHI_JAX', '2002_08_HOU_JAX', '2002_10_WAS_JAX', '2002_13_PIT_JAX', '2002_14_CLE_JAX'"
     + ", '2002_16_TEN_JAX', '2011_13_DET_NO'"
 )
-# Seasons whose participation lists hold other than 11 players on hundreds of plays: mostly 9 or 10 in 2016, and a
-# twelfth id on most plays of some teams in 2018 and 2019 (section 2.11 of docs/DATA_VERIFICATION.md).
+# Seasons where upstream participation lists hold other than 11 players on hundreds of plays (section 2.11 of docs/DATA_VERIFICATION.md).
 _SEASONS_WITH_PARTICIPATION_COUNTS_OFF = "2016, 2018, 2019"
 # The first season in which every cross-source identity holds with no exception; section 6 of
 # docs/DATA_VERIFICATION.md gives the measurements.
 STRICT_MIN_SEASON = 2016
-# Next Gen Stats counts the Pro Bowl week, so it numbers the Super Bowl one week later than the schedule does.
+# Next Gen Stats counts the Pro Bowl week, numbering the Super Bowl one week later than the schedule (section 2.2 of docs/DATA_VERIFICATION.md).
 NGS_WEEK_AS_SCHEDULE_WEEK = (
     "CASE WHEN season_type = 'POST' AND ((season <= 2020 AND week = 22) OR (season >= 2021 AND week = 23)) "
     "THEN week - 1 ELSE week END"
@@ -88,7 +85,7 @@ NGS_WEEK_AS_SCHEDULE_WEEK = (
 # Play-by-play's weather text, such as 'Cloudy Temp: 59° F, Humidity: 77%, Wind: SSE 8 mph': degrees and mph.
 TEMPERATURE_IN_WEATHER_TEXT = r"Temp: (-?\d+)"
 WIND_IN_WEATHER_TEXT = r"Wind:\s*(?:[A-Za-z/-]+(?:\s+[A-Za-z/-]+)*\s+)?(\d+)(?:\s*-\s*\d+)?\s*(?:gusts?[^,]*?)?\s*mph"
-_SAMPLE_ROW_LIMIT = 5  # failing rows kept from each check to show what failed
+_SAMPLE_ROW_LIMIT = 5
 
 
 @dataclass(frozen=True)
@@ -96,7 +93,7 @@ class DataCheck:
     name: str
     severity: CheckSeverity
     description: str
-    query: str  # SQL query returning failing rows; 0 rows means the check passed.
+    query: str
 
 
 @dataclass(frozen=True)
@@ -107,7 +104,7 @@ class CheckOutcome:
     failure_count: int
     columns: list[str]
     sample_rows: list[tuple]
-    query_error: str | None = None  # why the check could not be run, e.g. a file it reads has lost a column
+    query_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -595,7 +592,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
     clean_ngs_rec = sql_path(clean_dir / "ngs_receiving" / "ngs_receiving.parquet")
 
     checks = [
-        # 1. Table shape & join safety ---------------------------------------------------------------
         DataCheck(
             name="core_keys_unique",
             severity="error",
@@ -663,7 +659,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 SELECT table_name, core_rows, source_rows FROM row_counts WHERE core_rows != source_rows
             """,
         ),
-        # A player is in one game a week, so a second game that week belongs to someone else with the same PFR id.
+        # Upstream gives a few PFR ids to an older player of the same name (section 2.8 of docs/DATA_VERIFICATION.md).
         DataCheck(
             name="core_one_game_per_player_week",
             severity="error",
@@ -675,8 +671,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 HAVING count(*) > 1
             """,
         ),
-        # A team whose rows miss the roster, or a roster week joined to the wrong game, would show here: every
-        # passer with 10 or more attempts from 2016 to 2026 is a QB on that week's roster (6,045 of 6,045).
         DataCheck(
             name="core_passers_are_quarterbacks_on_the_roster",
             severity="error",
@@ -719,9 +713,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 WHERE rows_differing > 0.01 * rows_compared
             """,
         ),
-        # Upstream changed the personnel strings in 2023, and a filter on the old string found no play after it. The
-        # counts read both formats, so what they say about a season stays in a narrow band (2016-2025: 1 RB and 1 TE
-        # on 58.8-64.7% of plays, 4.77-4.89 defensive backs on average).
+        # Upstream switched personnel strings from position groups to individual positions in 2023 (section 2.11 of docs/DATA_VERIFICATION.md).
         DataCheck(
             name="core_personnel_counts_steady_across_seasons",
             severity="error",
@@ -738,8 +730,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                         OR avg(defense_db_count) NOT BETWEEN 4.5 AND 5.2)
             """,
         ),
-        # A list with a twelfth player, or only 9 or 10, misleads on-field and route features. Upstream's lists are
-        # off on hundreds of plays in three seasons; in 2017 and 2020-2025 no team-season has more than 8 such plays.
         DataCheck(
             name="core_participation_lists_eleven_per_side",
             severity="warn",
@@ -761,8 +751,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 WHERE plays > 20 AND season NOT IN ({_SEASONS_WITH_PARTICIPATION_COUNTS_OFF})
             """,
         ),
-        # Next Gen Stats publishes these four from 0 to 100 and player_game divides them by 100. A median outside
-        # 0.05-1 means upstream changed the scale (measured medians 0.152, 0.645, 0.200 and 0.261).
+        # Next Gen Stats publishes these four on a 0-100 scale and player_game divides them by 100 (section 2.12 of docs/DATA_VERIFICATION.md).
         DataCheck(
             name="core_ngs_percentages_from_0_to_1",
             severity="error",
@@ -780,8 +769,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                            AND rush_8_in_the_box BETWEEN 0.05 AND 1 AND receiving_intended_air_yards_share BETWEEN 0.05 AND 1)
             """,
         ),
-        # game fills a missing temperature from play-by-play's weather text. Where the schedule has one too, the two
-        # agree within 3 degrees in 98.8% of games; a change to the text would show here first.
         DataCheck(
             name="core_weather_text_agrees_with_schedule",
             severity="error",
@@ -904,8 +891,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 WHERE total_rows > 0 AND 1.0 * matched_rows / total_rows < 0.995
             """,
         ),
-        # A chart listed under the wrong team would show here. Measured 2016-2024: every player of every weekly chart
-        # is on that team's weekly roster in the same season.
         DataCheck(
             name="core_depth_chart_week_players_on_the_team",
             severity="error",
@@ -939,10 +924,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                   )
             """,
         ),
-        # The weekly files carry no time, so the order is read from the quarterbacks: when a team starts a new one,
-        # the chart of that game still lists the previous starter first (2016-2024: 72.5% of 483 such games, the new
-        # starter 23.0%). The chart of the following week, made after the game, lists the new starter first (62.0%
-        # against 34.2%), so a join that gave a game a later chart would fail here.
+        # Weekly depth chart files carry no timestamp; section 2.15 of docs/DATA_VERIFICATION.md shows they reflect pre-game starters.
         DataCheck(
             name="core_depth_chart_week_made_before_its_game",
             severity="error",
@@ -975,8 +957,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                        >= count(*) FILTER (WHERE dcw.gsis_id = sc.previous_qb_id)
             """,
         ),
-        # From 2022 play_id is out of the order of play on enough plays that, sorted by it, a score goes down on
-        # 227-275 plays a season. Sorted by order_sequence (filled from 2001) and then play_id, it goes down on none.
+        # From 2022 upstream play_id is out of chronological order; order_sequence restores play order (section 2.16 of docs/DATA_VERIFICATION.md).
         DataCheck(
             name="core_scores_never_go_down_in_play_order",
             severity="warn",
@@ -996,7 +977,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                    OR total_away_score < previous_away_score
             """,
         ),
-        # 2. Standardization -------------------------------------------------------------------------
         DataCheck(
             name="core_only_32_current_teams",
             severity="error",
@@ -1054,7 +1034,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 HAVING median(hour(eastern) + minute(eastern) / 60.0) NOT BETWEEN 13 AND 18
             """,
         ),
-        # 3. Totals that must agree across sources -------------------------------------------------------
         DataCheck(
             name="core_pass_td_equals_rec_td",
             severity="error",
@@ -1189,8 +1168,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 HAVING count(DISTINCT sn.team) > 1
             """,
         ),
-        # A team's players who were on the field for every offensive snap all have that team's snap count. A player
-        # put on the other team still has the other team's count.
+        # Guards against upstream snap_counts listing players under the opposing team in Super Bowls (section 2.6 of docs/DATA_VERIFICATION.md).
         DataCheck(
             name="core_full_time_offense_one_snap_count",
             severity="error",
@@ -1230,7 +1208,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 HAVING sum(coalesce(offense_pct, 0)) < 10.5 OR sum(coalesce(offense_pct, 0)) > 11.5
             """,
         ),
-        # 4. Domain sanity bounds --------------------------------------------------------------------
         DataCheck(
             name="core_stat_ranges_valid",
             severity="error",
@@ -1333,8 +1310,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                         OR count(*) FILTER (WHERE abs(schedule_wind - text_wind) <= 5) < 0.95 * count(text_wind))
             """,
         ),
-        # A warning, not an error: a stadium can change its surface during a season (Gillette in 2006, NRG in 2015),
-        # and upstream sometimes labels one game differently (Arrowhead, week 1 of 2020). Neither should stop a build.
+        # Stadiums occasionally replace surfaces mid-season and upstream mislabels isolated games, so this warns without blocking (section 2.13 of docs/DATA_VERIFICATION.md).
         DataCheck(
             name="core_home_surface_this_season",
             severity="warn",
@@ -1389,7 +1365,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                   AND career_position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
             """,
         ),
-        # What the betting columns mean, not how they were computed: with home and away exchanged, both parts fail.
         DataCheck(
             name="core_betting_columns_point_the_right_way",
             severity="error",
@@ -1444,7 +1419,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                   AND t.defensive_fumble_recovery_tds IS DISTINCT FROM coalesce(p.def_fr, 0)
             """,
         ),
-        # The build counts these from play-by-play; the opponent's own team stats count them a second way.
         DataCheck(
             name="core_points_allowed_excluding_offense_agrees_with_opponent_stats",
             severity="error",
@@ -1485,8 +1459,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 )
             """,
         ),
-        # A chart attached to the wrong game or team would not name that game's quarterback this often
-        # (measured on 25 Nov 2026: weekly charts 86 to 92% a season, snapshots 92 to 94%).
         DataCheck(
             name="core_game_depth_chart_names_the_starting_quarterback",
             severity="error",
@@ -1513,9 +1485,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
                 HAVING count(*) >= 100 AND count(*) FILTER (WHERE c.chart_qb_id = s.qb_id) < 0.75 * count(*)
             """,
         ),
-        # 5. Pinned real anchor games (enforced whenever those games exist in `core/game`) -----------
-        # Every comparison uses `IS DISTINCT FROM` + `LEFT JOIN` from `game` so a dropped row or NULL join column
-        # always fails instead of silently evaluating to SQL UNKNOWN.
         DataCheck(
             name="core_anchor_games_exact",
             severity="error",
@@ -1687,7 +1656,6 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
         ),
     ]
 
-    # NGS weekly join completeness (only when NGS files exist)
     if (
         (clean_dir / "ngs_passing" / "ngs_passing.parquet").exists()
         and (clean_dir / "ngs_rushing" / "ngs_rushing.parquet").exists()
@@ -1718,9 +1686,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
             )
         )
 
-    # Expected points come from another project's own read of play-by-play, so its rows must name the same
-    # players, games and teams as player_game, and its actual stats must agree with ours. Measured 2016-2026: every
-    # row has a player_game row, the team agrees on all 109,061, and receptions agree on 99.91-100% a season.
+    # expected_fantasy_points_week comes from ffverse's independent play-by-play build, so player_game cross-checks keys, teams and receptions (section 2.14 of docs/DATA_VERIFICATION.md).
     expected_points_dir = clean_dir / "expected_fantasy_points_week"
     if any(expected_points_dir.glob("*.parquet")):
         clean_expected_points = sql_path(expected_points_dir / "*.parquet")
@@ -1753,9 +1719,7 @@ def build_core_validation_checks(core_dir: Path, clean_dir: Path, set_aside_dir:
             ),
         ]
 
-    # From 2001 upstream adds one row a week with no player for what it credits to a team, such as a safety from a
-    # penalty in the end zone, filed under one of that week's games; ingest sets it aside. With it, safeties add up
-    # in every week from 1999 to 2026, though not in every game.
+    # From 2001 upstream records team-credited stats (such as penalty safeties) on a null-player row in one game that week, which ingest sets aside (section 2.17 of docs/DATA_VERIFICATION.md).
     set_aside_player_stats_dir = set_aside_dir / "stats_player_week"
     if any(set_aside_player_stats_dir.glob("*.parquet")):
         set_aside_player_stats = sql_path(set_aside_player_stats_dir / "*.parquet")
