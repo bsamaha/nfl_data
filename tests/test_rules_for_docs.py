@@ -17,7 +17,7 @@ CHECKED_FILES = ("*.md", "docs/*.md", "catalog/*.yml", "nfl_lake/*.py", "tests/*
 WHERE_THE_RULE_LIVES = {"AGENTS.md", Path(__file__).name}
 
 
-def find_chat_words(text: str) -> list[tuple[int, str]]:
+def find_forbidden_terms(text: str) -> list[tuple[int, str]]:
     """Every (line, word) that names something from a chat or a path on one machine."""
     return [
         (line_number, match.group(0))
@@ -33,11 +33,11 @@ def test_code_and_docs_name_what_things_do():
         for pattern in CHECKED_FILES
         for path in sorted(REPO_DIR.glob(pattern))
         if path.is_file() and path.name not in WHERE_THE_RULE_LIVES
-        for line_number, word in find_chat_words(path.read_text(encoding="utf-8"))
+        for line_number, word in find_forbidden_terms(path.read_text(encoding="utf-8"))
     ]
     assert not findings, "\n" + "\n".join(findings)
 
 
 def test_each_kind_of_word_is_noticed():
     text = "Strategy 1 checks\nthe checkbook\nStage 4 tables\ntest_when_a_tier_2_check_fails\nsee file:///C:/x\nC:\\Users\\me"
-    assert [line_number for line_number, _ in find_chat_words(text)] == [1, 2, 3, 4, 5, 6]
+    assert [line_number for line_number, _ in find_forbidden_terms(text)] == [1, 2, 3, 4, 5, 6]

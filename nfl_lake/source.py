@@ -1,7 +1,7 @@
 """Where upstream files come from.
 
-`GitHubReleasesSource` reads the public releases of one GitHub repository, and `CombinedSource` reads several as
-one. `LocalDirSource` reads a folder laid out as `<release>/<file>`; the tests use it, and it also works as an
+`GitHubReleasesSource` reads the public releases of one GitHub repository, and `ReleaseRoutedSource` reads several
+as one. `LocalFolderSource` reads a folder laid out as `<release>/<file>`; the tests use it, and it also works as an
 offline mirror.
 """
 
@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple, Protocol, TypeVar
 
-from .store import format_utc_iso
+from .store import compute_file_sha256, format_utc_iso
 
 USER_AGENT = "nfl-lake-ingest"
 DOWNLOAD_CHUNK_BYTES = 1 << 20
@@ -30,14 +30,6 @@ ResultT = TypeVar("ResultT")
 
 class SourceError(RuntimeError):
     """The upstream could not be listed, or a file could not be fetched intact."""
-
-
-class ListingMismatch(SourceError):
-    """The file that was fetched is not the one the listing describes: its size or checksum differs.
-
-    The usual cause is that upstream replaced the file after the listing was made, so the run lists again
-    before it gives up.
-    """
 
 
 class _Transient(Exception):
@@ -66,11 +58,11 @@ def _network() -> Iterator[None]:
 
 
 @dataclass(frozen=True)
-class UpstreamAsset:
+class UpstreamFile:
     release_tag: str
     filename: str
     size_bytes: int
-    updated_at: str  # ISO 8601 UTC, as upstream reports it
+    upstream_updated_at: str  # ISO 8601 UTC, as upstream reports it
     sha256: str | None  # hex digest, when upstream publishes one
     download_url: str
 
@@ -80,21 +72,16 @@ class FetchResult(NamedTuple):
     sha256: str
 
 
-UpstreamListing = dict[str, dict[str, UpstreamAsset]]  # release_tag -> filename -> asset
+UpstreamListing = dict[str, dict[str, UpstreamFile]]  # release_tag -> filename -> file
 
 
 class UpstreamSource(Protocol):
     # How long a listing can go on describing a file after upstream has replaced it. 0 when a listing is always current.
     listing_lag_seconds: float
 
-    def list_assets(self) -> UpstreamListing: ...
+    def list_files(self) -> UpstreamListing: ...
 
-    def fetch(self, asset: UpstreamAsset, dest_path: Path) -> FetchResult: ...
-
-
-def compute_file_sha256(file_path: Path) -> str:
-    with open(file_path, "rb") as file_handle:
-        return hashlib.file_digest(file_handle, "sha256").hexdigest()
+    def fetch(self, upstream_file: UpstreamFile, dest_path: Path) -> FetchResult: ...
 
 
 def _format_rate_limit_reset(reset_epoch: str | None) -> str:
@@ -132,19 +119,19 @@ def _slim_release_payload(release_payload: dict) -> dict:
     }
 
 
-def _parse_release_assets(release_tag: str, release_payload: dict) -> dict[str, UpstreamAsset]:
-    assets_by_filename: dict[str, UpstreamAsset] = {}
+def _parse_release_files(release_tag: str, release_payload: dict) -> dict[str, UpstreamFile]:
+    files_by_name: dict[str, UpstreamFile] = {}
     for asset_payload in release_payload.get("assets", []):
         raw_digest = asset_payload.get("digest") or ""
-        assets_by_filename[asset_payload["name"]] = UpstreamAsset(
+        files_by_name[asset_payload["name"]] = UpstreamFile(
             release_tag=release_tag,
             filename=asset_payload["name"],
             size_bytes=int(asset_payload["size"]),
-            updated_at=asset_payload["updated_at"],
+            upstream_updated_at=asset_payload["updated_at"],
             sha256=raw_digest.split(":", 1)[1] if raw_digest.startswith("sha256:") else None,
             download_url=asset_payload["browser_download_url"],
         )
-    return assets_by_filename
+    return files_by_name
 
 
 class GitHubReleasesSource:
@@ -159,7 +146,7 @@ class GitHubReleasesSource:
         token: str | None = None,
         max_attempts: int = 3,
         backoff_seconds: float = 2.0,
-        cache_path: Path | None = None,
+        listing_cache_path: Path | None = None,
         write_cache: bool = True,
         open_url: Callable = urllib.request.urlopen,
     ):
@@ -170,7 +157,7 @@ class GitHubReleasesSource:
         self.token = token
         self.max_attempts = max_attempts
         self.backoff_seconds = backoff_seconds
-        self.cache_path = Path(cache_path) if cache_path is not None else None
+        self.listing_cache_path = Path(listing_cache_path) if listing_cache_path is not None else None
         self.write_cache = write_cache
 
     def _api_headers(self, etag: str | None = None) -> dict[str, str]:
@@ -183,17 +170,17 @@ class GitHubReleasesSource:
 
     # The cache only saves a download, so no fault in it may fail a run: a file that cannot be read, or that is not
     # in the form written below, counts as no cache, and a cache that cannot be written is not written.
-    def _load_etag_cache(self) -> dict[str, dict]:
+    def _load_listing_cache(self) -> dict[str, dict]:
         """Release pages by URL, each {"etag": ..., "releases": [...]}."""
-        if self.cache_path is None:
+        if self.listing_cache_path is None:
             return {}
         try:
-            cache = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            cache = json.loads(self.listing_cache_path.read_text(encoding="utf-8"))
             for cached_page in cache.values():
                 if not isinstance(cached_page["etag"], str) or not isinstance(cached_page["releases"], list):
                     raise TypeError
                 for release_payload in cached_page["releases"]:
-                    _parse_release_assets(release_payload["tag_name"], release_payload)
+                    _parse_release_files(release_payload["tag_name"], release_payload)
         except (OSError, *_NOT_A_LISTING):
             return {}
         return cache
@@ -201,16 +188,16 @@ class GitHubReleasesSource:
     def _is_own_page(self, page_url: str) -> bool:
         return page_url.startswith(f"https://api.github.com/repos/{self.repo}/releases?")
 
-    def _save_etag_cache(self, own_pages: dict[str, dict], cached_pages: dict[str, dict]) -> None:
+    def _save_listing_cache(self, own_pages: dict[str, dict], cached_pages: dict[str, dict]) -> None:
         """Write this repository's pages, keeping the pages of the other repositories that share the file."""
-        if self.cache_path is None or not self.write_cache:
+        if self.listing_cache_path is None or not self.write_cache:
             return
         cache = {url: page for url, page in cached_pages.items() if not self._is_own_page(url)} | own_pages
         with contextlib.suppress(OSError):
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            temp_path = self.cache_path.with_suffix(".json.tmp")
+            self.listing_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = self.listing_cache_path.with_suffix(".json.tmp")
             temp_path.write_text(json.dumps(cache, sort_keys=True), encoding="utf-8")
-            os.replace(temp_path, self.cache_path)
+            os.replace(temp_path, self.listing_cache_path)
 
     def _retry_transient_errors(self, operation: str, action: Callable[[], ResultT]) -> ResultT:
         """Run `action` up to `max_attempts` times.
@@ -250,9 +237,9 @@ class GitHubReleasesSource:
                     raise SourceError(f"HTTP {http_code} while {operation}") from http_error
                 raise  # 5xx propagates into _network(), which converts it to _Transient
 
-    def list_assets(self) -> UpstreamListing:
+    def list_files(self) -> UpstreamListing:
         operation = f"listing {self.repo} releases"
-        cached_pages = self._load_etag_cache()
+        cached_pages = self._load_listing_cache()
         updated_cache: dict[str, dict] = {}
         listing: UpstreamListing = {}
         page = 1
@@ -291,21 +278,21 @@ class GitHubReleasesSource:
                 updated_cache[page_url] = {"etag": response_etag, "releases": release_page}
             for release_payload in release_page:
                 release_tag = release_payload["tag_name"]
-                listing.setdefault(release_tag, {}).update(_parse_release_assets(release_tag, release_payload))
+                listing.setdefault(release_tag, {}).update(_parse_release_files(release_tag, release_payload))
             if len(release_page) < 100:
                 own_cached_pages = {url: page for url, page in cached_pages.items() if self._is_own_page(url)}
                 if updated_cache != own_cached_pages and updated_cache:
-                    self._save_etag_cache(updated_cache, cached_pages)
+                    self._save_listing_cache(updated_cache, cached_pages)
                 return listing
             page += 1
 
-    def fetch(self, asset: UpstreamAsset, dest_path: Path) -> FetchResult:
+    def fetch(self, upstream_file: UpstreamFile, dest_path: Path) -> FetchResult:
         dest_path = Path(dest_path)
         if not dest_path.parent.is_dir():
             raise SourceError(f"cannot write {dest_path}: folder {dest_path.parent} does not exist")
         # No token here: the download is public and redirects to another host.
-        request = urllib.request.Request(asset.download_url, headers={"User-Agent": USER_AGENT})
-        operation = f"downloading {asset.filename}"
+        request = urllib.request.Request(upstream_file.download_url, headers={"User-Agent": USER_AGENT})
+        operation = f"downloading {upstream_file.filename}"
 
         def download_once() -> FetchResult:
             hasher = hashlib.sha256()
@@ -321,7 +308,7 @@ class GitHubReleasesSource:
                     output_file.write(chunk)
                     hasher.update(chunk)
                     received_bytes += len(chunk)
-            expected_bytes = _parse_content_length(declared_length, asset.size_bytes)
+            expected_bytes = _parse_content_length(declared_length, upstream_file.size_bytes)
             if received_bytes < expected_bytes:  # http.client returns a body that ended early without raising
                 raise _Transient(f"body ended after {received_bytes} of {expected_bytes} bytes")
             return FetchResult(size_bytes=received_bytes, sha256=hasher.hexdigest())
@@ -338,8 +325,8 @@ class GitHubReleasesSource:
             raise
 
 
-class CombinedSource:
-    """Several upstreams read as one, such as the releases of two GitHub repositories.
+class ReleaseRoutedSource:
+    """Several upstreams read as one, routing each release tag to the source that listed it.
 
     A release name may be listed by one of them only, since datasets find their files by release name.
     """
@@ -349,25 +336,25 @@ class CombinedSource:
         self.listing_lag_seconds = max((source.listing_lag_seconds for source in self.sources), default=0.0)
         self._source_by_release: dict[str, UpstreamSource] = {}
 
-    def list_assets(self) -> UpstreamListing:
+    def list_files(self) -> UpstreamListing:
         listing: UpstreamListing = {}
         source_by_release: dict[str, UpstreamSource] = {}
         for source in self.sources:
-            for release_tag, assets_by_filename in source.list_assets().items():
+            for release_tag, files_by_name in source.list_files().items():
                 if release_tag in listing:
                     raise SourceError(f"two upstream repositories have a release named {release_tag!r}")
-                listing[release_tag] = assets_by_filename
+                listing[release_tag] = files_by_name
                 source_by_release[release_tag] = source
         self._source_by_release = source_by_release
         return listing
 
-    def fetch(self, asset: UpstreamAsset, dest_path: Path) -> FetchResult:
-        if asset.release_tag not in self._source_by_release:
-            raise SourceError(f"release {asset.release_tag!r} is not in the last listing")
-        return self._source_by_release[asset.release_tag].fetch(asset, dest_path)
+    def fetch(self, upstream_file: UpstreamFile, dest_path: Path) -> FetchResult:
+        if upstream_file.release_tag not in self._source_by_release:
+            raise SourceError(f"release {upstream_file.release_tag!r} is not in the last listing")
+        return self._source_by_release[upstream_file.release_tag].fetch(upstream_file, dest_path)
 
 
-class LocalDirSource:
+class LocalFolderSource:
     """A folder of `<release>/<file>` used as the upstream."""
 
     listing_lag_seconds = 0.0
@@ -375,27 +362,27 @@ class LocalDirSource:
     def __init__(self, root_dir: str | Path):
         self.root_dir = Path(root_dir).resolve()
 
-    def list_assets(self) -> UpstreamListing:
+    def list_files(self) -> UpstreamListing:
         if not self.root_dir.is_dir():
             raise SourceError(f"source folder {self.root_dir} does not exist")
         listing: UpstreamListing = {}
         for release_dir in sorted(path for path in self.root_dir.iterdir() if path.is_dir()):
-            assets_by_filename = listing.setdefault(release_dir.name, {})
+            files_by_name = listing.setdefault(release_dir.name, {})
             for file_path in sorted(path for path in release_dir.iterdir() if path.is_file()):
                 file_stat = file_path.stat()
-                updated_at = format_utc_iso(datetime.fromtimestamp(file_stat.st_mtime, UTC))
-                assets_by_filename[file_path.name] = UpstreamAsset(
+                upstream_updated_at = format_utc_iso(datetime.fromtimestamp(file_stat.st_mtime, UTC))
+                files_by_name[file_path.name] = UpstreamFile(
                     release_tag=release_dir.name,
                     filename=file_path.name,
                     size_bytes=file_stat.st_size,
-                    updated_at=updated_at,
+                    upstream_updated_at=upstream_updated_at,
                     sha256=compute_file_sha256(file_path),
                     download_url=file_path.as_uri(),
                 )
         return listing
 
-    def fetch(self, asset: UpstreamAsset, dest_path: Path) -> FetchResult:
-        src_path = self.root_dir / asset.release_tag / asset.filename
+    def fetch(self, upstream_file: UpstreamFile, dest_path: Path) -> FetchResult:
+        src_path = self.root_dir / upstream_file.release_tag / upstream_file.filename
         dest_path = Path(dest_path)
         hasher = hashlib.sha256()
         copied_bytes = 0

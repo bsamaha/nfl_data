@@ -1,4 +1,4 @@
-"""GitHubReleasesSource, alone and combined, against canned responses. No test here touches the network.
+"""GitHubReleasesSource, alone and routed, against canned responses. No test here touches the network.
 
 The source takes the function that performs its HTTP requests as an argument, and these tests pass one that answers
 from memory: a rate limit, a server error and a dropped connection cannot be produced on demand any other way.
@@ -12,22 +12,22 @@ import urllib.error
 from email.message import Message
 
 import pytest
-from conftest import build_catalog
+from conftest import make_catalog
 
 from nfl_lake.cli import open_source
-from nfl_lake.source import CombinedSource, FetchResult, GitHubReleasesSource, SourceError, UpstreamAsset
+from nfl_lake.source import FetchResult, GitHubReleasesSource, ReleaseRoutedSource, SourceError, UpstreamFile
 from nfl_lake.store import LakeStore
 
 SAMPLE_UPDATED_AT = "2026-11-21T16:46:06Z"
-SAMPLE_ASSET = UpstreamAsset(
+SAMPLE_FILE = UpstreamFile(
     release_tag="pbp",
     filename="a.parquet",
     size_bytes=10,
-    updated_at=SAMPLE_UPDATED_AT,
+    upstream_updated_at=SAMPLE_UPDATED_AT,
     sha256=None,
     download_url="https://github.com/o/r/releases/download/pbp/a.parquet",
 )
-SAMPLE_PARQUET_BYTES = b"PAR1 bytes"  # the 10 bytes SAMPLE_ASSET lists
+SAMPLE_PARQUET_BYTES = b"PAR1 bytes"  # the 10 bytes SAMPLE_FILE lists
 
 
 def make_release_payload(release_tag, *filenames, digest="sha256:" + "ab" * 32):
@@ -108,14 +108,14 @@ def test_listing_pages_through_every_release_and_reads_the_checksum():
         lambda page_number, request: io.BytesIO(json.dumps(release_pages[page_number]).encode())
     )
 
-    listing = GitHubReleasesSource("o/r", token="t0ken", open_url=open_url).list_assets()
+    listing = GitHubReleasesSource("o/r", token="t0ken", open_url=open_url).list_files()
 
     assert len(listing) == 102 and len(requests) == 2
-    assert listing["pbp"]["play_by_play_2026.parquet"] == UpstreamAsset(
+    assert listing["pbp"]["play_by_play_2026.parquet"] == UpstreamFile(
         release_tag="pbp",
         filename="play_by_play_2026.parquet",
         size_bytes=10,
-        updated_at=SAMPLE_UPDATED_AT,
+        upstream_updated_at=SAMPLE_UPDATED_AT,
         sha256="ab" * 32,
         download_url="https://github.com/o/r/releases/download/pbp/play_by_play_2026.parquet",
     )
@@ -125,7 +125,7 @@ def test_listing_pages_through_every_release_and_reads_the_checksum():
 
 
 def test_listing_caches_etags_and_reuses_cached_pages_on_304(tmp_path):
-    cache_path = tmp_path / "manifest" / "listing_cache.json"
+    listing_cache_path = tmp_path / "manifest" / "listing_cache.json"
     release_page = [make_release_payload("pbp", "play_by_play_2026.parquet")]
 
     def respond(attempt_number, request):
@@ -135,29 +135,31 @@ def test_listing_caches_etags_and_reuses_cached_pages_on_304(tmp_path):
 
     open_url, requests = canned_opener(respond)
 
-    source = GitHubReleasesSource("o/r", cache_path=cache_path, open_url=open_url)
-    first_listing = source.list_assets()
-    assert cache_path.is_file()
+    source = GitHubReleasesSource("o/r", listing_cache_path=listing_cache_path, open_url=open_url)
+    first_listing = source.list_files()
+    assert listing_cache_path.is_file()
     assert requests[0].get_header("If-none-match") is None
 
-    second_listing = source.list_assets()
+    second_listing = source.list_files()
     assert requests[1].get_header("If-none-match") == '"etag-page-1"'
     assert second_listing == first_listing
 
     dry_cache_path = tmp_path / "dry" / "listing_cache.json"
-    dry_source = GitHubReleasesSource("o/r", cache_path=dry_cache_path, write_cache=False, open_url=open_url)
-    assert dry_source.list_assets() == first_listing and not dry_cache_path.exists()
+    dry_source = GitHubReleasesSource("o/r", listing_cache_path=dry_cache_path, write_cache=False, open_url=open_url)
+    assert dry_source.list_files() == first_listing and not dry_cache_path.exists()
 
     # A cache page that lost a field is not used, and a cache that cannot be written is not written.
-    cache_path.write_text(json.dumps({requests[0].full_url: {"etag": '"etag-page-1"', "releases": [{"assets": []}]}}))
-    assert source.list_assets() == first_listing and requests[-1].get_header("If-none-match") is None
-    unwritable_cache_path = cache_path / "listing_cache.json"  # its folder is a file
-    unwritable_source = GitHubReleasesSource("o/r", cache_path=unwritable_cache_path, open_url=open_url)
-    assert unwritable_source.list_assets() == first_listing
+    listing_cache_path.write_text(
+        json.dumps({requests[0].full_url: {"etag": '"etag-page-1"', "releases": [{"assets": []}]}})
+    )
+    assert source.list_files() == first_listing and requests[-1].get_header("If-none-match") is None
+    unwritable_cache_path = listing_cache_path / "listing_cache.json"  # its folder is a file
+    unwritable_source = GitHubReleasesSource("o/r", listing_cache_path=unwritable_cache_path, open_url=open_url)
+    assert unwritable_source.list_files() == first_listing
 
 
 def test_two_repositories_keep_each_others_pages_in_the_listing_cache(tmp_path):
-    cache_path = tmp_path / "manifest" / "listing_cache.json"
+    listing_cache_path = tmp_path / "manifest" / "listing_cache.json"
     release_pages = {
         "nflverse/nflverse-data": [make_release_payload("pbp", "play_by_play_2026.parquet")],
         "ffverse/ffopportunity": [make_release_payload("latest-data", "ep_weekly_2026.parquet")],
@@ -170,12 +172,12 @@ def test_two_repositories_keep_each_others_pages_in_the_listing_cache(tmp_path):
         return ResponseWithHeaders(json.dumps(release_pages[repo]).encode(), {"ETag": f'"etag-{repo}"'})
 
     open_url, requests = canned_opener(respond)
-    source = CombinedSource(
-        [GitHubReleasesSource(repo, cache_path=cache_path, open_url=open_url) for repo in release_pages]
+    source = ReleaseRoutedSource(
+        [GitHubReleasesSource(repo, listing_cache_path=listing_cache_path, open_url=open_url) for repo in release_pages]
     )
 
-    first_listing = source.list_assets()
-    second_listing = source.list_assets()
+    first_listing = source.list_files()
+    second_listing = source.list_files()
 
     assert sorted(first_listing) == ["latest-data", "pbp"] and second_listing == first_listing
     # The second listing of each repository asks only whether its pages changed.
@@ -191,7 +193,7 @@ def test_rate_limit_is_final():
 
     open_url, requests = canned_opener(raise_rate_limited)
     with pytest.raises(SourceError):
-        GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).list_assets()
+        GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).list_files()
     assert len(requests) == 1  # waiting a few seconds would not help
 
 
@@ -218,7 +220,7 @@ def test_download_is_retried_and_sends_no_token(tmp_path, first_response):
     )
     source = GitHubReleasesSource("o/r", token="t0ken", backoff_seconds=0, open_url=open_url)
 
-    fetched = source.fetch(SAMPLE_ASSET, tmp_path / "a.parquet")
+    fetched = source.fetch(SAMPLE_FILE, tmp_path / "a.parquet")
 
     assert fetched == FetchResult(
         size_bytes=len(SAMPLE_PARQUET_BYTES), sha256=hashlib.sha256(SAMPLE_PARQUET_BYTES).hexdigest()
@@ -232,7 +234,7 @@ def test_complete_download_of_another_size_than_listed_is_left_to_the_run(tmp_pa
     open_url, requests = canned_opener(lambda attempt_number, request: ResponseWithLength(b"PAR1", 4))
 
     fetched = GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).fetch(
-        SAMPLE_ASSET, tmp_path / "a.parquet"
+        SAMPLE_FILE, tmp_path / "a.parquet"
     )
 
     assert fetched == FetchResult(size_bytes=4, sha256=hashlib.sha256(b"PAR1").hexdigest())
@@ -244,7 +246,7 @@ def test_download_to_a_path_that_cannot_be_opened_is_not_retried(tmp_path):
     (tmp_path / "a.parquet").mkdir()  # a folder where the file should go
 
     with pytest.raises(SourceError):
-        GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).fetch(SAMPLE_ASSET, tmp_path / "a.parquet")
+        GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).fetch(SAMPLE_FILE, tmp_path / "a.parquet")
     assert len(requests) == 1  # the disk's problem, so the download is not tried again
 
 
@@ -253,7 +255,7 @@ def test_download_to_a_folder_that_cannot_be_written_makes_no_request(tmp_path):
 
     with pytest.raises(SourceError):
         GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).fetch(
-            SAMPLE_ASSET, tmp_path / "no_such_folder" / "a.parquet"
+            SAMPLE_FILE, tmp_path / "no_such_folder" / "a.parquet"
         )
     assert requests == []  # a local problem, so nothing is downloaded or retried
 
@@ -266,14 +268,19 @@ def test_download_to_a_folder_that_cannot_be_written_makes_no_request(tmp_path):
 def test_listing_reply_that_is_not_a_release_listing_is_tried_again_and_then_refused(body):
     open_url, requests = canned_opener(lambda attempt_number, request: io.BytesIO(body))
     with pytest.raises(SourceError):
-        GitHubReleasesSource("o/r", max_attempts=2, backoff_seconds=0, open_url=open_url).list_assets()
+        GitHubReleasesSource("o/r", max_attempts=2, backoff_seconds=0, open_url=open_url).list_files()
     assert len(requests) == 2
 
 
 def test_cli_reads_each_catalog_repo_with_a_token_cleaned_of_its_line_break(monkeypatch, tmp_path):
-    catalog = build_catalog(
-        pbp={"release": "pbp", "file": "a.parquet", "key": ["play_id"]},
-        expected={"repo": "ffverse/ffopportunity", "release": "latest-data", "file": "b.parquet", "key": ["id"]},
+    catalog = make_catalog(
+        pbp={"release": "pbp", "file_pattern": "a.parquet", "key": ["play_id"]},
+        expected={
+            "repo": "ffverse/ffopportunity",
+            "release": "latest-data",
+            "file_pattern": "b.parquet",
+            "key": ["id"],
+        },
     )
     lake = LakeStore(tmp_path / "lake")
     monkeypatch.delenv("NFL_LAKE_SOURCE_DIR", raising=False)
@@ -281,7 +288,7 @@ def test_cli_reads_each_catalog_repo_with_a_token_cleaned_of_its_line_break(monk
 
     source = open_source(catalog, lake)
 
-    assert isinstance(source, CombinedSource)
+    assert isinstance(source, ReleaseRoutedSource)
     assert [(github.repo, github.token) for github in source.sources] == [
         ("example/repo", "t0ken"),
         ("ffverse/ffopportunity", "t0ken"),
@@ -305,6 +312,6 @@ def test_download_gives_up(tmp_path, http_status, expected_attempts):
     open_url, requests = canned_opener(raise_error)
     with pytest.raises(SourceError):
         GitHubReleasesSource("o/r", max_attempts=2, backoff_seconds=0, open_url=open_url).fetch(
-            SAMPLE_ASSET, tmp_path / "a.parquet"
+            SAMPLE_FILE, tmp_path / "a.parquet"
         )
     assert len(requests) == expected_attempts

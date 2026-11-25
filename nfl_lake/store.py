@@ -1,10 +1,10 @@
 """Where things live on disk, and the manifest that records them.
 
-<root>/raw/<dataset>/<file stem>/<upstream time>_<sha12>.parquet   raw snapshots, kept only for `history: all` datasets
+<root>/raw/<dataset>/<file stem>/<upstream time>_<sha12>.parquet   raw snapshots, kept only for `raw_history: all` datasets
 <root>/clean/<dataset>/<file name>                                 latest version, contract applied
-<root>/rejects/<dataset>/<file name>                               rows set aside for a null key
+<root>/set_aside/<dataset>/<file name>                             rows set aside for a null key
 <root>/core/                                                       joined, normalized core tables
-<root>/manifest/clean_state.json                                   what each clean file was built from
+<root>/manifest/ingest_manifest.json                               what each clean file was built from
 <root>/manifest/core_state.json                                    the published core build: tables, checksums, clean inputs
 <root>/manifest/quality_report.json                                checks, empty-value shares and changes of the published core build
 <root>/manifest/listing_cache.json                                 cached GitHub release pages with ETags
@@ -12,7 +12,7 @@
 <root>/_staging/<run_id>/                                          files being fetched and built; removed after the run
 <root>/_core_backup/                                               the previous core tables while a build is publishing
 <root>/_quarantine/raw/...                                         damaged raw snapshots that update moved aside
-<root>/.update.lock                                                present while an update or core build runs
+<root>/.lake.lock                                                  present while an update or core build runs
 """
 
 from __future__ import annotations
@@ -32,30 +32,42 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-# What every clean_state.json entry holds, whichever version of the code wrote it.
-_CLEAN_STATE_FIELDS = frozenset(
+# What every ingest_manifest.json entry holds, whichever version of the code wrote it.
+_INGEST_MANIFEST_FIELDS = frozenset(
     {
         "dataset",
-        "asset",
+        "filename",
         "season",
-        "rows",
-        "rejected_rows",
+        "clean_rows",
+        "raw_rows",
+        "set_aside_rows",
         "deduped_rows",
         "columns",
         "contract",
         "clean_sha256",
+        "set_aside_sha256",
         "raw_sha256",
         "raw_size",
+        "raw_path",
         "upstream_updated_at",
-        "built_at",
+        "upstream_built_at",
+        "published_at",
+        "run_id",
     }
 )
 # Fields status expects in a complete runs.jsonl line.
-_RUN_RECORD_FIELDS = frozenset({"run_id", "status", "finished_at", "fetched", "built", "errors"})
+_RUN_RECORD_FIELDS = frozenset(
+    {"run_id", "status", "finished_at", "targeted", "fetched", "published", "skipped", "refreshed", "errors"}
+)
 
 
 class LakeLocked(RuntimeError):
     pass
+
+
+def compute_file_sha256(file_path: Path) -> str:
+    with open(file_path, "rb") as file_handle:
+        return hashlib.file_digest(file_handle, "sha256").hexdigest()
 
 
 class _CoreRecord(BaseModel):
@@ -114,8 +126,8 @@ class QualityReport(_CoreRecord):
 
     run_id: str
     checks: list[CheckResultRecord]
-    tables: dict[str, TableQualityRecord]
-    changes: dict[str, TableChangeRecord] | None = None
+    table_profiles: dict[str, TableQualityRecord]
+    table_changes: dict[str, TableChangeRecord] | None = None
 
 
 def utc_now() -> datetime:
@@ -191,26 +203,26 @@ class LakeStore:
         self.root_dir = Path(root_dir)
         self.raw_dir = self.root_dir / "raw"
         self.clean_dir = self.root_dir / "clean"
-        self.rejects_dir = self.root_dir / "rejects"
+        self.set_aside_dir = self.root_dir / "set_aside"
         self.core_dir = self.root_dir / "core"
         self.manifest_dir = self.root_dir / "manifest"
         self.staging_dir = self.root_dir / "_staging"
         self.core_backup_dir = self.root_dir / "_core_backup"
         self.quarantine_dir = self.root_dir / "_quarantine"
-        self.lock_path = self.root_dir / ".update.lock"
-        self.lock_takeover_path = self.root_dir / ".update.lock.takeover"
+        self.lock_path = self.root_dir / ".lake.lock"
+        self.lock_takeover_path = self.root_dir / ".lake.lock.takeover"
 
     # paths ---------------------------------------------------------------------------------
-    def raw_file_path(self, dataset_name: str, asset_filename: str, updated_at: str, sha256: str) -> Path:
-        asset_path = Path(asset_filename)
-        compact_timestamp = re.sub(r"[^0-9TZ]", "", updated_at)  # 2026-11-21T16:46:06Z -> 20261121T164606Z
-        return self.raw_dir / dataset_name / asset_path.stem / f"{compact_timestamp}_{sha256[:12]}{asset_path.suffix}"
+    def raw_file_path(self, dataset_name: str, filename: str, upstream_updated_at: str, sha256: str) -> Path:
+        file_path = Path(filename)
+        compact_timestamp = re.sub(r"[^0-9TZ]", "", upstream_updated_at)  # 2026-11-21T16:46:06Z -> 20261121T164606Z
+        return self.raw_dir / dataset_name / file_path.stem / f"{compact_timestamp}_{sha256[:12]}{file_path.suffix}"
 
-    def clean_file_path(self, dataset_name: str, asset_filename: str) -> Path:
-        return self.clean_dir / dataset_name / asset_filename
+    def clean_file_path(self, dataset_name: str, filename: str) -> Path:
+        return self.clean_dir / dataset_name / filename
 
-    def rejects_file_path(self, dataset_name: str, asset_filename: str) -> Path:
-        return self.rejects_dir / dataset_name / asset_filename
+    def set_aside_file_path(self, dataset_name: str, filename: str) -> Path:
+        return self.set_aside_dir / dataset_name / filename
 
     def relative_posix_path(self, path: Path) -> str:
         return path.relative_to(self.root_dir).as_posix()
@@ -242,22 +254,22 @@ class LakeStore:
                         run_records.append(record)
         return run_records
 
-    def load_clean_state(self) -> dict[str, dict]:
+    def load_ingest_manifest(self) -> dict[str, dict]:
         """The record of every published file. Hand edits are expected, so its shape is checked, not only its JSON."""
-        state_path = self.manifest_dir / "clean_state.json"
-        if not state_path.exists():
+        manifest_path = self.manifest_dir / "ingest_manifest.json"
+        if not manifest_path.exists():
             return {}
         try:
-            clean_state = json.loads(state_path.read_text(encoding="utf-8"))
-            for file_id, entry in clean_state.items():
-                if missing_fields := _CLEAN_STATE_FIELDS - entry.keys():
+            ingest_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for file_id, entry in ingest_manifest.items():
+                if missing_fields := _INGEST_MANIFEST_FIELDS - entry.keys():
                     raise ValueError(f"the entry for {file_id} lacks {', '.join(sorted(missing_fields))}")
         except (ValueError, AttributeError) as error:  # AttributeError: not an object of objects
-            raise ValueError(f"{state_path} is damaged: {error}") from error
-        return clean_state
+            raise ValueError(f"{manifest_path} is damaged: {error}") from error
+        return ingest_manifest
 
-    def save_clean_state(self, clean_state: dict[str, dict]) -> None:
-        self._write_json_manifest("clean_state.json", clean_state)
+    def save_ingest_manifest(self, ingest_manifest: dict[str, dict]) -> None:
+        self._write_json_manifest("ingest_manifest.json", ingest_manifest)
 
     def load_core_state(self) -> CoreState | None:
         """The record of the published core build, or None when core tables have not been built."""
@@ -301,7 +313,7 @@ class LakeStore:
 
     # lock ----------------------------------------------------------------------------------
     def _format_lock_holder(self) -> str:
-        """' (pid N since T)' as written by the update holding the lock, or '' if the file does not say."""
+        """' (pid N since T)' as written by the process holding the lock, or '' if the file does not say."""
         try:
             lock_info = json.loads(self.lock_path.read_text(encoding="utf-8"))
             return f" (pid {lock_info['pid']} since {lock_info['started']})"
@@ -344,20 +356,21 @@ class LakeStore:
                 lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 raise LakeLocked(
-                    f"{self.lock_path} exists{self._format_lock_holder()}: another update is running, or one was killed. "
-                    "If none is running, clear it with `python -m nfl_lake unlock`."
+                    f"{self.lock_path} exists{self._format_lock_holder()}: another update or core build is running, "
+                    "or one was killed. If none is running, clear it with `python -m nfl_lake unlock`."
                 ) from None
         try:
-            payload: dict[str, object] = {
-                "pid": os.getpid(),
-                "started": format_utc_iso(utc_now()),
-                "host": socket.gethostname(),
-            }
-            if os.name == "nt":  # with the start time a process id that was given to another program is not mistaken
-                _, created_100ns = _windows_process_state(os.getpid())
-                if created_100ns is not None:
-                    payload["process_created_100ns"] = created_100ns
             with os.fdopen(lock_fd, "w") as lock_file:
+                payload: dict[str, object] = {
+                    "pid": os.getpid(),
+                    "started": format_utc_iso(utc_now()),
+                    "host": socket.gethostname(),
+                }
+                # With the start time, a process id that Windows gave to another program is not mistaken for this one.
+                if os.name == "nt":
+                    _, created_100ns = _windows_process_state(os.getpid())
+                    if created_100ns is not None:
+                        payload["process_created_100ns"] = created_100ns
                 lock_file.write(json.dumps(payload))
             yield
         finally:
@@ -386,9 +399,8 @@ def _holds_recorded_core(lake: LakeStore, folder: Path) -> bool:
     for table_record in core_state.tables.values():
         for rel_path, recorded_sha256 in table_record.files.items():
             try:
-                with open(folder / Path(rel_path).relative_to(lake.core_dir.name), "rb") as file_handle:
-                    if hashlib.file_digest(file_handle, "sha256").hexdigest() != recorded_sha256:
-                        return False
+                if compute_file_sha256(folder / Path(rel_path).relative_to(lake.core_dir.name)) != recorded_sha256:
+                    return False
             except OSError:
                 return False
     return True

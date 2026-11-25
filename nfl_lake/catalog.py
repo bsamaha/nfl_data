@@ -1,4 +1,4 @@
-"""The dataset catalog, `catalog/datasets.yml`: one contract per dataset. Unknown settings are rejected."""
+"""The dataset catalog, `catalog/datasets.yml`: one contract per dataset. Unknown settings are refused."""
 
 from __future__ import annotations
 
@@ -9,8 +9,6 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-# Bump when build_clean changes what it writes, so every clean file is rebuilt on the next run.
-CLEAN_BUILD_VERSION = 1
 SEASON_PLACEHOLDER = "{season}"
 _DATASET_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 _REPO_PATTERN = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -26,31 +24,22 @@ def _check_repo_name(repo: str) -> None:
         raise ValueError("repo must have the form owner/name")
 
 
-class SourceSpec(_StrictModel):
-    repo: str
-
-    @model_validator(mode="after")
-    def _validate_repo(self) -> SourceSpec:
-        _check_repo_name(self.repo)
-        return self
-
-
 class DatasetSpec(_StrictModel):
     """YAML schema for one dataset entry in `catalog/datasets.yml`."""
 
     release: str
-    file: str
+    file_pattern: str
     key: tuple[str, ...] = Field(min_length=1)
-    # The GitHub repository the release is in, when it is not the catalog's source repository.
+    # The GitHub repository the release is in, when it is not the catalog's default_repo.
     repo: str | None = None
     min_season: int | None = None
     max_season: int | None = None
-    history: Literal["latest", "all"] = "latest"
+    raw_history: Literal["none", "all"] = "none"
     drop_exact_duplicates: bool = False
-    reject_null_keys: bool = False
+    set_aside_null_keys: bool = False
     keep_last_by: str | None = None
-    max_row_drop: float = Field(0.02, ge=0, le=1)
-    max_reject_share: float = Field(0.01, ge=0, le=1)
+    max_row_drop_share: float = Field(0.02, ge=0, le=1)
+    max_set_aside_share: float = Field(0.01, ge=0, le=1)
 
     @model_validator(mode="after")
     def _validate_spec_consistency(self) -> DatasetSpec:
@@ -58,15 +47,20 @@ class DatasetSpec(_StrictModel):
             _check_repo_name(self.repo)
         if not _RELEASE_PATTERN.fullmatch(self.release) or self.release in (".", ".."):
             raise ValueError("release must be a single release tag with no path separators or whitespace")
-        if not self.file or "/" in self.file or "\\" in self.file or self.file in (".", ".."):
-            raise ValueError("file must be a single file name with no path separators")
-        is_seasonal = SEASON_PLACEHOLDER in self.file
-        if self.file.count(SEASON_PLACEHOLDER) > 1:
-            raise ValueError("a file pattern can contain {season} only once")
+        if (
+            not self.file_pattern
+            or "/" in self.file_pattern
+            or "\\" in self.file_pattern
+            or self.file_pattern in (".", "..")
+        ):
+            raise ValueError("file_pattern must be a single file name with no path separators")
+        is_seasonal = SEASON_PLACEHOLDER in self.file_pattern
+        if self.file_pattern.count(SEASON_PLACEHOLDER) > 1:
+            raise ValueError("a file_pattern can contain {season} only once")
         if is_seasonal and self.min_season is None:
-            raise ValueError("a file pattern containing {season} needs min_season")
+            raise ValueError("a file_pattern containing {season} needs min_season")
         if not is_seasonal and (self.min_season is not None or self.max_season is not None):
-            raise ValueError("min_season and max_season only apply to a file pattern containing {season}")
+            raise ValueError("min_season and max_season only apply to a file_pattern containing {season}")
         if self.max_season is not None and self.max_season < self.min_season:
             raise ValueError("max_season is before min_season")
         if any(not col_name or col_name.strip() != col_name for col_name in self.key):
@@ -82,43 +76,25 @@ class Dataset(DatasetSpec):
     name: str
 
     @property
-    def key_columns(self) -> tuple[str, ...]:
-        return self.key
-
-    @property
     def is_seasonal(self) -> bool:
-        return SEASON_PLACEHOLDER in self.file
+        return SEASON_PLACEHOLDER in self.file_pattern
 
-    def match_asset_filename(self, asset_filename: str) -> tuple[bool, int | None]:
-        """Return (matched, season) for an upstream filename against this dataset's pattern."""
-        pattern = re.escape(self.file).replace(re.escape(SEASON_PLACEHOLDER), r"(?P<season>\d{4})")
-        regex_match = re.fullmatch(pattern, asset_filename)
+    def match_filename(self, filename: str) -> tuple[bool, int | None]:
+        """Return (matched, season) for an upstream filename against this dataset's file_pattern."""
+        pattern = re.escape(self.file_pattern).replace(re.escape(SEASON_PLACEHOLDER), r"(?P<season>\d{4})")
+        regex_match = re.fullmatch(pattern, filename)
         if not regex_match:
             return False, None
         return True, int(regex_match.group("season")) if self.is_seasonal else None
 
-    @property
-    def contract(self) -> dict:
-        """Rules that shape the clean file; stored verbatim in clean_state.json so any change forces a rebuild."""
-        contract = {
-            "build": CLEAN_BUILD_VERSION,
-            "key": list(self.key),
-            "reject_null_keys": self.reject_null_keys,
-            "keep_last_by": self.keep_last_by,
-        }
-        # Written only when on: a contract without it reads as off, so the files published before the setting
-        # existed keep their contract and are not rebuilt.
-        if self.drop_exact_duplicates:
-            contract["drop_exact_duplicates"] = True
-        return contract
-
 
 class Catalog(_StrictModel):
-    source: SourceSpec
+    default_repo: str
     datasets: dict[str, DatasetSpec]
 
     @model_validator(mode="after")
-    def _validate_dataset_names(self) -> Catalog:
+    def _validate_catalog(self) -> Catalog:
+        _check_repo_name(self.default_repo)
         invalid_names = [
             dataset_name for dataset_name in self.datasets if not _DATASET_NAME_PATTERN.match(dataset_name)
         ]
@@ -128,7 +104,7 @@ class Catalog(_StrictModel):
         # from one repository only.
         repo_by_release: dict[str, str] = {}
         for dataset_spec in self.datasets.values():
-            repo = dataset_spec.repo or self.source.repo
+            repo = dataset_spec.repo or self.default_repo
             if repo_by_release.setdefault(dataset_spec.release, repo) != repo:
                 raise ValueError(
                     f"release {dataset_spec.release!r} is named in two repositories, "
@@ -137,8 +113,8 @@ class Catalog(_StrictModel):
         return self
 
     def repositories(self) -> list[str]:
-        """Every GitHub repository the catalog reads, the source repository first."""
-        repos = [self.source.repo]
+        """Every GitHub repository the catalog reads, default_repo first."""
+        repos = [self.default_repo]
         for dataset_spec in self.datasets.values():
             if dataset_spec.repo and dataset_spec.repo not in repos:
                 repos.append(dataset_spec.repo)

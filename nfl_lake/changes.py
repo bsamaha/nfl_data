@@ -12,7 +12,7 @@ from pathlib import Path
 import duckdb
 
 from .checks import sql_path
-from .source import compute_file_sha256
+from .store import compute_file_sha256
 
 
 @dataclass
