@@ -92,7 +92,7 @@ Datasets marked `history: all` in `catalog/datasets.yml` keep a raw snapshot of 
 uv run python -m nfl_lake build-core
 ```
 
-`build-core` builds all 7 normalized tables into `data/_staging/` first, runs the DuckDB checks (primary keys, zero join fan-out, 32 current team codes, UTC kickoffs, cross-source boxscore and play-by-play identities for 2016+, stat bounds, and pinned real NFL anchor games), and publishes into `data/core/` only if zero hard (`error`) checks fail. Soft (`warn`) checks (such as in-season FTN/PFR charting lag) are printed without blocking the build. If any `error` check fails, nothing is published and the previous `data/core/` layer is untouched.
+`build-core` builds all 7 normalized tables into `data/_staging/` first, runs the DuckDB checks (primary keys, zero join fan-out, one game per player a week, 32 current team codes, UTC kickoffs, cross-source boxscore and play-by-play identities for 2016+, stat bounds, and pinned real NFL anchor games), and publishes into `data/core/` only if zero hard (`error`) checks fail. Soft (`warn`) checks (such as in-season FTN/PFR charting lag) are printed without blocking the build. If any `error` check fails, nothing is published and the previous `data/core/` layer is untouched.
 
 - **All seven tables or none.** Publishing swaps the staged folder in for `data/core/` as a whole. On Windows a core file that is open in another program stops the swap; the build then exits 1 and `data/core/` is as it was.
 - **A clean file the build cannot use fails it the same way.** A file that cannot be read, or that has lost a column a core table selects (as after `update --accept-schema-change`), exits 1 with the table or check that needed it.
@@ -119,6 +119,8 @@ print(
 In `data/core/`, every team column uses the 32 current NFL team codes (`LV`, `LAC`, `LA`), `game.kickoff_utc` is UTC, `team_game.favored_by` is positive when that team is favored, `game.spread_line` is upstream's and is positive when the home team is favored, and `player_game` already includes snaps, Next Gen Stats (with Super Bowl week offsets fixed), and PFR advanced stats.
 
 `player_game` has a row for every player who has a stat line or played a snap in the game. Upstream player stats leave out a player who played without recording a stat, such as a tight end who blocked all game; from 2013, the first season with snap counts, that game is here with `has_stat_line` false, 0 in every counting stat and the snaps played. An average over a player's rows therefore counts the games with nothing in them. Before 2013 a game without a stat has no row. A share that upstream publishes as NaN or infinity (1999 to 2008 only) is null here.
+
+Snap counts and PFR advanced stats name a player by Pro Football Reference (PFR) id only. The build takes the player from that week's roster of his team where it carries the PFR id, and otherwise from `player.pfr_id`. Upstream gives a few PFR ids to an older player of the same name, so a `player.pfr_id` match is refused when the season is outside that player's career or when that week's roster lists him with another team; those snaps then reach no row. Section 2.8 of `docs/DATA_VERIFICATION.md` lists the rows this affects.
 
 `player_week_status.injury_report_modified_utc` is UTC in every season. Upstream marks its own column as UTC as well, but through the 2020 season that column holds US Pacific clock time; `docs/DATA_VERIFICATION.md` has the measurements.
 

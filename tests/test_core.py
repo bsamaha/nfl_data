@@ -192,7 +192,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             player_specs,
             schema=["gsis_id", "display_name", "position", "latest_team", "draft_team", "pfr_id", "espn_id"],
             orient="row",
-        ),
+        ).with_columns(pl.lit(2020).alias("rookie_season"), pl.lit(2025).alias("last_season")),
     )
 
     # Weekly rosters: 00-LVQB has weeks 1 and 2, so the newer sleeper_id and yahoo_id must win.
@@ -207,6 +207,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 "game_type": ["REG", "REG", "REG"],
                 "team": ["OAK", "OAK", "KC"],
                 "gsis_id": ["00-LVQB", "00-LVQB", "00-KCQB"],
+                "pfr_id": ["LvQb00", "LvQb00", "KcQb00"],
                 "position": ["QB", "QB", "QB"],
                 "depth_chart_position": ["QB", "QB", "QB"],
                 "status": ["ACT", "ACT", "ACT"],
@@ -662,6 +663,54 @@ def test_a_share_upstream_could_not_compute_is_empty_in_player_game(lake: LakeSt
     assert target_shares["00-LVQB"] is None
     assert target_shares["00-LVRB"] is None
     assert target_shares["00-LVWR"] == 0.25
+
+
+def _give_a_linemans_pfr_id_to_a_namesake(lake: LakeStore, career_year: int) -> None:
+    """Upstream players gives the PFR id of Kansas City's first lineman to an older player of the same name."""
+    players_path = lake.clean_file_path("players", "players.parquet")
+    players = pl.read_parquet(players_path)
+    is_lineman = pl.col("gsis_id") == "00-KCOL1"
+    namesake = players.filter(is_lineman).with_columns(
+        pl.lit("00-NAMESAKE").alias("gsis_id"),
+        pl.lit(None, dtype=pl.String).alias("espn_id"),
+        pl.lit(career_year).alias("rookie_season"),
+        pl.lit(career_year).alias("last_season"),
+    )
+    lineman_without_id = players.with_columns(
+        pl.when(is_lineman).then(pl.lit(None, dtype=pl.String)).otherwise(pl.col("pfr_id")).alias("pfr_id")
+    )
+    pl.concat([lineman_without_id, namesake]).write_parquet(players_path)
+
+
+def test_a_pfr_id_given_to_a_namesake_reaches_the_player_on_that_weeks_roster(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # As with Peter Woods in 2026: players gives his PFR id to a Pete Woods who played in 1980, and the weekly
+    # roster pairs the id with the player who was on the field.
+    _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=1980)
+    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    rosters = pl.read_parquet(rosters_path)
+    lineman_on_roster = rosters.filter(pl.col("gsis_id") == "00-KCQB").with_columns(
+        pl.lit("00-KCOL1").alias("gsis_id"), pl.lit("KCOl01").alias("pfr_id"), pl.lit("OL").alias("position")
+    )
+    pl.concat([rosters, lineman_on_roster]).write_parquet(rosters_path)
+
+    build_core_tables(lake)
+
+    player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    assert player_game.filter(pl.col("player_id") == "00-KCOL1")["offense_snaps"].to_list() == [60]
+    assert player_game.filter(pl.col("player_id") == "00-NAMESAKE").is_empty()
+
+
+def test_a_pfr_id_that_only_a_retired_namesake_holds_puts_no_snaps_on_him(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # As with Chris Smith in 2024: players gives a Detroit lineman's PFR id to a tackle who played in 2002, and no
+    # roster of that week pairs the id with anyone.
+    _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2002)
+
+    build_core_tables(lake)
+
+    player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    assert player_game.filter(pl.col("player_id") == "00-NAMESAKE").is_empty()
 
 
 def test_injury_report_times_through_2020_are_read_as_pacific_clock_time(lake: LakeStore):

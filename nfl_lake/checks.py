@@ -162,6 +162,84 @@ def format_check_outcome(outcome: CheckOutcome) -> str:
     return f"{outcome.name} ({outcome.failure_count} failing): {outcome.description} [{samples}]"
 
 
+def normalize_team_sql(column_expr: str) -> str:
+    """Normalize every historical/NGS NFL team code to the 32 current codes, turning blanks into NULL."""
+    return (
+        f"CASE NULLIF({column_expr}, '') "
+        "WHEN 'OAK' THEN 'LV' "
+        "WHEN 'SD' THEN 'LAC' "
+        "WHEN 'STL' THEN 'LA' "
+        "WHEN 'LAR' THEN 'LA' "
+        f"ELSE NULLIF({column_expr}, '') END"
+    )
+
+
+def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
+    """A query of every snap_counts row with the gsis id of the player it is about, NULL where none is safe.
+
+    Each row keeps the PFR id it came with, which is also how PFR's advanced stats name that player in that game.
+
+    snap_counts names a player by PFR id only. Where the weekly roster of that week and team pairs the PFR id with a
+    gsis id, the roster decides; the opponent's roster does not, because it can give the id to a namesake on the
+    other side. Otherwise player.pfr_id decides, unless it names someone else: upstream gives a few PFR ids to an
+    older player of the same name. Such a match is refused when the season falls outside that player's career, or
+    when the roster of that week lists the player with a third team and with neither team of the game. A listing as
+    cut (`CUT`) does not count, since a released player can sign elsewhere that week. Section 2.8 of
+    docs/DATA_VERIFICATION.md has the measurements.
+    """
+    snaps = sql_path(clean_dir / "snap_counts" / "*.parquet")
+    rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
+    game = sql_path(core_dir / "game.parquet")
+    player = sql_path(core_dir / "player.parquet")
+    return f"""
+        WITH listing AS (
+            SELECT sn.game_id, g.season, g.week, NULLIF(sn.pfr_player_id, '') AS pfr_id,
+                   {normalize_team_sql("sn.team")} AS team,
+                   {normalize_team_sql("sn.opponent")} AS opponent,
+                   sn.offense_snaps, sn.offense_pct, sn.defense_snaps, sn.defense_pct, sn.st_snaps, sn.st_pct
+            FROM read_parquet('{snaps}') sn
+            JOIN read_parquet('{game}') g USING (game_id)
+        ),
+        roster AS (
+            SELECT CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week, {normalize_team_sql("team")} AS team,
+                   NULLIF(gsis_id, '') AS gsis_id, NULLIF(pfr_id, '') AS pfr_id, status
+            FROM read_parquet('{rosters}', union_by_name=true)
+            WHERE NULLIF(gsis_id, '') IS NOT NULL
+        ),
+        roster_pfr AS (
+            SELECT season, week, team, pfr_id, min(gsis_id) AS gsis_id
+            FROM roster
+            WHERE pfr_id IS NOT NULL
+            GROUP BY season, week, team, pfr_id
+            HAVING count(DISTINCT gsis_id) = 1
+        )
+        SELECT listing.*,
+               coalesce(
+                   on_team.gsis_id,
+                   CASE WHEN listing.season BETWEEN p.rookie_season - 1 AND p.last_season + 1
+                         AND (
+                             EXISTS (
+                                 SELECT 1 FROM roster r
+                                 WHERE r.season = listing.season AND r.week = listing.week AND r.gsis_id = p.gsis_id
+                                   AND r.team IN (listing.team, listing.opponent)
+                             )
+                             OR NOT EXISTS (
+                                 SELECT 1 FROM roster r
+                                 WHERE r.season = listing.season AND r.week = listing.week AND r.gsis_id = p.gsis_id
+                                   AND r.status IS DISTINCT FROM 'CUT'
+                             )
+                         )
+                        THEN p.gsis_id
+                   END
+               ) AS player_id
+        FROM listing
+        LEFT JOIN roster_pfr on_team
+          ON on_team.season = listing.season AND on_team.week = listing.week
+         AND on_team.team = listing.team AND on_team.pfr_id = listing.pfr_id
+        LEFT JOIN read_parquet('{player}') p ON NULLIF(p.pfr_id, '') = listing.pfr_id
+    """
+
+
 def build_clean_health_checks(clean_dir: Path) -> list[DataCheck]:
     """Health checks across the datasets in `data/clean/`."""
     sched = sql_path(clean_dir / "schedules" / "games.parquet")
@@ -392,15 +470,14 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                            (SELECT count(*) FROM read_parquet('{player_game}') WHERE has_stat_line),
                            (SELECT count(*) FROM read_parquet('{clean_player_stats}'))
                     UNION ALL
-                    -- every stat line, plus every snap_counts row of a known player who has no stat line in that game
+                    -- every stat line, plus every snap_counts row whose player can be named and has no stat line there
                     SELECT 'player_game',
                            (SELECT count(*) FROM read_parquet('{player_game}')),
                            (SELECT count(*) FROM (
                                 SELECT game_id, player_id FROM read_parquet('{clean_player_stats}')
                                 UNION
-                                SELECT sn.game_id, p.gsis_id
-                                FROM read_parquet('{clean_snaps}') sn
-                                JOIN read_parquet('{player}') p ON NULLIF(sn.pfr_player_id, '') = NULLIF(p.pfr_id, '')
+                                SELECT game_id, player_id FROM ({snap_counts_with_player_sql(clean_dir, core_dir)})
+                                WHERE player_id IS NOT NULL
                            ))
                     UNION ALL
                     SELECT 'play',
@@ -416,6 +493,18 @@ def build_core_checks(core_dir: Path, clean_dir: Path) -> list[DataCheck]:
                            2 * (SELECT count(*) FROM read_parquet('{game}') WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NOT NULL)
                 )
                 SELECT table_name, core_rows, source_rows FROM row_counts WHERE core_rows != source_rows
+            """,
+        ),
+        # A player is in one game a week, so a second game that week belongs to someone else with the same PFR id.
+        DataCheck(
+            name="core_one_game_per_player_week",
+            severity="error",
+            description="No player has player_game rows in two games of the same week",
+            query=f"""
+                SELECT season, week, player_id, list(game_id ORDER BY game_id) AS game_ids
+                FROM read_parquet('{player_game}')
+                GROUP BY season, week, player_id
+                HAVING count(*) > 1
             """,
         ),
         DataCheck(

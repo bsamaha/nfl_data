@@ -10,7 +10,7 @@ The file listing comes from the GitHub releases API. Schemas come from the Parqu
 
 1. **The player-game and team-game tables already exist upstream.** `stats_player_week` and `stats_team_week` cover 1999–2026 with one unchanged schema and a key that includes `game_id` and is unique once a few null-key rows are set aside. The core layer should start from them, not re-derive box scores from play-by-play.
 2. **`game_id` is the safe join for games. Team codes are not.** Three different team-code conventions are in use (see [Team codes](#team-codes)).
-3. **`gsis_id` is the player key.** Snap counts and PFR advanced stats carry only a PFR ID and need `players.pfr_id` to join.
+3. **`gsis_id` is the player key.** Snap counts and PFR advanced stats carry only a PFR ID. The weekly roster and `players.pfr_id` translate it, and `players` gives a few PFR IDs to the wrong player of the same name.
 4. **Two sources changed layout in 2025.** Depth charts became timestamped snapshots with no season or week. Injuries lost `date_modified`.
 5. **Participation is the only source that cannot be used in-season.** It has no 2026 file. FTN charting is published in-season and covers part of the same ground.
 6. **The upstream data is small.** All nflverse-data Parquet files total about 0.76 GB, and play-by-play is 528 MB of that.
@@ -95,7 +95,7 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Grain:** one row per player per game, from Pro Football Reference.
 - **Key:** `game_id, pfr_player_id`, unique in every season. The 2012 file is empty, so coverage starts in 2013.
 - **Links:** every `game_id` is in the schedule and no played game is missing from 2013 to 2025.
-- **Player join:** there is no gsis ID. Join through `players.pfr_id`. In 2025 that maps 628 of 630 QB, RB, WR and TE players; 6 of 2,189 IDs overall have no match.
+- **Player join:** there is no gsis ID. Join through that week's roster of the player's team (`weekly_rosters.pfr_id`, 2016 on) where it has the PFR ID, and otherwise through `players.pfr_id`. In 2025 `players.pfr_id` maps 628 of 630 QB, RB, WR and TE players; 6 of 2,189 IDs overall have no match. `players` gives a few PFR IDs to an older player of the same name, such as the id of a 2026 Kansas City lineman to a quarterback from 1980; `player_game` refuses those matches (section 2.8 of `docs/DATA_VERIFICATION.md`).
 - **Team:** three Super Bowls (`2014_21_NE_SEA`, `2015_21_CAR_DEN`, `2018_21_NE_LA`) list every player under the other team, with `team` and `opponent` exchanged. No other game from 2013 to 2026 disagrees with the player stats about a team. `player_game` turns those games back.
 
 ### Injuries
@@ -173,7 +173,7 @@ Seasons compared across the other sources: 2015, 2019 and 2025. In 2019 the same
 - `gsis_id` is the key. It is called `player_id` in player stats and `player_gsis_id` in Next Gen Stats.
 - All IDs in 2025 player stats and injuries, in Next Gen Stats receiving (all seasons) and in the 2026 snapshot depth charts are found in `players`.
 - Treat an empty string as null.
-- PFR-sourced data needs `players.pfr_id`. ESPN-only depth-chart rows need `players.espn_id`.
+- PFR-sourced data needs a PFR ID bridge: that week's roster (`weekly_rosters.pfr_id`, 2016 on), then `players.pfr_id`. ESPN-only depth-chart rows need `players.espn_id`.
 - No source carries a DraftKings ID.
 
 ### Seasons, weeks and time
@@ -191,7 +191,7 @@ Built into `data/core/` by `python -m nfl_lake build-core`, gated by publish-tim
 | `game.parquet` | `game_id` | Schedules: kickoff in UTC (`kickoff_utc`), teams in current 32 codes, lines, rest, roof, surface |
 | `team_game.parquet` | `game_id, team` | Team stats joined to `game` for opponent, `is_home`, `points_scored`/`points_allowed`, `favored_by` (+ if team is favored), and `total_line` |
 | `player.parquet` | `gsis_id` | Players with normalized `latest_team`/`draft_team`, enriched with latest `sleeper_id` and `yahoo_id` from `weekly_rosters` |
-| `player_game.parquet` | `game_id, player_id` | Every player with a stat line or a snap in the game: player stats, plus snaps through `pfr_id`, plus Next Gen Stats (with Super Bowl week `22→21` / `23→22` alignment), plus PFR advanced stats where present. A player with snaps and no stat line (2013 on) has `has_stat_line` false, the values of an empty stat line, and the right team even in a game that `snap_counts` lists under the other team. A share upstream publishes as NaN or infinity is null |
+| `player_game.parquet` | `game_id, player_id` | Every player with a stat line or a snap in the game: player stats, plus snaps named through that week's roster or `players.pfr_id`, plus Next Gen Stats (with Super Bowl week `22→21` / `23→22` alignment), plus PFR advanced stats where present, matched on the PFR ID of the snap row. A player with snaps and no stat line (2013 on) has `has_stat_line` false, the values of an empty stat line, and the right team even in a game that `snap_counts` lists under the other team. A share upstream publishes as NaN or infinity is null |
 | `play/play_<season>.parquet` | `game_id, play_id` | Play-by-play partitioned per season with normalized teams, plus participation (`2016+`), plus FTN charting (`2022+`) |
 | `player_week_status.parquet` | `season, week, team, gsis_id` | `FULL OUTER JOIN` of `weekly_rosters` (`2016+`) and `injuries` (`2016+`) so injury-only rows are preserved. `injury_report_modified_utc` is the injuries `date_modified` in UTC (seasons through 2020 converted from Pacific clock time), which upstream publishes through 2024 only |
 | `depth_chart_snapshot.parquet` | `dt, team, pos_id, pos_rank` | Snapshot depth charts (`2025+`), parsed `snapshot_utc`, and missing `gsis_id` values rescued via `players.espn_id` |

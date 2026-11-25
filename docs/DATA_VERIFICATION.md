@@ -71,7 +71,7 @@ In `schedules` and `stats_player_week`, the Super Bowl is `week = 21` (2016–20
 | `ngs_*.player_gsis_id` → `players.gsis_id` | — | **100.00%** (`0` misses) | Spotless |
 | `weekly_rosters.gsis_id` → `players.gsis_id` | — | `97.56%` (`12,105` misses; `97.58%` skill) | Practice-squad / camp cuts not in `players` |
 | `depth_charts` → `players` (`gsis_id`, fallback `espn_id`) | — | `98.86%` (2025), `97.57%` (2026); `393` rescued via `espn_id` | Remaining `~2%` are fringe camp/practice players |
-| `snap_counts.pfr_player_id` → `players.pfr_id` | `99.98%` (2013–2015; `99.96%` skill) | `99.91%` (`99.85%` skill) | Very clean |
+| `snap_counts.pfr_player_id` → `players.pfr_id` | `99.98%` (2013–2015; `99.96%` skill) | `99.91%` (`99.85%` skill) | A few ids belong to a namesake (Section 2.8) |
 | `pfr_week_{pass,rush,rec,def}` → `players.pfr_id` | — | `99.95%–100.00%` (`pass` 100%, `rush` 99.98%, `rec` 99.95%, `def` 99.98%) | Very clean |
 | `ftn_charting` `(game_id, play_id)` → `pbp` | — | **100.00%** (`0` unmatched / 212,685 plays) | Spotless |
 | `pbp_participation` `(game_id, play_id)` → `pbp` | — | `2016–2022`: `5,396` unmatched (~770/yr); **`2023–2025`: `0` unmatched** | Left-join onto `play` so `play` never loses or duplicates rows |
@@ -83,7 +83,7 @@ In `schedules` and `stats_player_week`, the Super Bowl is `week = 21` (2016–20
 - **QB, RB, WR and TE with an offensive snap, `2016–2026`:** `8,066` of `68,063` player-games have no stat line: TE `25.4%`, WR `10.3%`, RB `4.3%`, QB `2.0%`. `194` of them played 40 snaps or more.
 - **What an average over stat lines alone does:** tight ends in 2025 averaged `3.12` targets over their stat lines and `2.38` over every game with an offensive snap.
 
-`player_game` therefore holds every stat line plus one row for each of those snap-count rows, with `has_stat_line` false and the values upstream writes in an empty stat line (`0` in counts and shares, null in the per-attempt rates). `86` of the `8,066` carry a PFR id that `players` does not have and cannot be keyed, so they stay out. In the built table `0` of the `67,977` skill-position snap rows with a known player are missing, and `486,957` rows have `has_stat_line`, one per `stats_player_week` row.
+`player_game` therefore holds every stat line plus one row for each of those snap-count rows, with `has_stat_line` false and the values upstream writes in an empty stat line (`0` in counts and shares, null in the per-attempt rates). `86` of the `8,066` carry a PFR id that `players` does not have and cannot be keyed, so they stay out. In the built table `2` of the `67,977` skill-position snap rows with a known player are missing, the two that Section 2.8 refuses, and `486,957` rows have `has_stat_line`, one per `stats_player_week` row.
 
 ### 2.5 Kickoff Timestamps (`schedules` → `game.kickoff_utc`)
 - **Null `gametime` rows:** Only season `1999` (`259` games). Every game from `2000–2026` (`7,289` games) has a valid `HH:MM` US Eastern kickoff time.
@@ -112,6 +112,26 @@ A player with a stat line takes the team from `stats_player_week`. A player who 
 - **Where it changes:** between seasons. The January 2021 rows of the 2020 season still hold Pacific time (median hour `12.48`), and September 2021 holds UTC (`19.52`).
 - **Build rule:** seasons through 2020 are read as `America/Los_Angeles` and stored as UTC. `core_injury_report_times_in_the_afternoon` stops the build if a season's median leaves the afternoon, as it would if upstream republished the early seasons in UTC.
 - **Not changed:** `24` rows from `2016–2024` were last modified after their team's kickoff, with or without the conversion.
+
+### 2.8 PFR Ids That Name the Wrong Player (`snap_counts` → `player_game.player_id`)
+`snap_counts` names a player by PFR id only, and upstream `players` gives a few PFR ids to an older player of the same name. Joined on `players.pfr_id` alone:
+
+- Pete Woods, a quarterback in 1980 (`WOO547869`), held all `7` snap rows of Peter Woods (`00-0041545`), a 2026 Kansas City defensive lineman, whose stat lines in `5` of those games had no snaps.
+- Chris Smith, a tackle in 2002 (`00-0020895`), held `6` rows of a 2024 Detroit defensive tackle, and Anthony Lucas, a receiver in 2000–2002 (`00-0019730`), held `1` 2026 Detroit row.
+- Jalen Davis (`00-0034446`) played for Arizona and Miami on 22 and 29 Dec 2019, and for Cincinnati and Miami on 28 Nov 2021; the Miami rows belong to another Jalen Davis. Tony Washington (`00-0031931`), on Houston's reserve list, held `2` 2016 rows of a Jacksonville receiver.
+
+The weekly roster pairs a PFR id with a gsis id for each player-week from 2016. How the build names each snap row:
+
+| Seasons | Snap rows | Named by that week's roster of the player's team | Named by `players.pfr_id` | Refused | No player has the id |
+|---|---|---|---|---|---|
+| `2013–2015` | `71,505` | `0` | `71,491` | `0` | `14` |
+| `2016–2026` | `268,324` | `173,875` | `94,195` | `13` | `241` |
+
+- **Roster first:** the roster and `players.pfr_id` disagree on `7` rows, all of them Pete Woods'; the roster is right.
+- **Refused:** a `players.pfr_id` match is refused when the season is more than one year outside the player's `rookie_season`–`last_season` (`7` rows: Chris Smith, Anthony Lucas), or when that week's roster lists the player with a third team and with neither team of the game (`6` rows: Jalen Davis, Tony Washington). A listing as `CUT` does not count: Carl Davis played for Jacksonville in week 12 of 2019, a week the roster lists him only as cut by Indianapolis. A player on no roster that week keeps the match: Jaylin Simpson played `6` special-teams snaps for the Jets in week 14 of 2024 and is on no roster that week.
+- **Not the opponent's roster:** in `2025_01_ARI_NO` two players named Jonah Williams played, Arizona's lineman (`WillJo10`) and New Orleans' defensive end (`WillJo16`), and New Orleans' roster gives its Jonah Williams `WillJo10`. Looked up on the opponent's roster as well, both rows went to one player.
+- **PFR advanced stats** are matched on the PFR id of the player's snap row, the id PFR uses for him in that game, and on `players.pfr_id` for a player with no snap row.
+- **Check:** `core_one_game_per_player_week` fails when a player has rows in two games of one week. Joined on `players.pfr_id` alone, `3` player-weeks fail it.
 
 ---
 
@@ -152,7 +172,8 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 | Family | Rule | Level | Scope | Exact Check |
 |---|---|---|---|---|
 | **Shape & Joins** | `core_keys_unique` | `error` | all | Primary key unique + non-null on all 7 core tables. |
-| **Shape & Joins** | `core_zero_join_fanout` | `error` | all | `count(game) == count(schedules)`, `count(player) == count(players)`, `count(play) == count(pbp)`, `count(depth_chart_snapshot) == count(depth_charts)`, `count(team_game) == 2 * count(played games in game)` (`2016+`). For `player_game`: rows with `has_stat_line` `== count(stats_player_week)`, and all rows `==` the stat lines plus the `snap_counts` rows of known players with no stat line in that game (Section 2.4). |
+| **Shape & Joins** | `core_zero_join_fanout` | `error` | all | `count(game) == count(schedules)`, `count(player) == count(players)`, `count(play) == count(pbp)`, `count(depth_chart_snapshot) == count(depth_charts)`, `count(team_game) == 2 * count(played games in game)` (`2016+`). For `player_game`: rows with `has_stat_line` `== count(stats_player_week)`, and all rows `==` the stat lines plus the `snap_counts` rows whose player the build names and who have no stat line in that game (Sections 2.4 and 2.8). |
+| **Shape & Joins** | `core_one_game_per_player_week` | `error` | all | No player has `player_game` rows in two games of one week (Section 2.8). |
 | **Shape & Joins** | `core_team_game_symmetry` | `error` | `2016+` | Every played game has exactly 2 `team_game` rows (1 home, 1 away) with matching reciprocal `opponent`. |
 | **Shape & Joins** | `core_players_bridge_ids_unique` | `error` | all | `players.pfr_id` and `players.espn_id` have `0` duplicates among non-null values. |
 | **Shape & Joins** | `core_foreign_keys_hold` | `error` | all / `2016+` | Every `game_id` in `team_game`, `player_game` and `play` exists in `game`; from 2016, `100%` of `player_game.player_id` exist in `player.gsis_id`. |
