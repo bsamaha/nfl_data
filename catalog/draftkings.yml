@@ -16,10 +16,10 @@ offense:
   receiving_tds: 6
   receiving_100_yards_bonus: {threshold: 100, points: 3}
   receptions: 1
-  fumbles_lost: -1  # reads `player_game.fumbles_lost_total` (includes return/lateral fumbles lost)
+  fumbles_lost: -1  # includes return/lateral fumbles lost
   two_point_conversions: 2  # pass, run or catch
-  return_tds: 6  # punt, kickoff or field goal return (`player_game.special_teams_tds`)
-  offensive_fumble_recovery_tds: 6  # reads `player_game.offensive_fumble_recovery_tds`
+  return_tds: 6  # punt, kickoff or field goal return
+  offensive_fumble_recovery_tds: 6
 
 # Team defense and special teams. Used in classic and showdown.
 # A fumble recovery also goes to a team's defense when its offense recovers a fumble by the opposing defense,
