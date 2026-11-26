@@ -2,7 +2,11 @@
 
 import dataclasses
 import hashlib
+import json
 import os
+import socket
+import subprocess
+import sys
 from pathlib import Path
 
 import polars as pl
@@ -22,7 +26,7 @@ from polars.testing import assert_frame_equal
 from nfl_lake.contract import CLEAN_BUILD_VERSION
 from nfl_lake.ingest import UpdateFailed, run_update, verify_lake
 from nfl_lake.source import FetchResult, LocalFolderSource, ReleaseRoutedSource, SourceError
-from nfl_lake.store import LakeLocked, LakeStore
+from nfl_lake.store import LakeLocked, LakeStore, recover_interrupted_core_publish
 
 
 def read_clean_frame(lake, dataset_name="stats", filename=STATS_FILENAME) -> pl.DataFrame:
@@ -178,12 +182,16 @@ def test_metadata_only_upstream_rebuild_skips_rewriting_clean_and_raw(upstream, 
     refresh_summary = run_update(catalog, upstream.source, lake)
     assert refresh_summary.fetched_file_ids == [STATS_FILE_ID]
     assert refresh_summary.published_file_ids == []
+    assert refresh_summary.refreshed_file_ids == [STATS_FILE_ID]
     assert refresh_summary.refreshed_file_count == 1
     assert refresh_summary.skipped_file_count == 0
     assert clean_path.stat().st_mtime_ns == clean_mtime_before
     assert set_aside_path.stat().st_mtime_ns == set_aside_mtime_before
     assert stored_raw_paths(lake) == raw_paths_before
-    assert lake.load_ingest_manifest()[STATS_FILE_ID]["upstream_built_at"] == "2026-11-22 10:00:00 UTC"
+    refreshed_manifest = lake.load_ingest_manifest()[STATS_FILE_ID]
+    assert refreshed_manifest["upstream_built_at"] == "2026-11-22 10:00:00 UTC"
+    assert refreshed_manifest["refreshed_at"]
+    assert lake.load_run_records()[-1]["refreshed_files"] == [STATS_FILE_ID]
     assert verify_lake(catalog, lake, deep=True) == (1, [])
 
     followup_summary = run_update(catalog, upstream.source, lake)
@@ -796,3 +804,71 @@ def test_clean_build_version_changes_whenever_the_clean_contract_writes_somethin
             (schema, [(None, "2024_01_BUF_MIA", 1, 40), (None, "2024_03_BUF_MIA", 2, 50)]),
         ],
     ), "raise CLEAN_BUILD_VERSION and change the files expected here together, so update rebuilds every clean file"
+
+
+def test_runs_jsonl_records_published_files_nonempty_set_aside_and_recovery_notes(upstream, lake):
+    catalog = make_catalog(stats={**STATS_DATASET_SPEC, "set_aside_null_keys": True})
+    frame_2024 = pl.DataFrame({"player_id": [None, *(f"p{index:03}" for index in range(199))], "game_id": ["g1"] * 200})
+    frame_2025 = make_stats_frame()
+    upstream.put("stats_player", STATS_FILENAME, frame_2024)
+    upstream.put("stats_player", "stats_player_week_2025.parquet", frame_2025)
+
+    first_summary = run_update(catalog, upstream.source, lake)
+    first_record = lake.load_run_records()[-1]
+    assert first_summary.published_file_ids == [
+        "stats/stats_player_week_2024.parquet",
+        "stats/stats_player_week_2025.parquet",
+    ]
+    assert first_record["published_files"] == first_summary.published_file_ids
+    assert first_record["refreshed_files"] == []
+    assert first_record["set_aside_rows_by_file"] == {STATS_FILE_ID: 1}
+
+    exited = subprocess.Popen([sys.executable, "-c", "pass"])
+    exited.wait()
+    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path.write_text(
+        json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
+    )
+    lake.core_backup_dir.mkdir(parents=True)
+    (lake.core_backup_dir / "game.parquet").write_bytes(b"backup")
+
+    upstream.put(
+        "stats_player",
+        "stats_player_week_2025.parquet",
+        frame_2025,
+        metadata={"nflverse_timestamp": "2026-11-23 10:00:00 UTC"},
+    )
+    second_summary = run_update(catalog, upstream.source, lake)
+    second_record = lake.load_run_records()[-1]
+    assert lake.core_dir.exists() and not lake.core_backup_dir.exists()
+    assert len(second_summary.notes) == 2
+    assert any(str(exited.pid) in note for note in second_summary.notes)
+    assert any("_core_backup" in note for note in second_summary.notes)
+    assert second_record["notes"] == second_summary.notes
+    assert second_record["published_files"] == []
+    assert second_record["refreshed_files"] == ["stats/stats_player_week_2025.parquet"]
+    assert second_record["set_aside_rows_by_file"] == {}
+
+
+def test_partial_failure_attaches_summary_with_run_id_and_notes(upstream, lake):
+    catalog = make_catalog(games=GAMES_DATASET_SPEC, stats=STATS_DATASET_SPEC)
+    upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["2024_01_BUF_MIA"]}))
+    upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
+    exited = subprocess.Popen([sys.executable, "-c", "pass"])
+    exited.wait()
+    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path.write_text(
+        json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
+    )
+
+    with pytest.raises(UpdateFailed) as failure:
+        run_update(catalog, upstream.source, lake)
+    summary = failure.value.summary
+    run_record = lake.load_run_records()[-1]
+    assert summary is not None
+    assert summary.run_id == run_record["run_id"]
+    assert summary.published_file_ids == [GAMES_FILE_ID]
+    assert len(summary.notes) == 1 and str(exited.pid) in summary.notes[0]
+    assert run_record["published_files"] == [GAMES_FILE_ID]
+    assert run_record["notes"] == summary.notes
+    assert recover_interrupted_core_publish(lake) is None

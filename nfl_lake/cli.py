@@ -27,7 +27,7 @@ from .core import (
     list_changed_clean_inputs,
     verify_core_tables,
 )
-from .ingest import UpdateFailed, get_lake_status, run_update, verify_lake
+from .ingest import UpdateFailed, format_name_sample, get_lake_status, run_update, verify_lake
 from .source import GitHubReleasesSource, LocalFolderSource, ReleaseRoutedSource, SourceError, UpstreamSource
 from .store import LakeLocked, LakeStore, format_utc_iso, utc_now
 
@@ -162,6 +162,8 @@ def _handle_cli_errors() -> Iterator[None]:
     try:
         yield
     except UpdateFailed as error:
+        if error.summary is not None:
+            _print_update_summary(error.summary, _open_lake(), failed=True)
         if error.published_file_count:
             publish_outcome = f"{error.published_file_count} file(s) were published; run update again for the rest"
         else:
@@ -173,7 +175,7 @@ def _handle_cli_errors() -> Iterator[None]:
         _exit_with_errors([str(error)])
 
 
-def _print_update_summary(summary, lake: LakeStore) -> None:
+def _print_update_summary(summary, lake: LakeStore, *, failed: bool = False) -> None:
     fetched_megabytes = summary.bytes_fetched / 1e6
     if summary.dry_run:
         if summary.target_file_count or not summary.plan_errors:
@@ -187,7 +189,7 @@ def _print_update_summary(summary, lake: LakeStore) -> None:
         if summary.plan_errors:
             _exit_with_errors(summary.plan_errors)
         return
-    print(f"{summary.run_id}: ok")
+    print(f"{summary.run_id}: {'failed' if failed else 'ok'}")
     print(
         f"  {summary.target_file_count} files in {summary.dataset_count} datasets: "
         f"fetched {len(summary.fetched_file_ids)} ({fetched_megabytes:.1f} MB), "
@@ -236,6 +238,20 @@ def _cmd_update(args: argparse.Namespace) -> None:
     _print_update_summary(summary, lake)
 
 
+def _format_season_list(seasons: list[int]) -> str:
+    ordered = sorted(seasons)
+    spans: list[str] = []
+    start = end = ordered[0]
+    for season in ordered[1:]:
+        if season == end + 1:
+            end = season
+        else:
+            spans.append(f"{start}" if start == end else f"{start}-{end}")
+            start = end = season
+    spans.append(f"{start}" if start == end else f"{start}-{end}")
+    return ",".join(spans)
+
+
 def _cmd_status(args: argparse.Namespace) -> None:
     catalog = load_catalog(args.catalog)
     lake = _open_lake()
@@ -249,11 +265,14 @@ def _cmd_status(args: argparse.Namespace) -> None:
         f"{'upstream updated':<21}published"
     )
     for dataset_status in lake_status.datasets:
+        published_cell = dataset_status.latest_published_at
+        if dataset_status.latest_refreshed_at and dataset_status.latest_refreshed_at >= published_cell:
+            published_cell = f"{published_cell} (refreshed {dataset_status.latest_refreshed_at})"
         print(
             f"{dataset_status.dataset_name:<{dataset_width}}{dataset_status.file_count:>6}  "
             f"{dataset_status.season_span:<10}{dataset_status.row_count:>11,}"
             f"{dataset_status.set_aside_row_count:>10,}  "
-            f"{dataset_status.latest_upstream_updated_at:<21}{dataset_status.latest_published_at}"
+            f"{dataset_status.latest_upstream_updated_at:<21}{published_cell}"
         )
     if any(dataset_status.season_span.endswith("*") for dataset_status in lake_status.datasets):
         print("* not every season in the range is published")
@@ -261,11 +280,19 @@ def _cmd_status(args: argparse.Namespace) -> None:
     if last_run is None:
         print("no runs recorded yet")
     else:
+        scope_parts: list[str] = []
+        if run_datasets := last_run.get("datasets"):
+            scope_parts.append(f"datasets={','.join(run_datasets)}")
+        if run_seasons := last_run.get("seasons"):
+            scope_parts.append(f"seasons={_format_season_list(run_seasons)}")
+        scope_suffix = f" ({'; '.join(scope_parts)})" if scope_parts else ""
         print(
-            f"last run {last_run['run_id']}: {last_run['status']} at {last_run['finished_at']}, "
+            f"last run {last_run['run_id']}: {last_run['status']} at {last_run['finished_at']}{scope_suffix}, "
             f"fetched {last_run['fetched']}, published {last_run['published']}, "
             f"refreshed {last_run['refreshed']}, skipped {last_run['skipped']}"
         )
+        for note in last_run.get("notes") or ():
+            print(f"  note: {note}")
         for error_message in last_run["errors"]:
             print(f"  ERROR {error_message}")
     core_state = lake.load_core_state()
@@ -282,7 +309,10 @@ def _cmd_status(args: argparse.Namespace) -> None:
         print(f"core built {core_state.built_at} by {core_state.run_id}")
         changed_inputs = list_changed_clean_inputs(lake, core_state)
         if changed_inputs:
-            print(f"core is behind clean: {len(changed_inputs)} clean file(s) changed since; run build-core")
+            print(
+                f"core is behind clean: {len(changed_inputs)} clean file(s) changed since "
+                f"({format_name_sample(changed_inputs)}); run build-core"
+            )
         if not core_was_built_by_this_code(core_state):
             print("core was built by other nfl_lake code than this checkout's; build-core --dry-run shows what changes")
         try:
@@ -347,6 +377,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             workers=args.workers,
         )
     except UpdateFailed as error:
+        update_summary = error.summary
         if error.published_file_count:
             publish_outcome = f"{error.published_file_count} file(s) were published; run update again for the rest"
         else:
@@ -378,7 +409,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
         return
 
     if update_summary is not None:
-        _print_update_summary(update_summary, lake)
+        _print_update_summary(update_summary, lake, failed=bool(update_errors))
     rebuild_reason = core_needs_rebuild(lake)
     if rebuild_reason is not None or (update_summary is not None and update_summary.published_file_ids):
         print(f"core: rebuilding ({rebuild_reason or 'clean files changed'})")

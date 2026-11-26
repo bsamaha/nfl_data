@@ -16,6 +16,7 @@ import yaml
 from conftest import (
     GAMES_DATASET_SPEC,
     STATS_DATASET_SPEC,
+    STATS_FILE_ID,
     STATS_FILENAME,
     make_catalog,
     make_stats_frame,
@@ -339,3 +340,75 @@ def test_stderr_logs_and_errors_carry_full_utc_timestamps(cli, upstream):
     assert any(
         re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ERROR ", line) for line in fail_result.stderr.splitlines()
     )
+
+
+def test_partial_failure_reports_run_id_and_notes_on_update_and_sync(make_cli, upstream, lake):
+    cli = make_cli(stats=STATS_DATASET_SPEC, games=GAMES_DATASET_SPEC)
+    upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["2024_01_BUF_MIA"]}))
+    upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
+
+    def write_exited_lock() -> int:
+        exited = subprocess.Popen([sys.executable, "-c", "pass"])
+        exited.wait()
+        lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lake.lock_path.write_text(
+            json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
+        )
+        return exited.pid
+
+    update_pid = write_exited_lock()
+    update_result = cli("update")
+    assert command_refused(update_result)
+    assert "[WARNING]" in update_result.stderr
+    update_run = lake.load_run_records()[-1]
+    assert update_run["run_id"] in update_result.stdout
+    assert str(update_pid) in update_result.stdout
+    assert any(update_run["run_id"] in line and "failed" in line for line in update_result.stdout.splitlines())
+
+    status_result = cli("status")
+    assert command_succeeded(status_result)
+    assert any("note:" in line and str(update_pid) in line for line in status_result.stdout.splitlines())
+
+    upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["2024_01_BUF_MIA", "2024_01_KC_BAL"]}))
+    sync_pid = write_exited_lock()
+    sync_result = cli("sync")
+    assert command_refused(sync_result)
+    assert "[WARNING]" in sync_result.stderr
+    sync_run = lake.load_run_records()[-1]
+    assert sync_run["run_id"] in sync_result.stdout
+    assert str(sync_pid) in sync_result.stdout
+    assert any(sync_run["run_id"] in line and "failed" in line for line in sync_result.stdout.splitlines())
+
+
+def test_status_shows_scope_notes_and_refresh_verification_time(make_cli, upstream, lake):
+    cli = make_cli(stats=STATS_DATASET_SPEC, games=GAMES_DATASET_SPEC)
+    frame = make_stats_frame()
+    upstream.put("stats_player", STATS_FILENAME, frame)
+    upstream.put("stats_player", "stats_player_week_2025.parquet", frame)
+    upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["g1"]}))
+
+    assert command_succeeded(cli("update", "--datasets", "stats", "--seasons", "2024"))
+    scoped_status = cli("status")
+    assert command_succeeded(scoped_status)
+    last_run_line = next(line for line in scoped_status.stdout.splitlines() if line.startswith("last run "))
+    assert "datasets=stats" in last_run_line and "seasons=2024" in last_run_line
+
+    refreshed_path = upstream.put(
+        "stats_player", STATS_FILENAME, frame, metadata={"nflverse_timestamp": "2099-01-01 00:00:00 UTC"}
+    )
+    future_epoch = 4_102_444_800
+    os.utime(refreshed_path, (future_epoch, future_epoch))
+    assert command_succeeded(cli("update", "--datasets", "stats", "--seasons", "2024"))
+
+    refreshed_at = lake.load_ingest_manifest()[STATS_FILE_ID]["refreshed_at"]
+    refreshed_status = cli("status")
+    assert command_succeeded(refreshed_status)
+    stats_line = next(line for line in refreshed_status.stdout.splitlines() if line.startswith("stats "))
+    assert refreshed_at in stats_line and "(refreshed" in stats_line
+
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame(targets=99))
+    assert command_succeeded(cli("update", "--datasets", "stats", "--seasons", "2024"))
+    assert lake.load_ingest_manifest()[STATS_FILE_ID].get("refreshed_at") is None
+    republished_status = cli("status")
+    stats_after_publish = next(line for line in republished_status.stdout.splitlines() if line.startswith("stats "))
+    assert "(refreshed" not in stats_after_publish

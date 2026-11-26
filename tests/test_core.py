@@ -1930,3 +1930,33 @@ def test_build_core_logs_elapsed_progress_for_checks_tables_and_diffs(lake: Lake
     for spec in CORE_TABLE_SPECS:
         assert any(f"core/{spec.name}" in line and re.search(r"\d+\.\d+s", line) for line in timed_lines)
     assert len(timed_lines) >= len(CORE_TABLE_SPECS) + 4
+
+
+def test_status_names_changed_clean_inputs_and_core_recovery_returns_note(
+    lake: LakeStore, tmp_path: Path, monkeypatch, capsys
+):
+    _populate_valid_clean_lake(lake)
+    catalog_path = tmp_path / "datasets.yml"
+    catalog_path.write_text(Path("catalog/datasets.yml").read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("NFL_LAKE_ROOT", str(lake.root_dir))
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+
+    build_core_tables(lake)
+    core_files = [path for path in lake.core_dir.rglob("*.parquet")]
+    shutil.copytree(lake.core_dir, lake.core_backup_dir)
+    leftover_note = recover_interrupted_core_publish(lake)
+    assert leftover_note is not None and "_core_backup" in leftover_note and not lake.core_backup_dir.exists()
+
+    shutil.copytree(lake.core_dir, lake.core_backup_dir)
+    core_files[0].write_bytes(b"corrupted")
+    restored_note = recover_interrupted_core_publish(lake)
+    assert restored_note is not None and "_core_backup" in restored_note and not lake.core_backup_dir.exists()
+
+    inj_path = lake.clean_file_path("injuries", "injuries_2025.parquet")
+    injuries = pl.read_parquet(inj_path)
+    injuries.with_columns(pl.lit("OUT").alias("report_status")).write_parquet(inj_path)
+
+    capsys.readouterr()
+    main(["status", "--catalog", str(catalog_path)])
+    status_output = capsys.readouterr().out
+    assert "clean/injuries/injuries_2025.parquet" in status_output

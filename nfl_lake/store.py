@@ -21,6 +21,7 @@ import contextlib
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -31,6 +32,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
+
+logger = logging.getLogger("nfl_lake")
 
 _INGEST_MANIFEST_FIELDS = frozenset(
     {
@@ -322,8 +325,8 @@ class LakeStore:
         except OSError, ValueError, KeyError, TypeError:
             return ""
 
-    def _clear_lock_of_exited_process(self) -> bool:
-        """Remove the lock when the process that wrote it has exited. True when it was removed.
+    def _clear_lock_of_exited_process(self) -> str | None:
+        """Remove the lock when the process that wrote it has exited, returning a note when cleared.
 
         Two starters that both find such a lock must not both remove "it": the second would remove the lock the
         first has just written. So the lock is read and removed only while holding a second file that one starter
@@ -332,28 +335,35 @@ class LakeStore:
         try:
             os.close(os.open(self.lock_takeover_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
         except FileExistsError:
-            return False
+            return None
         try:
             lock_info = json.loads(self.lock_path.read_text(encoding="utf-8"))
             if not isinstance(lock_info, dict) or not isinstance(lock_info.get("pid"), int):
-                return False
+                return None
             if _lock_holder_is_running(lock_info):
-                return False
+                return None
             self.lock_path.unlink(missing_ok=True)
-            return True
+            started = lock_info.get("started")
+            since = f" since {started}" if isinstance(started, str) and started else ""
+            note = f"cleared stale lock left by exited process (pid {lock_info['pid']}{since})"
+            logger.warning("%s", note)
+            return note
         except OSError, ValueError:
-            return False
+            return None
         finally:
             self.lock_takeover_path.unlink(missing_ok=True)
 
     @contextlib.contextmanager
-    def acquire_lock(self) -> Iterator[None]:
+    def acquire_lock(self) -> Iterator[str | None]:
+        """Acquire the exclusive lake lock, yielding a recovery note if an exited holder's lock was cleared."""
         self.root_dir.mkdir(parents=True, exist_ok=True)
+        lock_note: str | None = None
         try:
             lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             try:
-                if not self._clear_lock_of_exited_process():
+                lock_note = self._clear_lock_of_exited_process()
+                if lock_note is None:
                     raise FileExistsError
                 lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
@@ -373,7 +383,7 @@ class LakeStore:
                     if created_100ns is not None:
                         payload["process_created_100ns"] = created_100ns
                 lock_file.write(json.dumps(payload))
-            yield
+            yield lock_note
         finally:
             self.lock_path.unlink(missing_ok=True)
 
@@ -407,19 +417,22 @@ def _holds_recorded_core(lake: LakeStore, folder: Path) -> bool:
     return True
 
 
-def recover_interrupted_core_publish(lake: LakeStore) -> None:
+def recover_interrupted_core_publish(lake: LakeStore) -> str | None:
     """Put back the `core/` folder that `core_state.json` records when a `build-core` died while publishing.
 
     `_core_backup/` exists only between the first move of a publish and its last step. With `core/` missing, the
     run died between the two moves. With both present, it died before `core_state.json` was saved (the backup is
     the recorded build, so it goes back) or after (`core/` is the recorded build, so the backup goes).
+    Returns a recovery note when `_core_backup/` was restored or cleaned up, or None otherwise.
     """
     if not lake.core_backup_dir.exists():
-        return
+        return None
     if lake.core_dir.exists():
         if _holds_recorded_core(lake, lake.core_dir) or not _holds_recorded_core(lake, lake.core_backup_dir):
             shutil.rmtree(lake.core_backup_dir, ignore_errors=True)
-            return
+            note = f"removed leftover {lake.core_backup_dir.name}/ from an interrupted core publish"
+            logger.warning("%s", note)
+            return note
         unrecorded_dir = lake.staging_dir / "unrecorded_core"
         shutil.rmtree(unrecorded_dir, ignore_errors=True)
         unrecorded_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -428,5 +441,10 @@ def recover_interrupted_core_publish(lake: LakeStore) -> None:
             replace_with_retry(lake.core_backup_dir, lake.core_dir)
         finally:
             shutil.rmtree(unrecorded_dir, ignore_errors=True)
-        return
+        note = f"restored {lake.core_dir.name}/ from {lake.core_backup_dir.name}/ after interrupted core publish"
+        logger.warning("%s", note)
+        return note
     replace_with_retry(lake.core_backup_dir, lake.core_dir)
+    note = f"restored {lake.core_dir.name}/ from {lake.core_backup_dir.name}/ after interrupted core publish"
+    logger.warning("%s", note)
+    return note

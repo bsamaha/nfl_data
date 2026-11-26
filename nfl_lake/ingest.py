@@ -63,10 +63,11 @@ class ListingMismatch(SourceError):
 class UpdateFailed(Exception):
     """`published_file_count` is how many clean files were replaced during the run (0 if none published)."""
 
-    def __init__(self, errors: list[str], published_file_count: int = 0):
+    def __init__(self, errors: list[str], published_file_count: int = 0, summary: UpdateSummary | None = None):
         super().__init__("; ".join(errors))
         self.errors = errors
         self.published_file_count = published_file_count
+        self.summary = summary
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,7 @@ class UpdateSummary:
     fetched_file_ids: list[str] = field(default_factory=list)
     published_file_ids: list[str] = field(default_factory=list)
     skipped_file_count: int = 0
-    refreshed_file_count: int = 0
+    refreshed_file_ids: list[str] = field(default_factory=list)
     bytes_fetched: int = 0
     set_aside_rows_by_file: dict[str, int] = field(default_factory=dict)
     dropped_duplicate_rows_by_file: dict[str, int] = field(default_factory=dict)
@@ -127,6 +128,10 @@ class UpdateSummary:
     notes: list[str] = field(default_factory=list)
     plan_errors: list[str] = field(default_factory=list)
     listing_waits: int = 0
+
+    @property
+    def refreshed_file_count(self) -> int:
+        return len(self.refreshed_file_ids)
 
 
 class VerificationResult(NamedTuple):
@@ -143,6 +148,7 @@ class DatasetStatus:
     set_aside_row_count: int
     latest_upstream_updated_at: str
     latest_published_at: str
+    latest_refreshed_at: str | None = None
 
 
 class LakeStatus(NamedTuple):
@@ -182,7 +188,7 @@ def _write_parquet_and_sha256(frame: pl.DataFrame, dest_path: Path) -> str:
     return writer.hasher.hexdigest()
 
 
-def _format_name_sample(names: list[str], limit: int = 5) -> str:
+def format_name_sample(names: list[str], limit: int = 5) -> str:
     return ", ".join(names[:limit]) + (f" and {len(names) - limit} more" if len(names) > limit else "")
 
 
@@ -222,14 +228,14 @@ def plan_ingest_targets(
         )
         missing_upstream_filenames = [name for name in published_filenames if name not in release_files]
         if missing_upstream_filenames:
-            errors.append(f"{dataset.name}: upstream no longer lists {_format_name_sample(missing_upstream_filenames)}")
+            errors.append(f"{dataset.name}: upstream no longer lists {format_name_sample(missing_upstream_filenames)}")
             continue
         deselected_published_filenames = [
             name for name in published_filenames if name in release_files and name not in selected_filenames
         ]
         if deselected_published_filenames:
             errors.append(
-                f"{dataset.name}: {_format_name_sample(deselected_published_filenames)} is published but the catalog "
+                f"{dataset.name}: {format_name_sample(deselected_published_filenames)} is published but the catalog "
                 "no longer selects it (its seasons or file_pattern changed); restore the catalog entry, or delete the "
                 "file from clean/ and set_aside/ and its entry from manifest/ingest_manifest.json"
             )
@@ -627,9 +633,9 @@ def _publish_staged_files(
         for staged_file in staged_files:
             target = staged_file.target
             if staged_file.staged_clean_path is None:
-                ingest_manifest[target.file_id] = staged_file.manifest_entry
+                ingest_manifest[target.file_id] = {**staged_file.manifest_entry, "refreshed_at": published_at}
                 manifest_updated = True
-                summary.refreshed_file_count += 1
+                summary.refreshed_file_ids.append(target.file_id)
                 continue
             if staged_file.raw_snapshot_to_publish is not None:
                 final_raw_path = lake.root_dir / staged_file.manifest_entry["raw_path"]
@@ -775,8 +781,10 @@ def _execute_update(
             shutil.rmtree(dataset_staging, ignore_errors=True)
 
     summary.fetched_file_ids.sort()
+    summary.published_file_ids.sort()
+    summary.refreshed_file_ids.sort()
     if errors:
-        raise UpdateFailed(errors, published_file_count=len(summary.published_file_ids))
+        raise UpdateFailed(errors, published_file_count=len(summary.published_file_ids), summary=summary)
 
 
 def run_update(
@@ -812,10 +820,13 @@ def run_update(
                 "targeted": summary.target_file_count,
                 "fetched": len(summary.fetched_file_ids),
                 "published": len(summary.published_file_ids),
+                "published_files": sorted(summary.published_file_ids),
                 "skipped": summary.skipped_file_count,
                 "refreshed": summary.refreshed_file_count,
+                "refreshed_files": sorted(summary.refreshed_file_ids),
                 "bytes_fetched": summary.bytes_fetched,
                 "set_aside_rows": sum(summary.set_aside_rows_by_file.values()),
+                "set_aside_rows_by_file": dict(sorted(summary.set_aside_rows_by_file.items())),
                 "dropped_duplicate_rows": sum(summary.dropped_duplicate_rows_by_file.values()),
                 "resolved_key_conflicts": sum(summary.resolved_key_conflicts_by_file.values()),
                 "notes": summary.notes,
@@ -826,9 +837,13 @@ def run_update(
         execute()
         return summary
 
-    with lake.acquire_lock():
+    with lake.acquire_lock() as lock_note:
+        if lock_note is not None:
+            summary.notes.append(lock_note)
         try:
-            recover_interrupted_core_publish(lake)
+            core_recovery_note = recover_interrupted_core_publish(lake)
+            if core_recovery_note is not None:
+                summary.notes.append(core_recovery_note)
         except OSError as error:
             _note_damage(
                 summary,
@@ -842,12 +857,18 @@ def run_update(
             record_run("failed", error.errors)
             raise
         except SourceError as error:
+            summary.fetched_file_ids.sort()
+            summary.published_file_ids.sort()
+            summary.refreshed_file_ids.sort()
             record_run("failed", [str(error)])
             raise
         except Exception as error:
+            summary.fetched_file_ids.sort()
+            summary.published_file_ids.sort()
+            summary.refreshed_file_ids.sort()
             errors = [f"{type(error).__name__}: {error}"]
             record_run("failed", errors)
-            raise UpdateFailed(errors, published_file_count=len(summary.published_file_ids)) from error
+            raise UpdateFailed(errors, published_file_count=len(summary.published_file_ids), summary=summary) from error
         else:
             record_run("ok", [])
         finally:
@@ -992,6 +1013,10 @@ def get_lake_status(catalog: Catalog, lake: LakeStore) -> LakeStatus:
                     (entry["upstream_updated_at"] for entry in dataset_entries), default="-"
                 ),
                 latest_published_at=max((entry["published_at"] for entry in dataset_entries), default="-"),
+                latest_refreshed_at=max(
+                    (entry["refreshed_at"] for entry in dataset_entries if entry.get("refreshed_at")),
+                    default=None,
+                ),
             )
         )
     return LakeStatus(datasets=dataset_summaries, last_run=(run_records[-1] if run_records else None))
