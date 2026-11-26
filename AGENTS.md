@@ -80,6 +80,7 @@ Do not raise these again in a review:
   - `core.py`: builds and verifies the core tables.
   - `checks.py`: the DuckDB check runner and the clean-layer and core checks.
   - `changes.py`: what a core build changes against the published tables.
+  - `sql.py`: shared DuckDB SQL helpers and constants used by `core`, `checks`, and `changes`.
   - `contract.py`: key rules.
   - `source.py`: the GitHub and local-folder sources.
   - `store.py`: paths and manifests.

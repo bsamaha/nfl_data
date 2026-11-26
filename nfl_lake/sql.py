@@ -1,0 +1,202 @@
+"""Shared DuckDB SQL helpers and domain constants for building and checking the core tables."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+NFL_FRANCHISE_CODES = (
+    "ARI",
+    "ATL",
+    "BAL",
+    "BUF",
+    "CAR",
+    "CHI",
+    "CIN",
+    "CLE",
+    "DAL",
+    "DEN",
+    "DET",
+    "GB",
+    "HOU",
+    "IND",
+    "JAX",
+    "KC",
+    "LA",
+    "LAC",
+    "LV",
+    "MIA",
+    "MIN",
+    "NE",
+    "NO",
+    "NYG",
+    "NYJ",
+    "PHI",
+    "PIT",
+    "SEA",
+    "SF",
+    "TB",
+    "TEN",
+    "WAS",
+)
+# First season in which every cross-source identity holds with no exception (section 6 of docs/DATA_VERIFICATION.md).
+STRICT_MIN_SEASON = 2016
+# Next Gen Stats counts the Pro Bowl week, numbering the Super Bowl one week later than schedules (section 2.2 of docs/DATA_VERIFICATION.md).
+NGS_WEEK_AS_SCHEDULE_WEEK = (
+    "CASE WHEN season_type = 'POST' AND ((season <= 2020 AND week = 22) OR (season >= 2021 AND week = 23)) "
+    "THEN week - 1 ELSE week END"
+)
+# Play-by-play weather text, e.g. 'Cloudy Temp: 59° F, Humidity: 77%, Wind: SSE 8 mph' (section 2.13 of docs/DATA_VERIFICATION.md).
+TEMPERATURE_IN_WEATHER_TEXT = r"Temp: (-?\d+)"
+WIND_IN_WEATHER_TEXT = r"Wind:\s*(?:[A-Za-z/-]+(?:\s+[A-Za-z/-]+)*\s+)?(\d+)(?:\s*-\s*\d+)?\s*(?:gusts?[^,]*?)?\s*mph"
+
+
+def sql_path(path: Path) -> str:
+    return path.as_posix().replace("'", "''")
+
+
+def clean_text_sql(column_expr: str) -> str:
+    """The text without the spaces, tabs and line breaks around it, and NULL where nothing is left."""
+    return f"NULLIF(trim({column_expr}, ' ' || chr(9) || chr(10) || chr(13)), '')"
+
+
+def depth_chart_slot_sql(depth_position_expr: str, position_expr: str) -> str:
+    """The slot a weekly depth chart lists a player in: upstream's `depth_position` or the player's position
+    where upstream names no slot (a line break and spaces on 1.5% of rows, 2016-2024), with `'PK'` normalized to `'K'`."""
+    slot = f"coalesce({clean_text_sql(depth_position_expr)}, {position_expr})"
+    return f"CASE {slot} WHEN 'PK' THEN 'K' ELSE {slot} END"
+
+
+def normalize_franchise_code_sql(column_expr: str) -> str:
+    """Normalize every historical/NGS NFL team code to the 32 current codes, turning blanks into NULL."""
+    return (
+        f"CASE NULLIF({column_expr}, '') "
+        "WHEN 'OAK' THEN 'LV' "
+        "WHEN 'SD' THEN 'LAC' "
+        "WHEN 'STL' THEN 'LA' "
+        "WHEN 'LAR' THEN 'LA' "
+        f"ELSE NULLIF({column_expr}, '') END"
+    )
+
+
+def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
+    """A query of every snap_counts row with the gsis id of the player it is about, NULL where none is safe.
+
+    Each row keeps the PFR id it came with, which is also how PFR's advanced stats name that player in that game.
+
+    snap_counts names a player by PFR id only. Where the weekly roster of that week and team pairs the PFR id with a
+    gsis id, the roster decides; the opponent's roster does not, because it can give the id to a namesake on the
+    other side. Otherwise player.pfr_id decides, unless it names someone else: upstream gives a few PFR ids to an
+    older player of the same name. Such a match is refused when the season falls outside that player's career, or
+    when the roster of that week lists the player with a third team and with neither team of the game. A listing as
+    cut (`CUT`) does not count, since a released player can sign elsewhere that week.
+
+    A row still without a player goes to the one player of that team in that game with the same name and a stat
+    line but no snaps, as the 2024 Detroit snaps of Chris Smith, whose PFR id `players` gives to a tackle of 2002.
+    Section 2.8 of docs/DATA_VERIFICATION.md has the measurements.
+    """
+    snaps = sql_path(clean_dir / "snap_counts" / "*.parquet")
+    player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
+    rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
+    game = sql_path(core_dir / "game.parquet")
+    player = sql_path(core_dir / "player.parquet")
+    return f"""
+        WITH listing AS (
+            SELECT sn.game_id, g.season, g.week, NULLIF(sn.pfr_player_id, '') AS pfr_id,
+                   {normalize_franchise_code_sql("sn.team")} AS team,
+                   {normalize_franchise_code_sql("sn.opponent")} AS opponent,
+                   sn.offense_snaps, sn.offense_pct, sn.defense_snaps, sn.defense_pct, sn.st_snaps, sn.st_pct,
+                   sn.player AS snap_name, sn.position AS snap_pos
+            FROM read_parquet('{snaps}') sn
+            JOIN read_parquet('{game}') g USING (game_id)
+            WHERE coalesce(sn.offense_snaps, 0) + coalesce(sn.defense_snaps, 0) + coalesce(sn.st_snaps, 0) > 0
+        ),
+        roster AS (
+            SELECT CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week, {normalize_franchise_code_sql("team")} AS team,
+                   NULLIF(gsis_id, '') AS gsis_id, NULLIF(pfr_id, '') AS pfr_id, status,
+                   NULLIF(trim(full_name), '') AS full_name
+            FROM read_parquet('{rosters}', union_by_name=true)
+            WHERE NULLIF(gsis_id, '') IS NOT NULL
+        ),
+        roster_pfr AS (
+            SELECT season, week, team, pfr_id, min(gsis_id) AS gsis_id
+            FROM roster
+            WHERE pfr_id IS NOT NULL
+            GROUP BY season, week, team, pfr_id
+            HAVING count(DISTINCT gsis_id) = 1
+        ),
+        named AS (
+        SELECT listing.*,
+               coalesce(
+                   on_team.gsis_id,
+                   CASE WHEN listing.season BETWEEN p.rookie_season - 1 AND p.last_season + 1
+                         AND (
+                             EXISTS (
+                                 SELECT 1 FROM roster r
+                                 WHERE r.season = listing.season AND r.week = listing.week AND r.gsis_id = p.gsis_id
+                                   AND r.team IN (listing.team, listing.opponent)
+                             )
+                             OR (
+                                 NOT EXISTS (
+                                     SELECT 1 FROM roster r
+                                     WHERE r.season = listing.season AND r.week = listing.week AND r.gsis_id = p.gsis_id
+                                       AND r.status IS DISTINCT FROM 'CUT'
+                                 )
+                                 AND NOT (
+                                     listing.season >= {STRICT_MIN_SEASON}
+                                     AND listing.snap_pos IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
+                                     AND p.career_position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
+                                 )
+                                 AND NOT (
+                                     listing.season >= {STRICT_MIN_SEASON}
+                                     AND listing.snap_pos IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
+                                     AND p.career_position IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
+                                 )
+                             )
+                         )
+                        THEN p.gsis_id
+                   END
+               ) AS player_id
+        FROM listing
+        LEFT JOIN roster_pfr on_team
+          ON on_team.season = listing.season AND on_team.week = listing.week
+         AND on_team.team = listing.team AND on_team.pfr_id = listing.pfr_id
+        LEFT JOIN read_parquet('{player}') p ON NULLIF(p.pfr_id, '') = listing.pfr_id
+        ),
+        rescued AS (
+            SELECT named.game_id, named.pfr_id, s.player_id
+            FROM named
+            JOIN read_parquet('{player_stats}') s
+              ON s.game_id = named.game_id AND {normalize_franchise_code_sql("s.team")} = named.team
+             AND s.player_display_name = named.snap_name
+            WHERE named.player_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM named other WHERE other.game_id = named.game_id AND other.player_id = s.player_id
+              )
+            QUALIFY count(*) OVER (PARTITION BY named.game_id, named.pfr_id) = 1
+                AND count(*) OVER (PARTITION BY named.game_id, s.player_id) = 1
+        ),
+        after_stat AS (
+            SELECT named.*, coalesce(named.player_id, rescued.player_id) AS resolved_player_id
+            FROM named
+            LEFT JOIN rescued USING (game_id, pfr_id)
+        ),
+        rescued_roster AS (
+            SELECT a.game_id, a.pfr_id, r.gsis_id AS player_id
+            FROM after_stat a
+            JOIN roster r
+              ON r.season = a.season AND r.week = a.week AND r.team = a.team
+             AND lower(r.full_name) = lower(trim(a.snap_name))
+            WHERE a.resolved_player_id IS NULL
+              AND r.full_name IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM after_stat other
+                  WHERE other.game_id = a.game_id AND other.resolved_player_id = r.gsis_id
+              )
+            QUALIFY count(*) OVER (PARTITION BY a.game_id, a.pfr_id) = 1
+                AND count(*) OVER (PARTITION BY a.game_id, r.gsis_id) = 1
+        )
+        SELECT after_stat.* EXCLUDE (snap_name, snap_pos, player_id, resolved_player_id),
+               coalesce(after_stat.resolved_player_id, rescued_roster.player_id) AS player_id
+        FROM after_stat
+        LEFT JOIN rescued_roster USING (game_id, pfr_id)
+    """

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import duckdb
 
-from .checks import sql_path
+from .sql import sql_path
 from .store import compute_file_sha256
 
 

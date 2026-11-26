@@ -16,6 +16,7 @@ from nfl_lake.changes import TableChange, format_table_change
 from nfl_lake.cli import EXIT_DEFERRED, main
 from nfl_lake.core import (
     CORE_TABLE_NAMES,
+    CORE_TABLE_SPECS,
     CoreBuildDeferred,
     CoreBuildFailed,
     build_core_tables,
@@ -343,6 +344,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             *[pl.lit("x").alias(name) for name in ("stadium", "game_stadium", "stadium_id", "roof", "surface")],
             pl.lit(0).alias("temp"),
             pl.lit(0).alias("wind"),
+            pl.lit(0.0).alias("epa"),
             pl.lit(0).alias("touchdown"),
             pl.lit(0).alias("fumble"),
             pl.lit(0).alias("interception"),
@@ -1838,6 +1840,8 @@ def test_a_published_build_records_its_quality_report_and_a_dry_run_records_none
     assert report is not None and report.run_id == first_summary.run_id
     assert {check.name for check in report.checks} == {outcome.name for outcome in first_summary.report.outcomes}
     assert set(report.table_profiles) == set(first_summary.row_counts_by_table)
+    for spec in CORE_TABLE_SPECS:
+        assert set(report.table_profiles[spec.name].null_rates) == set(spec.null_rate_columns)
     assert (report.table_profiles["game"].season_min, report.table_profiles["game"].season_max) == (2025, 2025)
     assert report.table_profiles["game"].null_rates["kickoff_utc"] == 0.0
     assert report.table_changes is None
@@ -1892,3 +1896,14 @@ def test_a_change_line_keeps_the_longest_table_name_apart_from_its_row_count():
         TableChange(longest_name, not_compared="its key changed"),
     ):
         assert format_table_change(change).split()[0] == longest_name
+
+
+def test_missing_profiled_column_blocks_core_build(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    pbp_path = lake.clean_file_path("pbp", "play_by_play_2025.parquet")
+    pl.read_parquet(pbp_path).drop("epa").write_parquet(pbp_path)
+
+    for dry_run in (True, False):
+        with pytest.raises(CoreBuildFailed):
+            build_core_tables(lake, dry_run=dry_run)
+    assert not lake.core_dir.exists()
