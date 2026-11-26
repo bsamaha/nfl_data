@@ -170,8 +170,9 @@ def build_upstream_mirror(upstream_dir: Path, catalog_path: Path) -> None:
                 "fg_made": [0, 0, 1, 1],
                 "pat_made": [2, 3, 2, 1],
                 **filler(
-                    """fg_att pat_att def_tds special_teams_tds fumble_recovery_tds rushing_2pt_conversions
-                    receiving_2pt_conversions def_2pt_made def_safeties def_sacks sacks_suffered def_interceptions""",
+                    """fg_att pat_att def_tds special_teams_tds fumble_recovery_tds fumble_recovery_opp
+                    rushing_2pt_conversions receiving_2pt_conversions def_2pt_made def_safeties def_sacks
+                    sacks_suffered def_interceptions def_punt_blocks def_pat_blocks def_fg_blocks""",
                     0,
                     4,
                 ),
@@ -208,18 +209,32 @@ def build_upstream_mirror(upstream_dir: Path, catalog_path: Path) -> None:
                 receiving_tds"""
             ),
             orient="row",
-        ).with_columns(
+        )
+        .with_columns(
             pl.col("player_id").str.slice(-2).alias("position"),
             pl.col("player_id").replace_strict(full_name_by_stat_player).alias("player_display_name"),
             *[pl.lit(0.0).alias(column_name) for column_name in words("target_share air_yards_share wopr")],
             *[
                 pl.lit(0).alias(column_name)
                 for column_name in words(
-                    """fg_made fg_att pat_made pat_att passing_2pt_conversions rushing_fumbles_lost
-                    fumble_recovery_tds sack_yards_lost def_sack_yards fg_made_0_19 fg_made_20_29 fg_made_30_39
-                    fg_made_40_49 fg_made_50_59 fg_made_60_"""
+                    """fg_made fg_att pat_made pat_att passing_2pt_conversions rushing_2pt_conversions
+                    receiving_2pt_conversions rushing_fumbles_lost sack_fumbles_lost receiving_fumbles_lost
+                    fumbles_lost_total fumble_recovery_tds special_teams_tds sack_yards_lost def_sack_yards
+                    fg_made_0_19 fg_made_20_29 fg_made_30_39 fg_made_40_49 fg_made_50_59 fg_made_60_"""
                 )
             ],
+        )
+        .with_columns(
+            (
+                0.04 * pl.col("passing_yards")
+                + 4.0 * pl.col("passing_tds")
+                - 2.0 * pl.col("passing_interceptions")
+                + 0.1 * pl.col("rushing_yards")
+                + 6.0 * pl.col("rushing_tds")
+                + 0.1 * pl.col("receiving_yards")
+                + 6.0 * pl.col("receiving_tds")
+                + pl.col("receptions")
+            ).alias("fantasy_points_ppr")
         ),
     )
 
@@ -391,6 +406,9 @@ def build_upstream_mirror(upstream_dir: Path, catalog_path: Path) -> None:
             pl.lit(0).alias("temp"),
             pl.lit(0).alias("wind"),
             pl.lit(0.25).alias("epa"),
+            pl.lit(0.0).alias("sack"),
+            pl.lit(0.0).alias("tackle_with_assist"),
+            pl.lit(None, dtype=pl.String).alias("tackle_with_assist_1_player_id"),
             pl.lit(0).alias("touchdown"),
             pl.lit(0).alias("fumble"),
             pl.lit(0).alias("interception"),

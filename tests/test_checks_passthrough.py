@@ -96,8 +96,9 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "fg_made": [0, 0, 1, 1],
                 "pat_made": [2, 3, 2, 1],
                 **_filler(
-                    "fg_att pat_att def_tds special_teams_tds fumble_recovery_tds rushing_2pt_conversions "
-                    "receiving_2pt_conversions def_2pt_made def_safeties def_sacks sacks_suffered def_interceptions",
+                    "fg_att pat_att def_tds special_teams_tds fumble_recovery_tds fumble_recovery_opp "
+                    "rushing_2pt_conversions receiving_2pt_conversions def_2pt_made def_safeties def_sacks "
+                    "sacks_suffered def_interceptions def_punt_blocks def_pat_blocks def_fg_blocks",
                     0,
                     4,
                 ),
@@ -148,7 +149,8 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "receiving_tds",
             ],
             orient="row",
-        ).with_columns(
+        )
+        .with_columns(
             pl.col("player_id").str.slice(-2).alias("position"),
             pl.col("player_id").replace_strict(names).alias("player_display_name"),
             *[pl.lit(0.0).alias(col) for col in ["passing_epa", "target_share", "air_yards_share", "wopr"]],
@@ -160,8 +162,14 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                     "pat_made",
                     "pat_att",
                     "passing_2pt_conversions",
+                    "rushing_2pt_conversions",
+                    "receiving_2pt_conversions",
                     "rushing_fumbles_lost",
+                    "sack_fumbles_lost",
+                    "receiving_fumbles_lost",
+                    "fumbles_lost_total",
                     "fumble_recovery_tds",
+                    "special_teams_tds",
                     "sack_yards_lost",
                     "def_sack_yards",
                     "fg_made_0_19",
@@ -172,6 +180,18 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                     "fg_made_60_",
                 ]
             ],
+        )
+        .with_columns(
+            (
+                0.04 * pl.col("passing_yards")
+                + 4.0 * pl.col("passing_tds")
+                - 2.0 * pl.col("passing_interceptions")
+                + 0.1 * pl.col("rushing_yards")
+                + 6.0 * pl.col("rushing_tds")
+                + 0.1 * pl.col("receiving_yards")
+                + 6.0 * pl.col("receiving_tds")
+                + pl.col("receptions")
+            ).alias("fantasy_points_ppr")
         ),
     )
 
@@ -348,6 +368,9 @@ def _build_baseline_lake(lake: LakeStore) -> None:
             pl.lit(0).alias("temp"),
             pl.lit(0).alias("wind"),
             pl.lit(0.0).alias("epa"),
+            pl.lit(0.0).alias("sack"),
+            pl.lit(0.0).alias("tackle_with_assist"),
+            pl.lit(None, dtype=pl.String).alias("tackle_with_assist_1_player_id"),
             pl.lit(0).alias("touchdown"),
             pl.lit(0).alias("fumble"),
             pl.lit(0).alias("interception"),
@@ -674,7 +697,19 @@ def test_play_ftn_coverage_since_2023_flags_missing_play_types_in_charted_games(
         pl.when(pl.col("game_id") == GAME_1)
         .then(pl.lit(None, dtype=base_plays.schema["ftn_is_play_action"]))
         .otherwise(pl.col("ftn_is_play_action"))
-        .alias("ftn_is_play_action")
+        .alias("ftn_is_play_action"),
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit(None, dtype=pl.String))
+        .otherwise(pl.col("ftn_starting_hash"))
+        .alias("ftn_starting_hash"),
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit(None, dtype=pl.String))
+        .otherwise(pl.col("ftn_qb_location"))
+        .alias("ftn_qb_location"),
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit(None, dtype=base_plays.schema["ftn_read_thrown"]))
+        .otherwise(pl.col("ftn_read_thrown"))
+        .alias("ftn_read_thrown"),
     ).write_parquet(play_path)
     assert _run_core_checks(lake)["core_play_ftn_coverage_since_2023"].failure_count == 1
 
@@ -723,7 +758,9 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
     rb_row = base_pg.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVRB"))
     wr_row = base_pg.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVWR"))
 
-    def _season_slice(season_value: int, *, include_pfr_and_ryoe: bool) -> pl.DataFrame:
+    def _season_slice(
+        season_value: int, *, include_pfr_and_ryoe: bool, include_ngs_and_expected: bool = True
+    ) -> pl.DataFrame:
         rows = []
         for index in range(1000):
             if index < 50:
@@ -737,13 +774,17 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
                 pl.lit(f"00-P{index:04d}").alias("gsis_id"),
                 pl.lit(season_value, dtype=base_pg.schema["season"]).alias("season"),
                 pl.lit("QB" if index < 50 else ("RB" if index < 300 else "WR")).alias("roster_position"),
-                pl.lit(0.1 if index < 50 else None, dtype=base_pg.schema["ngs_pass_cpoe"]).alias("ngs_pass_cpoe"),
-                pl.lit(1.0 if 50 <= index < 100 else None, dtype=base_pg.schema["ngs_rush_efficiency"]).alias(
-                    "ngs_rush_efficiency"
-                ),
-                pl.lit(2.0 if 300 <= index < 400 else None, dtype=base_pg.schema["ngs_rec_avg_separation"]).alias(
-                    "ngs_rec_avg_separation"
-                ),
+                pl.lit(
+                    0.1 if include_ngs_and_expected and index < 50 else None, dtype=base_pg.schema["ngs_pass_cpoe"]
+                ).alias("ngs_pass_cpoe"),
+                pl.lit(
+                    1.0 if include_ngs_and_expected and 50 <= index < 100 else None,
+                    dtype=base_pg.schema["ngs_rush_efficiency"],
+                ).alias("ngs_rush_efficiency"),
+                pl.lit(
+                    2.0 if include_ngs_and_expected and 300 <= index < 400 else None,
+                    dtype=base_pg.schema["ngs_rec_avg_separation"],
+                ).alias("ngs_rec_avg_separation"),
                 pl.lit(
                     0.5 if include_pfr_and_ryoe and 50 <= index < 100 else None,
                     dtype=base_pg.schema["ngs_rush_ryoe"],
@@ -769,7 +810,11 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
         return pl.concat(rows)
 
     valid_pg = pl.concat(
-        [_season_slice(2016, include_pfr_and_ryoe=False), _season_slice(2025, include_pfr_and_ryoe=True)]
+        [
+            _season_slice(2016, include_pfr_and_ryoe=False),
+            _season_slice(2025, include_pfr_and_ryoe=True),
+            _season_slice(2026, include_pfr_and_ryoe=False, include_ngs_and_expected=False),
+        ]
     )
     valid_pg.write_parquet(pg_path)
     assert _run_core_checks(lake)["core_player_game_pass_through_coverage"].failure_count == 0
@@ -783,6 +828,15 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
     missing_pfr.write_parquet(pg_path)
     assert _run_core_checks(lake)["core_player_game_pass_through_coverage"].failure_count == 1
 
+    missing_latest_roster = valid_pg.with_columns(
+        pl.when(pl.col("season") == 2026)
+        .then(pl.lit(None, dtype=base_pg.schema["roster_position"]))
+        .otherwise(pl.col("roster_position"))
+        .alias("roster_position")
+    )
+    missing_latest_roster.write_parquet(pg_path)
+    assert _run_core_checks(lake)["core_player_game_pass_through_coverage"].failure_count == 1
+
     misaligned_snaps = valid_pg.with_columns(
         pl.when((pl.col("season") == 2016) & (pl.col("gsis_id") == "00-P0000"))
         .then(pl.lit(None, dtype=base_pg.schema["defense_snaps"]))
@@ -793,9 +847,9 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
     assert _run_core_checks(lake)["core_player_game_pass_through_coverage"].failure_count == 1
 
 
-def test_play_tackle_with_assist_consistent_runs_when_columns_present(lake: LakeStore):
+def test_play_tackle_with_assist_consistent_runs_unconditionally(lake: LakeStore):
     _build_baseline_lake(lake)
-    assert "core_play_tackle_with_assist_consistent" not in _run_core_checks(lake)
+    assert _run_core_checks(lake)["core_play_tackle_with_assist_consistent"].failure_count == 0
 
     play_path = lake.core_dir / "play" / "play_2025.parquet"
     plays = pl.read_parquet(play_path)
@@ -813,6 +867,19 @@ def test_play_tackle_with_assist_consistent_runs_when_columns_present(lake: Lake
         .alias("tackle_with_assist_1_player_id")
     ).write_parquet(play_path)
     assert _run_core_checks(lake)["core_play_tackle_with_assist_consistent"].failure_count == 1
+
+    plays.drop("tackle_with_assist").write_parquet(play_path)
+    connection = duckdb.connect(":memory:")
+    try:
+        checks = build_core_validation_checks(
+            lake.core_dir, lake.clean_dir, lake.set_aside_dir, CORE_TABLE_KEYS, connection=connection
+        )
+        tackle_check = [check for check in checks if check.name == "core_play_tackle_with_assist_consistent"]
+        report = run_checks(connection, tackle_check)
+    finally:
+        connection.close()
+    assert not report.passed
+    assert report.outcomes[0].query_error is not None
 
 
 def test_mixed_schema_play_files_check_nonfinite_floats_and_tackle_consistency(lake: LakeStore):
