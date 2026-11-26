@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, Self
 
 import duckdb
 
@@ -116,9 +116,42 @@ def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore)
                 _register_parquet_view(connection, schema, subdir.name, subdir / "*.parquet")
 
 
-def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = None) -> duckdb.DuckDBPyConnection:
+def _cleanup_catalog(connection: duckdb.DuckDBPyConnection, catalog_dir: Path) -> None:
+    try:
+        connection.close()
+    finally:
+        shutil.rmtree(catalog_dir, ignore_errors=True)
+
+
+class LakeConnection:
+    """Read-only UTC DuckDB connection whose temporary catalog directory is deleted on close."""
+
+    def __init__(self, connection: duckdb.DuckDBPyConnection, catalog_dir: Path) -> None:
+        self._connection = connection
+        self._catalog_dir = catalog_dir
+        self._closed = False
+        self._finalizer = weakref.finalize(self, _cleanup_catalog, connection, catalog_dir)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection, name)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._finalizer.detach()
+        _cleanup_catalog(self._connection, self._catalog_dir)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        self.close()
+
+
+def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = None) -> LakeConnection:
     """Open a read-only UTC DuckDB connection with `core`, `clean`, and `set_aside` views registered."""
-    lake = LakeStore(root_dir or os.getenv("NFL_LAKE_ROOT") or "data")
+    lake = LakeStore(Path(root_dir or os.getenv("NFL_LAKE_ROOT") or "data").resolve())
     if not lake.root_dir.is_dir():
         raise FileNotFoundError(f"lake directory not found: {lake.root_dir}")
     if snapshot is not None:
@@ -142,11 +175,10 @@ def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = N
             read_conn.close()
         shutil.rmtree(catalog_dir, ignore_errors=True)
         raise
-    weakref.finalize(read_conn, shutil.rmtree, catalog_dir, True)
-    return read_conn
+    return LakeConnection(read_conn, catalog_dir)
 
 
-def run_read_only_query(connection: duckdb.DuckDBPyConnection, sql: str) -> QueryResult:
+def run_read_only_query(connection: duckdb.DuckDBPyConnection | LakeConnection, sql: str) -> QueryResult:
     """Validate and execute a single read-only SELECT statement against the lake connection."""
     if not sql or not sql.strip():
         raise ValueError("SQL query must not be empty")
@@ -164,7 +196,7 @@ def run_read_only_query(connection: duckdb.DuckDBPyConnection, sql: str) -> Quer
     return QueryResult(columns=columns, rows=rows)
 
 
-def _resolve_table(connection: duckdb.DuckDBPyConnection, table: str) -> tuple[str, str]:
+def _resolve_table(connection: duckdb.DuckDBPyConnection | LakeConnection, table: str) -> tuple[str, str]:
     if not table or not table.strip():
         raise ValueError("table name must not be empty")
     rows = connection.execute(
@@ -238,7 +270,7 @@ def _chunked(items: Sequence[str], size: int) -> list[Sequence[str]]:
 
 
 def profile_table(
-    connection: duckdb.DuckDBPyConnection,
+    connection: duckdb.DuckDBPyConnection | LakeConnection,
     table: str,
     columns: Sequence[str] | None = None,
 ) -> TableProfileResult:

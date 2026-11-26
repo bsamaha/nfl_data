@@ -673,6 +673,59 @@ def snapshot_store(lake: LakeStore, snapshot_id: str) -> LakeStore:
     return LakeStore(snap_dir, read_only=True)
 
 
+def _validate_manifest_segment(segment: object, label: str) -> str:
+    if (
+        not isinstance(segment, str)
+        or not segment
+        or segment in {".", ".."}
+        or "/" in segment
+        or "\\" in segment
+        or ":" in segment
+        or "\x00" in segment
+    ):
+        raise ValueError(f"cannot create snapshot: invalid {label} {segment!r} in manifest/ingest_manifest.json")
+    return segment
+
+
+def _validate_ingest_layer(
+    layer_dir: Path,
+    expected_hashes: dict[str, str | None],
+    lake: LakeStore,
+) -> tuple[dict[str, str], list[Path]]:
+    if _is_reparse_link(layer_dir):
+        raise ValueError(f"cannot create snapshot: {layer_dir.name}/ is a symlink or junction")
+    actual_files: dict[str, Path] = {}
+    if layer_dir.is_dir():
+        for path in sorted(layer_dir.rglob("*")):
+            rel_posix = lake.relative_posix_path(path)
+            if _is_reparse_link(path):
+                raise ValueError(f"cannot create snapshot: {rel_posix} is a symlink or junction")
+            if path.is_file() and path.suffix == ".parquet":
+                actual_files[rel_posix] = path
+
+    actual_hashes: dict[str, str] = {}
+    verified_paths: list[Path] = []
+    for rel_path, expected_sha256 in sorted(expected_hashes.items()):
+        file_path = actual_files.get(rel_path)
+        if file_path is None:
+            raise ValueError(f"cannot create snapshot: {rel_path} is missing from {layer_dir.name}/")
+        try:
+            actual_sha256 = compute_file_sha256(file_path)
+        except OSError as error:
+            raise ValueError(f"cannot create snapshot: {rel_path} cannot be read ({type(error).__name__})") from error
+        if expected_sha256 is not None and actual_sha256 != expected_sha256:
+            raise ValueError(f"cannot create snapshot: {rel_path} does not match manifest/ingest_manifest.json")
+        actual_hashes[rel_path] = actual_sha256
+        verified_paths.append(file_path)
+
+    untracked_files = sorted(actual_files.keys() - expected_hashes.keys())
+    if untracked_files:
+        raise ValueError(
+            f"cannot create snapshot: untracked {layer_dir.name} file(s) on disk: {', '.join(untracked_files)}"
+        )
+    return actual_hashes, verified_paths
+
+
 def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None = None) -> SnapshotRecord:
     """Create an immutable consumer snapshot under `snapshots/<snapshot_id>/`."""
     if lake.read_only:
@@ -691,8 +744,42 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         if core_state is None:
             raise ValueError("cannot create snapshot: manifest/core_state.json is missing; run build-core first")
         core_parquet_files = _validate_core_matches_state(lake, core_state)
-        lake.load_ingest_manifest()
-        lake.load_quality_report()
+
+        ingest_manifest_path = lake.manifest_dir / "ingest_manifest.json"
+        if _is_reparse_link(ingest_manifest_path):
+            raise ValueError("cannot create snapshot: manifest/ingest_manifest.json is a symlink or junction")
+        if not ingest_manifest_path.is_file():
+            raise ValueError("cannot create snapshot: manifest/ingest_manifest.json is missing; run update first")
+        ingest_manifest = lake.load_ingest_manifest()
+        expected_clean: dict[str, str | None] = {}
+        expected_set_aside: dict[str, str | None] = {}
+        for entry in ingest_manifest.values():
+            dataset = _validate_manifest_segment(entry["dataset"], "dataset")
+            filename = _validate_manifest_segment(entry["filename"], "filename")
+            clean_rel = f"{lake.clean_dir.name}/{dataset}/{filename}"
+            if clean_rel in expected_clean:
+                raise ValueError(
+                    f"cannot create snapshot: duplicate clean path {clean_rel!r} in manifest/ingest_manifest.json"
+                )
+            expected_clean[clean_rel] = entry["clean_sha256"]
+            if entry["set_aside_rows"] or entry.get("set_aside_sha256"):
+                set_aside_rel = f"{lake.set_aside_dir.name}/{dataset}/{filename}"
+                expected_set_aside[set_aside_rel] = entry.get("set_aside_sha256") or None
+
+        actual_clean_hashes, clean_files = _validate_ingest_layer(lake.clean_dir, expected_clean, lake)
+        _, set_aside_files = _validate_ingest_layer(lake.set_aside_dir, expected_set_aside, lake)
+        stale_clean_inputs = sorted(
+            rel_path
+            for rel_path in actual_clean_hashes.keys() | core_state.clean_inputs.keys()
+            if actual_clean_hashes.get(rel_path) != core_state.clean_inputs.get(rel_path)
+        )
+        if stale_clean_inputs:
+            raise ValueError(
+                f"cannot create snapshot: core/ is behind clean/ ({', '.join(stale_clean_inputs)}); run build-core first"
+            )
+
+        quality_report = lake.load_quality_report()
+        include_quality_report = quality_report is not None and quality_report.run_id == core_state.run_id
 
         if name is not None:
             snapshot_id = name
@@ -708,19 +795,10 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             if not snapshot_id:
                 raise ValueError("could not allocate a unique snapshot id")
 
-        source_files: list[Path] = list(core_parquet_files)
-        for layer_dir in (lake.clean_dir, lake.set_aside_dir):
-            if _is_reparse_link(layer_dir):
-                raise ValueError(f"cannot create snapshot: {layer_dir.name}/ is a symlink or junction")
-            if layer_dir.is_dir():
-                for path in sorted(layer_dir.rglob("*")):
-                    if _is_reparse_link(path):
-                        raise ValueError(
-                            f"cannot create snapshot: {lake.relative_posix_path(path)} is a symlink or junction"
-                        )
-                    if path.is_file() and path.suffix == ".parquet":
-                        source_files.append(path)
+        source_files: list[Path] = [*core_parquet_files, *clean_files, *set_aside_files]
         for manifest_name in _SNAPSHOT_MANIFEST_FILES:
+            if manifest_name == "quality_report.json" and not include_quality_report:
+                continue
             manifest_path = lake.manifest_dir / manifest_name
             if _is_reparse_link(manifest_path):
                 raise ValueError(
@@ -752,7 +830,7 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 created_at=format_utc_iso(created_at),
                 core_run_id=core_state.run_id,
                 core_built_at=core_state.built_at,
-                code_sha256=hash_lake_code(),
+                code_sha256=core_state.code_sha256,
                 note=note,
                 file_count=len(entries),
                 total_bytes=sum(entry.size_bytes for entry in entries),

@@ -146,9 +146,30 @@ def test_connect_lake_registers_views_enforces_utc_read_only_and_cleans_temp_cat
         conn.execute("CREATE TABLE hack (x INTEGER)")
 
     conn.close()
-    del conn
-    gc.collect()
     assert not created_dir.exists()
+
+
+def test_connect_lake_resolves_relative_root_and_cleans_on_context_exit_and_gc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    lake = _write_sample_lake(tmp_path / "lake")
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    temp_root = Path(tempfile.gettempdir())
+    before_dirs = set(temp_root.glob("nfl_lake_catalog_*"))
+
+    monkeypatch.chdir(tmp_path)
+    with connect_lake(Path("lake")) as conn:
+        monkeypatch.chdir(other_dir)
+        assert run_read_only_query(conn, "SELECT count(*) FROM core.game").rows == ((2,),)
+    assert set(temp_root.glob("nfl_lake_catalog_*")) == before_dirs
+
+    dangling = connect_lake(lake.root_dir)
+    created_dirs = set(temp_root.glob("nfl_lake_catalog_*")) - before_dirs
+    assert len(created_dirs) == 1
+    del dangling
+    gc.collect()
+    assert set(temp_root.glob("nfl_lake_catalog_*")) == before_dirs
 
 
 def test_connect_lake_rejects_missing_root_core_name_collision_and_bad_snapshots(tmp_path: Path):

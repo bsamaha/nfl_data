@@ -1280,3 +1280,88 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
     with pytest.raises(PermissionError):
         read_only_snap.save_quality_report(quality_report)
     assert isinstance(SnapshotRecord.model_validate(lake.list_snapshots()[0].model_dump()), SnapshotRecord)
+
+
+def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_and_formats_run_width(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    lake_root = tmp_path / "lake"
+    upstream_dir = tmp_path / "upstream"
+    catalog_path = tmp_path / "datasets.yml"
+    build_upstream_mirror(upstream_dir, catalog_path)
+
+    for args in (
+        ("update", "--catalog", str(catalog_path)),
+        ("build-core",),
+    ):
+        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *args)
+        assert code == 0, err
+
+    lake = LakeStore(lake_root)
+    original_core_state = lake.load_core_state()
+    assert original_core_state is not None
+    custom_core_state = original_core_state.model_copy(update={"code_sha256": "a" * 64})
+    lake.save_core_state(custom_core_state)
+
+    report_path = lake.manifest_dir / "quality_report.json"
+    original_report = report_path.read_text(encoding="utf-8")
+    stale_report = json.loads(original_report)
+    stale_report["run_id"] = "core_stale_previous_run"
+    report_path.write_text(json.dumps(stale_report), encoding="utf-8")
+
+    untracked_clean = lake.clean_dir / "schedules" / "extra.parquet"
+    pl.DataFrame({"x": [1]}).write_parquet(untracked_clean)
+    try:
+        with pytest.raises(ValueError):
+            create_snapshot(lake, name="untracked_clean")
+    finally:
+        untracked_clean.unlink()
+
+    untracked_sa = lake.set_aside_dir / "schedules" / "extra.parquet"
+    untracked_sa.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"x": [1]}).write_parquet(untracked_sa)
+    try:
+        with pytest.raises(ValueError):
+            create_snapshot(lake, name="untracked_sa")
+    finally:
+        untracked_sa.unlink()
+
+    sa_file = lake.clean_file_path("expected_fantasy_points_week", "ep_weekly_2025.parquet")
+    sa_ep_path = lake.set_aside_file_path("expected_fantasy_points_week", "ep_weekly_2025.parquet")
+    sa_bytes = sa_ep_path.read_bytes()
+    sa_ep_path.write_bytes(b"corrupt")
+    try:
+        with pytest.raises(ValueError):
+            create_snapshot(lake, name="bad_set_aside")
+    finally:
+        sa_ep_path.write_bytes(sa_bytes)
+
+    clean_bytes = sa_file.read_bytes()
+    sa_file.write_bytes(b"corrupt")
+    try:
+        with pytest.raises(ValueError):
+            create_snapshot(lake, name="bad_clean")
+    finally:
+        sa_file.write_bytes(clean_bytes)
+
+    stale_core_state = custom_core_state.model_copy(
+        update={"clean_inputs": {**custom_core_state.clean_inputs, "clean/schedules/games.parquet": "f" * 64}}
+    )
+    lake.save_core_state(stale_core_state)
+    with pytest.raises(ValueError):
+        create_snapshot(lake, name="stale_core")
+    lake.save_core_state(custom_core_state)
+
+    created = create_snapshot(lake, name="checked_snap", note="snapshot_note")
+    assert created.code_sha256 == "a" * 64
+    snap_dir = lake.snapshot_dir("checked_snap")
+    assert not (snap_dir / "manifest" / "quality_report.json").exists()
+    assert verify_snapshot(lake, "checked_snap").valid
+
+    code, out, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
+    assert code == 0, err
+    lines = out.strip().splitlines()
+    assert len(lines) == 2
+    run_end = lines[1].index(created.core_run_id) + len(created.core_run_id)
+    assert lines[1][run_end:].startswith("  ")
+    assert lines[1].endswith("snapshot_note")

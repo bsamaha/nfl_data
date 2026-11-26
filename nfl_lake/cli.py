@@ -493,7 +493,6 @@ def _cmd_query(args: argparse.Namespace) -> None:
     lake = _open_lake()
     with connect_lake(lake.root_dir, snapshot=args.snapshot) as connection:
         result = run_read_only_query(connection, sql)
-    del connection
     print(format_query_result(result, args.format))
 
 
@@ -501,7 +500,6 @@ def _cmd_profile(args: argparse.Namespace) -> None:
     lake = _open_lake()
     with connect_lake(lake.root_dir, snapshot=args.snapshot) as connection:
         profile = profile_table(connection, args.table, args.columns or None)
-    del connection
     print(format_table_profile(profile, args.format))
 
 
@@ -518,12 +516,13 @@ def _cmd_snapshot_list(_args: argparse.Namespace) -> None:
         print("no snapshots")
         return
     id_width = max(len("snapshot_id"), *(len(record.snapshot_id) for record in records)) + 2
-    print(f"{'snapshot_id':<{id_width}}{'created_at':<22}{'files':>6}  {'core_run_id':<22}note")
+    run_width = max(len("core_run_id"), *(len(record.core_run_id or "") for record in records)) + 2
+    print(f"{'snapshot_id':<{id_width}}{'created_at':<22}{'files':>6}  {'core_run_id':<{run_width}}note")
     for record in records:
         core_run = record.core_run_id or ""
         note_text = record.note or ""
         print(
-            f"{record.snapshot_id:<{id_width}}{record.created_at:<22}{record.file_count:>6}  {core_run:<22}{note_text}"
+            f"{record.snapshot_id:<{id_width}}{record.created_at:<22}{record.file_count:>6}  {core_run:<{run_width}}{note_text}"
         )
 
 
