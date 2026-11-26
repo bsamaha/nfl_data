@@ -19,6 +19,7 @@ from conftest import (
 )
 from polars.testing import assert_frame_equal
 
+from nfl_lake.contract import CLEAN_BUILD_VERSION
 from nfl_lake.ingest import UpdateFailed, run_update, verify_lake
 from nfl_lake.source import FetchResult, LocalFolderSource, ReleaseRoutedSource, SourceError
 from nfl_lake.store import LakeLocked, LakeStore
@@ -748,3 +749,50 @@ def test_older_clean_build_version_fails_verify_and_republishes_on_update(upstre
     assert verify_lake(catalog, lake).errors != []
     summary = run_update(catalog, upstream.source, lake)
     assert summary.published_file_ids == [STATS_FILE_ID] and verify_lake(catalog, lake) == (1, [])
+
+
+def test_clean_build_version_changes_whenever_the_clean_contract_writes_something_else(upstream, lake):
+    schema = pl.Schema({"player_id": pl.String, "game_id": pl.String, "targets": pl.Int32, "modified": pl.Int64})
+    raw_rows = [
+        ("00-002", "2024_02_BUF_MIA", 5, 20),
+        ("00-001", "2024_01_BUF_MIA", 7, None),
+        ("00-001", "2024_01_BUF_MIA", 8, 30),
+        ("00-001", "2024_01_BUF_MIA", 9, 10),
+        ("00-002", "2024_02_BUF_MIA", 5, 20),
+        ("", "2024_01_BUF_MIA", 1, 40),
+        (None, "2024_03_BUF_MIA", 2, 50),
+        ("00-003", "2024_01_BUF_MIA", 4, 60),
+        ("00-003", "2024_01_BUF_MIA", 6, 60),
+        (None, "2024_03_BUF_MIA", 2, 50),
+    ]
+    catalog = make_catalog(
+        stats={
+            **STATS_DATASET_SPEC,
+            "drop_exact_duplicates": True,
+            "set_aside_null_keys": True,
+            "max_set_aside_share": 0.5,
+            "keep_last_by": "modified",
+        }
+    )
+    upstream.put("stats_player", STATS_FILENAME, pl.DataFrame(raw_rows, schema=schema, orient="row"))
+
+    run_update(catalog, upstream.source, lake)
+
+    written_frames = [
+        pl.read_parquet(path)
+        for path in (lake.clean_file_path("stats", STATS_FILENAME), lake.set_aside_file_path("stats", STATS_FILENAME))
+    ]
+    assert (CLEAN_BUILD_VERSION, [(frame.schema, frame.rows()) for frame in written_frames]) == (
+        1,
+        [
+            (
+                schema,
+                [
+                    ("00-001", "2024_01_BUF_MIA", 8, 30),
+                    ("00-002", "2024_02_BUF_MIA", 5, 20),
+                    ("00-003", "2024_01_BUF_MIA", 6, 60),
+                ],
+            ),
+            (schema, [(None, "2024_01_BUF_MIA", 1, 40), (None, "2024_03_BUF_MIA", 2, 50)]),
+        ],
+    ), "raise CLEAN_BUILD_VERSION and change the files expected here together, so update rebuilds every clean file"
