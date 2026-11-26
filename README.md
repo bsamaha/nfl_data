@@ -10,11 +10,11 @@ The roadmap steps, in order:
 2. Clean project (done).
 3. Ingest (done): `python -m nfl_lake update` publishes a checked copy of each upstream file into `data/clean/`.
 4. Core tables (done): `python -m nfl_lake build-core` builds the normalized core tables into `data/core/` behind publish-time checks (`docs/DATA_VERIFICATION.md`).
-5. Features.
+5. Features (done): `python -m nfl_lake build-features` builds the point-in-time DraftKings Classic feature and target tables into `data/features/` behind publish-time and zero-leakage checks (`docs/DATA_VERIFICATION.md`).
 6. First projection.
 7. Rebuild the app.
 
-What works today is ingest (`data/clean/`), normalized core tables (`data/core/`), read-only UTC DuckDB querying and per-season profiling (`connect_lake`, `query`, `profile`), frozen consumer snapshots (`data/snapshots/`, `snapshot create/list/verify`), and DraftKings SQL scoring checks (`nfl_lake/draftkings.py` reading `catalog/draftkings.yml`).
+What works today is ingest (`data/clean/`), normalized core tables (`data/core/`), pre-kickoff Classic feature and target tables (`data/features/`), read-only UTC DuckDB querying and per-season profiling (`connect_lake`, `query`, `profile`), frozen consumer snapshots (`data/snapshots/`, `snapshot create/list/verify`), and DraftKings SQL scoring checks (`nfl_lake/draftkings.py` reading `catalog/draftkings.yml`).
 
 ## Install and test
 
@@ -52,15 +52,17 @@ The first run downloads every file in the catalog; `update --dry-run` prints the
 | `update --skip weekly_rosters` | Leave datasets out, e.g. to skip one that is broken upstream for a clean exit 0 |
 | `build-core` | Build the normalized core tables into `data/core/`, gated by publish-time checks, and show what changed against the tables published before |
 | `build-core --dry-run` | Build and check the core tables, show what would change, and publish nothing |
-| `sync` | Run `update`, then `build-core` when clean files changed or `data/core/` is damaged or behind. A dataset that fails does not stop the others or the core build; its errors are printed at the end and the exit code is 1 |
+| `build-features` | Build the pre-kickoff Classic feature and target tables into `data/features/`, gated by publish-time checks, and show what changed against the tables published before |
+| `build-features --dry-run` | Build and check the feature tables, show what would change, and publish nothing |
+| `sync` | Run `update`, then `build-core` when clean files changed or `data/core/` is damaged or behind, and (once `data/features/` has been built) `build-features` when `data/core/` changed or `data/features/` needs repair. A dataset that fails does not stop the others or the downstream builds; its errors are printed at the end and the exit code is 1 |
 | `sync --skip weekly_rosters` | Leave datasets out of the update part |
-| `sync --dry-run` | Show what `update` and `build-core` would do, and change nothing |
-| `status` | What is published per clean dataset (including refresh verification timestamps) and core table, how the last run ended (including scope and notes), whether the core tables are behind the clean layer (with a sample of changed files) or were built by other `nfl_lake` code, and which checks of the published core build reported failing rows |
-| `verify` | Re-check every published clean file and (when built, unless `--datasets` is given) core table against keys and the core checks, and report core tables built from an earlier clean layer, or verify a frozen snapshot with `--snapshot <id>`; `--deep` also re-hashes every clean, set-aside, raw snapshot, and core file |
-| `unlock` | Clear the lock left by an update or core build that was killed |
-| `query <sql>` / `query --file <path>` | Run a single read-only SQL `SELECT` query against `core`, `clean`, and `set_aside` views in UTC DuckDB (`--format table\|csv\|json`, `--snapshot <id>`) |
-| `profile <table> [columns...]` | Report per-season row counts, non-null counts, null rates, distinct counts, and numeric min/median/max across `core`, `clean`, or `set_aside` (`--format table\|csv\|json`, `--snapshot <id>`) |
-| `snapshot create [--name <id>] [--note <text>]` | Freeze an immutable consumer snapshot of `core/`, `clean/`, `set_aside/`, and manifests under `data/snapshots/<snapshot_id>/` |
+| `sync --dry-run` | Show what `update`, `build-core`, and `build-features` would do, and change nothing |
+| `status` | What is published per clean dataset (including refresh verification timestamps), core table, and feature table, how the last run ended (including scope and notes), whether core or feature tables are behind their inputs or were built by other `nfl_lake` code, and which checks reported failing rows |
+| `verify` | Re-check every published clean file and (when built, unless `--datasets` is given) core and feature table against keys and publish-time checks, and report downstream tables built from earlier inputs, or verify a frozen snapshot with `--snapshot <id>`; `--deep` also re-hashes every clean, set-aside, raw snapshot, core, and feature file |
+| `unlock` | Clear the lock left by an update, core build, or feature build that was killed |
+| `query <sql>` / `query --file <path>` | Run a single read-only SQL `SELECT` query against `core`, `features`, `clean`, and `set_aside` views in UTC DuckDB (`--format table\|csv\|json`, `--snapshot <id>`) |
+| `profile <table> [columns...]` | Report per-season row counts, non-null counts, null rates, distinct counts, and numeric min/median/max across `core`, `features`, `clean`, or `set_aside` (`--format table\|csv\|json`, `--snapshot <id>`) |
+| `snapshot create [--name <id>] [--note <text>]` | Freeze an immutable consumer snapshot of `core/`, `features/` (when built), `clean/`, `set_aside/`, and manifests under `data/snapshots/<snapshot_id>/` |
 | `snapshot list` | List frozen consumer snapshots sorted by creation time |
 | `snapshot verify <snapshot_id>` | Verify a snapshot's `snapshot.json` manifest, file sizes, and SHA-256 checksums |
 
@@ -88,15 +90,19 @@ Everything is under `data/`, which git ignores. Set `NFL_LAKE_ROOT` to put it el
 | `data/raw/<dataset>/<file stem>/` | Raw snapshots for `raw_history: all` datasets, named by upstream update time and checksum |
 | `data/clean/<dataset>/<file name>` | The newest version of each upstream file with its key contract applied |
 | `data/set_aside/<dataset>/<file name>` | Rows set aside because their key was null, such as stat rows with no player |
-| `data/core/` | Normalized, joined core tables (`game`, `team_game`, `player`, `player_game`, `play` stored as `play/play_<season>.parquet`, `player_week_availability`, `depth_chart_snapshot`, `depth_chart_week`, `game_depth_chart`). Query this for modeling. |
-| `data/snapshots/<snapshot_id>/` | Frozen, immutable consumer snapshots holding copies of `core/`, `clean/`, `set_aside/`, and manifests (`snapshot create` verifies `core/`, `clean/`, `set_aside/`, and `ingest_manifest.json`, requires `core/` to be up to date with `clean/`, copies `core_state.code_sha256`, and omits `quality_report.json` if its `run_id` differs from `core_state.run_id`), plus `snapshot.json` (file sizes, SHA-256 checksums, `core_run_id`, `code_sha256`) |
+| `data/core/` | Normalized, joined core tables (`game`, `team_game`, `player`, `player_game`, `play` stored as `play/play_<season>.parquet`, `player_week_availability`, `depth_chart_snapshot`, `depth_chart_week`, `game_depth_chart`). |
+| `data/features/` | Point-in-time DraftKings Classic feature and target tables (`team_game_features` for DST and team context, `player_game_features` for `QB`/`RB`/`WR`/`TE`, `2016+` with `2015` lookback). Query this for Classic projections. |
+| `data/snapshots/<snapshot_id>/` | Frozen, immutable consumer snapshots holding copies of `core/`, `features/` (when built), `clean/`, `set_aside/`, and manifests (`snapshot create` verifies `core/`, `features/`, `clean/`, `set_aside/`, and `ingest_manifest.json`, requires downstream layers to be up to date with their inputs, copies `code_sha256`, and omits quality reports whose `run_id` differs from the recorded build), plus `snapshot.json` |
 | `data/manifest/ingest_manifest.json` | Which upstream file, checksums, publish/refresh times, and contract rules each clean file was built from |
 | `data/manifest/core_state.json` | The published core build: row counts and SHA-256 checksums of its files, the checksum of every clean file it was built from, and of the `nfl_lake` code that built it |
 | `data/manifest/quality_report.json` | Written by each published core build: every check with its count of failing rows and a few of them, `table_profiles` with all-era (`null_rates`), 2016+ (`null_rates_since_2016`), and latest-season (`latest_season`, `null_rates_latest_season`) empty-value shares, and what the build changed against the one before |
+| `data/manifest/features_state.json` | The published feature build: row counts and SHA-256 checksums of its files, the `core_run_id` and checksums of every core file and `catalog/draftkings.yml` it read, and `code_sha256` |
+| `data/manifest/features_quality_report.json` | Written by each published feature build: every feature check result, `table_profiles`, and row-by-row `table_changes` against the previous feature build |
 | `data/manifest/listing_cache.json` | The last GitHub release listing of each repository, so that an unchanged one is not downloaded again |
 | `data/manifest/runs.jsonl` | One line per update run: status, scope, errors, counts, published and refreshed files, non-zero per-file set-aside row counts, and notes on damaged files or crash recoveries |
 | `data/_staging/` | Files being fetched or built; emptied when the run ends |
 | `data/_core_backup/` | The previous core tables while a build is publishing; removed when it has |
+| `data/_features_backup/` | The previous feature tables while a feature build is publishing; removed when it has |
 | `data/_quarantine/raw/` | Damaged raw snapshots that `update` moved aside. Nothing reads them; delete them when you have looked |
 
 Datasets marked `raw_history: all` in `catalog/datasets.yml` keep a raw snapshot of every upstream version whose rows differ from the one before; the rest keep only the clean file. A download is kept only when its dataset publishes, so a dataset that fails fetches its files again next time, and a changed rule on a dataset with no raw snapshot fetches its files again to rebuild them.
@@ -115,9 +121,22 @@ uv run python -m nfl_lake build-core
 - **Core follows `sync` automatically.** Run `sync` for daily updates and repairs, or run `build-core` manually after an `update` that changed anything. Until then `status` says the core tables are behind and `verify` exits 1.
 - **Every build says what it changed.** After the checks, each table is compared on its key with the one published before (skipping the row-by-row comparison for files whose size and SHA-256 checksum match): rows added, removed and changed, the columns the changed rows differ in, and columns that came or went. The checks decide whether a build publishes; this report is for you to read. A published build records it with its check results in `data/manifest/quality_report.json`, which `status` reads. `--dry-run` builds and checks the same way, prints the same report and publishes nothing. It holds the lock while it runs, because it builds in `data/_staging/`.
 
+### Feature tables (`data/features/`)
+
+```
+uv run python -m nfl_lake build-features
+```
+
+`build-features` builds two point-in-time DraftKings Classic tables (`2016+` regular season and postseason, using `2015` `box_scores_add_up` games strictly as a rolling lookback buffer) into `data/_staging/`, runs publish-time validation and anti-leakage checks (`nfl_lake/checks.py`), compares every row against the previously published feature build, and swaps into `data/features/` atomically:
+
+- **`team_game_features.parquet` (`key: game_id, team`):** Two rows per scheduled or played `2016+` game. Carries pre-kickoff game, rest, indoor/surface, and Vegas implied-total/win-probability context, leakage-free `expected_starting_qb_id` and QB-change indicators, rolling `l3`/`l8`/`season` offensive pace, neutral-script pass rate, red-zone plays, EPA, sack/pressure/turnover vulnerability, rolling defensive/DST rates and positional DraftKings points allowed (`QB`, `RB`, `WR`, `TE`), joined opponent offensive vulnerability, and realized `target_*` DST columns (`target_draftkings_dst_points` plus component stats, all `NULL` when `NOT is_played`).
+- **`player_game_features.parquet` (`key: game_id, gsis_id`):** One row per pre-kickoff Classic skill candidate (`QB`, `RB`, `WR`, `TE`) on the 53-man active roster (`roster_status IN ('ACT', 'INA')` collapsed into `on_active_roster` so 90-minute-before-kickoff inactive scratches never leak) or listed on Offense `game_depth_chart`. Carries availability (`report_status`, `practice_status`, `is_resting_veteran`), unified depth-chart rank, vacated teammate `l4` target/air-yards/carry/snap shares from ruled-out or departed teammates, rolling `l1`/`l3`/`l8`/`season` and 4-game half-life EWMA usage, red-zone/goal-line opportunities, expected fantasy points, Next Gen Stats, PFR efficiency, joined team and opponent matchup context, and realized `target_*` columns (`in_player_game`, `target_played_offense_snap`, component stats, yardage-bonus flags, and `target_draftkings_offense_points`, all `NULL` when `NOT is_played` and `0` for played non-participants).
+
+Once `build-features` has been run at least once, `sync` automatically rebuilds `data/features/` whenever `data/core/` changes or `data/features/` needs repair.
+
 ### Querying
 
-Use `connect_lake(root_dir=None, *, snapshot=None)` from `nfl_lake.query` to open a read-only UTC DuckDB connection with `core`, `clean`, and `set_aside` schemas pre-registered via `read_parquet(..., union_by_name=true)` across both single-file tables and partitioned tables such as `core.play`. Pass `snapshot="<id>"` to pin queries to an immutable consumer snapshot created with `snapshot create`. The CLI exposes the same catalog and snapshot support for ad-hoc exploration, and `nfl_lake/draftkings.py` loads `catalog/draftkings.yml` and provides DuckDB SQL scoring helpers for offense, DST, and kicker:
+Use `connect_lake(root_dir=None, *, snapshot=None)` from `nfl_lake.query` to open a read-only UTC DuckDB connection with `core`, `features`, `clean`, and `set_aside` schemas pre-registered via `read_parquet(..., union_by_name=true)` across both single-file tables and partitioned tables such as `core.play`. Pass `snapshot="<id>"` to pin queries to an immutable consumer snapshot created with `snapshot create`. The CLI exposes the same catalog and snapshot support for ad-hoc exploration, and `nfl_lake/draftkings.py` loads `catalog/draftkings.yml` and provides DuckDB SQL scoring helpers for offense, DST, and kicker:
 
 ```python
 from nfl_lake.query import connect_lake

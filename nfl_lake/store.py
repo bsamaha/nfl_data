@@ -4,16 +4,20 @@
 <root>/clean/<dataset>/<file name>                                 latest version, contract applied
 <root>/set_aside/<dataset>/<file name>                             rows set aside for a null key
 <root>/core/                                                       joined, normalized core tables
+<root>/features/                                                   pre-kickoff feature and target tables
 <root>/snapshots/<snapshot_id>/                                    frozen, immutable consumer snapshots
 <root>/manifest/ingest_manifest.json                               what each clean file was built from
 <root>/manifest/core_state.json                                    the published core build: tables, checksums, clean inputs
 <root>/manifest/quality_report.json                                checks, empty-value shares and changes of the published core build
+<root>/manifest/features_state.json                                the published features build: tables, checksums, core inputs
+<root>/manifest/features_quality_report.json                       checks, empty-value shares and changes of the published features build
 <root>/manifest/listing_cache.json                                 cached GitHub release pages with ETags
 <root>/manifest/runs.jsonl                                         one line per update run
 <root>/_staging/<run_id>/                                          files being fetched and built; removed after the run
 <root>/_core_backup/                                               the previous core tables while a build is publishing
+<root>/_features_backup/                                           the previous feature tables while a build is publishing
 <root>/_quarantine/raw/...                                         damaged raw snapshots that update moved aside
-<root>/.lake.lock                                                  present while an update or core build runs
+<root>/.lake.lock                                                  present while an update, core build, or feature build runs
 """
 
 from __future__ import annotations
@@ -124,6 +128,18 @@ class CoreState(_CoreRecord):
     code_sha256: Sha256Hex = ""
 
 
+class FeaturesState(_CoreRecord):
+    """What `manifest/features_state.json` holds: one feature build, what it read and what it published."""
+
+    run_id: str
+    built_at: str
+    core_run_id: str
+    core_inputs: dict[LakeRelativePath, Sha256Hex]
+    draftkings_sha256: Sha256Hex
+    tables: dict[str, CoreTableRecord]
+    code_sha256: Sha256Hex = ""
+
+
 class CheckResultRecord(_CoreRecord):
     """One check of a published build. Only a `warn` check can have failing rows: a failing `error` check stops
     the build before anything is recorded."""
@@ -179,6 +195,8 @@ class SnapshotRecord(_CoreRecord):
     created_at: str
     core_run_id: str | None = None
     core_built_at: str | None = None
+    features_run_id: str | None = None
+    features_built_at: str | None = None
     code_sha256: Sha256Hex = ""
     note: str | None = None
     file_count: int = Field(ge=0)
@@ -272,10 +290,12 @@ class LakeStore:
         self.clean_dir = self.root_dir / "clean"
         self.set_aside_dir = self.root_dir / "set_aside"
         self.core_dir = self.root_dir / "core"
+        self.features_dir = self.root_dir / "features"
         self.snapshots_dir = self.root_dir / "snapshots"
         self.manifest_dir = self.root_dir / "manifest"
         self.staging_dir = self.root_dir / "_staging"
         self.core_backup_dir = self.root_dir / "_core_backup"
+        self.features_backup_dir = self.root_dir / "_features_backup"
         self.quarantine_dir = self.root_dir / "_quarantine"
         self.lock_path = self.root_dir / ".lake.lock"
         self.lock_takeover_path = self.root_dir / ".lake.lock.takeover"
@@ -376,6 +396,38 @@ class LakeStore:
     def save_quality_report(self, quality_report: QualityReport) -> None:
         self._require_writable()
         self._write_json_manifest("quality_report.json", quality_report.model_dump())
+
+    def load_features_state(self) -> FeaturesState | None:
+        """The record of the published feature build, or None when feature tables have not been built."""
+        state_path = self.manifest_dir / "features_state.json"
+        if not state_path.exists():
+            return None
+        try:
+            return FeaturesState.model_validate_json(state_path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(
+                f"{state_path} is not a record that build-features writes; run build-features to replace it"
+            ) from error
+
+    def save_features_state(self, features_state: FeaturesState) -> None:
+        self._require_writable()
+        self._write_json_manifest("features_state.json", features_state.model_dump())
+
+    def load_features_quality_report(self) -> QualityReport | None:
+        """The quality report of the published feature build, or None when there is none."""
+        report_path = self.manifest_dir / "features_quality_report.json"
+        if not report_path.exists():
+            return None
+        try:
+            return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(
+                f"{report_path} is not a quality report written by build-features; run build-features to replace it"
+            ) from error
+
+    def save_features_quality_report(self, quality_report: QualityReport) -> None:
+        self._require_writable()
+        self._write_json_manifest("features_quality_report.json", quality_report.model_dump())
 
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
@@ -488,6 +540,17 @@ def replace_with_retry(src: Path, dst: Path) -> None:
     os.replace(src, dst)
 
 
+def _holds_recorded_tables(folder: Path, layer_name: str, tables: dict[str, CoreTableRecord]) -> bool:
+    for table_record in tables.values():
+        for rel_path, recorded_sha256 in table_record.files.items():
+            try:
+                if compute_file_sha256(folder / Path(rel_path).relative_to(layer_name)) != recorded_sha256:
+                    return False
+            except OSError:
+                return False
+    return True
+
+
 def _holds_recorded_core(lake: LakeStore, folder: Path) -> bool:
     """True when `folder` holds every file `core_state.json` records, each with its recorded checksum."""
     try:
@@ -496,47 +559,61 @@ def _holds_recorded_core(lake: LakeStore, folder: Path) -> bool:
         return False
     if core_state is None:
         return False
-    for table_record in core_state.tables.values():
-        for rel_path, recorded_sha256 in table_record.files.items():
-            try:
-                if compute_file_sha256(folder / Path(rel_path).relative_to(lake.core_dir.name)) != recorded_sha256:
-                    return False
-            except OSError:
-                return False
-    return True
+    return _holds_recorded_tables(folder, lake.core_dir.name, core_state.tables)
+
+
+def _holds_recorded_features(lake: LakeStore, folder: Path) -> bool:
+    try:
+        features_state = lake.load_features_state()
+    except ValueError:
+        return False
+    if features_state is None:
+        return False
+    return _holds_recorded_tables(folder, lake.features_dir.name, features_state.tables)
+
+
+def _recover_interrupted_layer_publish(
+    lake: LakeStore,
+    layer_dir: Path,
+    backup_dir: Path,
+    layer_label: str,
+    holds_recorded,
+) -> str | None:
+    if not backup_dir.exists():
+        return None
+    if layer_dir.exists():
+        if holds_recorded(lake, layer_dir) or not holds_recorded(lake, backup_dir):
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            note = f"removed leftover {backup_dir.name}/ from an interrupted {layer_label} publish"
+            logger.warning("%s", note)
+            return note
+        unrecorded_dir = lake.staging_dir / f"unrecorded_{layer_label}"
+        shutil.rmtree(unrecorded_dir, ignore_errors=True)
+        unrecorded_dir.parent.mkdir(parents=True, exist_ok=True)
+        replace_with_retry(layer_dir, unrecorded_dir)
+        try:
+            replace_with_retry(backup_dir, layer_dir)
+        finally:
+            shutil.rmtree(unrecorded_dir, ignore_errors=True)
+        note = f"restored {layer_dir.name}/ from {backup_dir.name}/ after interrupted {layer_label} publish"
+        logger.warning("%s", note)
+        return note
+    replace_with_retry(backup_dir, layer_dir)
+    note = f"restored {layer_dir.name}/ from {backup_dir.name}/ after interrupted {layer_label} publish"
+    logger.warning("%s", note)
+    return note
 
 
 def recover_interrupted_core_publish(lake: LakeStore) -> str | None:
-    """Put back the `core/` folder that `core_state.json` records when a `build-core` died while publishing.
+    """Put back the `core/` folder that `core_state.json` records when a `build-core` died while publishing."""
+    return _recover_interrupted_layer_publish(lake, lake.core_dir, lake.core_backup_dir, "core", _holds_recorded_core)
 
-    `_core_backup/` exists only between the first move of a publish and its last step. With `core/` missing, the
-    run died between the two moves. With both present, it died before `core_state.json` was saved (the backup is
-    the recorded build, so it goes back) or after (`core/` is the recorded build, so the backup goes).
-    Returns a recovery note when `_core_backup/` was restored or cleaned up, or None otherwise.
-    """
-    if not lake.core_backup_dir.exists():
-        return None
-    if lake.core_dir.exists():
-        if _holds_recorded_core(lake, lake.core_dir) or not _holds_recorded_core(lake, lake.core_backup_dir):
-            shutil.rmtree(lake.core_backup_dir, ignore_errors=True)
-            note = f"removed leftover {lake.core_backup_dir.name}/ from an interrupted core publish"
-            logger.warning("%s", note)
-            return note
-        unrecorded_dir = lake.staging_dir / "unrecorded_core"
-        shutil.rmtree(unrecorded_dir, ignore_errors=True)
-        unrecorded_dir.parent.mkdir(parents=True, exist_ok=True)
-        replace_with_retry(lake.core_dir, unrecorded_dir)
-        try:
-            replace_with_retry(lake.core_backup_dir, lake.core_dir)
-        finally:
-            shutil.rmtree(unrecorded_dir, ignore_errors=True)
-        note = f"restored {lake.core_dir.name}/ from {lake.core_backup_dir.name}/ after interrupted core publish"
-        logger.warning("%s", note)
-        return note
-    replace_with_retry(lake.core_backup_dir, lake.core_dir)
-    note = f"restored {lake.core_dir.name}/ from {lake.core_backup_dir.name}/ after interrupted core publish"
-    logger.warning("%s", note)
-    return note
+
+def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
+    """Put back the `features/` folder that `features_state.json` records when a `build-features` died while publishing."""
+    return _recover_interrupted_layer_publish(
+        lake, lake.features_dir, lake.features_backup_dir, "features", _holds_recorded_features
+    )
 
 
 def _is_reparse_link(path: Path) -> bool:
@@ -586,70 +663,83 @@ def _is_safe_snapshot_relative_path(relative_path: str, snap_dir: Path) -> bool:
     return resolved_target.is_relative_to(resolved_root) and resolved_target != resolved_root
 
 
-def _validate_core_matches_state(lake: LakeStore, core_state: CoreState) -> list[Path]:
-    if _is_reparse_link(lake.core_dir):
-        raise ValueError(f"cannot create snapshot: {lake.core_dir.name}/ is a symlink or junction")
-    if not lake.core_dir.is_dir():
-        raise ValueError("cannot create snapshot: core/ directory is missing; run build-core first")
-    if not core_state.tables:
-        raise ValueError("cannot create snapshot: manifest/core_state.json records no core tables")
+def _validate_published_layer_matches_state(
+    lake: LakeStore,
+    layer_dir: Path,
+    tables: dict[str, CoreTableRecord],
+    manifest_rel_path: str,
+    build_command: str,
+) -> tuple[dict[str, str], list[Path]]:
+    layer_name = layer_dir.name
+    if _is_reparse_link(layer_dir):
+        raise ValueError(f"cannot create snapshot: {layer_name}/ is a symlink or junction")
+    if not layer_dir.is_dir():
+        raise ValueError(f"cannot create snapshot: {layer_name}/ directory is missing; run {build_command} first")
+    if not tables:
+        raise ValueError(f"cannot create snapshot: {manifest_rel_path} records no {layer_name} tables")
 
-    actual_core_files: dict[str, Path] = {}
-    for path in sorted(lake.core_dir.rglob("*")):
+    actual_files: dict[str, Path] = {}
+    for path in sorted(layer_dir.rglob("*")):
         rel_posix = lake.relative_posix_path(path)
         if _is_reparse_link(path):
             raise ValueError(f"cannot create snapshot: {rel_posix} is a symlink or junction")
         if path.is_file() and path.suffix == ".parquet":
-            actual_core_files[rel_posix] = path
+            actual_files[rel_posix] = path
 
-    if not actual_core_files:
-        raise ValueError("cannot create snapshot: core/ contains no parquet files; run build-core first")
+    if not actual_files:
+        raise ValueError(f"cannot create snapshot: {layer_name}/ contains no parquet files; run {build_command} first")
 
-    root_table_names = {path.stem for path in lake.core_dir.glob("*.parquet") if path.is_file()}
+    root_table_names = {path.stem for path in layer_dir.glob("*.parquet") if path.is_file()}
     dir_table_names = {
         subdir.name
-        for subdir in lake.core_dir.iterdir()
+        for subdir in layer_dir.iterdir()
         if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet"))
     }
     if colliding_names := sorted(root_table_names & dir_table_names):
-        raise ValueError(f"cannot create snapshot: colliding core table name(s): {', '.join(colliding_names)}")
+        raise ValueError(f"cannot create snapshot: colliding {layer_name} table name(s): {', '.join(colliding_names)}")
 
     recorded_files: dict[str, str] = {}
-    for table_name, table_record in sorted(core_state.tables.items()):
+    for table_name, table_record in sorted(tables.items()):
         if not table_record.files:
-            raise ValueError(f"cannot create snapshot: core/{table_name} has no files in manifest/core_state.json")
+            raise ValueError(f"cannot create snapshot: {layer_name}/{table_name} has no files in {manifest_rel_path}")
         for rel_path, expected_sha256 in sorted(table_record.files.items()):
             if (
-                not rel_path.startswith(f"{lake.core_dir.name}/")
+                not rel_path.startswith(f"{layer_name}/")
                 or rel_path.endswith("/")
                 or "//" in rel_path
                 or "\\" in rel_path
                 or rel_path != PurePosixPath(rel_path).as_posix()
                 or any(part in {"", ".", ".."} for part in PurePosixPath(rel_path).parts)
             ):
-                raise ValueError(f"cannot create snapshot: invalid core path {rel_path!r} in manifest/core_state.json")
+                raise ValueError(
+                    f"cannot create snapshot: invalid {layer_name} path {rel_path!r} in {manifest_rel_path}"
+                )
             if rel_path in recorded_files:
                 raise ValueError(
-                    f"cannot create snapshot: duplicate core path {rel_path!r} in manifest/core_state.json"
+                    f"cannot create snapshot: duplicate {layer_name} path {rel_path!r} in {manifest_rel_path}"
                 )
             recorded_files[rel_path] = expected_sha256
 
+    actual_hashes: dict[str, str] = {}
     for rel_path, expected_sha256 in sorted(recorded_files.items()):
-        file_path = actual_core_files.get(rel_path)
+        file_path = actual_files.get(rel_path)
         if file_path is None:
-            raise ValueError(f"cannot create snapshot: {rel_path} is missing from core/")
+            raise ValueError(f"cannot create snapshot: {rel_path} is missing from {layer_name}/")
         try:
             actual_sha256 = compute_file_sha256(file_path)
         except OSError as error:
             raise ValueError(f"cannot create snapshot: {rel_path} cannot be read ({type(error).__name__})") from error
         if actual_sha256 != expected_sha256:
-            raise ValueError(f"cannot create snapshot: {rel_path} does not match manifest/core_state.json")
+            raise ValueError(f"cannot create snapshot: {rel_path} does not match {manifest_rel_path}")
+        actual_hashes[rel_path] = actual_sha256
 
-    untracked_files = sorted(actual_core_files.keys() - recorded_files.keys())
+    untracked_files = sorted(actual_files.keys() - recorded_files.keys())
     if untracked_files:
-        raise ValueError(f"cannot create snapshot: untracked core file(s) on disk: {', '.join(untracked_files)}")
+        raise ValueError(
+            f"cannot create snapshot: untracked {layer_name} file(s) on disk: {', '.join(untracked_files)}"
+        )
 
-    return [actual_core_files[rel_path] for rel_path in sorted(actual_core_files)]
+    return actual_hashes, [actual_files[rel_path] for rel_path in sorted(actual_files)]
 
 
 def _validate_snapshot_manifest(manifest_path: Path, snapshot_id: str) -> SnapshotRecord:
@@ -738,12 +828,53 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
     created_at = utc_now()
     with lake.acquire_lock():
         recover_interrupted_core_publish(lake)
+        recover_interrupted_features_publish(lake)
         if _is_reparse_link(lake.snapshots_dir):
             raise ValueError(f"{lake.snapshots_dir} is a symlink or junction")
+        core_state_path = lake.manifest_dir / "core_state.json"
+        if _is_reparse_link(core_state_path):
+            raise ValueError("cannot create snapshot: manifest/core_state.json is a symlink or junction")
         core_state = lake.load_core_state()
         if core_state is None:
             raise ValueError("cannot create snapshot: manifest/core_state.json is missing; run build-core first")
-        core_parquet_files = _validate_core_matches_state(lake, core_state)
+        actual_core_hashes, core_parquet_files = _validate_published_layer_matches_state(
+            lake, lake.core_dir, core_state.tables, "manifest/core_state.json", "build-core"
+        )
+
+        features_state_path = lake.manifest_dir / "features_state.json"
+        if _is_reparse_link(features_state_path):
+            raise ValueError("cannot create snapshot: manifest/features_state.json is a symlink or junction")
+        if _is_reparse_link(lake.features_dir):
+            raise ValueError(f"cannot create snapshot: {lake.features_dir.name}/ is a symlink or junction")
+        features_state = lake.load_features_state()
+        features_parquet_files: list[Path] = []
+        include_features_quality_report = False
+        if features_state is not None:
+            _, features_parquet_files = _validate_published_layer_matches_state(
+                lake, lake.features_dir, features_state.tables, "manifest/features_state.json", "build-features"
+            )
+            stale_core_inputs = sorted(
+                rel_path
+                for rel_path in actual_core_hashes.keys() | features_state.core_inputs.keys()
+                if actual_core_hashes.get(rel_path) != features_state.core_inputs.get(rel_path)
+            )
+            if stale_core_inputs or features_state.core_run_id != core_state.run_id:
+                detail = f" ({', '.join(stale_core_inputs)})" if stale_core_inputs else ""
+                raise ValueError(f"cannot create snapshot: features/ is behind core/{detail}; run build-features first")
+            features_quality_report_path = lake.manifest_dir / "features_quality_report.json"
+            if _is_reparse_link(features_quality_report_path):
+                raise ValueError(
+                    "cannot create snapshot: manifest/features_quality_report.json is a symlink or junction"
+                )
+            features_quality_report = lake.load_features_quality_report()
+            include_features_quality_report = (
+                features_quality_report is not None and features_quality_report.run_id == features_state.run_id
+            )
+        elif lake.features_dir.is_dir() and any(lake.features_dir.rglob("*.parquet")):
+            raise ValueError(
+                "cannot create snapshot: features/ holds files that manifest/features_state.json does not record; "
+                "run build-features first"
+            )
 
         ingest_manifest_path = lake.manifest_dir / "ingest_manifest.json"
         if _is_reparse_link(ingest_manifest_path):
@@ -795,8 +926,13 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             if not snapshot_id:
                 raise ValueError("could not allocate a unique snapshot id")
 
-        source_files: list[Path] = [*core_parquet_files, *clean_files, *set_aside_files]
-        for manifest_name in _SNAPSHOT_MANIFEST_FILES:
+        source_files: list[Path] = [*core_parquet_files, *features_parquet_files, *clean_files, *set_aside_files]
+        manifest_names_to_copy = list(_SNAPSHOT_MANIFEST_FILES)
+        if features_state is not None:
+            manifest_names_to_copy.append("features_state.json")
+            if include_features_quality_report:
+                manifest_names_to_copy.append("features_quality_report.json")
+        for manifest_name in manifest_names_to_copy:
             if manifest_name == "quality_report.json" and not include_quality_report:
                 continue
             manifest_path = lake.manifest_dir / manifest_name
@@ -830,7 +966,9 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 created_at=format_utc_iso(created_at),
                 core_run_id=core_state.run_id,
                 core_built_at=core_state.built_at,
-                code_sha256=core_state.code_sha256,
+                features_run_id=features_state.run_id if features_state is not None else None,
+                features_built_at=features_state.built_at if features_state is not None else None,
+                code_sha256=features_state.code_sha256 if features_state is not None else core_state.code_sha256,
                 note=note,
                 file_count=len(entries),
                 total_bytes=sum(entry.size_bytes for entry in entries),

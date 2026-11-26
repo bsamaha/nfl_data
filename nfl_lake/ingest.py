@@ -39,6 +39,7 @@ from .store import (
     compute_file_sha256,
     format_utc_iso,
     recover_interrupted_core_publish,
+    recover_interrupted_features_publish,
     replace_with_retry,
     utc_now,
 )
@@ -849,6 +850,16 @@ def run_update(
                 summary,
                 f"{lake.core_backup_dir} could not be moved back to {lake.core_dir} ({error.strerror or error}); "
                 "close any program using a file in it and run build-core",
+            )
+        try:
+            features_recovery_note = recover_interrupted_features_publish(lake)
+            if features_recovery_note is not None:
+                summary.notes.append(features_recovery_note)
+        except OSError as error:
+            _note_damage(
+                summary,
+                f"{lake.features_backup_dir} could not be moved back to {lake.features_dir} "
+                f"({error.strerror or error}); close any program using a file in it and run build-features",
             )
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:

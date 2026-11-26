@@ -220,6 +220,15 @@ In every core table, text has no spaces or line breaks around it and empty text 
 
 Week-based depth charts before 2016 were not measured, and weekly rosters before 2016 need a deduplication rule before they can be loaded. Decide whether they are worth it once the first features exist.
 
+## Feature tables
+
+Built into `data/features/` by `python -m nfl_lake build-features` from `data/core/` (`2015` lookback buffer + `2016+` published rows) and `catalog/draftkings.yml`, gated by publish-time checks (`docs/DATA_VERIFICATION.md` Section 3.4) and recorded in `data/manifest/features_state.json` and `data/manifest/features_quality_report.json`. Exposed under the `features` schema in `connect_lake`, `query`, and `profile`, and frozen inside consumer snapshots when present:
+
+| Table | Key | Built from |
+|---|---|---|
+| `team_game_features.parquet` | `game_id, team` | Every `2016+` scheduled and played game in `core.game` (`2` rows per game): pre-kickoff venue, rest, and Vegas market context, pre-kickoff `expected_starting_qb_id` resolved from `game_depth_chart` and `player_week_availability` (`is_expected_qb_change` and trailing QB EPA/sack/INT rates), strict `ASOF` `< kickoff_utc` `l3`/`l8`/`season` team offense pace/pass-rate/red-zone/EPA/protection rates, team defense/DST rates and positional (`QB`, `RB`, `WR`, `TE`) points and volume allowed, opponent offense vulnerability, and realized `target_*` DST columns (`NULL` when `NOT is_played`) |
+| `player_game_features.parquet` | `game_id, gsis_id` | Every `2016+` pre-kickoff Classic skill candidate (`QB`, `RB`, `WR`, `TE`) on the 53-man active roster (`player_week_availability.roster_status IN ('ACT', 'INA')` merged into `on_active_roster`) or Offense `game_depth_chart`: static bio (`age_years`, `seasons_since_rookie`, `draft_round`, `draft_pick`), availability and practice status, unified depth-chart rank, vacated `l4` teammate target/air-yards/carry/snap shares, strict `ASOF` `< kickoff_utc` `l1`/`l3`/`l8`/`season`/EWMA usage, red-zone/goal-line opportunities, expected fantasy points, Next Gen Stats, PFR efficiency, joined `team_game_features` team and opponent context, and realized `target_*` Classic offense columns (`NULL` when `NOT is_played`, `0` when played and absent from `core.player_game`) |
+
 ## Open questions
 
 - Exact DraftKings rules: resolved and implemented in `nfl_lake/draftkings.py`, `catalog/draftkings.yml`, `nfl_lake/checks.py`, and Section 4 of `docs/DATA_VERIFICATION.md` (verified on 26 Nov 2026 against the `2016–2026` lake). Covers offense (using `fumbles_lost_total`), DST (using `team_def_sacks` and `fumble_recovery_tds - offensive_fumble_recovery_tds` directly on `team_game`, plus `points_allowed_excluding_offense`), kicker (including non-`K` emergency kickers), Showdown (`offense + kicker + dst`, `1.5x` CPT), and Best Ball (`offense`, `REG` weeks `1–17` excluding Week 18 since `2021`). External live contest terms on draftkings.com for kicker, showdown, and best-ball can still be spot-checked if needed.

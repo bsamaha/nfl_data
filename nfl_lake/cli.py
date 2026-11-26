@@ -29,6 +29,16 @@ from .core import (
     list_changed_clean_inputs,
     verify_core_tables,
 )
+from .features import (
+    FEATURE_TABLE_NAMES,
+    FeaturesBuildFailed,
+    build_feature_tables,
+    features_needs_rebuild,
+    features_was_built_by_this_code,
+    find_features_damage,
+    list_changed_core_inputs,
+    verify_feature_tables,
+)
 from .ingest import UpdateFailed, format_name_sample, get_lake_status, run_update, verify_lake
 from .query import connect_lake, format_query_result, format_table_profile, profile_table, run_read_only_query
 from .source import GitHubReleasesSource, LocalFolderSource, ReleaseRoutedSource, SourceError, UpstreamSource
@@ -174,6 +184,8 @@ def _handle_cli_errors() -> Iterator[None]:
         _exit_with_errors(error.errors + [publish_outcome])
     except CoreBuildFailed as error:
         _exit_with_errors(error.errors + ["nothing was published; the core layer is unchanged"])
+    except FeaturesBuildFailed as error:
+        _exit_with_errors(error.errors + ["nothing was published; the features layer is unchanged"])
     except (LakeLocked, SourceError, ValueError, OSError, yaml.YAMLError, duckdb.Error) as error:
         _exit_with_errors([str(error)])
 
@@ -333,6 +345,46 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 )
                 for check in warnings:
                     print(f"  WARN {check.name} ({check.failure_count} failing): {check.description}")
+    features_state = lake.load_features_state()
+    if features_state is not None:
+        feat_width = max(len("feature table"), *(len(name) for name in FEATURE_TABLE_NAMES)) + 2
+        print()
+        print(f"{'feature table':<{feat_width}}{'files':>6}{'rows':>12}")
+        for table_name in FEATURE_TABLE_NAMES:
+            table_record = features_state.tables.get(table_name)
+            if table_record is None:
+                print(f"{table_name:<{feat_width}}{0:>6}{0:>12}  (missing)")
+            else:
+                print(f"{table_name:<{feat_width}}{len(table_record.files):>6}{table_record.rows:>12,}")
+        print(f"features built {features_state.built_at} by {features_state.run_id}")
+        changed_core = list_changed_core_inputs(lake, features_state)
+        if changed_core or (core_state is not None and features_state.core_run_id != core_state.run_id):
+            detail = (
+                f": {len(changed_core)} core file(s) changed since ({format_name_sample(changed_core)})"
+                if changed_core
+                else ""
+            )
+            print(f"features is behind core{detail}; run build-features")
+        if not features_was_built_by_this_code(features_state):
+            print(
+                "features was built by other nfl_lake code or DraftKings rules than this checkout's; "
+                "build-features --dry-run shows what changes"
+            )
+        try:
+            features_quality_report = lake.load_features_quality_report()
+        except ValueError as error:
+            print(f"features quality: {error}")
+        else:
+            if features_quality_report is None or features_quality_report.run_id != features_state.run_id:
+                print("features quality: no quality report for this features build; the next build-features writes one")
+            else:
+                feat_warnings = [check for check in features_quality_report.checks if check.failure_count]
+                print(
+                    f"quality of the published features build: {len(features_quality_report.checks)} checks, "
+                    f"{len(feat_warnings)} warning(s); see {lake.manifest_dir / 'features_quality_report.json'}"
+                )
+                for check in feat_warnings:
+                    print(f"  WARN {check.name} ({check.failure_count} failing): {check.description}")
 
 
 def _print_core_summary(summary) -> None:
@@ -351,6 +403,22 @@ def _print_core_summary(summary) -> None:
             print(f"    {format_table_change(table_change)}")
 
 
+def _print_features_summary(summary) -> None:
+    print(f"{summary.run_id}: ok" if summary.published else f"{summary.run_id}: ok (dry run, nothing published)")
+    feat_width = max([len("feature table"), *(len(name) for name in summary.row_counts_by_table)]) + 2
+    for table_name, row_count in summary.row_counts_by_table.items():
+        print(f"  features/{table_name:<{feat_width}}{row_count:>11,} rows")
+    print(f"  checks: {len(summary.report.outcomes)} run, 0 errors, {len(summary.report.warnings)} warning(s)")
+    for warning in summary.report.warnings:
+        print(f"  WARN {format_check_outcome(warning)}")
+    if summary.changes is None:
+        print("  no published feature tables to compare with")
+    else:
+        print("  against the feature tables published before:")
+        for table_change in summary.changes:
+            print(f"    {format_table_change(table_change)}")
+
+
 def _cmd_build_core(args: argparse.Namespace) -> None:
     lake = _open_lake()
     try:
@@ -358,6 +426,12 @@ def _cmd_build_core(args: argparse.Namespace) -> None:
     except CoreBuildDeferred as deferred:
         _exit_deferred(lake, deferred, [])
     _print_core_summary(summary)
+
+
+def _cmd_build_features(args: argparse.Namespace) -> None:
+    lake = _open_lake()
+    summary = build_feature_tables(lake, dry_run=args.dry_run)
+    _print_features_summary(summary)
 
 
 def _cmd_sync(args: argparse.Namespace) -> None:
@@ -401,12 +475,23 @@ def _cmd_sync(args: argparse.Namespace) -> None:
                 print(f"  fetch {file_id}")
             update_errors.extend(update_summary.plan_errors)
         rebuild_reason = core_needs_rebuild(lake)
+        core_would_rebuild = (update_summary is not None and bool(update_summary.published_file_ids)) or (
+            rebuild_reason is not None
+        )
         if update_summary is not None and update_summary.published_file_ids:
             print("core: would rebuild (clean files would change)")
         elif rebuild_reason is not None:
             print(f"core: would rebuild ({rebuild_reason})")
         else:
             print("core: up to date")
+        if lake.load_features_state() is not None or find_features_damage(lake) is not None:
+            feat_reason = features_needs_rebuild(lake)
+            if core_would_rebuild:
+                print("features: would rebuild (core tables would change)")
+            elif feat_reason is not None:
+                print(f"features: would rebuild ({feat_reason})")
+            else:
+                print("features: up to date")
         if update_errors:
             _exit_with_errors(update_errors)
         return
@@ -427,6 +512,19 @@ def _cmd_sync(args: argparse.Namespace) -> None:
         _print_core_summary(core_summary)
     else:
         print("core: up to date")
+    if lake.load_features_state() is not None or find_features_damage(lake) is not None:
+        feat_reason = features_needs_rebuild(lake)
+        if feat_reason is not None:
+            print(f"features: rebuilding ({feat_reason})")
+            try:
+                features_summary = build_feature_tables(lake)
+            except FeaturesBuildFailed as feat_error:
+                _exit_with_errors(
+                    update_errors + feat_error.errors + ["nothing was published; the features layer is unchanged"]
+                )
+            _print_features_summary(features_summary)
+        else:
+            print("features: up to date")
     if update_errors:
         _exit_with_errors(update_errors)
 
@@ -449,9 +547,13 @@ def _cmd_verify(args: argparse.Namespace) -> None:
             core_checked_count, core_errors = verify_core_tables(target_lake, deep=args.deep)
             checked_file_count += core_checked_count
             errors.extend(core_errors)
-        elif args.datasets is not None and target_lake.core_dir.exists():
+            if not errors:
+                feat_checked_count, feat_errors = verify_feature_tables(target_lake, deep=args.deep)
+                checked_file_count += feat_checked_count
+                errors.extend(feat_errors)
+        elif args.datasets is not None and (target_lake.core_dir.exists() or target_lake.features_dir.exists()):
             print(
-                "NOTE core tables skipped because --datasets was given; run `verify` without --datasets to check core",
+                "NOTE core and feature tables skipped because --datasets was given; run `verify` without --datasets to check them",
                 file=sys.stderr,
             )
         if errors:
@@ -467,9 +569,13 @@ def _cmd_verify(args: argparse.Namespace) -> None:
         core_checked_count, core_errors = verify_core_tables(lake, deep=args.deep)
         checked_file_count += core_checked_count
         errors.extend(core_errors)
-    elif args.datasets is not None and lake.core_dir.exists():
+        if not errors:
+            feat_checked_count, feat_errors = verify_feature_tables(lake, deep=args.deep)
+            checked_file_count += feat_checked_count
+            errors.extend(feat_errors)
+    elif args.datasets is not None and (lake.core_dir.exists() or lake.features_dir.exists()):
         print(
-            "NOTE core tables skipped because --datasets was given; run `verify` without --datasets to check core",
+            "NOTE core and feature tables skipped because --datasets was given; run `verify` without --datasets to check them",
             file=sys.stderr,
         )
     if errors:
@@ -599,10 +705,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Build and check the tables, show what would change against the published ones, and publish nothing.",
     )
 
+    build_features_parser = add_command(
+        "build-features",
+        _cmd_build_features,
+        "Build the pre-kickoff Classic feature tables into data/features/, publishing only if every check passes.",
+    )
+    build_features_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build and check the feature tables, show what would change against the published ones, and publish nothing.",
+    )
+
     sync_parser = add_command(
         "sync",
         _cmd_sync,
-        "Run update, then build-core when the clean files changed or the core tables need repair.",
+        "Run update, then build-core (and build-features when initialized) when inputs changed or tables need repair.",
         uses_catalog=True,
     )
     sync_parser.add_argument(
@@ -659,7 +776,7 @@ def _build_parser() -> argparse.ArgumentParser:
     query_parser = add_command(
         "query",
         _cmd_query,
-        "Run a read-only SQL SELECT query against the lake's core, clean, and set_aside views.",
+        "Run a read-only SQL SELECT query against the lake's core, features, clean, and set_aside views.",
     )
     query_source_group = query_parser.add_mutually_exclusive_group(required=True)
     query_source_group.add_argument("sql", nargs="?", help="Inline SQL query to run.")

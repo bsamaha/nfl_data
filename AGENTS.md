@@ -78,10 +78,11 @@ Do not raise these again in a review:
   - `cli.py`: the commands.
   - `ingest.py`: update, verify, status.
   - `core.py`: builds and verifies the core tables.
-  - `checks.py`: the DuckDB check runner and the clean-layer and core checks.
-  - `changes.py`: what a core build changes against the published tables.
-  - `sql.py`: shared DuckDB SQL helpers and constants used by `core`, `checks`, and `changes`.
-  - `query.py`: read-only UTC DuckDB view catalog (`core`, `clean`, `set_aside`), `query`, and `profile`.
+  - `features.py`: builds and verifies the point-in-time DraftKings Classic feature and target tables.
+  - `checks.py`: the DuckDB check runner and the clean-layer, core, and feature checks.
+  - `changes.py`: what a core or feature build changes against the published tables.
+  - `sql.py`: shared DuckDB SQL helpers and constants used by `core`, `features`, `checks`, and `changes`.
+  - `query.py`: read-only UTC DuckDB view catalog (`core`, `features`, `clean`, `set_aside`), `query`, and `profile`.
   - `draftkings.py`: DraftKings scoring weights loader and DuckDB SQL expressions read from `catalog/draftkings.yml`.
   - `contract.py`: key rules.
   - `source.py`: the GitHub and local-folder sources.

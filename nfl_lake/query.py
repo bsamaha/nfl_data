@@ -24,7 +24,7 @@ from .store import LakeStore
 
 OutputFormat = Literal["table", "csv", "json"]
 
-_LAKE_SCHEMAS = ("core", "clean", "set_aside")
+_LAKE_SCHEMAS = ("core", "features", "clean", "set_aside")
 _STATS_BATCH_SIZE = 60
 _DISTINCT_BATCH_SIZE = 3
 _NUMERIC_BASE_TYPES = frozenset(
@@ -87,26 +87,32 @@ def _register_parquet_view(connection: duckdb.DuckDBPyConnection, schema: str, n
     )
 
 
+def _register_model_layer_views(connection: duckdb.DuckDBPyConnection, schema: str, layer_dir: Path) -> None:
+    if not layer_dir.is_dir():
+        return
+    registered: set[str] = set()
+    for parquet_file in sorted(layer_dir.glob("*.parquet")):
+        if parquet_file.is_file():
+            view_name = parquet_file.stem
+            if view_name in registered:
+                raise ValueError(f"duplicate {schema} table name {view_name!r} in {layer_dir}")
+            registered.add(view_name)
+            _register_parquet_view(connection, schema, view_name, parquet_file)
+    for subdir in sorted(layer_dir.iterdir()):
+        if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet")):
+            view_name = subdir.name
+            if view_name in registered:
+                raise ValueError(f"duplicate {schema} table name {view_name!r} in {layer_dir}")
+            registered.add(view_name)
+            _register_parquet_view(connection, schema, view_name, subdir / "*.parquet")
+
+
 def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore) -> None:
     for schema in _LAKE_SCHEMAS:
         connection.execute(f"CREATE SCHEMA {_quote_ident(schema)}")
 
-    if lake.core_dir.is_dir():
-        registered_core: set[str] = set()
-        for parquet_file in sorted(lake.core_dir.glob("*.parquet")):
-            if parquet_file.is_file():
-                view_name = parquet_file.stem
-                if view_name in registered_core:
-                    raise ValueError(f"duplicate core table name {view_name!r} in {lake.core_dir}")
-                registered_core.add(view_name)
-                _register_parquet_view(connection, "core", view_name, parquet_file)
-        for subdir in sorted(lake.core_dir.iterdir()):
-            if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet")):
-                view_name = subdir.name
-                if view_name in registered_core:
-                    raise ValueError(f"duplicate core table name {view_name!r} in {lake.core_dir}")
-                registered_core.add(view_name)
-                _register_parquet_view(connection, "core", view_name, subdir / "*.parquet")
+    _register_model_layer_views(connection, "core", lake.core_dir)
+    _register_model_layer_views(connection, "features", lake.features_dir)
 
     for schema, layer_dir in (("clean", lake.clean_dir), ("set_aside", lake.set_aside_dir)):
         if not layer_dir.is_dir():
@@ -150,7 +156,7 @@ class LakeConnection:
 
 
 def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = None) -> LakeConnection:
-    """Open a read-only UTC DuckDB connection with `core`, `clean`, and `set_aside` views registered."""
+    """Open a read-only UTC DuckDB connection with `core`, `features`, `clean`, and `set_aside` views registered."""
     lake = LakeStore(Path(root_dir or os.getenv("NFL_LAKE_ROOT") or "data").resolve())
     if not lake.root_dir.is_dir():
         raise FileNotFoundError(f"lake directory not found: {lake.root_dir}")
@@ -169,7 +175,7 @@ def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = N
             write_conn.close()
         read_conn = duckdb.connect(str(catalog_path), read_only=True)
         read_conn.execute("SET TimeZone = 'UTC'")
-        read_conn.execute("SET search_path = 'core,clean,set_aside'")
+        read_conn.execute("SET search_path = 'core,features,clean,set_aside'")
     except BaseException:
         if read_conn is not None:
             read_conn.close()
@@ -204,7 +210,7 @@ def _resolve_table(connection: duckdb.DuckDBPyConnection | LakeConnection, table
         SELECT schema_name, view_name
         FROM duckdb_views()
         WHERE NOT internal
-          AND schema_name IN ('core', 'clean', 'set_aside')
+          AND schema_name IN ('core', 'features', 'clean', 'set_aside')
         ORDER BY schema_name, view_name
         """
     ).fetchall()

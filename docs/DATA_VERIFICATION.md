@@ -2,7 +2,7 @@
 
 Measured on 24 Nov 2026 (through week 11 of the 2026 season) against the full local lake (`185` files, `426.4 MB`, `18` datasets in `data/clean/`, verified clean with `python -m nfl_lake verify --deep`).
 
-This document holds the measured baseline numbers, team-code mappings, join quirks, the totals that must agree across sources, DraftKings scoring deltas, and pinned real NFL anchor games behind the publish-time checks. The rules for the **clean layer**, the **core tables**, and **DraftKings scoring reconciliation** (§1–§3.3, §4–§5) are enforced by `nfl_lake/checks.py` (with DraftKings rules from `nfl_lake/draftkings.py` and `catalog/draftkings.yml`) on every `build-core` and `verify`, and each published `build-core` records its check results, each table's all-era, 2016+, and latest-season empty-value shares in selected columns, each table's span of seasons and what the build changed in `data/manifest/quality_report.json`, which `python -m nfl_lake status` reads. Sections 3.4 and 3.5 cover **planned** rules for **features** and **projections**, which no code runs yet.
+This document holds the measured baseline numbers, team-code mappings, join quirks, the totals that must agree across sources, DraftKings scoring deltas, and pinned real NFL anchor games behind the publish-time checks. The rules for the **clean layer**, the **core tables**, **DraftKings scoring reconciliation**, and **Classic feature tables** (§1–§3.4, §4–§5) are enforced by `nfl_lake/checks.py` (with DraftKings rules from `nfl_lake/draftkings.py` and `catalog/draftkings.yml`) on every `build-core`, `build-features`, and `verify`, and each published build records its check results, empty-value shares, span of seasons, and row-level changes in `data/manifest/quality_report.json` and `data/manifest/features_quality_report.json`, which `python -m nfl_lake status` reads. Section 3.5 covers **planned** rules for **projections**, which no code runs yet.
 
 ---
 
@@ -348,17 +348,30 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 | **DraftKings** | `dk_offense_reconciles_ppr` | `error` | `2016+` | DraftKings offensive points from `nfl_lake/draftkings.py` match `fantasy_points_ppr` plus the Section 4.2 rule deltas within `1e-6` (`0` diffs across `268,283` rows in `2016–2026`). |
 | **DraftKings** | `dk_anchor_scores_exact` | `error` | pinned | Each pinned Section 5 anchor game present in `game` matches exact `fantasy_points_ppr` and DraftKings offense, kicker, and DST scores within `1e-6`. |
 
+### 3.4 Features (`data/features/`): enforced publish-time checks & point-in-time measurements
+
+Measured on 26 Nov 2026 across `2016–2026` (`6,066` scheduled and played team-games, `5,850` played team-games, `98,093` skill candidate rows):
+
+- **Game-day inactive status (`weekly_rosters.status` `'ACT'` vs `'INA'`):** On played weeks, `weekly_rosters` holds `48` `'ACT'` players per team (`1,536` across `32` teams) and `5–7` `'INA'` scratches (`~200`/week; `0` of `8,777` `2016–2026` `'INA'` skill rows played). On unplayed games before game-day inactive lists are announced (`15` unplayed `2026` Week `12` games = `30` teams), all `53`-man roster players sit at `'ACT'` (`1,578` rows, `~52.6`/team). `player_game_features` merges `roster_status IN ('ACT', 'INA')` into `on_active_roster` and never exposes `roster_status`.
+- **Injury survivorship and candidate recall:** Across `2016–2026` `53`-man skill rows (`QB`, `RB`, `WR`, `TE`), `1,485` of `4,652` `Questionable` rows (`31.9%`) and `518` of `524` `Doubtful` rows (`98.9%`) did not appear in `core.player_game` and scored `0.0` DraftKings points. Defining `player_game_features` over the `53`-man active roster `UNION` Offense `game_depth_chart` skill slots (`94,081` played candidate rows across `2016–2026`) preserves all `0.0`-point outcomes and captures **`99.99%` (`522,424.9 / 522,492.6`)** of realized `2016–2026` skill DraftKings points (`100.00%` across `2017–2026`).
+- **Pre-kickoff expected starting quarterback:** Across `572` `2016–2026` team-games where the actual starting quarterback changed from the team's prior game, upstream `clean.schedules` already holds the new starter in `553` (`96.7%`). Selecting the highest-ranked active-roster quarterback on Offense `game_depth_chart` not listed `'Out'` or `'Doubtful'` in `player_week_availability` uses only pre-kickoff data and matches the actual starter on **`93.62%` (`5,477 / 5,850`)** of played `2016–2026` team-games.
+- **Enforced publish-time checks (`build_feature_validation_checks` in `nfl_lake/checks.py`):**
+  - `features_keys_unique` (`error`): `(game_id, team)` unique/non-null on `team_game_features` and `(game_id, gsis_id)` unique/non-null on `player_game_features`.
+  - `features_team_game_symmetry_and_coverage` (`error`): Every `2016+` game in `core.game` has `2` `team_game_features` rows (`1` home, `1` away, reciprocal opponents).
+  - `features_foreign_keys_and_positions_valid` (`error`): Every `player_game_features` `(game_id, team)` exists in `team_game_features`, teams belong to the `32` current codes, and `classic_position` is in `('QB', 'RB', 'WR', 'TE')`.
+  - `features_no_post_kickoff_columns_exposed` (`error`): Neither feature table exposes post-kickoff game columns (`home_score`, `away_score`, `temp`, `wind`, `home_qb_id`, `away_qb_id`) or today-snapshot player/roster columns (`roster_status`, `career_position`, `latest_team`, `years_of_experience`).
+  - `features_targets_exact_and_unplayed_null` (`error`): Every `target_*` column (and `in_player_game`) is `100% NULL` where `is_played = false`, non-null where `is_played = true` and `box_scores_add_up = true`, and reconciles within `1e-6` against `dst_points_sql` and `offense_points_sql`.
+  - `features_candidate_recall_of_dk_points` (`error`): Per season with `>= 100` played skill rows, `player_game_features` captures `>= 99.8%` (`2016`) and `>= 99.95%` (`2017+`) of realized skill DraftKings points.
+  - `features_no_nonfinite_floats_and_valid_ranges` (`error`): Zero `NaN` or `Inf` across every float column and bounded rates/probabilities in `[0.0, 1.0]`.
+  - `features_week5_plus_rolling_coverage` (`error`): On full seasons (`>= 200` Week `5+` rows), team rolling features have `0` nulls and active starter rolling features are `>= 90%` filled.
+  - `features_expected_qb_pregame_integrity` (`error`): `expected_starting_qb_id` matches actual starters in `>= 88%` of played team-games without leaking weekly-era surprise QB switches.
+- **Test-enforced invariance (`tests/test_features.py`):** `test_time_travel_zero_leakage_across_weekly_and_snapshot_eras` verifies `100%` cell-for-cell equality of target-week features when `core/` is truncated at kickoff (`'INA'` reverted to `'ACT'`, future scores/plays/snapshots stripped), and `test_row_order_invariance` verifies `100%` equality under reversed input Parquet row order.
+
 ---
 
 ## Planned Downstream Specifications (Not Yet Built)
 
-Sections 3.4 and 3.5 specify planned checks for future **Features** and **Projections** modules. No code executes them yet.
-
-### 3.4 Features (`data/features/`, not built): publish-time checks
-- **`time_travel_zero_leakage` (`error`):** For 2–3 real historical cutoffs (e.g. Week 6 2024 kickoff, Week 12 2025 kickoff), rebuild features on a truncated copy of `data/core/` with all rows having `kickoff_utc >= cutoff` and `depth_chart_snapshot.snapshot_utc >= cutoff` removed, and the `depth_chart_week` rows of weeks after the target week. The chart of the target week itself was made before its games and stays; the chart of the following week already reflects them (Section 2.15). Every feature value for the target week must be **100% bit-for-bit identical** to the full-lake build.
-- **`row_order_invariant` (`error`):** Shuffle 1 full season of `data/core/` input rows, rebuild features, sort by key, and assert **100% equality** with the unshuffled build.
-- **`feature_ranges_and_finiteness` (`error`):** Zero `Inf`/`-Inf`; share/rate features in `[0.0, 1.0]`; single-game team share sums equal `1.0` (`±1e-6`); Week 5+ null rates stay under configured ceilings per column.
-- **`feature_row_preservation` (`error`):** `1:1` key match with `player_game` (plus scheduled upcoming players when running inference).
+Section 3.5 specifies planned checks for a future **Projections** module. No code executes them yet.
 
 ### 3.5 Projections (`data/projections/`, not built): publish-time checks
 - **`inactive_and_bye_zero` (`error`):** Players listed `Out`/`IR` or on a bye week receive `0.0` projected points.
