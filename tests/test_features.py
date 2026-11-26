@@ -1324,6 +1324,34 @@ def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(t
     assert week2_rows.select("game_id", "team").rows() == [("2025_02_MIA_NYJ", "NYJ")]
 
 
+def test_fullback_listed_beside_the_halfback_ranks_behind_him(tmp_path: Path):
+    lake = LakeStore(tmp_path / "lake")
+    _populate_multiweek_lake(lake)
+    depth_path = lake.clean_file_path("depth_charts_week", "depth_charts_2025.parquet")
+    kc_week2 = (pl.col("week") == 2) & (pl.col("club_code") == "KC")
+    pl.read_parquet(depth_path).with_columns(
+        pl.when(kc_week2 & (pl.col("gsis_id") == "00-KCRB1"))
+        .then(pl.lit("FB"))
+        .otherwise(pl.col("depth_position"))
+        .alias("depth_position"),
+        pl.when(kc_week2 & (pl.col("gsis_id") == "00-KCRB2"))
+        .then(pl.lit("1"))
+        .otherwise(pl.col("depth_team"))
+        .alias("depth_team"),
+    ).write_parquet(depth_path)
+    assert build_core_tables(lake).published
+    assert build_feature_tables(lake).published
+
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    kc_rbs = pf.filter(
+        (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC") & (pl.col("classic_position") == "RB")
+    ).sort("position_order_rank")
+    assert kc_rbs.select("gsis_id", "slot_depth_rank", "higher_ranked_teammate_out_or_doubtful").rows() == [
+        ("00-KCRB2", 1, False),
+        ("00-KCRB1", 1, False),
+    ]
+
+
 def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):

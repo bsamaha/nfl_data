@@ -794,7 +794,7 @@ def _build_player_game_features_table(
                 gdc.gsis_id,
                 gdc.source_kind AS depth_source_kind,
                 gdc.depth_rank AS slot_depth_rank,
-                gdc.pos_slot,
+                gdc.depth_position = 'FB' AS is_listed_fullback,
                 gdc.full_name AS dc_full_name,
                 CASE
                     WHEN gdc.depth_position = 'QB' THEN 'QB'
@@ -867,7 +867,7 @@ def _build_player_game_features_table(
                 coalesce(pwa.practice_primary_injury = 'Not injury related - resting player', false) AS is_resting_veteran,
                 dc.depth_source_kind,
                 dc.slot_depth_rank,
-                dc.pos_slot,
+                coalesce(dc.is_listed_fullback, false) AS is_listed_fullback,
                 dc.dc_full_name
             FROM candidate_keys ck
             JOIN all_team_games tg ON tg.game_id = ck.game_id AND tg.team = ck.team
@@ -878,49 +878,6 @@ def _build_player_game_features_table(
              AND pwa.team = tg.team AND pwa.gsis_id = ck.gsis_id
             LEFT JOIN dc_skill dc
               ON dc.game_id = ck.game_id AND dc.team = ck.team AND dc.gsis_id = ck.gsis_id
-        ),
-        candidates AS (
-            SELECT
-                c.*,
-                CAST(row_number() OVER (
-                    PARTITION BY c.game_id, c.team, c.classic_position
-                    ORDER BY coalesce(c.slot_depth_rank, 99), coalesce(c.pos_slot, 99), c.gsis_id
-                ) AS INTEGER) AS position_order_rank,
-                coalesce(c.slot_depth_rank = 1, false) AS is_listed_starter,
-                CAST(count(*) FILTER (
-                    WHERE coalesce(c.report_status, '') IN ('Out', 'Doubtful')
-                ) OVER (
-                    PARTITION BY c.game_id, c.team, c.classic_position
-                    ORDER BY coalesce(c.slot_depth_rank, 99), coalesce(c.pos_slot, 99), c.gsis_id
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                ) > 0 AS BOOLEAN) AS higher_ranked_teammate_out_or_doubtful
-            FROM candidates_raw c
-            QUALIFY row_number() OVER (
-                PARTITION BY c.game_id, c.gsis_id
-                ORDER BY c.on_active_roster DESC, coalesce(c.slot_depth_rank, 99), c.team
-            ) = 1
-        ),
-        candidate_played_outcomes AS (
-            SELECT
-                c.gsis_id,
-                c.kickoff_utc,
-                c.game_id,
-                (coalesce(pg.offense_snaps, 0) > 0 OR coalesce(pg.has_stat_line, false)) AS was_active_offense
-            FROM candidates c
-            JOIN all_team_games atg ON atg.game_id = c.game_id AND atg.team = c.team
-            LEFT JOIN read_parquet('{sql_path(player_game_path)}') pg
-              ON pg.game_id = c.game_id AND pg.gsis_id = c.gsis_id
-            WHERE atg.is_played AND atg.box_scores_add_up
-            QUALIFY row_number() OVER (PARTITION BY c.gsis_id, c.kickoff_utc ORDER BY c.game_id DESC) = 1
-        ),
-        candidate_active_rolling AS (
-            SELECT
-                gsis_id,
-                kickoff_utc,
-                avg(CASE WHEN was_active_offense THEN 1.0 ELSE 0.0 END) OVER (
-                    PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 7 PRECEDING AND CURRENT ROW
-                ) AS prior_candidate_active_rate_l8
-            FROM candidate_played_outcomes
         ),
         play_rz_player AS (
             SELECT game_id, gsis_id,
@@ -1140,6 +1097,53 @@ def _build_player_game_features_table(
                 w3 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),
                 w8 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 7 PRECEDING AND CURRENT ROW),
                 w16 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 15 PRECEDING AND CURRENT ROW)
+        ),
+        candidates_one_per_game AS (
+            SELECT c.*, prc.offense_pct_l8 AS prior_offense_pct_l8
+            FROM candidates_raw c
+            ASOF LEFT JOIN player_rolling_cross prc
+              ON prc.gsis_id = c.gsis_id AND prc.kickoff_utc < c.kickoff_utc
+            QUALIFY row_number() OVER (
+                PARTITION BY c.game_id, c.gsis_id
+                ORDER BY c.on_active_roster DESC, coalesce(c.slot_depth_rank, 99), c.team
+            ) = 1
+        ),
+        candidates AS (
+            SELECT
+                c.*,
+                CAST(row_number() OVER position_order AS INTEGER) AS position_order_rank,
+                coalesce(c.slot_depth_rank = 1, false) AS is_listed_starter,
+                CAST(count(*) FILTER (
+                    WHERE coalesce(c.report_status, '') IN ('Out', 'Doubtful')
+                ) OVER (position_order ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) > 0 AS BOOLEAN)
+                    AS higher_ranked_teammate_out_or_doubtful
+            FROM candidates_one_per_game c
+            WINDOW position_order AS (
+                PARTITION BY c.game_id, c.team, c.classic_position
+                ORDER BY coalesce(c.slot_depth_rank, 99), c.is_listed_fullback, c.prior_offense_pct_l8 DESC NULLS LAST, c.gsis_id
+            )
+        ),
+        candidate_played_outcomes AS (
+            SELECT
+                c.gsis_id,
+                c.kickoff_utc,
+                c.game_id,
+                (coalesce(pg.offense_snaps, 0) > 0 OR coalesce(pg.has_stat_line, false)) AS was_active_offense
+            FROM candidates c
+            JOIN all_team_games atg ON atg.game_id = c.game_id AND atg.team = c.team
+            LEFT JOIN read_parquet('{sql_path(player_game_path)}') pg
+              ON pg.game_id = c.game_id AND pg.gsis_id = c.gsis_id
+            WHERE atg.is_played AND atg.box_scores_add_up
+            QUALIFY row_number() OVER (PARTITION BY c.gsis_id, c.kickoff_utc ORDER BY c.game_id DESC) = 1
+        ),
+        candidate_active_rolling AS (
+            SELECT
+                gsis_id,
+                kickoff_utc,
+                avg(CASE WHEN was_active_offense THEN 1.0 ELSE 0.0 END) OVER (
+                    PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 7 PRECEDING AND CURRENT ROW
+                ) AS prior_candidate_active_rate_l8
+            FROM candidate_played_outcomes
         ),
         player_rolling_season AS (
             SELECT
