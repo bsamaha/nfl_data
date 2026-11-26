@@ -1308,6 +1308,22 @@ def test_vacated_opportunity_expected_qb_ina_and_unplayed_slate_semantics(tmp_pa
     assert kc_wr1_wk4["draftkings_offense_points_season"] is not None
 
 
+def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(tmp_path: Path):
+    lake = LakeStore(tmp_path / "lake")
+    _populate_multiweek_lake(lake)
+    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    traded_to_nyj = (pl.col("week") == 2) & (pl.col("gsis_id") == "00-BUFWR2")
+    pl.read_parquet(rosters_path).with_columns(
+        pl.when(traded_to_nyj).then(pl.lit("NYJ")).otherwise(pl.col("team")).alias("team")
+    ).write_parquet(rosters_path)
+    assert build_core_tables(lake).published
+    assert build_feature_tables(lake).published
+
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    week2_rows = pf.filter((pl.col("gsis_id") == "00-BUFWR2") & (pl.col("week") == 2))
+    assert week2_rows.select("game_id", "team").rows() == [("2025_02_MIA_NYJ", "NYJ")]
+
+
 def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):

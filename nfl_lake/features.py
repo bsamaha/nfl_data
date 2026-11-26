@@ -817,9 +817,17 @@ def _build_player_game_features_table(
             LEFT JOIN read_parquet('{sql_path(pwa_path)}') pwa
               ON pwa.season = tg.season AND pwa.week = tg.week
              AND pwa.team = tg.team AND pwa.gsis_id = dc.gsis_id
-            WHERE pwa.roster_status IS NULL
-               OR pwa.roster_status IN ('ACT', 'INA')
-               OR (tg.season = 2016 AND coalesce(pwa.report_status, '') != 'Out')
+            WHERE (
+                pwa.roster_status IS NULL
+                OR pwa.roster_status IN ('ACT', 'INA')
+                OR (tg.season = 2016 AND coalesce(pwa.report_status, '') != 'Out')
+            )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM read_parquet('{sql_path(pwa_path)}') other
+                WHERE other.season = tg.season AND other.week = tg.week AND other.gsis_id = dc.gsis_id
+                  AND other.team != tg.team AND other.roster_status IN ('ACT', 'INA')
+            )
         ),
         candidates_raw AS (
             SELECT

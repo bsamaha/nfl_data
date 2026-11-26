@@ -2104,6 +2104,17 @@ def build_feature_validation_checks(
             ),
         ),
         DataCheck(
+            name="features_one_game_per_player_week",
+            severity="error",
+            description="No player has player_game_features rows in two games of the same week",
+            query=f"""
+                SELECT season, week, gsis_id, list(game_id ORDER BY game_id) AS game_ids
+                FROM read_parquet('{player_features}')
+                GROUP BY season, week, gsis_id
+                HAVING count(*) > 1
+            """,
+        ),
+        DataCheck(
             name="features_team_game_symmetry_and_coverage",
             severity="error",
             description=f"Every {STRICT_MIN_SEASON}+ game in core.game (played and unplayed) has 2 team_game_features rows with reciprocal opponents",
