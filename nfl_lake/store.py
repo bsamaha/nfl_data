@@ -198,6 +198,7 @@ class SnapshotRecord(_CoreRecord):
     features_run_id: str | None = None
     features_built_at: str | None = None
     code_sha256: Sha256Hex = ""
+    features_code_sha256: Sha256Hex | None = None
     note: str | None = None
     file_count: int = Field(ge=0)
     total_bytes: int = Field(ge=0)
@@ -968,7 +969,8 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 core_built_at=core_state.built_at,
                 features_run_id=features_state.run_id if features_state is not None else None,
                 features_built_at=features_state.built_at if features_state is not None else None,
-                code_sha256=features_state.code_sha256 if features_state is not None else core_state.code_sha256,
+                code_sha256=core_state.code_sha256,
+                features_code_sha256=features_state.code_sha256 if features_state is not None else None,
                 note=note,
                 file_count=len(entries),
                 total_bytes=sum(entry.size_bytes for entry in entries),
