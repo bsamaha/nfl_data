@@ -872,3 +872,23 @@ def test_partial_failure_attaches_summary_with_run_id_and_notes(upstream, lake):
     assert run_record["published_files"] == [GAMES_FILE_ID]
     assert run_record["notes"] == summary.notes
     assert recover_interrupted_core_publish(lake) is None
+
+
+def test_source_error_after_recovery_still_persists_notes_in_runs_jsonl(tmp_path, lake):
+    catalog = make_catalog(games=GAMES_DATASET_SPEC)
+    exited = subprocess.Popen([sys.executable, "-c", "pass"])
+    exited.wait()
+    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path.write_text(
+        json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
+    )
+    lake.core_backup_dir.mkdir(parents=True)
+    (lake.core_backup_dir / "game.parquet").write_bytes(b"backup")
+
+    with pytest.raises(SourceError):
+        run_update(catalog, LocalFolderSource(tmp_path / "missing_upstream"), lake)
+    run_record = lake.load_run_records()[-1]
+    assert run_record["status"] == "failed"
+    assert len(run_record["notes"]) == 2
+    assert any(str(exited.pid) in note for note in run_record["notes"])
+    assert any("_core_backup" in note for note in run_record["notes"])

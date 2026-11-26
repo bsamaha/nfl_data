@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import socket
+import subprocess
+import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -1937,7 +1941,9 @@ def test_status_names_changed_clean_inputs_and_core_recovery_returns_note(
 ):
     _populate_valid_clean_lake(lake)
     catalog_path = tmp_path / "datasets.yml"
-    catalog_path.write_text(Path("catalog/datasets.yml").read_text(encoding="utf-8"), encoding="utf-8")
+    catalog_path.write_text(
+        (Path(__file__).parents[1] / "catalog" / "datasets.yml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
     monkeypatch.setenv("NFL_LAKE_ROOT", str(lake.root_dir))
     monkeypatch.delenv("LOG_LEVEL", raising=False)
 
@@ -1960,3 +1966,64 @@ def test_status_names_changed_clean_inputs_and_core_recovery_returns_note(
     main(["status", "--catalog", str(catalog_path)])
     status_output = capsys.readouterr().out
     assert "clean/injuries/injuries_2025.parquet" in status_output
+
+
+def test_sync_publishes_core_after_partial_update_failure_and_logs_recovery_notes(
+    lake: LakeStore, tmp_path: Path, monkeypatch, capsys
+):
+    _populate_valid_clean_lake(lake)
+    build_core_tables(lake)
+
+    upstream_dir = tmp_path / "upstream"
+    full_catalog = yaml.safe_load((Path(__file__).parents[1] / "catalog" / "datasets.yml").read_text(encoding="utf-8"))
+    datasets = {
+        name: spec
+        for name, spec in full_catalog["datasets"].items()
+        if (lake.clean_dir / name).exists() or name == "expected_fantasy_points_week"
+    }
+    datasets["depth_charts_week"] = {
+        **datasets["depth_charts_week"],
+        "release": "depth_charts_week",
+        "max_season": None,
+    }
+    for name, spec in datasets.items():
+        release_dir = upstream_dir / spec["release"]
+        release_dir.mkdir(parents=True, exist_ok=True)
+        for clean_file in (lake.clean_dir / name).glob("*.parquet"):
+            shutil.copy2(clean_file, release_dir / clean_file.name)
+
+    pl.DataFrame({"game_id": [GAME_1, GAME_1], "player_id": ["00-LVWR", "00-LVWR"]}).write_parquet(
+        upstream_dir / "latest-data" / "ep_weekly_2025.parquet"
+    )
+    sched_path = upstream_dir / "schedules" / "games.parquet"
+    pl.read_parquet(sched_path).with_columns(pl.lit("Updated Stadium").alias("stadium")).write_parquet(sched_path)
+
+    catalog_path = tmp_path / "datasets.yml"
+    catalog_path.write_text(yaml.safe_dump({"default_repo": "example/repo", "datasets": datasets}), encoding="utf-8")
+
+    exited = subprocess.Popen([sys.executable, "-c", "pass"])
+    exited.wait()
+    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path.write_text(
+        json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
+    )
+    shutil.copytree(lake.core_dir, lake.core_backup_dir)
+
+    monkeypatch.setenv("NFL_LAKE_ROOT", str(lake.root_dir))
+    monkeypatch.setenv("NFL_LAKE_SOURCE_DIR", str(upstream_dir))
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["sync", "--catalog", str(catalog_path)])
+    assert exit_info.value.code == 1
+    captured = capsys.readouterr()
+    run_record = lake.load_run_records()[-1]
+    assert run_record["status"] == "failed"
+    assert "schedules/games.parquet" in run_record["published_files"]
+    assert len(run_record["notes"]) == 2
+    assert any(str(exited.pid) in note for note in run_record["notes"])
+    assert any("_core_backup" in note for note in run_record["notes"])
+    assert run_record["run_id"] in captured.out and str(exited.pid) in captured.out
+    assert pl.read_parquet(lake.core_dir / "game.parquet")["stadium"].unique().to_list() == ["Updated Stadium"]
+    assert verify_core_tables(lake) == (9, [])

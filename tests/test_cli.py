@@ -305,7 +305,8 @@ def test_lock_whose_process_id_went_to_another_program_is_cleared(lake: LakeStor
         own_lock = json.loads(lake.lock_path.read_text())
     lake.lock_path.write_text(json.dumps(own_lock | {"process_created_100ns": own_lock["process_created_100ns"] - 1}))
 
-    with lake.acquire_lock():
+    with lake.acquire_lock() as lock_note:
+        assert lock_note is not None and str(own_lock["pid"]) in lock_note
         assert json.loads(lake.lock_path.read_text())["process_created_100ns"] == own_lock["process_created_100ns"]
 
 
@@ -412,3 +413,19 @@ def test_status_shows_scope_notes_and_refresh_verification_time(make_cli, upstre
     republished_status = cli("status")
     stats_after_publish = next(line for line in republished_status.stdout.splitlines() if line.startswith("stats "))
     assert "(refreshed" not in stats_after_publish
+
+    legacy_record = {
+        "run_id": "run_legacy",
+        "status": "ok",
+        "finished_at": "2026-01-01T00:00:00Z",
+        "targeted": 1,
+        "fetched": 0,
+        "published": 0,
+        "skipped": 1,
+        "refreshed": 0,
+        "errors": [],
+    }
+    (lake.manifest_dir / "runs.jsonl").write_text(json.dumps(legacy_record) + "\n", encoding="utf-8")
+    legacy_status = cli("status")
+    assert command_succeeded(legacy_status)
+    assert "run_legacy" in legacy_status.stdout
