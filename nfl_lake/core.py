@@ -375,7 +375,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             LEFT JOIN player_qb pq ON pq.gsis_id = coalesce(p.qb_id, s.qb_id)
         ),
         listed AS (
-            SELECT s.* EXCLUDE (stadium_id, stadium, roof, surface, home_rest, away_rest, home_qb_id, away_qb_id, home_qb_name, away_qb_name),
+            SELECT s.* EXCLUDE (stadium_id, stadium, roof, surface, home_rest, away_rest, home_qb_id, away_qb_id),
                    (s.location = 'Neutral' AND s.game_type != 'SB' AND s.stadium_id = usual.stadium_id)
                        AS at_home_stadium_on_paper,
                    s.stadium_id AS listed_stadium_id,
@@ -388,28 +388,32 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
                    ar.rest_days AS away_rest,
                    CASE
                        WHEN s.home_score IS NOT NULL
-                        AND (hs.player_id IS NULL OR (coalesce(hs.attempts, 0) = 0 AND ha.max_qb_attempts > 0))
                         AND ha.qb_id IS NOT NULL
+                        AND (
+                            hs.player_id IS NULL
+                            OR (coalesce(hs.attempts, 0) = 0 AND ha.max_qb_attempts > 0)
+                            OR (
+                                NULLIF(trim(s.home_qb_name), '') IS NOT NULL
+                                AND lower(trim(lhp.display_name)) IS DISTINCT FROM lower(trim(s.home_qb_name))
+                                AND lower(trim(ha.qb_name)) = lower(trim(s.home_qb_name))
+                            )
+                        )
                        THEN ha.qb_id ELSE s.home_qb_id
                    END AS home_qb_id,
                    CASE
                        WHEN s.home_score IS NOT NULL
-                        AND (aws.player_id IS NULL OR (coalesce(aws.attempts, 0) = 0 AND aa.max_qb_attempts > 0))
                         AND aa.qb_id IS NOT NULL
+                        AND (
+                            aws.player_id IS NULL
+                            OR (coalesce(aws.attempts, 0) = 0 AND aa.max_qb_attempts > 0)
+                            OR (
+                                NULLIF(trim(s.away_qb_name), '') IS NOT NULL
+                                AND lower(trim(lap.display_name)) IS DISTINCT FROM lower(trim(s.away_qb_name))
+                                AND lower(trim(aa.qb_name)) = lower(trim(s.away_qb_name))
+                            )
+                        )
                        THEN aa.qb_id ELSE s.away_qb_id
                    END AS away_qb_id,
-                   CASE
-                       WHEN s.home_score IS NOT NULL
-                        AND (hs.player_id IS NULL OR (coalesce(hs.attempts, 0) = 0 AND ha.max_qb_attempts > 0))
-                        AND ha.qb_id IS NOT NULL
-                       THEN coalesce(ha.qb_name, s.home_qb_name) ELSE s.home_qb_name
-                   END AS home_qb_name,
-                   CASE
-                       WHEN s.home_score IS NOT NULL
-                        AND (aws.player_id IS NULL OR (coalesce(aws.attempts, 0) = 0 AND aa.max_qb_attempts > 0))
-                        AND aa.qb_id IS NOT NULL
-                       THEN coalesce(aa.qb_name, s.away_qb_name) ELSE s.away_qb_name
-                   END AS away_qb_name,
                    play_venue.stadium AS play_stadium,
                    TRY_CAST(regexp_extract(play_venue.weather, '{TEMPERATURE_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_temp,
                    TRY_CAST(regexp_extract(play_venue.weather, '{WIND_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_wind
@@ -425,6 +429,8 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             LEFT JOIN read_parquet('{player_stats}') aws
               ON aws.game_id = s.game_id AND {normalize_franchise_code_sql("aws.team")} = {normalize_franchise_code_sql("s.away_team")}
              AND aws.player_id = NULLIF(s.away_qb_id, '')
+            LEFT JOIN player_qb lhp ON lhp.gsis_id = NULLIF(s.home_qb_id, '')
+            LEFT JOIN player_qb lap ON lap.gsis_id = NULLIF(s.away_qb_id, '')
             LEFT JOIN actual_qb ha ON ha.game_id = s.game_id AND ha.team = {normalize_franchise_code_sql("s.home_team")}
             LEFT JOIN actual_qb aa ON aa.game_id = s.game_id AND aa.team = {normalize_franchise_code_sql("s.away_team")}
         ),
@@ -447,7 +453,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             GROUP BY t.game_id
         ),
         sched AS (
-            SELECT listed.* EXCLUDE (temp, wind),
+            SELECT listed.* EXCLUDE (temp, wind, home_qb_name, away_qb_name),
                    CASE WHEN at_home_stadium_on_paper THEN NULL ELSE listed_stadium_id END AS stadium_id,
                    CASE WHEN at_home_stadium_on_paper THEN coalesce(play_stadium, listed_stadium)
                         ELSE listed_stadium END AS stadium,
@@ -462,8 +468,12 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
                         WHEN location = 'Home' THEN coalesce(earlier_surface, {clean_text_sql("listed_surface")})
                         ELSE listed_surface END AS surface,
                    temp AS listed_temp,
-                   CASE WHEN wind BETWEEN 0 AND 55 THEN wind END AS listed_wind
+                   CASE WHEN wind BETWEEN 0 AND 55 THEN wind END AS listed_wind,
+                   coalesce(hp.display_name, listed.home_qb_name) AS home_qb_name,
+                   coalesce(ap.display_name, listed.away_qb_name) AS away_qb_name
             FROM listed
+            LEFT JOIN player_qb hp ON hp.gsis_id = NULLIF(listed.home_qb_id, '')
+            LEFT JOIN player_qb ap ON ap.gsis_id = NULLIF(listed.away_qb_id, '')
         )
         SELECT
             game_id,
@@ -571,6 +581,19 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
               AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)
             GROUP BY game_id, defteam
         ),
+        off_fr AS (
+            SELECT game_id, posteam AS team,
+                   CAST(count(*) AS INTEGER) AS offensive_fumble_recovery_tds
+            FROM scoring_play
+            WHERE posteam IS NOT NULL
+              AND touchdown = 1 AND fumble = 1
+              AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
+              AND fumble_recovery_1_player_id IS NOT NULL
+              AND td_player_id IS NOT NULL
+              AND play_type IN ('pass', 'run')
+              AND td_team = posteam
+            GROUP BY game_id, posteam
+        ),
         -- Excluded per catalog/draftkings.yml and section 4.2 of docs/DATA_VERIFICATION.md.
         opponent_points_not_allowed_by_defense AS (
             SELECT game_id, team,
@@ -614,16 +637,21 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
             g.surface,
             g.temp,
             g.wind,
+            coalesce(ofr.offensive_fumble_recovery_tds, 0) AS offensive_fumble_recovery_tds,
             coalesce(dfr.defensive_fumble_recovery_tds, 0) AS defensive_fumble_recovery_tds,
             coalesce(ond.opponent_defensive_td_points, 0) AS opponent_defensive_td_points,
             coalesce(ond.opponent_safety_points, 0) AS opponent_safety_points,
             CAST(CASE WHEN {norm_team} = g.home_team THEN g.away_score ELSE g.home_score END
                  - coalesce(ond.opponent_defensive_td_points, 0) - coalesce(ond.opponent_safety_points, 0)
                  AS INTEGER) AS points_allowed_excluding_offense,
+            opp.sacks_suffered AS team_def_sacks,
             t.* EXCLUDE (game_id, team, opponent_team, season, week, season_type)
         FROM read_parquet('{team_stats}') t
         JOIN read_parquet('{game_path}') g USING (game_id)
+        LEFT JOIN off_fr ofr ON ofr.game_id = t.game_id AND ofr.team = {norm_team}
         LEFT JOIN def_fr dfr ON dfr.game_id = t.game_id AND dfr.team = {norm_team}
+        LEFT JOIN read_parquet('{team_stats}') opp
+          ON opp.game_id = t.game_id AND {normalize_franchise_code_sql("opp.team")} = {norm_opp}
         LEFT JOIN opponent_points_not_allowed_by_defense ond ON ond.game_id = t.game_id AND ond.team = {norm_team}
         ORDER BY t.game_id, team
     """
@@ -939,9 +967,9 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
         if part_path.exists():
             personnel_counts = ",\n".join(
                 f"""CASE WHEN p.play_type IN ({_SPECIAL_TEAMS_PLAY_TYPES}) THEN NULL
-                         WHEN NULLIF(trim(part.{personnel_column}), '') IS NOT NULL THEN coalesce(list_sum(list_transform(
+                         WHEN NULLIF(trim(part.{personnel_column}), '') IS NOT NULL THEN CAST(coalesce(list_sum(list_transform(
                              regexp_extract_all(part.{personnel_column}, '(\\d+) (?:{position_words})(?:,|$)', 1),
-                             lambda players: CAST(players AS INTEGER))), 0)
+                             lambda players: CAST(players AS INTEGER))), 0) AS INTEGER)
                     END AS {count_column}"""
                 for count_column, (personnel_column, position_words) in _PERSONNEL_COUNTS.items()
             )

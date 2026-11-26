@@ -1877,11 +1877,7 @@ def build_core_validation_checks(
     ):
         dk_offense_pg_sql = offense_points_sql(dk_rules, alias="pg")
         dk_kicker_pg_sql = kicker_points_sql(dk_rules, alias="pg")
-        dk_dst_tg_sql = dst_points_sql(
-            dk_rules,
-            alias="tg",
-            offensive_fumble_recovery_tds_expr="coalesce(off_fr.offensive_fumble_recovery_tds, 0)",
-        )
+        dk_dst_tg_sql = dst_points_sql(dk_rules, alias="tg")
         offense_anchor_queries = [
             f"""
             SELECT '{label}' AS anchor, g.game_id, '{gsis_id}' AS entity_id,
@@ -1908,7 +1904,6 @@ def build_core_validation_checks(
                    CAST({expected_dk!r} AS DOUBLE) AS expected_dk
             FROM g
             LEFT JOIN tg ON g.game_id = tg.game_id AND tg.team = '{team}'
-            LEFT JOIN off_fr ON off_fr.game_id = tg.game_id AND off_fr.team = tg.team
             WHERE g.game_id = '{game_id}'
               AND (
                   tg.team IS NULL
@@ -1939,13 +1934,7 @@ def build_core_validation_checks(
                 query=f"""
                     WITH g AS (SELECT game_id FROM read_parquet('{game}')),
                          pg AS (SELECT * FROM read_parquet('{player_game}')),
-                         tg AS (SELECT * FROM read_parquet('{team_game}')),
-                         off_fr AS (
-                             SELECT game_id, team,
-                                    sum(coalesce(offensive_fumble_recovery_tds, 0)) AS offensive_fumble_recovery_tds
-                             FROM pg
-                             GROUP BY game_id, team
-                         )
+                         tg AS (SELECT * FROM read_parquet('{team_game}'))
                     {" UNION ALL ".join([*offense_anchor_queries, *dst_anchor_queries, kicker_anchor_query])}
                 """,
             )

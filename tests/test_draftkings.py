@@ -47,13 +47,14 @@ STAT_KEYS_KICKER = (
     "pat_made",
 )
 STAT_KEYS_DST = (
-    "def_sacks",
+    "team_def_sacks",
     "def_interceptions",
     "fumble_recovery_opp",
     "def_safeties",
     "def_tds",
     "special_teams_tds",
     "fumble_recovery_tds",
+    "offensive_fumble_recovery_tds",
     "def_punt_blocks",
     "def_pat_blocks",
     "def_fg_blocks",
@@ -65,7 +66,7 @@ STAT_KEYS_DST = (
 def _duckdb_type(key: str, val: object) -> str:
     if isinstance(val, str):
         return "VARCHAR"
-    if key == "def_sacks" or isinstance(val, float):
+    if key in {"def_sacks", "team_def_sacks"} or isinstance(val, float):
         return "DOUBLE"
     return "BIGINT"
 
@@ -177,14 +178,26 @@ def test_edge_cases_return_fumbles_st_fumble_tds_and_brackets():
     kicking_unit_st_fr_td = {
         **dict.fromkeys(STAT_KEYS_DST, 0),
         "fumble_recovery_tds": 1,
+        "offensive_fumble_recovery_tds": 0,
         "special_teams_tds": 0,
         "points_allowed_excluding_offense": 14,
         "off_fr_sum": 1,
     }
     assert _duckdb_eval_one(dst_points_sql(), kicking_unit_st_fr_td) == pytest.approx(7.0)
     assert _duckdb_eval_one(
+        dst_points_sql(), {**kicking_unit_st_fr_td, "offensive_fumble_recovery_tds": 1}
+    ) == pytest.approx(1.0)
+    assert _duckdb_eval_one(
         dst_points_sql(offensive_fumble_recovery_tds_expr="off_fr_sum"), kicking_unit_st_fr_td
     ) == pytest.approx(1.0)
+
+    uncredited_team_sack = {
+        **dict.fromkeys(STAT_KEYS_DST, 0),
+        "team_def_sacks": 2,
+        "def_sacks": 1.0,
+        "points_allowed_excluding_offense": 14,
+    }
+    assert _duckdb_eval_one(dst_points_sql(), uncredited_team_sack) == pytest.approx(3.0)
 
     unplayed_dst = {**dict.fromkeys(STAT_KEYS_DST, 0), "points_allowed_excluding_offense": None}
     assert _duckdb_eval_one(dst_points_sql(), unplayed_dst) is None
@@ -237,7 +250,7 @@ def test_section_5_anchor_scores():
     }
     den_dst = {
         **dict.fromkeys(STAT_KEYS_DST, 0),
-        "def_sacks": 3.0,
+        "team_def_sacks": 3.0,
         "def_interceptions": 3,
         "def_tds": 2,
         "points_allowed_excluding_offense": 32,
@@ -325,12 +338,14 @@ def _write_dk_synthetic_lake(root: Path, *, include_anchors: bool = True, season
                 "season": 2024,
                 "week": 13,
                 "def_sacks": 3.0,
+                "team_def_sacks": 3,
                 "def_interceptions": 3,
                 "fumble_recovery_opp": 0,
                 "def_safeties": 0,
                 "def_tds": 2,
                 "special_teams_tds": 0,
                 "fumble_recovery_tds": 0,
+                "offensive_fumble_recovery_tds": 0,
                 "def_punt_blocks": 0,
                 "def_pat_blocks": 0,
                 "def_fg_blocks": 0,
@@ -343,12 +358,14 @@ def _write_dk_synthetic_lake(root: Path, *, include_anchors: bool = True, season
                 "season": 2024,
                 "week": 13,
                 "def_sacks": 0.0,
+                "team_def_sacks": 0,
                 "def_interceptions": 2,
                 "fumble_recovery_opp": 0,
                 "def_safeties": 0,
                 "def_tds": 0,
                 "special_teams_tds": 0,
                 "fumble_recovery_tds": 0,
+                "offensive_fumble_recovery_tds": 0,
                 "def_punt_blocks": 0,
                 "def_pat_blocks": 0,
                 "def_fg_blocks": 0,
@@ -364,12 +381,14 @@ def _write_dk_synthetic_lake(root: Path, *, include_anchors: bool = True, season
                 "season": season_override or 2014,
                 "week": 1,
                 "def_sacks": 2.0,
+                "team_def_sacks": 2,
                 "def_interceptions": 1,
                 "fumble_recovery_opp": 0,
                 "def_safeties": 0,
                 "def_tds": 0,
                 "special_teams_tds": 0,
                 "fumble_recovery_tds": 0,
+                "offensive_fumble_recovery_tds": 0,
                 "def_punt_blocks": 0,
                 "def_pat_blocks": 0,
                 "def_fg_blocks": 0,

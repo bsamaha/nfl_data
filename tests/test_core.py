@@ -130,7 +130,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
                 "pat_made": [2, 3, 2, 1],
                 **_filler(
                     """fg_att pat_att def_tds special_teams_tds fumble_recovery_tds rushing_2pt_conversions
-                    receiving_2pt_conversions def_2pt_made def_safeties def_sacks def_interceptions""",
+                    receiving_2pt_conversions def_2pt_made def_safeties def_sacks sacks_suffered def_interceptions""",
                     0,
                     4,
                 ),
@@ -1582,7 +1582,9 @@ def test_fumble_recovery_td_split_and_points_allowed_excluding_offense(lake: Lak
     lv_team = tg.filter(pl.col("team") == "LV").row(0, named=True)
     assert kc_team["opponent_defensive_td_points"] == 6
     assert kc_team["points_allowed_excluding_offense"] == 15
+    assert kc_team["offensive_fumble_recovery_tds"] == 1
     assert kc_team["defensive_fumble_recovery_tds"] == 0
+    assert lv_team["offensive_fumble_recovery_tds"] == 0
     assert lv_team["defensive_fumble_recovery_tds"] == 1
     assert lv_team["opponent_defensive_td_points"] == 0
     assert lv_team["points_allowed_excluding_offense"] == 27
@@ -2506,3 +2508,140 @@ def test_core_participation_lists_eleven_per_side_warns(lake: LakeStore):
     report = lake.load_quality_report()
     assert report is not None
     assert next(c for c in report.checks if c.name == "core_participation_lists_eleven_per_side").failure_count == 1
+
+
+def test_wrong_qb_id_with_starter_name_and_qb_name_canonicalization(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    players_path = lake.clean_file_path("players", "players.parquet")
+    players = pl.read_parquet(players_path)
+    backup_player = players.filter(pl.col("gsis_id") == "00-LVQB").with_columns(
+        pl.lit("00-LVBAK").alias("gsis_id"),
+        pl.lit("LV Backup").alias("display_name"),
+        pl.lit("LvBak0").alias("pfr_id"),
+        pl.lit(None, dtype=pl.String).alias("espn_id"),
+    )
+    pl.concat([players, backup_player]).write_parquet(players_path)
+
+    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    rosters = pl.read_parquet(rosters_path)
+    backup_roster = rosters.filter(pl.col("gsis_id") == "00-LVQB").with_columns(
+        pl.lit("00-LVBAK").alias("gsis_id"),
+        pl.lit("LV Backup").alias("full_name"),
+        pl.lit("LvBak0").alias("pfr_id"),
+    )
+    pl.concat([rosters, backup_roster]).write_parquet(rosters_path)
+
+    spw_path = lake.clean_file_path("stats_player_week", "stats_player_week_2025.parquet")
+    spw = pl.read_parquet(spw_path)
+    backup_stat = spw.filter((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-LVQB")).with_columns(
+        pl.lit("00-LVBAK").alias("player_id"),
+        pl.lit("LV Backup").alias("player_display_name"),
+        pl.lit(0, dtype=spw.schema["completions"]).alias("completions"),
+        pl.lit(1, dtype=spw.schema["attempts"]).alias("attempts"),
+        pl.lit(0, dtype=spw.schema["passing_yards"]).alias("passing_yards"),
+        pl.lit(0, dtype=spw.schema["passing_tds"]).alias("passing_tds"),
+        pl.lit(0, dtype=spw.schema["passing_interceptions"]).alias("passing_interceptions"),
+    )
+    pl.concat([spw, backup_stat]).write_parquet(spw_path)
+
+    stw_path = lake.clean_file_path("stats_team_week", "stats_team_week_2025.parquet")
+    pl.read_parquet(stw_path).with_columns(
+        pl.when((pl.col("game_id") == GAME_1) & (pl.col("team") == "OAK"))
+        .then(pl.col("attempts") + 1)
+        .otherwise(pl.col("attempts"))
+        .alias("attempts")
+    ).write_parquet(stw_path)
+
+    pbp_path = lake.clean_file_path("pbp", "play_by_play_2025.parquet")
+    pbp = pl.read_parquet(pbp_path)
+    backup_play = pbp.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 1.0)).with_columns(
+        pl.lit(5.0).alias("play_id"),
+        pl.lit(5.0).alias("order_sequence"),
+        pl.lit("00-LVBAK").alias("passer_player_id"),
+        pl.lit(0.0).alias("passing_yards"),
+        pl.lit(0, dtype=pbp.schema["pass_touchdown"]).alias("pass_touchdown"),
+    )
+    pl.concat([pbp, backup_play]).write_parquet(pbp_path)
+
+    sched_path = lake.clean_file_path("schedules", "games.parquet")
+    pl.read_parquet(sched_path).with_columns(
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit("00-LVBAK"))
+        .otherwise(pl.col("home_qb_id"))
+        .alias("home_qb_id"),
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit("KC OldSpelling"))
+        .otherwise(pl.col("away_qb_name"))
+        .alias("away_qb_name"),
+    ).write_parquet(sched_path)
+
+    build_core_tables(lake)
+
+    g1 = pl.read_parquet(lake.core_dir / "game.parquet").filter(pl.col("game_id") == GAME_1).row(0, named=True)
+    assert g1["home_qb_id"] == "00-LVQB"
+    assert g1["home_qb_name"] == "LV QB"
+    assert g1["away_qb_id"] == "00-KCQB"
+    assert g1["away_qb_name"] == "KC QB"
+
+
+def test_team_def_sacks_and_cut_roster_exclusion_and_play_personnel_int32(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    stw_path = lake.clean_file_path("stats_team_week", "stats_team_week_2025.parquet")
+    pl.read_parquet(stw_path).with_columns(
+        pl.when((pl.col("game_id") == GAME_1) & (pl.col("team") == "OAK"))
+        .then(pl.lit(2, dtype=pl.read_parquet(stw_path).schema["def_sacks"]))
+        .otherwise(pl.col("def_sacks"))
+        .alias("def_sacks"),
+        pl.when((pl.col("game_id") == GAME_1) & (pl.col("team") == "KC"))
+        .then(pl.lit(3, dtype=pl.read_parquet(stw_path).schema["sacks_suffered"]))
+        .otherwise(pl.col("sacks_suffered"))
+        .alias("sacks_suffered"),
+    ).write_parquet(stw_path)
+
+    _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2025)
+    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    rosters = pl.read_parquet(rosters_path)
+    cut_on_third_team = rosters.filter(pl.col("gsis_id") == "00-BUFQB").with_columns(
+        pl.lit(1, dtype=rosters.schema["week"]).alias("week"),
+        pl.lit("REG").alias("game_type"),
+        pl.lit("00-NAMESAKE").alias("gsis_id"),
+        pl.lit("Namesake Cut").alias("full_name"),
+        pl.lit("KCOl01").alias("pfr_id"),
+        pl.lit("OL").alias("position"),
+        pl.lit("CUT").alias("status"),
+    )
+    pl.concat([rosters, cut_on_third_team]).write_parquet(rosters_path)
+
+    _rewrite_clean(
+        lake,
+        "pbp_participation",
+        "pbp_participation_2025.parquet",
+        pl.lit("1 RB, 1 TE, 3 WR").alias("offense_personnel"),
+        pl.lit("4 DL, 2 LB, 5 DB").alias("defense_personnel"),
+    )
+
+    build_core_tables(lake)
+
+    lv_tg = pl.read_parquet(lake.core_dir / "team_game.parquet").filter(
+        (pl.col("game_id") == GAME_1) & (pl.col("team") == "LV")
+    )
+    assert lv_tg["team_def_sacks"].item() == 3
+
+    pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    assert pg.filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
+
+    plays_with_part = pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet")
+    count_cols = [
+        "offense_rb_count",
+        "offense_te_count",
+        "offense_wr_count",
+        "defense_dl_count",
+        "defense_lb_count",
+        "defense_db_count",
+    ]
+    assert {col: plays_with_part.schema[col] for col in count_cols} == dict.fromkeys(count_cols, pl.Int32)
+
+    lake.clean_file_path("pbp_participation", "pbp_participation_2025.parquet").unlink()
+    build_core_tables(lake)
+    plays_without_part = pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet")
+    assert {col: plays_without_part.schema[col] for col in count_cols} == dict.fromkeys(count_cols, pl.Int32)

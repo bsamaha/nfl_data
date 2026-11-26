@@ -281,15 +281,18 @@ def dst_points_sql(
     rules: DraftKingsRules | None = None,
     *,
     alias: str = "",
-    offensive_fumble_recovery_tds_expr: str = "0",
+    offensive_fumble_recovery_tds_expr: str | None = None,
 ) -> str:
     """DuckDB SQL expression for DraftKings DST points (`NULL` when `points_allowed_excluding_offense` is NULL, non-finite, or negative)."""
     d = _resolve_rules(rules).dst
     p = _col_prefix(alias)
     pa_col = f"{p}points_allowed_excluding_offense"
-    dst_fr_tds = (
-        f"({_sql_col(p, 'fumble_recovery_tds')} - CAST(coalesce({offensive_fumble_recovery_tds_expr}, 0) AS DOUBLE))"
+    off_fr_expr = (
+        f"{p}offensive_fumble_recovery_tds"
+        if offensive_fumble_recovery_tds_expr is None
+        else offensive_fumble_recovery_tds_expr
     )
+    dst_fr_tds = f"({_sql_col(p, 'fumble_recovery_tds')} - CAST(coalesce({off_fr_expr}, 0) AS DOUBLE))"
     blocked_kicks = (
         f"({_sql_col(p, 'def_punt_blocks')} + {_sql_col(p, 'def_pat_blocks')} + {_sql_col(p, 'def_fg_blocks')})"
     )
@@ -308,7 +311,7 @@ def dst_points_sql(
     bracket_clauses.append("ELSE CAST(NULL AS DOUBLE)")
     pa_case = "(CASE " + " ".join(bracket_clauses) + " END)"
     return (
-        f"({_sql_double(d.sacks)} * {_sql_col(p, 'def_sacks')}"
+        f"({_sql_double(d.sacks)} * {_sql_col(p, 'team_def_sacks')}"
         f" + {_sql_double(d.interceptions)} * {_sql_col(p, 'def_interceptions')}"
         f" + {_sql_double(d.fumble_recoveries)} * {_sql_col(p, 'fumble_recovery_opp')}"
         f" + {_sql_double(d.safeties)} * {_sql_col(p, 'def_safeties')}"

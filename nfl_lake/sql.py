@@ -83,7 +83,7 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
 
     Each row keeps its `pfr_id`, which PFR advanced stats also key on. Because upstream `players.pfr_id` reuses a few
     ids across namesakes and opponent rosters can collide, resolution prefers that week's own-team roster, gates
-    `player.pfr_id` on career span, non-`CUT` third-team roster listings, and OL/defense mismatches, then falls back
+    `player.pfr_id` on career span, third-team roster listings, and OL/defense mismatches, then falls back
     to unique same-team name matches in game stats or that week's roster (section 2.8 of docs/DATA_VERIFICATION.md).
     """
     snaps = sql_path(clean_dir / "snap_counts" / "*.parquet")
@@ -131,7 +131,6 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
                                  NOT EXISTS (
                                      SELECT 1 FROM roster r
                                      WHERE r.season = listing.season AND r.week = listing.week AND r.gsis_id = p.gsis_id
-                                       AND r.status IS DISTINCT FROM 'CUT'
                                  )
                                  AND NOT (
                                      listing.season >= {STRICT_MIN_SEASON}

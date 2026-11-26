@@ -97,7 +97,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "pat_made": [2, 3, 2, 1],
                 **_filler(
                     "fg_att pat_att def_tds special_teams_tds fumble_recovery_tds rushing_2pt_conversions "
-                    "receiving_2pt_conversions def_2pt_made def_safeties def_sacks def_interceptions",
+                    "receiving_2pt_conversions def_2pt_made def_safeties def_sacks sacks_suffered def_interceptions",
                     0,
                     4,
                 ),
