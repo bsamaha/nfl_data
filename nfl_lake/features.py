@@ -362,19 +362,32 @@ def _build_team_game_features_table(
         ),
         pos_allowed_agg AS (
             SELECT
-                pg.game_id,
-                pg.opponent AS def_team,
-                sum({dk_off_expr}) FILTER (WHERE pg.roster_position = 'QB') AS qb_dk_allowed,
-                sum({dk_off_expr}) FILTER (WHERE pg.roster_position = 'RB') AS rb_dk_allowed,
-                sum(CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE)) FILTER (WHERE pg.roster_position = 'RB') AS rb_rush_yds_allowed,
-                sum(CAST(coalesce(pg.targets, 0) AS DOUBLE)) FILTER (WHERE pg.roster_position = 'RB') AS rb_targets_allowed,
-                sum({dk_off_expr}) FILTER (WHERE pg.roster_position = 'WR') AS wr_dk_allowed,
-                sum(CAST(coalesce(pg.targets, 0) AS DOUBLE)) FILTER (WHERE pg.roster_position = 'WR') AS wr_targets_allowed,
-                sum({dk_off_expr}) FILTER (WHERE pg.roster_position = 'TE') AS te_dk_allowed,
-                sum(CAST(coalesce(pg.targets, 0) AS DOUBLE)) FILTER (WHERE pg.roster_position = 'TE') AS te_targets_allowed
-            FROM read_parquet('{sql_path(player_game_path)}') pg
-            WHERE pg.season >= {_LOOKBACK_MIN_SEASON}
-            GROUP BY pg.game_id, pg.opponent
+                game_id,
+                def_team,
+                sum(dk_points) FILTER (WHERE classic_position = 'QB') AS qb_dk_allowed,
+                sum(dk_points) FILTER (WHERE classic_position = 'RB') AS rb_dk_allowed,
+                sum(rushing_yards) FILTER (WHERE classic_position = 'RB') AS rb_rush_yds_allowed,
+                sum(targets) FILTER (WHERE classic_position = 'RB') AS rb_targets_allowed,
+                sum(dk_points) FILTER (WHERE classic_position = 'WR') AS wr_dk_allowed,
+                sum(targets) FILTER (WHERE classic_position = 'WR') AS wr_targets_allowed,
+                sum(dk_points) FILTER (WHERE classic_position = 'TE') AS te_dk_allowed,
+                sum(targets) FILTER (WHERE classic_position = 'TE') AS te_targets_allowed
+            FROM (
+                SELECT
+                    pg.game_id,
+                    pg.opponent AS def_team,
+                    {dk_off_expr} AS dk_points,
+                    CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE) AS rushing_yards,
+                    CAST(coalesce(pg.targets, 0) AS DOUBLE) AS targets,
+                    CASE
+                        WHEN pg.roster_position IS NOT NULL THEN pg.roster_position
+                        WHEN pg.career_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                        WHEN pg.career_position IN ('QB', 'WR', 'TE') THEN pg.career_position
+                    END AS classic_position
+                FROM read_parquet('{sql_path(player_game_path)}') pg
+                WHERE pg.season >= {_LOOKBACK_MIN_SEASON}
+            )
+            GROUP BY game_id, def_team
         ),
         played_team_stats AS (
             SELECT
