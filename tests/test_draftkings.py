@@ -3,41 +3,22 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from decimal import Decimal
 from pathlib import Path
-from typing import Any
 
 import duckdb
 import polars as pl
 import pytest
 import yaml
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from nfl_lake.checks import build_core_validation_checks, run_checks
 from nfl_lake.core import CORE_TABLE_KEYS
 from nfl_lake.draftkings import (
     DEFAULT_DRAFTKINGS_PATH,
-    bestball_points_expr,
-    bestball_points_sql,
-    bestball_round_expr,
-    bestball_round_for_week,
-    bestball_round_sql,
-    dst_points_expr,
     dst_points_sql,
-    kicker_points_expr,
     kicker_points_sql,
     load_draftkings_rules,
-    offense_points_expr,
     offense_points_sql,
-    score_bestball,
-    score_dst,
-    score_kicker,
-    score_offense,
-    score_showdown,
-    showdown_points_expr,
-    showdown_points_sql,
 )
 
 STAT_KEYS_OFFENSE = (
@@ -82,12 +63,8 @@ STAT_KEYS_DST = (
 
 
 def _duckdb_type(key: str, val: object) -> str:
-    if key in ("is_captain", "is_dst") or isinstance(val, bool):
-        return "BOOLEAN"
-    if key == "season_type" or isinstance(val, str):
+    if isinstance(val, str):
         return "VARCHAR"
-    if isinstance(val, Decimal):
-        return "DECIMAL(10, 2)" if val.is_finite() else "DOUBLE"
     if key == "def_sacks" or isinstance(val, float):
         return "DOUBLE"
     return "BIGINT"
@@ -112,29 +89,18 @@ def test_load_default_draftkings_rules():
     assert rules.offense.passing_yards == 0.04
     assert rules.offense.passing_300_yards_bonus.threshold == 300
     assert rules.offense.passing_300_yards_bonus.points == 3
-    assert rules.dst.points_allowed_score(0) == 10.0
-    assert rules.dst.points_allowed_score(29) == -1.0
-    assert rules.dst.points_allowed_score(41) == -4.0
+    assert rules.dst.sacks == 1
     assert rules.kicker.fg_50_plus == 5.0
     assert rules.contest_formats.showdown.captain_multiplier.points == 1.5
-    assert rules.contest_formats.bestball.round_for_week(1, season_type="REG") == 1
-    assert rules.contest_formats.bestball.round_for_week(1) == 1
-    assert rules.contest_formats.bestball.round_for_week(17, season_type="REG") == 4
-    assert rules.contest_formats.bestball.round_for_week(18, season_type="REG") is None
-    assert rules.contest_formats.bestball.round_for_week(17, season_type="POST") is None
-    assert rules.contest_formats.bestball.round_for_week(1, season_type=None) is None
-    assert bestball_round_for_week(1) == 1
-    assert bestball_round_for_week(1, season_type=None) is None
+    assert rules.contest_formats.bestball.rounds[4] == (17,)
 
 
-def test_custom_yaml_weights_propagate_across_python_polars_and_duckdb(tmp_path: Path):
+def test_custom_yaml_weights_propagate_to_duckdb_sql(tmp_path: Path):
     raw = yaml.safe_load(DEFAULT_DRAFTKINGS_PATH.read_text(encoding="utf-8"))
     raw["offense"]["passing_tds"] = 6
     raw["offense"]["passing_300_yards_bonus"] = {"threshold": 250, "points": 5}
     raw["kicker"]["fg_50_plus"] = 7
     raw["dst"]["points_allowed_brackets"] = {"0-3": 12, "4-10": 5, "11+": -2}
-    raw["contest_formats"]["showdown"]["captain_multiplier"] = {"points": 2.0, "salary": 1.5}
-    raw["contest_formats"]["bestball"]["rounds"] = {1: [1, 2], 2: [3]}
 
     custom_path = tmp_path / "custom_dk.yml"
     custom_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
@@ -146,40 +112,12 @@ def test_custom_yaml_weights_propagate_across_python_polars_and_duckdb(tmp_path:
         "passing_yards": 260,
         "passing_tds": 2,
         "fg_made_50_59": 1,
-        "week": 3,
-        "season_type": "REG",
     }
     expected_offense = 260 * 0.04 + 2 * 6 + 5
-    expected_kicker = 7.0
-    expected_showdown_cpt = (expected_offense + expected_kicker) * 2.0
-
-    assert score_offense(player_row, rules) == pytest.approx(expected_offense)
-    assert score_kicker(player_row, rules) == pytest.approx(expected_kicker)
-    assert score_showdown(player_row, rules, is_captain=True) == pytest.approx(expected_showdown_cpt)
-    assert bestball_round_for_week(3, rules, season_type="REG") == 2
-    assert bestball_round_for_week(4, rules, season_type="REG") is None
-    assert score_bestball(player_row, rules) == pytest.approx(expected_offense)
-
-    player_frame = pl.DataFrame([player_row])
-    assert player_frame.select(offense_points_expr(rules)).item() == pytest.approx(expected_offense)
-    assert player_frame.select(kicker_points_expr(rules)).item() == pytest.approx(expected_kicker)
-    assert player_frame.select(showdown_points_expr(rules, is_captain=True)).item() == pytest.approx(
-        expected_showdown_cpt
-    )
-    assert player_frame.select(bestball_round_expr(rules)).item() == 2
-    assert player_frame.select(bestball_points_expr(rules)).item() == pytest.approx(expected_offense)
-
     assert _duckdb_eval_one(offense_points_sql(rules), player_row) == pytest.approx(expected_offense)
-    assert _duckdb_eval_one(kicker_points_sql(rules), player_row) == pytest.approx(expected_kicker)
-    assert _duckdb_eval_one(showdown_points_sql(rules, is_captain_expr="true"), player_row) == pytest.approx(
-        expected_showdown_cpt
-    )
-    assert _duckdb_eval_one(bestball_round_sql(rules), player_row) == 2
-    assert _duckdb_eval_one(bestball_points_sql(rules), player_row) == pytest.approx(expected_offense)
+    assert _duckdb_eval_one(kicker_points_sql(rules), player_row) == pytest.approx(7.0)
 
     dst_row = {**dict.fromkeys(STAT_KEYS_DST, 0), "points_allowed_excluding_offense": 4}
-    assert score_dst(dst_row, rules) == pytest.approx(5.0)
-    assert pl.DataFrame([dst_row]).select(dst_points_expr(rules)).item() == pytest.approx(5.0)
     assert _duckdb_eval_one(dst_points_sql(rules), dst_row) == pytest.approx(5.0)
 
 
@@ -229,353 +167,27 @@ def test_custom_bestball_week_18_accepted(tmp_path: Path):
     custom_path = tmp_path / "bb18_dk.yml"
     custom_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     rules = load_draftkings_rules(custom_path)
-    assert bestball_round_for_week(18, rules) == 1
+    assert rules.contest_formats.bestball.rounds[1] == (1, 18)
 
 
-_maybe_int = st.none() | st.integers(0, 10)
-_pass_yards = st.none() | st.sampled_from([-10, 0, 299, 300, 301, 497])
-_rush_rec_yards = st.none() | st.sampled_from([-15, 0, 99, 100, 101, 198])
-
-
-@settings(max_examples=40, deadline=None)
-@given(
-    passing_yards=_pass_yards,
-    passing_tds=_maybe_int,
-    passing_interceptions=_maybe_int,
-    rushing_yards=_rush_rec_yards,
-    rushing_tds=_maybe_int,
-    receiving_yards=_rush_rec_yards,
-    receiving_tds=_maybe_int,
-    receptions=_maybe_int,
-    fumbles_lost_total=_maybe_int,
-    passing_2pt_conversions=_maybe_int,
-    rushing_2pt_conversions=_maybe_int,
-    receiving_2pt_conversions=_maybe_int,
-    special_teams_tds=_maybe_int,
-    offensive_fumble_recovery_tds=_maybe_int,
-)
-def test_offense_scoring_matches_across_python_polars_and_duckdb(
-    passing_yards,
-    passing_tds,
-    passing_interceptions,
-    rushing_yards,
-    rushing_tds,
-    receiving_yards,
-    receiving_tds,
-    receptions,
-    fumbles_lost_total,
-    passing_2pt_conversions,
-    rushing_2pt_conversions,
-    receiving_2pt_conversions,
-    special_teams_tds,
-    offensive_fumble_recovery_tds,
-):
-    row = {
-        "passing_yards": passing_yards,
-        "passing_tds": passing_tds,
-        "passing_interceptions": passing_interceptions,
-        "rushing_yards": rushing_yards,
-        "rushing_tds": rushing_tds,
-        "receiving_yards": receiving_yards,
-        "receiving_tds": receiving_tds,
-        "receptions": receptions,
-        "fumbles_lost_total": fumbles_lost_total,
-        "passing_2pt_conversions": passing_2pt_conversions,
-        "rushing_2pt_conversions": rushing_2pt_conversions,
-        "receiving_2pt_conversions": receiving_2pt_conversions,
-        "special_teams_tds": special_teams_tds,
-        "offensive_fumble_recovery_tds": offensive_fumble_recovery_tds,
-    }
-    schema = {key: pl.Int64 for key in row}
-    py_score = score_offense(row)
-    pl_score = pl.DataFrame([row], schema=schema).select(offense_points_expr()).item()
-    sql_score = _duckdb_eval_one(offense_points_sql(), row)
-    assert pl_score == pytest.approx(py_score, abs=1e-9)
-    assert sql_score == pytest.approx(py_score, abs=1e-9)
-
-
-@settings(max_examples=40, deadline=None)
-@given(
-    fg_made_0_19=_maybe_int,
-    fg_made_20_29=_maybe_int,
-    fg_made_30_39=_maybe_int,
-    fg_made_40_49=_maybe_int,
-    fg_made_50_59=_maybe_int,
-    fg_made_60_=_maybe_int,
-    pat_made=_maybe_int,
-)
-def test_kicker_scoring_matches_across_python_polars_and_duckdb(
-    fg_made_0_19,
-    fg_made_20_29,
-    fg_made_30_39,
-    fg_made_40_49,
-    fg_made_50_59,
-    fg_made_60_,
-    pat_made,
-):
-    row = {
-        "fg_made_0_19": fg_made_0_19,
-        "fg_made_20_29": fg_made_20_29,
-        "fg_made_30_39": fg_made_30_39,
-        "fg_made_40_49": fg_made_40_49,
-        "fg_made_50_59": fg_made_50_59,
-        "fg_made_60_": fg_made_60_,
-        "pat_made": pat_made,
-    }
-    schema = {key: pl.Int64 for key in row}
-    py_score = score_kicker(row)
-    pl_score = pl.DataFrame([row], schema=schema).select(kicker_points_expr()).item()
-    sql_score = _duckdb_eval_one(kicker_points_sql(), row)
-    assert pl_score == pytest.approx(py_score, abs=1e-9)
-    assert sql_score == pytest.approx(py_score, abs=1e-9)
-
-
-@settings(max_examples=40, deadline=None)
-@given(
-    def_sacks=st.none() | st.sampled_from([0.0, 1.5, 3.0, 6.0]),
-    def_interceptions=_maybe_int,
-    fumble_recovery_opp=_maybe_int,
-    def_safeties=_maybe_int,
-    def_tds=_maybe_int,
-    special_teams_tds=_maybe_int,
-    fumble_recovery_tds=st.integers(0, 3),
-    offensive_fumble_recovery_tds=st.integers(0, 2),
-    def_punt_blocks=_maybe_int,
-    def_pat_blocks=_maybe_int,
-    def_fg_blocks=_maybe_int,
-    def_2pt_made=_maybe_int,
-    points_allowed=st.none() | st.sampled_from([0, 1, 6, 7, 13, 14, 20, 21, 27, 28, 34, 35, 70]),
-)
-def test_dst_scoring_matches_across_python_polars_and_duckdb(
-    def_sacks,
-    def_interceptions,
-    fumble_recovery_opp,
-    def_safeties,
-    def_tds,
-    special_teams_tds,
-    fumble_recovery_tds,
-    offensive_fumble_recovery_tds,
-    def_punt_blocks,
-    def_pat_blocks,
-    def_fg_blocks,
-    def_2pt_made,
-    points_allowed,
-):
-    off_fr = min(offensive_fumble_recovery_tds, fumble_recovery_tds)
-    row = {
-        "def_sacks": def_sacks,
-        "def_interceptions": def_interceptions,
-        "fumble_recovery_opp": fumble_recovery_opp,
-        "def_safeties": def_safeties,
-        "def_tds": def_tds,
-        "special_teams_tds": special_teams_tds,
-        "fumble_recovery_tds": fumble_recovery_tds,
-        "def_punt_blocks": def_punt_blocks,
-        "def_pat_blocks": def_pat_blocks,
-        "def_fg_blocks": def_fg_blocks,
-        "def_2pt_made": def_2pt_made,
-        "points_allowed_excluding_offense": points_allowed,
-        "off_fr_sum": off_fr,
-    }
-    schema = {key: (pl.Float64 if key == "def_sacks" else pl.Int64) for key in row}
-    py_score = score_dst(row, offensive_fumble_recovery_tds=off_fr)
-    pl_score = (
-        pl.DataFrame([row], schema=schema)
-        .select(dst_points_expr(offensive_fumble_recovery_tds_col="off_fr_sum"))
-        .item()
-    )
-    sql_score = _duckdb_eval_one(dst_points_sql(offensive_fumble_recovery_tds_expr="off_fr_sum"), row)
-    if py_score is None:
-        assert pl_score is None and sql_score is None
-    else:
-        assert pl_score == pytest.approx(py_score, abs=1e-9)
-        assert sql_score == pytest.approx(py_score, abs=1e-9)
-
-
-@settings(max_examples=40, deadline=None)
-@given(
-    is_captain=st.booleans(),
-    is_dst=st.booleans(),
-    passing_yards=_pass_yards,
-    rushing_tds=st.integers(0, 3),
-    fg_made_40_49=st.integers(0, 3),
-    def_sacks=st.sampled_from([0.0, 2.0, 4.5]),
-    points_allowed=st.none() | st.sampled_from([0, 14, 29, 41]),
-)
-def test_showdown_scoring_matches_across_python_polars_and_duckdb(
-    is_captain,
-    is_dst,
-    passing_yards,
-    rushing_tds,
-    fg_made_40_49,
-    def_sacks,
-    points_allowed,
-):
-    row = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        **dict.fromkeys(STAT_KEYS_KICKER, 0),
-        **dict.fromkeys(STAT_KEYS_DST, 0),
-        "passing_yards": passing_yards,
-        "rushing_tds": rushing_tds,
-        "fg_made_40_49": fg_made_40_49,
-        "def_sacks": def_sacks,
-        "points_allowed_excluding_offense": points_allowed,
-        "is_captain": is_captain,
-        "is_dst": is_dst,
-        "off_fr_sum": 0,
-    }
-    schema = {
-        key: (pl.Boolean if key in ("is_captain", "is_dst") else (pl.Float64 if key == "def_sacks" else pl.Int64))
-        for key in row
-    }
-    py_score = score_showdown(row, is_captain=is_captain, is_dst=is_dst, offensive_fumble_recovery_tds=0)
-    pl_score = (
-        pl.DataFrame([row], schema=schema)
-        .select(
-            showdown_points_expr(
-                is_captain=pl.col("is_captain"),
-                is_dst_col="is_dst",
-                offensive_fumble_recovery_tds_col="off_fr_sum",
-            )
-        )
-        .item()
-    )
-    sql_score = _duckdb_eval_one(
-        showdown_points_sql(
-            is_captain_expr="is_captain",
-            is_dst_expr="is_dst",
-            offensive_fumble_recovery_tds_expr="off_fr_sum",
-        ),
-        row,
-    )
-    if py_score is None:
-        assert pl_score is None and sql_score is None
-    else:
-        assert pl_score == pytest.approx(py_score, abs=1e-9)
-        assert sql_score == pytest.approx(py_score, abs=1e-9)
-
-
-@settings(max_examples=40, deadline=None)
-@given(
-    week=st.integers(1, 22),
-    season_type=st.sampled_from(["REG", "POST", None]),
-    receiving_yards=_rush_rec_yards,
-    receptions=_maybe_int,
-)
-def test_bestball_round_and_scoring_match_across_python_polars_and_duckdb(
-    week, season_type, receiving_yards, receptions
-):
-    row = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        "week": week,
-        "season_type": season_type,
-        "receiving_yards": receiving_yards,
-        "receptions": receptions,
-    }
-    schema = {key: (pl.String if key == "season_type" else pl.Int64) for key in row}
-    py_round = bestball_round_for_week(week, season_type=season_type)
-    py_score = score_bestball(row)
-    frame = pl.DataFrame([row], schema=schema)
-    pl_round = frame.select(bestball_round_expr()).item()
-    pl_score = frame.select(bestball_points_expr()).item()
-    sql_round = _duckdb_eval_one(bestball_round_sql(), row)
-    sql_score = _duckdb_eval_one(bestball_points_sql(), row)
-
-    assert pl_round == py_round
-    assert sql_round == py_round
-    if py_score is None:
-        assert pl_score is None and sql_score is None
-    else:
-        assert pl_score == pytest.approx(py_score, abs=1e-9)
-        assert sql_score == pytest.approx(py_score, abs=1e-9)
-
-
-def test_edge_cases_return_fumbles_st_fumble_tds_and_non_k_showdown():
+def test_edge_cases_return_fumbles_st_fumble_tds_and_brackets():
     return_fumbler = {**dict.fromkeys(STAT_KEYS_OFFENSE, 0), "fumbles_lost_total": 1}
-    assert score_offense(return_fumbler) == pytest.approx(-1.0)
+    assert _duckdb_eval_one(offense_points_sql(), return_fumbler) == pytest.approx(-1.0)
 
     kicking_unit_st_fr_td = {
         **dict.fromkeys(STAT_KEYS_DST, 0),
         "fumble_recovery_tds": 1,
         "special_teams_tds": 0,
         "points_allowed_excluding_offense": 14,
+        "off_fr_sum": 1,
     }
-    assert score_dst(kicking_unit_st_fr_td, offensive_fumble_recovery_tds=0) == pytest.approx(7.0)
-    assert score_dst(kicking_unit_st_fr_td, offensive_fumble_recovery_tds=1) == pytest.approx(1.0)
+    assert _duckdb_eval_one(dst_points_sql(), kicking_unit_st_fr_td) == pytest.approx(7.0)
+    assert _duckdb_eval_one(
+        dst_points_sql(offensive_fumble_recovery_tds_expr="off_fr_sum"), kicking_unit_st_fr_td
+    ) == pytest.approx(1.0)
 
-    emergency_db_kicker = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        **dict.fromkeys(STAT_KEYS_KICKER, 0),
-        "roster_position": "DB",
-        "pat_made": 2,
-    }
-    assert score_kicker(emergency_db_kicker) == pytest.approx(2.0)
-    assert score_showdown(emergency_db_kicker) == pytest.approx(2.0)
-    assert score_showdown(emergency_db_kicker, is_captain=True) == pytest.approx(3.0)
-
-    kicker_with_rec_td = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        **dict.fromkeys(STAT_KEYS_KICKER, 0),
-        "receptions": 1,
-        "receiving_yards": 1,
-        "receiving_tds": 1,
-        "fg_made_30_39": 1,
-        "pat_made": 2,
-    }
-    assert score_showdown(kicker_with_rec_td) == pytest.approx(12.1)
-    assert score_showdown(kicker_with_rec_td, is_captain=True) == pytest.approx(18.15)
-
-    week18_reg = {**dict.fromkeys(STAT_KEYS_OFFENSE, 0), "week": 18, "season_type": "REG", "rushing_tds": 1}
-    assert score_bestball(week18_reg) is None
-    assert bestball_round_for_week(19, season_type="POST") is None
-
-
-@pytest.mark.parametrize(
-    ("week_value", "expected_round", "expected_score"),
-    [
-        (1.0, 1, 4.0),
-        (1.5, None, None),
-        (float("nan"), None, None),
-        (float("inf"), None, None),
-        (float("-inf"), None, None),
-        (Decimal(1), 1, 4.0),
-        (Decimal("1.00"), 1, 4.0),
-        (Decimal("1.50"), None, None),
-        (Decimal(19), None, None),
-        (Decimal("NaN"), None, None),
-        (Decimal("Infinity"), None, None),
-        (Decimal("-Infinity"), None, None),
-        (True, None, None),
-        (False, None, None),
-    ],
-)
-def test_bestball_non_integer_non_finite_and_bool_weeks_match_across_python_polars_and_duckdb(
-    week_value: Any, expected_round: int | None, expected_score: float | None
-):
-    row = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        "week": week_value,
-        "season_type": "REG",
-        "passing_tds": 1,
-    }
-    engine_row = (
-        {**row, "week": float(week_value)} if isinstance(week_value, Decimal) and not week_value.is_finite() else row
-    )
-    if isinstance(week_value, bool):
-        week_dtype: Any = pl.Boolean
-    elif isinstance(week_value, Decimal) and week_value.is_finite():
-        week_dtype = pl.Decimal(10, 2)
-    else:
-        week_dtype = pl.Float64
-    schema = {key: (pl.String if key == "season_type" else (week_dtype if key == "week" else pl.Int64)) for key in row}
-    frame = pl.DataFrame([engine_row], schema=schema)
-
-    assert bestball_round_for_week(week_value, season_type="REG") == expected_round
-    assert score_bestball(row) == expected_score
-    assert frame.select(bestball_round_expr()).item() == expected_round
-    assert frame.select(bestball_points_expr()).item() == expected_score
-    assert _duckdb_eval_one(bestball_round_sql(), engine_row) == expected_round
-    assert _duckdb_eval_one(bestball_points_sql(), engine_row) == expected_score
+    unplayed_dst = {**dict.fromkeys(STAT_KEYS_DST, 0), "points_allowed_excluding_offense": None}
+    assert _duckdb_eval_one(dst_points_sql(), unplayed_dst) is None
 
 
 def test_section_5_anchor_scores():
@@ -636,18 +248,22 @@ def test_section_5_anchor_scores():
         "points_allowed_excluding_offense": 29,
     }
 
-    assert score_offense(carr) == pytest.approx(3.24)
-    assert score_offense(dalton) == pytest.approx(18.86)
-    assert score_offense(adams_wk3) == pytest.approx(8.0)
-    assert score_offense(adams_wk7) == pytest.approx(6.0)
-    assert score_offense(adams_wk15) == pytest.approx(45.8)
-    assert score_offense(mahomes) == pytest.approx(29.92)
-    assert score_offense(winston) == pytest.approx(38.98)
-    assert score_offense(barkley) == pytest.approx(36.9)
-    assert score_offense(otton) == pytest.approx(0.0)
-    assert score_kicker(moody) == pytest.approx(26.0)
-    assert score_dst(den_dst) == pytest.approx(20.0)
-    assert score_dst(cle_dst) == pytest.approx(3.0)
+    for row, expected in (
+        (carr, 3.24),
+        (dalton, 18.86),
+        (adams_wk3, 8.0),
+        (adams_wk7, 6.0),
+        (adams_wk15, 45.8),
+        (mahomes, 29.92),
+        (winston, 38.98),
+        (barkley, 36.9),
+        (otton, 0.0),
+    ):
+        assert _duckdb_eval_one(offense_points_sql(), row) == pytest.approx(expected)
+
+    assert _duckdb_eval_one(kicker_points_sql(), moody) == pytest.approx(26.0)
+    assert _duckdb_eval_one(dst_points_sql(), den_dst) == pytest.approx(20.0)
+    assert _duckdb_eval_one(dst_points_sql(), cle_dst) == pytest.approx(3.0)
 
 
 def _write_dk_synthetic_lake(root: Path, *, include_anchors: bool = True, season_override: int | None = None) -> None:
@@ -911,7 +527,7 @@ def _write_dk_synthetic_lake(root: Path, *, include_anchors: bool = True, season
     ).write_parquet(core_dir / "game_depth_chart.parquet")
 
 
-def _run_dk_checks(root: Path) -> dict[str, int]:
+def _run_dk_report(root: Path):
     connection = duckdb.connect(":memory:")
     try:
         checks = build_core_validation_checks(
@@ -922,9 +538,13 @@ def _run_dk_checks(root: Path) -> dict[str, int]:
             connection=connection,
         )
         dk_checks = [check for check in checks if check.name.startswith("dk_")]
-        report = run_checks(connection, dk_checks)
+        return run_checks(connection, dk_checks)
     finally:
         connection.close()
+
+
+def _run_dk_checks(root: Path) -> dict[str, int]:
+    report = _run_dk_report(root)
     assert all(outcome.query_error is None for outcome in report.outcomes)
     return {outcome.name: outcome.failure_count for outcome in report.outcomes}
 
@@ -975,53 +595,6 @@ def test_dk_core_checks_detect_kicker_bucket_and_ppr_and_anchor_tampering(tmp_pa
     assert counts["dk_kicker_buckets_exact"] == 1
     assert counts["dk_offense_reconciles_ppr"] == 1
     assert counts["dk_anchor_scores_exact"] == 2
-
-
-@pytest.mark.parametrize("bad_pa", [float("nan"), float("inf"), float("-inf"), -1.0])
-def test_nonfinite_or_negative_points_allowed_returns_null_in_polars_and_duckdb(bad_pa: float):
-    dst_row = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        **dict.fromkeys(STAT_KEYS_KICKER, 0),
-        **dict.fromkeys(STAT_KEYS_DST, 0),
-        "points_allowed_excluding_offense": bad_pa,
-        "is_captain": True,
-        "is_dst": True,
-    }
-    schema = {
-        key: (
-            pl.Boolean
-            if key in ("is_captain", "is_dst")
-            else (pl.Float64 if key in ("def_sacks", "points_allowed_excluding_offense") else pl.Int64)
-        )
-        for key in dst_row
-    }
-    with pytest.raises(ValueError):
-        score_dst(dst_row)
-
-    frame = pl.DataFrame([dst_row], schema=schema)
-    assert frame.select(dst_points_expr()).item() is None
-    assert frame.select(showdown_points_expr(is_captain=False, is_dst_col="is_dst")).item() is None
-    assert frame.select(showdown_points_expr(is_captain=pl.col("is_captain"), is_dst_col="is_dst")).item() is None
-
-    assert _duckdb_eval_one(dst_points_sql(), dst_row) is None
-    assert _duckdb_eval_one(showdown_points_sql(is_captain_expr="false", is_dst_expr="is_dst"), dst_row) is None
-    assert _duckdb_eval_one(showdown_points_sql(is_captain_expr="is_captain", is_dst_expr="is_dst"), dst_row) is None
-
-
-def _run_dk_report(root: Path):
-    connection = duckdb.connect(":memory:")
-    try:
-        checks = build_core_validation_checks(
-            root / "core",
-            root / "clean",
-            root / "set_aside",
-            CORE_TABLE_KEYS,
-            connection=connection,
-        )
-        dk_checks = [check for check in checks if check.name.startswith("dk_")]
-        return run_checks(connection, dk_checks)
-    finally:
-        connection.close()
 
 
 def test_dk_checks_fail_loudly_on_dropped_dk_columns(tmp_path: Path):

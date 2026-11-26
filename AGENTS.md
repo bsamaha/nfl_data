@@ -62,7 +62,7 @@ Do not raise these again in a review:
 - `tests/test_rules_for_tests.py` is a blunt check on purpose; change it when it actually misfires.
 - No tests for inputs nothing produces (Unicode digits, `+2024` as a season).
 - The data licence is documented in `README.md`, and it matters only if the data is redistributed.
-- For when a later step needs them: reader-safe publishing on Windows, lock liveness, HTTP 429 handling, `--if-stale`, run records for `build-core`, a DuckDB catalog and versioned snapshots for consumers.
+- For when a later step needs them: reader-safe publishing on Windows, HTTP 429 handling, `--if-stale`, and run records for `build-core`.
 
 ## Reviewing
 
@@ -81,11 +81,13 @@ Do not raise these again in a review:
   - `checks.py`: the DuckDB check runner and the clean-layer and core checks.
   - `changes.py`: what a core build changes against the published tables.
   - `sql.py`: shared DuckDB SQL helpers and constants used by `core`, `checks`, and `changes`.
+  - `query.py`: read-only UTC DuckDB view catalog (`core`, `clean`, `set_aside`), `query`, and `profile`.
+  - `draftkings.py`: DraftKings scoring weights loader and DuckDB SQL expressions read from `catalog/draftkings.yml`.
   - `contract.py`: key rules.
   - `source.py`: the GitHub and local-folder sources.
-  - `store.py`: paths and manifests.
+  - `store.py`: paths, manifests, and consumer snapshots.
   - `catalog.py`: the catalog model.
-- `catalog/datasets.yml`: one contract per dataset. `catalog/draftkings.yml`: scoring rules that no code reads yet.
+- `catalog/datasets.yml`: one contract per dataset. `catalog/draftkings.yml`: DraftKings scoring and lineup rules read by `nfl_lake/draftkings.py`.
 - `docs/SOURCE_INVENTORY.md`: what each nflverse file holds, and the core tables.
 - `docs/DATA_VERIFICATION.md`: the measured numbers behind the core checks, team-code and join maps, DraftKings scoring differences, and pinned real games.
 - `.githooks/pre-commit`: the checks a commit must pass.

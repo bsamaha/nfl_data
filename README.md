@@ -14,7 +14,7 @@ The roadmap steps, in order:
 6. First projection.
 7. Rebuild the app.
 
-What works today is ingest (`data/clean/`), normalized core tables (`data/core/`), read-only UTC DuckDB querying and per-season profiling (`connect_lake`, `query`, `profile`), frozen consumer snapshots (`data/snapshots/`, `snapshot create/list/verify`), and DraftKings scoring and publish-time checks (`nfl_lake/draftkings.py` reading `catalog/draftkings.yml`).
+What works today is ingest (`data/clean/`), normalized core tables (`data/core/`), read-only UTC DuckDB querying and per-season profiling (`connect_lake`, `query`, `profile`), frozen consumer snapshots (`data/snapshots/`, `snapshot create/list/verify`), and DraftKings SQL scoring checks (`nfl_lake/draftkings.py` reading `catalog/draftkings.yml`).
 
 ## Install and test
 
@@ -117,7 +117,7 @@ uv run python -m nfl_lake build-core
 
 ### Querying
 
-Use `connect_lake(root_dir=None, *, snapshot=None)` from `nfl_lake.query` to open a read-only UTC DuckDB connection with `core`, `clean`, and `set_aside` schemas pre-registered via `read_parquet(..., union_by_name=true)` across both single-file tables and partitioned tables such as `core.play`. Pass `snapshot="<id>"` to pin queries to an immutable consumer snapshot created with `snapshot create`. The CLI exposes the same catalog and snapshot support for ad-hoc exploration and DraftKings scoring lives in `nfl_lake/draftkings.py` (which loads `catalog/draftkings.yml` and provides Python, Polars, and DuckDB SQL scoring helpers for offense, DST, kicker, Showdown, and Best Ball):
+Use `connect_lake(root_dir=None, *, snapshot=None)` from `nfl_lake.query` to open a read-only UTC DuckDB connection with `core`, `clean`, and `set_aside` schemas pre-registered via `read_parquet(..., union_by_name=true)` across both single-file tables and partitioned tables such as `core.play`. Pass `snapshot="<id>"` to pin queries to an immutable consumer snapshot created with `snapshot create`. The CLI exposes the same catalog and snapshot support for ad-hoc exploration, and `nfl_lake/draftkings.py` loads `catalog/draftkings.yml` and provides DuckDB SQL scoring helpers for offense, DST, and kicker:
 
 ```python
 from nfl_lake.query import connect_lake

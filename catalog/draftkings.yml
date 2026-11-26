@@ -1,11 +1,7 @@
 # DraftKings NFL scoring and lineup rules.
 # Read by `nfl_lake/draftkings.py` as the single source of DraftKings scoring weights and contest rules.
-# The previous team copied the values from the DraftKings rules pages and labelled them 2025-04 (best ball)
-# and 2025-09 (classic, showdown). The offense, dst and classic entries were compared with the text of the
-# NFL Classic rules page on 25 Nov 2026 and agree with it. On 26 Nov 2026 all scoring edge cases (return
-# fumbles lost, special-teams kicking-unit fumble-recovery TDs, punt/kickoff safeties, botched-snap TDs,
-# non-K emergency kickers, Showdown combined scoring, and Best Ball Week 18 exclusion) were verified against
-# the 2016-2026 local lake (`docs/DATA_VERIFICATION.md` Section 4).
+# The offense, dst and classic entries agree with the text of the NFL Classic rules page (25 Nov 2026), and
+# lake edge cases are verified in `docs/DATA_VERIFICATION.md` Section 4.
 
 # Points for offensive players. The same in classic, showdown and best ball.
 offense:
@@ -20,22 +16,14 @@ offense:
   receiving_tds: 6
   receiving_100_yards_bonus: {threshold: 100, points: 3}
   receptions: 1
-  # Reads `player_game.fumbles_lost_total`, which includes punt/kickoff return and aborted/lateral/defensive-return
-  # fumbles lost (448 extra fumbles lost across 445 rows in 2016-2026).
-  fumbles_lost: -1
+  fumbles_lost: -1  # reads `player_game.fumbles_lost_total` (includes return/lateral fumbles lost)
   two_point_conversions: 2  # pass, run or catch
-  # Reads `player_game.special_teams_tds` (punt/kickoff/FG returns, including a returner recovering his own muff,
-  # e.g. 2020_13_PHI_GB); the 11 kicking-unit ST fumble-recovery TDs in 2016-2026 score under DST.
-  return_tds: 6  # punt, kickoff or field goal return
-  # Reads `player_game.offensive_fumble_recovery_tds` (23 scrimmage plays in 2016-2026), not `fumble_recovery_tds`.
-  offensive_fumble_recovery_tds: 6
+  return_tds: 6  # punt, kickoff or field goal return (`player_game.special_teams_tds`)
+  offensive_fumble_recovery_tds: 6  # reads `player_game.offensive_fumble_recovery_tds`
 
 # Team defense and special teams. Used in classic and showdown.
 # A fumble recovery also goes to a team's defense when its offense recovers a fumble by the opposing defense,
 # as after an offensive turnover.
-# DST touchdowns sum `def_tds + special_teams_tds + (fumble_recovery_tds - sum(player_game.offensive_fumble_recovery_tds))`,
-# which equals `def_tds + special_teams_tds + defensive_fumble_recovery_tds` plus kicking-unit special-teams
-# fumble-recovery TDs (11 in 2016-2026) with 0 diffs across all 5,848 2016-2026 team-games.
 dst:
   sacks: 1
   interceptions: 2
@@ -53,21 +41,10 @@ dst:
     "21-27": 0
     "28-34": -1
     "35+": -4
-  # Points allowed are only those given up while the defense or special teams is on the field. The rules list
-  # what counts: rushing, passing and offensive fumble-recovery touchdowns; punt, kickoff and field-goal return
-  # touchdowns; blocked field-goal and blocked punt touchdowns; two-point conversions and extra points, with
-  # no exception for the one after a touchdown that does not count; returns of a two-point or extra-point try;
-  # and field goals. Not listed, so not counted: a touchdown the opponent's defense scores on an interception
-  # or fumble return, and a safety. core/team_game.points_allowed_excluding_offense holds the result.
-  # The rules do not name a safety on a punt or kickoff, or a touchdown off a botched punt or field-goal snap,
-  # where special teams gave up the points. This project leaves both out, as it does every other safety and
-  # fumble-return touchdown: in 2016-2026 `points_allowed_excluding_offense` excludes the 13 punt/kickoff safeties
-  # (4 bracket changes) under `opponent_safety_points` and the 6 botched punt/FG snap TDs (all `play_type = 'run'`,
-  # 6 bracket changes) under `opponent_defensive_td_points`.
+  # Points allowed count only points given up while defense or special teams is on the field (`docs/DATA_VERIFICATION.md` §4.2).
   points_allowed_excludes: [opponent_defensive_td_points, opponent_safety_points]
 
-# Kickers. Used in showdown only. Applies to any player with kicking stats (`fg_att > 0` or `pat_att > 0`),
-# including the 36 non-K rows in 2016-2026 (33 P, 2 DB, 1 RB).
+# Kickers. Used in showdown only; applies to any player with kicking stats (`fg_att > 0` or `pat_att > 0`).
 kicker:
   fg_0_39: 3
   fg_40_49: 4
@@ -81,13 +58,11 @@ contest_formats:
     min_nfl_games: 2
     flex_positions: [RB, WR, TE]
 
-  # Non-DST players score `offense + kicker` combined (12 kicking rows across 11 kickers recorded offensive
-  # attempts/targets in 2016-2026, 7 with non-zero offensive DK points); CPT multiplies both points and salary by 1.5.
   showdown:
     salary_cap: 50000
     captain_multiplier: {points: 1.5, salary: 1.5}
     lineup_slots: {CPT: 1, FLEX: 5}
-    flex_positions: [QB, RB, WR, TE, K, DST]  # CPT takes the same positions
+    flex_positions: [QB, RB, WR, TE, K, DST]  # CPT takes the same positions (`offense + kicker` for non-DST)
 
   # Uses `offense` scoring only across REG weeks 1-17; NFL Week 18 (since 2021) and all postseason weeks are excluded.
   bestball:

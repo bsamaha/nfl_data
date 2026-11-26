@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import polars as pl
 import pytest
@@ -429,3 +430,24 @@ def test_status_shows_scope_notes_and_refresh_verification_time(make_cli, upstre
     legacy_status = cli("status")
     assert command_succeeded(legacy_status)
     assert "run_legacy" in legacy_status.stdout
+
+
+def test_python_module_entrypoint_runs_cli(tmp_path, lake, upstream):
+    catalog_path = tmp_path / "datasets.yml"
+    catalog_path.write_text(yaml.safe_dump(make_catalog(stats=STATS_DATASET_SPEC).model_dump(mode="json")))
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
+    env = {k: v for k, v in os.environ.items() if k not in ("NFL_LAKE_ROOT", "NFL_LAKE_SOURCE_DIR", "LOG_LEVEL")}
+    env["NFL_LAKE_ROOT"] = str(lake.root_dir)
+    env["NFL_LAKE_SOURCE_DIR"] = str(upstream.root_dir)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-m", "nfl_lake", "update", "--catalog", str(catalog_path)],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (lake.root_dir / "clean" / "stats" / STATS_FILENAME).exists()

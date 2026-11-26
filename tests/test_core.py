@@ -2461,3 +2461,48 @@ def test_legacy_quality_report_loads_without_era_fields(lake: LakeStore, monkeyp
     assert loaded.table_profiles["game"].null_rates_since_2016 == {}
     assert loaded.table_profiles["game"].null_rates_latest_season == {}
     main(["status"])
+
+
+def test_core_stat_ranges_valid_catches_impossible_counts(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    spw_path = lake.clean_file_path("stats_player_week", "stats_player_week_2025.parquet")
+    pl.read_parquet(spw_path).with_columns(
+        pl.when(pl.col("player_id") == "00-LVQB")
+        .then(pl.col("attempts") + 5)
+        .otherwise(pl.col("completions"))
+        .alias("completions")
+    ).write_parquet(spw_path)
+
+    with pytest.raises(CoreBuildFailed) as failure:
+        build_core_tables(lake)
+    assert failure.value.report is not None
+    assert "core_stat_ranges_valid" in {outcome.name for outcome in failure.value.report.errors}
+
+
+def test_core_participation_lists_eleven_per_side_warns(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    pbp_path = lake.clean_file_path("pbp", "play_by_play_2025.parquet")
+    pbp = pl.read_parquet(pbp_path)
+    template = pbp.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 1.0))
+    extra_plays = pl.concat([template] * 25).with_columns(
+        pl.Series("play_id", [float(200 + i) for i in range(25)]),
+        pl.lit(0.0).alias("passing_yards"),
+        pl.lit(0, dtype=pbp.schema["pass_touchdown"]).alias("pass_touchdown"),
+    )
+    pl.concat([pbp, extra_plays]).write_parquet(pbp_path)
+
+    part_path = lake.clean_file_path("pbp_participation", "pbp_participation_2025.parquet")
+    part = pl.read_parquet(part_path)
+    extra_part = pl.concat([part.head(1)] * 25).with_columns(
+        pl.Series("play_id", [float(200 + i) for i in range(25)]),
+        pl.lit(10, dtype=part.schema["n_offense"]).alias("n_offense"),
+    )
+    pl.concat([part, extra_part]).write_parquet(part_path)
+
+    summary = build_core_tables(lake)
+    assert summary.published is True
+    warn_names = {w.name: w for w in summary.report.warnings}
+    assert warn_names["core_participation_lists_eleven_per_side"].failure_count == 1
+    report = lake.load_quality_report()
+    assert report is not None
+    assert next(c for c in report.checks if c.name == "core_participation_lists_eleven_per_side").failure_count == 1
