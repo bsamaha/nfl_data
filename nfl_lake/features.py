@@ -859,8 +859,9 @@ def _build_player_game_features_table(
                     dc.dc_classic_position
                 ) AS classic_position,
                 CASE
-                    WHEN ptw.team IS NOT NULL THEN coalesce(pwa.roster_status IN ('ACT', 'INA'), false)
-                    ELSE true
+                    WHEN ptw.team IS NULL OR pwa.roster_status IN ('ACT', 'INA') THEN true
+                    WHEN tg.season = 2016 AND pwa.roster_status IS NOT NULL THEN coalesce(pwa.report_status, '') != 'Out'
+                    ELSE false
                 END AS on_active_roster,
                 pwa.report_status,
                 pwa.practice_status,
