@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -1756,7 +1757,7 @@ def test_recent_missing_game_defers_core_build_and_leaves_published_core_untouch
 
 
 def test_sync_rebuilds_a_damaged_core_and_says_when_a_build_is_only_deferred(
-    lake: LakeStore, tmp_path: Path, monkeypatch
+    lake: LakeStore, tmp_path: Path, monkeypatch, capsys
 ):
     _populate_valid_clean_lake(lake)
     upstream_dir = tmp_path / "upstream"
@@ -1803,9 +1804,12 @@ def test_sync_rebuilds_a_damaged_core_and_says_when_a_build_is_only_deferred(
     )
 
     published_hashes = _hash_core_files(lake)
+    capsys.readouterr()
     with pytest.raises(SystemExit) as exit_info:
         main(["sync", "--catalog", str(catalog_path)])
     assert exit_info.value.code == EXIT_DEFERRED == 3
+    deferred_stderr = capsys.readouterr().err.splitlines()
+    assert any(re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z DEFERRED ", line) for line in deferred_stderr)
     assert _hash_core_files(lake) == published_hashes
 
     (lake.core_dir / "game.parquet").unlink()
@@ -1907,3 +1911,22 @@ def test_missing_profiled_column_blocks_core_build(lake: LakeStore):
         with pytest.raises(CoreBuildFailed):
             build_core_tables(lake, dry_run=dry_run)
     assert not lake.core_dir.exists()
+
+
+def test_build_core_logs_elapsed_progress_for_checks_tables_and_diffs(lake: LakeStore, monkeypatch, capsys):
+    _populate_valid_clean_lake(lake)
+    monkeypatch.setenv("NFL_LAKE_ROOT", str(lake.root_dir))
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+
+    main(["build-core"])
+    capsys.readouterr()
+    main(["build-core", "--dry-run"])
+    progress_lines = capsys.readouterr().err.splitlines()
+
+    assert all(
+        re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[(?:INFO|WARNING)\] ", line) for line in progress_lines
+    )
+    timed_lines = [line for line in progress_lines if re.search(r"\d+\.\d+s", line)]
+    for spec in CORE_TABLE_SPECS:
+        assert any(f"core/{spec.name}" in line and re.search(r"\d+\.\d+s", line) for line in timed_lines)
+    assert len(timed_lines) >= len(CORE_TABLE_SPECS) + 4

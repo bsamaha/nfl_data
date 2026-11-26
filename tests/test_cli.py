@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -323,3 +324,18 @@ def test_sync_dry_run_succeeds_and_continues_past_single_dataset_failure(make_cl
     assert command_refused(sync_result, 1)
     assert (lake.clean_dir / "games" / "games.parquet").exists()
     assert not (lake.clean_dir / "stats" / STATS_FILENAME).exists()
+
+
+def test_stderr_logs_and_errors_carry_full_utc_timestamps(cli, upstream):
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
+    ok_result = cli("update")
+    assert command_succeeded(ok_result), ok_result.output
+    info_lines = [line for line in ok_result.stderr.splitlines() if line]
+    assert info_lines and all(re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[INFO\] ", line) for line in info_lines)
+
+    upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
+    fail_result = cli("update")
+    assert command_refused(fail_result)
+    assert any(
+        re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ERROR ", line) for line in fail_result.stderr.splitlines()
+    )

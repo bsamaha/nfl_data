@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import http.client
 import json
+import logging
 import os
 import time
 import urllib.error
@@ -23,6 +24,7 @@ from typing import NamedTuple, Protocol, TypeVar
 
 from .store import compute_file_sha256, format_utc_iso
 
+logger = logging.getLogger("nfl_lake")
 USER_AGENT = "nfl-lake-ingest"
 DOWNLOAD_CHUNK_BYTES = 1 << 20
 ResultT = TypeVar("ResultT")
@@ -210,7 +212,16 @@ class GitHubReleasesSource:
             except _Transient as error:
                 last_error = error
                 if attempt_number < self.max_attempts:
-                    time.sleep(self.backoff_seconds * attempt_number)
+                    delay_seconds = self.backoff_seconds * attempt_number
+                    logger.warning(
+                        "%s failed (attempt %d/%d): %s; retrying in %.1fs",
+                        operation,
+                        attempt_number,
+                        self.max_attempts,
+                        error,
+                        delay_seconds,
+                    )
+                    time.sleep(delay_seconds)
         raise SourceError(f"failed after {self.max_attempts} attempts while {operation}: {last_error}") from last_error
 
     def _open_request(self, request: urllib.request.Request, operation: str, *, allow_not_modified: bool = False):
@@ -248,11 +259,18 @@ class GitHubReleasesSource:
             headers = self._api_headers(etag=cached_etag)
 
             def read_release_page(
+                page_number: int = page,
                 page_url: str = page_url,
                 headers: dict[str, str] = headers,
                 cached_page: dict | None = cached_page,
                 cached_etag: str | None = cached_etag,
             ) -> tuple[list[dict], str | None]:
+                logger.debug(
+                    "listing %s page %d (If-None-Match=%s)",
+                    self.repo,
+                    page_number,
+                    cached_etag or "none",
+                )
                 page_request = urllib.request.Request(page_url, headers=headers)
                 try:
                     with self._open_request(
@@ -266,9 +284,24 @@ class GitHubReleasesSource:
                             releases = [_slim_release_payload(release_payload) for release_payload in payload]
                         except _NOT_A_LISTING as error:
                             raise _Transient(f"the reply is not a release listing ({type(error).__name__})") from error
-                        return releases, getattr(response, "headers", {}).get("ETag")
+                        response_etag = getattr(response, "headers", {}).get("ETag")
+                        logger.debug(
+                            "listed %s page %d: %d release(s) (ETag=%s)",
+                            self.repo,
+                            page_number,
+                            len(releases),
+                            response_etag or "none",
+                        )
+                        return releases, response_etag
                 except _NotModified:
                     assert cached_page is not None
+                    logger.debug(
+                        "listed %s page %d: 304 Not Modified (ETag=%s, %d cached release(s))",
+                        self.repo,
+                        page_number,
+                        cached_etag,
+                        len(cached_page["releases"]),
+                    )
                     return cached_page["releases"], cached_etag
 
             release_page, response_etag = self._retry_transient_errors(operation, read_release_page)
@@ -281,6 +314,12 @@ class GitHubReleasesSource:
                 own_cached_pages = {url: page for url, page in cached_pages.items() if self._is_own_page(url)}
                 if updated_cache != own_cached_pages and updated_cache:
                     self._save_listing_cache(updated_cache, cached_pages)
+                logger.debug(
+                    "listed %s: %d release(s), %d file(s)",
+                    self.repo,
+                    len(listing),
+                    sum(len(files) for files in listing.values()),
+                )
                 return listing
             page += 1
 
@@ -376,6 +415,12 @@ class LocalFolderSource:
                     sha256=compute_file_sha256(file_path),
                     download_url=file_path.as_uri(),
                 )
+        logger.debug(
+            "listed %s: %d release(s), %d file(s)",
+            self.root_dir,
+            len(listing),
+            sum(len(files) for files in listing.values()),
+        )
         return listing
 
     def fetch(self, upstream_file: UpstreamFile, dest_path: Path) -> FetchResult:

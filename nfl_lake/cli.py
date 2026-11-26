@@ -29,7 +29,7 @@ from .core import (
 )
 from .ingest import UpdateFailed, get_lake_status, run_update, verify_lake
 from .source import GitHubReleasesSource, LocalFolderSource, ReleaseRoutedSource, SourceError, UpstreamSource
-from .store import LakeLocked, LakeStore
+from .store import LakeLocked, LakeStore, format_utc_iso, utc_now
 
 
 class _CurrentStderrHandler(logging.StreamHandler):
@@ -47,7 +47,7 @@ class _CurrentStderrHandler(logging.StreamHandler):
 def _configure_logging() -> None:
     log_level = logging.getLevelNamesMapping().get(os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO)
     handler = _CurrentStderrHandler()
-    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%SZ")
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ")
     formatter.converter = time.gmtime
     handler.setFormatter(formatter)
     lake_logger = logging.getLogger("nfl_lake")
@@ -132,21 +132,25 @@ EXIT_DEFERRED = 3
 
 
 def _exit_with_errors(error_lines: list[str]) -> NoReturn:
+    timestamp = format_utc_iso(utc_now())
     for error_line in error_lines:
-        print(f"ERROR {error_line}", file=sys.stderr)
+        print(f"{timestamp} ERROR {error_line}", file=sys.stderr)
     raise SystemExit(1)
 
 
 def _exit_deferred(lake: LakeStore, deferred: CoreBuildDeferred, update_errors: list[str]) -> NoReturn:
     """Exit with EXIT_DEFERRED when waiting costs nothing, and with 1 when the core that stays in place is damaged."""
+    timestamp = format_utc_iso(utc_now())
     for reason in deferred.reasons:
-        print(f"DEFERRED {reason}", file=sys.stderr)
+        print(f"{timestamp} DEFERRED {reason}", file=sys.stderr)
     damage = find_core_damage(lake)
     if damage is not None:
         _exit_with_errors(
             [*update_errors, f"core build deferred until recent games land, but data/core needs repair now: {damage}"]
         )
-    print("core build deferred until recent games land; data/core was not changed", file=sys.stderr)
+    print(
+        f"{timestamp} DEFERRED core build deferred until recent games land; data/core was not changed", file=sys.stderr
+    )
     if update_errors:
         _exit_with_errors(update_errors)
     raise SystemExit(EXIT_DEFERRED)

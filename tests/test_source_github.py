@@ -8,7 +8,9 @@ import hashlib
 import http.client
 import io
 import json
+import logging
 import urllib.error
+from contextlib import contextmanager
 from email.message import Message
 
 import pytest
@@ -312,3 +314,58 @@ def test_download_gives_up(tmp_path, http_status, expected_attempts):
             SAMPLE_FILE, tmp_path / "a.parquet"
         )
     assert len(requests) == expected_attempts
+
+
+class _MemoryLogHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@contextmanager
+def _capture_lake_logs(level: int):
+    lake_logger = logging.getLogger("nfl_lake")
+    handler = _MemoryLogHandler()
+    previous_level = lake_logger.level
+    lake_logger.addHandler(handler)
+    lake_logger.setLevel(level)
+    try:
+        yield handler.records
+    finally:
+        lake_logger.removeHandler(handler)
+        lake_logger.setLevel(previous_level)
+
+
+def test_transient_retry_logs_warning_and_listing_logs_etag_debug(tmp_path):
+    listing_cache_path = tmp_path / "manifest" / "listing_cache.json"
+    release_page = [make_release_payload("pbp", "play_by_play_2026.parquet")]
+
+    def respond_listing(attempt_number, request):
+        if request.get_header("If-none-match") == '"etag-page-1"':
+            raise make_http_error(304)
+        return ResponseWithHeaders(json.dumps(release_page).encode(), {"ETag": '"etag-page-1"'})
+
+    listing_open_url, _ = canned_opener(respond_listing)
+    source = GitHubReleasesSource("o/r", listing_cache_path=listing_cache_path, open_url=listing_open_url)
+    with _capture_lake_logs(logging.DEBUG) as debug_records:
+        source.list_files()
+        source.list_files()
+    debug_messages = [record.getMessage() for record in debug_records if record.levelno == logging.DEBUG]
+    assert any('"etag-page-1"' in message for message in debug_messages)
+    assert any("304" in message for message in debug_messages)
+
+    def fail_first_fetch(attempt_number, request):
+        if attempt_number == 1:
+            raise make_http_error(503)
+        return io.BytesIO(SAMPLE_PARQUET_BYTES)
+
+    fetch_open_url, _ = canned_opener(fail_first_fetch)
+    with _capture_lake_logs(logging.INFO) as warn_records:
+        GitHubReleasesSource("o/r", backoff_seconds=0, open_url=fetch_open_url).fetch(
+            SAMPLE_FILE, tmp_path / "a.parquet"
+        )
+    warnings = [record.getMessage() for record in warn_records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "a.parquet" in warnings[0] and "1/3" in warnings[0]

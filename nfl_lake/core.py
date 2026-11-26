@@ -25,6 +25,7 @@ import logging
 import math
 import re
 import shutil
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -1627,8 +1628,11 @@ def _compare_with_published(
     """
     if not lake.core_dir.exists():
         return None
+    diff_started = time.monotonic()
+    logger.info("comparing %d core table(s) against published", len(CORE_TABLE_SPECS))
     table_changes: list[TableChange] = []
     for spec in CORE_TABLE_SPECS:
+        table_started = time.monotonic()
         try:
             table_change = compare_table(
                 connection,
@@ -1639,7 +1643,9 @@ def _compare_with_published(
             )
         except duckdb.Error as error:
             table_change = TableChange(spec.name, not_compared=str(error).partition("\n")[0])
+        logger.debug("compared core/%s in %.2fs", spec.name, time.monotonic() - table_started)
         table_changes.append(table_change)
+    logger.info("compared %d core table(s) in %.1fs", len(CORE_TABLE_SPECS), time.monotonic() - diff_started)
     return table_changes
 
 
@@ -1649,6 +1655,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
     A dry run builds and checks the same way and stops before publishing. It holds the lock while it runs,
     because it builds in the lake's staging folder.
     """
+    build_started = time.monotonic()
     started_at = utc_now()
     run_id = f"core_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
     staged_core_dir = lake.staging_dir / run_id / "core"
@@ -1662,8 +1669,15 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
             clean_inputs = _hash_clean_inputs(lake)
             connection = _open_utc_duckdb()
             try:
-                clean_report = run_checks(
-                    connection, build_clean_readiness_checks(lake.clean_dir, as_of_date=as_of_date)
+                clean_checks = build_clean_readiness_checks(lake.clean_dir, as_of_date=as_of_date)
+                logger.info("running %d clean readiness check(s)", len(clean_checks))
+                clean_checks_started = time.monotonic()
+                clean_report = run_checks(connection, clean_checks)
+                logger.info(
+                    "clean readiness checks finished in %.1fs (%d error(s), %d warning(s))",
+                    time.monotonic() - clean_checks_started,
+                    len(clean_report.errors),
+                    len(clean_report.warnings),
                 )
                 lag_warnings = [
                     outcome
@@ -1678,19 +1692,32 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
                     raise CoreBuildDeferred([format_check_outcome(outcome) for outcome in lag_warnings])
 
                 row_counts: dict[str, int] = {}
-                for spec in CORE_TABLE_SPECS:
+                for index, spec in enumerate(CORE_TABLE_SPECS, start=1):
+                    logger.info("building core/%s (%d/%d)", spec.name, index, len(CORE_TABLE_SPECS))
+                    table_started = time.monotonic()
                     try:
                         row_counts[spec.name] = spec.build(connection, lake.clean_dir, staged_core_dir)
                     except duckdb.Error as error:
                         reason = str(error).partition("\n")[0]
                         raise CoreBuildFailed([f"core/{spec.name} could not be built: {reason}"]) from error
-                    logger.info("staged core/%s (%d rows)", spec.name, row_counts[spec.name])
+                    logger.info(
+                        "staged core/%s (%d rows, %.1fs)",
+                        spec.name,
+                        row_counts[spec.name],
+                        time.monotonic() - table_started,
+                    )
 
-                core_report = run_checks(
-                    connection,
-                    build_core_validation_checks(
-                        staged_core_dir, lake.clean_dir, lake.set_aside_dir, table_keys=CORE_TABLE_KEYS
-                    ),
+                core_checks = build_core_validation_checks(
+                    staged_core_dir, lake.clean_dir, lake.set_aside_dir, table_keys=CORE_TABLE_KEYS
+                )
+                logger.info("running %d core check(s)", len(core_checks))
+                core_checks_started = time.monotonic()
+                core_report = run_checks(connection, core_checks)
+                logger.info(
+                    "core checks finished in %.1fs (%d error(s), %d warning(s))",
+                    time.monotonic() - core_checks_started,
+                    len(core_report.errors),
+                    len(core_report.warnings),
                 )
                 table_changes = (
                     _compare_with_published(connection, lake, staged_core_dir) if core_report.passed else None
@@ -1705,6 +1732,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
             if not core_report.passed:
                 raise CoreBuildFailed([format_check_outcome(err) for err in core_report.errors], combined_report)
             if dry_run:
+                logger.info("%s dry run finished in %.1fs", run_id, time.monotonic() - build_started)
                 return CoreBuildSummary(run_id, row_counts, combined_report, published=False, changes=table_changes)
 
             core_state = CoreState(
@@ -1727,6 +1755,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
             )
             quality_report = _assemble_quality_report(run_id, combined_report, table_profiles or {}, table_changes)
             _publish_staged_core(lake, staged_core_dir, core_state, quality_report)
+            logger.info("%s published core tables in %.1fs", run_id, time.monotonic() - build_started)
             return CoreBuildSummary(run_id, row_counts, combined_report, published=True, changes=table_changes)
         finally:
             shutil.rmtree(lake.staging_dir, ignore_errors=True)

@@ -7,6 +7,8 @@ publishing; soft rules (`warn`) report anomalies without blocking the build. Rul
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -27,6 +29,7 @@ from .sql import (
     sql_path,
 )
 
+logger = logging.getLogger("nfl_lake")
 CheckSeverity = Literal["error", "warn"]
 
 _TEAM_SQL_LIST = ", ".join(f"'{code}'" for code in NFL_FRANCHISE_CODES)
@@ -97,6 +100,7 @@ def run_checks(connection: duckdb.DuckDBPyConnection, checks: Sequence[DataCheck
     """
     outcomes: list[CheckOutcome] = []
     for check in checks:
+        check_started = time.monotonic()
         try:
             relation = connection.sql(check.query)
             failing_rows = relation.fetchall()
@@ -104,6 +108,13 @@ def run_checks(connection: duckdb.DuckDBPyConnection, checks: Sequence[DataCheck
             query_error = None
         except duckdb.Error as error:
             failing_rows, columns, query_error = [], [], str(error).partition("\n")[0]
+        logger.debug(
+            "check %s (%s) finished in %.2fs (%d failing)",
+            check.name,
+            check.severity,
+            time.monotonic() - check_started,
+            len(failing_rows),
+        )
         outcomes.append(
             CheckOutcome(
                 name=check.name,
