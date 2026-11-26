@@ -14,7 +14,7 @@ The roadmap steps, in order:
 6. First projection.
 7. Rebuild the app.
 
-What works today is ingest (`data/clean/`) and core tables (`data/core/`). `catalog/draftkings.yml` holds DraftKings scoring and lineup rules that no code reads yet.
+What works today is ingest (`data/clean/`), normalized core tables (`data/core/`), read-only UTC DuckDB querying and per-season profiling (`connect_lake`, `query`, `profile`), frozen consumer snapshots (`data/snapshots/`, `snapshot create/list/verify`), and DraftKings scoring and publish-time checks (`nfl_lake/draftkings.py` reading `catalog/draftkings.yml`).
 
 ## Install and test
 
@@ -56,10 +56,15 @@ The first run downloads every file in the catalog; `update --dry-run` prints the
 | `sync --skip weekly_rosters` | Leave datasets out of the update part |
 | `sync --dry-run` | Show what `update` and `build-core` would do, and change nothing |
 | `status` | What is published per clean dataset (including refresh verification timestamps) and core table, how the last run ended (including scope and notes), whether the core tables are behind the clean layer (with a sample of changed files) or were built by other `nfl_lake` code, and which checks of the published core build reported failing rows |
-| `verify` | Re-check every published clean file and (when built, unless `--datasets` is given) core table against keys and the core checks, and report core tables built from an earlier clean layer; `--deep` also re-hashes every clean, set-aside, raw snapshot, and core file |
+| `verify` | Re-check every published clean file and (when built, unless `--datasets` is given) core table against keys and the core checks, and report core tables built from an earlier clean layer, or verify a frozen snapshot with `--snapshot <id>`; `--deep` also re-hashes every clean, set-aside, raw snapshot, and core file |
 | `unlock` | Clear the lock left by an update or core build that was killed |
+| `query <sql>` / `query --file <path>` | Run a single read-only SQL `SELECT` query against `core`, `clean`, and `set_aside` views in UTC DuckDB (`--format table\|csv\|json`, `--snapshot <id>`) |
+| `profile <table> [columns...]` | Report per-season row counts, non-null counts, null rates, distinct counts, and numeric min/median/max across `core`, `clean`, or `set_aside` (`--format table\|csv\|json`, `--snapshot <id>`) |
+| `snapshot create [--name <id>] [--note <text>]` | Freeze an immutable consumer snapshot of `core/`, `clean/`, `set_aside/`, and manifests under `data/snapshots/<snapshot_id>/` |
+| `snapshot list` | List frozen consumer snapshots sorted by creation time |
+| `snapshot verify <snapshot_id>` | Verify a snapshot's `snapshot.json` manifest, file sizes, and SHA-256 checksums |
 
-`update`, `build-core`, `sync` and `verify` exit 1 when they find a problem, and `update` and `verify` also when they find nothing to work on: a selection that matches no upstream file, or a lake with nothing published. `build-core` and `sync` exit 3 when the core build is only waiting: a game played today or on the two days before (UTC dates) has not reached every feed yet, `data/core/` is as it was, and the next run tries again. If `data/core/` is damaged at that moment they exit 1 instead, because waiting does not repair it. A command that could not start, such as one with a mistyped option, exits 2. `status` only reports: it exits 0 even when the last run failed. Pass `--catalog <path>` after a subcommand that reads the catalog (`update`, `sync`, `status`, `verify`). `--help` on any command lists its options.
+`update`, `build-core`, `sync` and `verify` exit 1 when they find a problem, and `update` and `verify` also when they find nothing to work on: a selection that matches no upstream file, or a lake with nothing published. `build-core` and `sync` exit 3 when the core build is only waiting: a game played today or on the two days before (UTC dates) has not reached every feed yet, `data/core/` is as it was, and the next run tries again. If `data/core/` is damaged at that moment they exit 1 instead, because waiting does not repair it. `query`, `profile`, and `snapshot` exit 1 on errors (invalid or non-`SELECT` SQL, unknown table or column, invalid, missing, or corrupt snapshot, or lock contention). A command that could not start, such as one with a mistyped option, exits 2. `status` only reports: it exits 0 even when the last run failed. Pass `--catalog <path>` after a subcommand that reads the catalog (`update`, `sync`, `status`, `verify`). `--help` on any command lists its options.
 
 A lock left behind by a run that was killed is cleared by the next run with a warning and a run note, once the process that took it is no longer running on this computer. `unlock` removes a lock by hand.
 
@@ -84,9 +89,10 @@ Everything is under `data/`, which git ignores. Set `NFL_LAKE_ROOT` to put it el
 | `data/clean/<dataset>/<file name>` | The newest version of each upstream file with its key contract applied |
 | `data/set_aside/<dataset>/<file name>` | Rows set aside because their key was null, such as stat rows with no player |
 | `data/core/` | Normalized, joined core tables (`game`, `team_game`, `player`, `player_game`, `play` stored as `play/play_<season>.parquet`, `player_week_availability`, `depth_chart_snapshot`, `depth_chart_week`, `game_depth_chart`). Query this for modeling. |
+| `data/snapshots/<snapshot_id>/` | Frozen, immutable consumer snapshots holding copies of `core/`, `clean/`, `set_aside/`, and manifests, plus `snapshot.json` (file sizes, SHA-256 checksums, `core_run_id`, `code_sha256`) |
 | `data/manifest/ingest_manifest.json` | Which upstream file, checksums, publish/refresh times, and contract rules each clean file was built from |
 | `data/manifest/core_state.json` | The published core build: row counts and SHA-256 checksums of its files, the checksum of every clean file it was built from, and of the `nfl_lake` code that built it |
-| `data/manifest/quality_report.json` | Written by each published core build: every check with its count of failing rows and a few of them, the share of empty values in selected columns of each table, and what the build changed against the one before |
+| `data/manifest/quality_report.json` | Written by each published core build: every check with its count of failing rows and a few of them, `table_profiles` with all-era (`null_rates`), 2016+ (`null_rates_since_2016`), and latest-season (`latest_season`, `null_rates_latest_season`) empty-value shares, and what the build changed against the one before |
 | `data/manifest/listing_cache.json` | The last GitHub release listing of each repository, so that an unchanged one is not downloaded again |
 | `data/manifest/runs.jsonl` | One line per update run: status, scope, errors, counts, published and refreshed files, non-zero per-file set-aside row counts, and notes on damaged files or crash recoveries |
 | `data/_staging/` | Files being fetched or built; emptied when the run ends |
@@ -101,7 +107,7 @@ Datasets marked `raw_history: all` in `catalog/datasets.yml` keep a raw snapshot
 uv run python -m nfl_lake build-core
 ```
 
-`build-core` builds every normalized table into `data/_staging/` first, runs the DuckDB checks (primary keys, zero join fan-out, one game per player a week, passers listed as quarterbacks on that week's roster, weekly depth charts that list the team's own players and come before their game, 32 current franchise codes, UTC kickoffs, cross-source boxscore and play-by-play identities for 2016+, stat bounds, and pinned real NFL anchor games), and publishes into `data/core/` only if zero hard (`error`) checks fail. Soft (`warn`) checks, such as in-season FTN/PFR charting lag or a score that goes down in the order of play, are printed without blocking the build. One soft check does hold a build back: a recent game that is missing from a required feed (see "A played game must be in every feed" below). If any `error` check fails, nothing is published and the previous `data/core/` layer is untouched.
+`build-core` builds every normalized table into `data/_staging/` first, runs the DuckDB checks (primary keys, zero join fan-out, one game per player a week, passers listed as quarterbacks on that week's roster, weekly depth charts that list the team's own players and come before their game, 32 current franchise codes, UTC kickoffs, cross-source boxscore and play-by-play identities for 2016+, stat bounds, zero non-finite floats, pass-through coverage and pass/dropback/scrimmage gating, DraftKings reconciliation checks `dk_kicker_buckets_exact`, `dk_offense_reconciles_ppr`, and `dk_anchor_scores_exact`, and pinned real NFL anchor games), and publishes into `data/core/` only if zero hard (`error`) checks fail. Soft (`warn`) checks, such as in-season FTN/PFR charting lag or a score that goes down in the order of play, are printed without blocking the build. One soft check does hold a build back: a recent game that is missing from a required feed (see "A played game must be in every feed" below). If any `error` check fails, nothing is published and the previous `data/core/` layer is untouched.
 
 - **All tables or none.** Publishing moves the previous `data/core/` into `data/_core_backup/`, moves the staged folder in as `data/core/`, writes `core_state.json`, and then deletes the backup. If a run is killed part-way, the next `update`, `build-core` or `sync` puts back whichever of the two folders `core_state.json` records (logging a warning, with `update` and `sync` recording a note in `runs.jsonl`). On Windows a core file that is open in another program stops the first move; the build then exits 1 and `data/core/` is as it was.
 - **A clean file the build cannot use fails it the same way.** A file that cannot be read, or that has lost a column a core table selects (as after `update --accept-schema-change`), exits 1 with the table or check that needed it.
@@ -111,18 +117,28 @@ uv run python -m nfl_lake build-core
 
 ### Querying
 
-DuckDB runs in-process and reads both `data/clean/` and `data/core/` directly:
+Use `connect_lake(root_dir=None, *, snapshot=None)` from `nfl_lake.query` to open a read-only UTC DuckDB connection with `core`, `clean`, and `set_aside` schemas pre-registered via `read_parquet(..., union_by_name=true)` across both single-file tables and partitioned tables such as `core.play`. Pass `snapshot="<id>"` to pin queries to an immutable consumer snapshot created with `snapshot create`. The CLI exposes the same catalog and snapshot support for ad-hoc exploration and DraftKings scoring lives in `nfl_lake/draftkings.py` (which loads `catalog/draftkings.yml` and provides Python, Polars, and DuckDB SQL scoring helpers for offense, DST, kicker, Showdown, and Best Ball):
 
 ```python
-import duckdb
+from nfl_lake.query import connect_lake
 
-print(
-    duckdb.sql("""
-    SELECT season, game_type, count(*) AS player_games
-    FROM read_parquet('data/core/player_game.parquet')
-    GROUP BY 1, 2 ORDER BY 1, 2
-""").fetchall()
-)
+with connect_lake() as conn:
+    print(
+        conn.execute("""
+        SELECT season, game_type, count(*) AS player_games
+        FROM core.player_game
+        GROUP BY 1, 2 ORDER BY 1, 2
+    """).fetchall()
+    )
+```
+
+```
+uv run python -m nfl_lake query "SELECT season, count(*) AS games FROM core.game GROUP BY 1 ORDER BY 1"
+uv run python -m nfl_lake profile core.player_game passing_yards rushing_yards --format csv
+uv run python -m nfl_lake snapshot create --name baseline_2026 --note "before week 12"
+uv run python -m nfl_lake snapshot list
+uv run python -m nfl_lake snapshot verify baseline_2026
+uv run python -m nfl_lake query --snapshot baseline_2026 "SELECT count(*) FROM core.game"
 ```
 
 In `data/core/`, no text value has spaces or line breaks around it and an empty one is null, `play_id`, snap counts and the PFR counts are integers, `game.gameday`, `play.game_date` and `player.birth_date` are dates, every team column uses the 32 current NFL franchise codes (`LV`, `LAC`, `LA`), `game.kickoff_utc` is UTC, `team_game.favored_by` is positive when that team is favored, `game.spread_line` is upstream's and is positive when the home team is favored, `game` and `team_game` include Vegas implied totals (`home_implied_total`, `away_implied_total`, `team_implied_total`, `opponent_implied_total`) and vig-free moneyline win probabilities (`*_vig_free_win_probability`), and `player_game` already includes snaps, Next Gen Stats (with Super Bowl week offsets fixed), PFR advanced stats, play-verified `offensive_fumble_recovery_tds` / `defensive_fumble_recovery_tds`, and from 2016 ffverse's expected fantasy points. `team_game` also separates `defensive_fumble_recovery_tds`, and has `points_allowed_excluding_offense`: the points DraftKings counts against a team's defence and special teams. It is `points_allowed` less `opponent_defensive_td_points` (touchdowns the opponent's defence scored on an interception or fumble return) and `opponent_safety_points`. The extra point after such a touchdown still counts. Section 4.2 of `docs/DATA_VERIFICATION.md` has the rule and the two cases it does not name. `is_designated_home` marks the home team on paper even at a neutral site, so `team_game` and `player_game` also carry the game's `location`: `Neutral` for every Super Bowl and for games away from both teams' stadiums, such as those abroad. Upstream marks four of the Bills' six Toronto games (2009 to 2012) `Home`.
@@ -162,12 +178,12 @@ Three soft checks of `build-core` report when the play order, the participation 
 
 ### Vocabulary
 
-Pass-through columns in `data/clean/` and `data/core/` keep upstream nflverse names (such as `team_game.def_tds` and `def_safeties`) so queries stay compatible with nflverse dictionaries. Columns and files created by `nfl_lake` use full, domain-neutral names rather than provider jargon or abbreviations (`catalog/draftkings.yml` is the only place contest-specific names live). A pass-through column is renamed in one case: where upstream uses its name for something else in another file, or several names for one thing. So a player's position today is `career_position` and his position on that week's roster is `roster_position` in every core table (upstream calls both `position`), and his name written out is `full_name` and its short form (`P.Mahomes`) `short_name` (upstream: `display_name`, `player_display_name`, `player_name`, and `player_name` again for the short form).
+Pass-through columns in `data/clean/` and `data/core/` keep upstream nflverse names (such as `team_game.def_tds` and `def_safeties`) so queries stay compatible with nflverse dictionaries. Columns and files created by `nfl_lake` use full, domain-neutral names rather than provider jargon or abbreviations (`catalog/draftkings.yml` and `nfl_lake/draftkings.py` are where contest-specific DraftKings rules and scoring live). A pass-through column is renamed in one case: where upstream uses its name for something else in another file, or several names for one thing. So a player's position today is `career_position` and his position on that week's roster is `roster_position` in every core table (upstream calls both `position`), and his name written out is `full_name` and its short form (`P.Mahomes`) `short_name` (upstream: `display_name`, `player_display_name`, `player_name`, and `player_name` again for the short form).
 
 | Context | Canonical names |
 |---|---|
 | Ingest catalog (`catalog/datasets.yml`) | `default_repo`, `file_pattern`, `raw_history` (`none` \| `all`), `set_aside_null_keys`, `max_row_drop_share`, `max_set_aside_share` |
-| Lake folders & manifests (`data/`) | `set_aside/`, `.lake.lock`, `manifest/ingest_manifest.json`, `manifest/quality_report.json` (`checks`, `table_profiles`, `table_changes`) |
+| Lake folders & manifests (`data/`) | `set_aside/`, `snapshots/<snapshot_id>/`, `.lake.lock`, `manifest/ingest_manifest.json`, `manifest/quality_report.json` (`checks`, `table_profiles` with `null_rates`, `null_rates_since_2016`, `latest_season`, `null_rates_latest_season`, `table_changes`), `snapshot.json` |
 | Core tables & keys (`data/core/`) | `player_week_availability`, `player_game.gsis_id`, `player_game.pfr_rec_target_passer_rating`, `is_designated_home` |
 | Players (`data/core/`) | `career_position` (`player`, `player_game`), `roster_position` (`player_game`, `player_week_availability`), `roster_depth_chart_position` (`player_week_availability`; the depth-chart tables have `depth_position`), `full_name` (`player`, `player_game` and the three depth-chart tables), `short_name` (`player`, `player_game`) |
 | Depth charts (`data/core/`) | All three tables have `depth_position` (`'PK'` → `'K'`); `depth_chart_week` and `game_depth_chart` have `depth_rank`; `depth_chart_snapshot` keeps upstream's `pos_rank` and keys on `snapshot_utc, team, pos_id, pos_rank` |

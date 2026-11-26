@@ -1,5 +1,6 @@
 # Source contracts for the nflverse and ffverse files this lake ingests.
 # Keys and season ranges come from docs/SOURCE_INVENTORY.md; ingest enforces each key on every run.
+# Ingested datasets are exposed as `clean.<dataset>` and `set_aside.<dataset>` views in `connect_lake`, `query`, and `profile`, and are included in frozen consumer snapshots (`snapshot create`).
 # Unknown settings are refused when the catalog loads.
 #
 # Per dataset:
@@ -10,7 +11,7 @@
 #   max_season             last season to ingest (with {season}; default: every later season)
 #   key                    columns that identify a row; must be unique and non-null in the clean layer
 #   raw_history            none (default, clean file only) or all (also keep a raw snapshot of every upstream
-#                          version whose rows differ from the one before). Changing all to none stops new
+#                          version whose rows differ from the one before). Changing all to none stops new raw
 #                          snapshots; the ones already under raw/<dataset>/ stay until you delete them.
 #   drop_exact_duplicates  drop each row that repeats another row in every column, before the key is checked
 #   set_aside_null_keys    set aside rows whose key is null or empty instead of failing the run

@@ -1849,7 +1849,17 @@ def test_a_published_build_records_its_quality_report_and_a_dry_run_records_none
     assert {check.name for check in report.checks} == {outcome.name for outcome in first_summary.report.outcomes}
     assert set(report.table_profiles) == set(first_summary.row_counts_by_table)
     for spec in CORE_TABLE_SPECS:
-        assert set(report.table_profiles[spec.name].null_rates) == set(spec.null_rate_columns)
+        profile = report.table_profiles[spec.name]
+        assert set(profile.null_rates) == set(spec.null_rate_columns)
+        if spec.name in {"player", "depth_chart_snapshot"}:
+            assert profile.season_min is None and profile.season_max is None
+            assert profile.latest_season is None
+            assert profile.null_rates_since_2016 == {}
+            assert profile.null_rates_latest_season == {}
+        else:
+            assert profile.latest_season == 2025
+            assert set(profile.null_rates_since_2016) == set(spec.null_rate_columns)
+            assert set(profile.null_rates_latest_season) == set(spec.null_rate_columns)
     assert (report.table_profiles["game"].season_min, report.table_profiles["game"].season_max) == (2025, 2025)
     assert report.table_profiles["game"].null_rates["kickoff_utc"] == 0.0
     assert report.table_changes is None
@@ -2027,3 +2037,427 @@ def test_sync_publishes_core_after_partial_update_failure_and_logs_recovery_note
     assert run_record["run_id"] in captured.out and str(exited.pid) in captured.out
     assert pl.read_parquet(lake.core_dir / "game.parquet")["stadium"].unique().to_list() == ["Updated Stadium"]
     assert verify_core_tables(lake) == (9, [])
+
+
+def test_quality_report_separates_all_era_since_2016_and_latest_season_null_rates(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+
+    sched_path = lake.clean_file_path("schedules", "games.parquet")
+    base_sched = pl.read_parquet(sched_path).with_columns(pl.lit(59).alias("temp"), pl.lit(8).alias("wind"))
+    game_1_sched = base_sched.filter(pl.col("game_id") == GAME_1)
+    game_2_sched = base_sched.filter(pl.col("game_id") == GAME_2)
+
+    games_2015 = pl.concat([game_1_sched] * 256).with_columns(
+        pl.Series("game_id", [f"2015_{w}_KC_OAK" for w in range(101, 357)]),
+        pl.lit(2015, dtype=base_sched.schema["season"]).alias("season"),
+        pl.Series("week", list(range(101, 357)), dtype=base_sched.schema["week"]),
+        pl.lit("2015-09-13").alias("gameday"),
+        pl.lit(0, dtype=base_sched.schema["home_rest"]).alias("home_rest"),
+        pl.lit(0, dtype=base_sched.schema["away_rest"]).alias("away_rest"),
+        pl.lit(None, dtype=base_sched.schema["temp"]).alias("temp"),
+        pl.lit(None, dtype=base_sched.schema["wind"]).alias("wind"),
+    )
+    extra_2025_games = pl.concat([game_1_sched] * 271).with_columns(
+        pl.Series("game_id", [f"2025_{w}_KC_OAK" for w in range(101, 372)]),
+        pl.Series("week", list(range(101, 372)), dtype=base_sched.schema["week"]),
+        pl.lit("2025-09-14").alias("gameday"),
+        pl.lit(0, dtype=base_sched.schema["home_rest"]).alias("home_rest"),
+        pl.lit(0, dtype=base_sched.schema["away_rest"]).alias("away_rest"),
+    )
+    games_2026 = pl.concat([game_1_sched, game_2_sched]).with_columns(
+        pl.Series("game_id", ["2026_01_KC_OAK", "2026_22_LAR_BUF"]),
+        pl.lit(2026, dtype=base_sched.schema["season"]).alias("season"),
+        pl.Series("gameday", ["2026-09-06", "2027-02-07"]),
+        pl.Series("temp", [None, 59], dtype=base_sched.schema["temp"]),
+    )
+    pl.concat([base_sched, games_2015, extra_2025_games, games_2026]).write_parquet(sched_path)
+
+    def _clone_from_frame(
+        source: pl.DataFrame,
+        season_value: int,
+        game_ids: list[str],
+        weeks: list[int] | None = None,
+        *,
+        drop_game_2: bool = True,
+        extra_exprs: list[pl.Expr] | None = None,
+    ) -> pl.DataFrame:
+        gid_col = "nflverse_game_id" if "nflverse_game_id" in source.columns else "game_id"
+        if drop_game_2 and gid_col in source.columns:
+            source = source.filter(pl.col(gid_col) == GAME_1)
+        elif drop_game_2 and "week" in source.columns:
+            source = source.filter(pl.col("week") == 1)
+        chunks = []
+        for idx, gid in enumerate(game_ids):
+            chunk = source
+            updates: list[pl.Expr] = []
+            if gid_col in source.columns:
+                if drop_game_2:
+                    updates.append(pl.lit(gid).alias(gid_col))
+                else:
+                    updates.append(
+                        pl.when(pl.col(gid_col) == GAME_1)
+                        .then(pl.lit("2026_01_KC_OAK"))
+                        .otherwise(pl.lit("2026_22_LAR_BUF"))
+                        .alias(gid_col)
+                    )
+            if "season" in source.columns:
+                updates.append(pl.lit(season_value, dtype=source.schema["season"]).alias("season"))
+            if weeks is not None and "week" in source.columns:
+                updates.append(pl.lit(weeks[idx], dtype=source.schema["week"]).alias("week"))
+            if extra_exprs:
+                updates.extend(extra_exprs)
+            if updates:
+                chunk = chunk.with_columns(updates)
+            chunks.append(chunk)
+        return pl.concat(chunks)
+
+    game_ids_2015 = [f"2015_{w}_KC_OAK" for w in range(101, 357)]
+    weeks_2015 = list(range(101, 357))
+    game_ids_2025_extra = [f"2025_{w}_KC_OAK" for w in range(101, 372)]
+    weeks_2025_extra = list(range(101, 372))
+
+    for dataset, prefix in (
+        ("stats_team_week", "stats_team_week"),
+        ("stats_player_week", "stats_player_week"),
+        ("snap_counts", "snap_counts"),
+    ):
+        base_2025 = pl.read_parquet(lake.clean_file_path(dataset, f"{prefix}_2025.parquet"))
+        _write_clean(
+            lake,
+            dataset,
+            f"{prefix}_2015.parquet",
+            _clone_from_frame(base_2025, 2015, game_ids_2015, weeks_2015),
+        )
+        extra_2025 = _clone_from_frame(base_2025, 2025, game_ids_2025_extra, weeks_2025_extra)
+        pl.concat([base_2025, extra_2025]).write_parquet(lake.clean_file_path(dataset, f"{prefix}_2025.parquet"))
+        _write_clean(
+            lake,
+            dataset,
+            f"{prefix}_2026.parquet",
+            _clone_from_frame(base_2025, 2026, ["2026_01_KC_OAK"], drop_game_2=False),
+        )
+
+    base_pbp_2025 = pl.read_parquet(lake.clean_file_path("pbp", "play_by_play_2025.parquet"))
+    _write_clean(
+        lake,
+        "pbp",
+        "play_by_play_2015.parquet",
+        _clone_from_frame(
+            base_pbp_2025,
+            2015,
+            game_ids_2015,
+            weeks_2015,
+            extra_exprs=[pl.lit("2015-09-13").alias("game_date"), pl.lit(None, dtype=pl.Float64).alias("epa")],
+        ),
+    )
+    extra_pbp_2025 = _clone_from_frame(
+        base_pbp_2025,
+        2025,
+        game_ids_2025_extra,
+        weeks_2025_extra,
+        extra_exprs=[pl.lit("2025-09-14").alias("game_date")],
+    )
+    pl.concat([base_pbp_2025, extra_pbp_2025]).write_parquet(lake.clean_file_path("pbp", "play_by_play_2025.parquet"))
+    pbp_2026 = base_pbp_2025.with_columns(
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit("2026_01_KC_OAK"))
+        .otherwise(pl.lit("2026_22_LAR_BUF"))
+        .alias("game_id"),
+        pl.lit(2026, dtype=base_pbp_2025.schema["season"]).alias("season"),
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit("2026-09-06"))
+        .otherwise(pl.lit("2027-02-07"))
+        .alias("game_date"),
+        pl.when((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 1.0))
+        .then(pl.lit(None, dtype=pl.Float64))
+        .otherwise(pl.col("epa"))
+        .alias("epa"),
+    )
+    _write_clean(lake, "pbp", "play_by_play_2026.parquet", pbp_2026)
+
+    part_2025_path = lake.clean_file_path("pbp_participation", "pbp_participation_2025.parquet")
+    part_template = pl.read_parquet(part_2025_path).head(1)
+    part_rows_2025 = [
+        part_template.with_columns(
+            pl.lit(gid).alias("nflverse_game_id"),
+            pl.lit(pid).alias("play_id"),
+            pl.lit("1 RB, 1 TE, 3 WR" if pid in (1.0, 2.0) else "1 RB, 2 TE, 2 WR").alias("offense_personnel"),
+            pl.lit("4 DL, 2 LB, 5 DB").alias("defense_personnel"),
+        )
+        for gid, pids in [(GAME_1, (1.0, 2.0, 3.0, 4.0)), (GAME_2, (1.0, 2.0))]
+        + [(gid, (1.0, 2.0, 3.0, 4.0)) for gid in game_ids_2025_extra]
+        for pid in pids
+    ]
+    pl.concat(part_rows_2025).write_parquet(part_2025_path)
+
+    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    rosters_base = pl.read_parquet(rosters_path)
+    roster_template = rosters_base.head(1)
+    oak_kc_players = [
+        ("OAK", "00-LVQB", "LvQb00", "QB", "LV QB"),
+        ("OAK", "00-LVRB", "LvRb00", "RB", "LV RB"),
+        ("OAK", "00-LVWR", "LvWr00", "WR", "LV WR"),
+        ("KC", "00-KCQB", "KcQb00", "QB", "KC QB"),
+        ("KC", "00-KCRB", "KcRb00", "RB", "KC RB"),
+        ("KC", "00-KCWR", "KcWr00", "WR", "KC WR"),
+    ] + [
+        (team_code, f"00-{team_code}OL{slot}", f"{team_code}Ol0{slot}", "OL", f"{team_code} OL {slot}")
+        for team_code in ("OAK", "KC")
+        for slot in range(1, 9)
+    ]
+    all_weeks_2025 = [1] + weeks_2025_extra
+    roster_2025_rows = [
+        roster_template.with_columns(
+            pl.lit(w, dtype=rosters_base.schema["week"]).alias("week"),
+            pl.lit("REG").alias("game_type"),
+            pl.lit(team_code).alias("team"),
+            pl.lit(gsis_id).alias("gsis_id"),
+            pl.lit(pfr_id).alias("pfr_id"),
+            pl.lit(pos).alias("position"),
+            pl.lit(pos).alias("depth_chart_position"),
+            pl.lit(full_name).alias("full_name"),
+            pl.lit(None, dtype=rosters_base.schema["espn_id"]).alias("espn_id"),
+        )
+        for w in all_weeks_2025
+        for team_code, gsis_id, pfr_id, pos, full_name in oak_kc_players
+    ]
+    sb_roster_rows = [
+        roster_template.with_columns(
+            pl.lit(22, dtype=rosters_base.schema["week"]).alias("week"),
+            pl.lit("SB").alias("game_type"),
+            pl.lit(team_code).alias("team"),
+            pl.lit(f"00-{short}{pos}").alias("gsis_id"),
+            pl.lit(f"{short.title()}{pos.title()}00").alias("pfr_id"),
+            pl.lit(pos).alias("position"),
+            pl.lit(pos).alias("depth_chart_position"),
+            pl.lit(f"{short} {pos}").alias("full_name"),
+            pl.lit(None, dtype=rosters_base.schema["espn_id"]).alias("espn_id"),
+        )
+        for team_code, short in (("BUF", "BUF"), ("LAR", "LA"))
+        for pos in ("QB", "RB", "WR")
+    ] + [
+        roster_template.with_columns(
+            pl.lit(22, dtype=rosters_base.schema["week"]).alias("week"),
+            pl.lit("SB").alias("game_type"),
+            pl.lit(team_code).alias("team"),
+            pl.lit(f"00-{team_code}OL{slot}").alias("gsis_id"),
+            pl.lit(f"{team_code}Ol0{slot}").alias("pfr_id"),
+            pl.lit("OL").alias("position"),
+            pl.lit("OL").alias("depth_chart_position"),
+            pl.lit(f"{team_code} OL {slot}").alias("full_name"),
+            pl.lit(None, dtype=rosters_base.schema["espn_id"]).alias("espn_id"),
+        )
+        for team_code in ("BUF", "LAR")
+        for slot in range(1, 9)
+    ]
+    full_rosters_2025 = pl.concat([rosters_base, *roster_2025_rows, *sb_roster_rows]).unique(
+        subset=["season", "week", "game_type", "team", "gsis_id"], keep="first"
+    )
+    full_rosters_2025.write_parquet(rosters_path)
+    _write_clean(
+        lake,
+        "weekly_rosters",
+        "roster_weekly_2026.parquet",
+        full_rosters_2025.with_columns(pl.lit(2026, dtype=rosters_base.schema["season"]).alias("season")),
+    )
+
+    inj_2025 = pl.read_parquet(lake.clean_file_path("injuries", "injuries_2025.parquet"))
+    _write_clean(
+        lake,
+        "injuries",
+        "injuries_2026.parquet",
+        inj_2025.with_columns(
+            pl.lit(2026, dtype=inj_2025.schema["season"]).alias("season"),
+            pl.col("date_modified").dt.offset_by("1y"),
+        ),
+    )
+
+    dc_week_path = lake.clean_file_path("depth_charts_week", "depth_charts_2025.parquet")
+    dc_week_base = pl.read_parquet(dc_week_path)
+    dc_week_wk1 = dc_week_base.filter((pl.col("week") == 1) & (pl.col("club_code").is_in(["OAK", "KC"])))
+    extra_dc_week = pl.concat(
+        [dc_week_wk1.with_columns(pl.lit(w, dtype=dc_week_base.schema["week"]).alias("week")) for w in weeks_2025_extra]
+    )
+    pl.concat([dc_week_base, extra_dc_week]).write_parquet(dc_week_path)
+
+    snap_dc_path = lake.clean_file_path("depth_charts_snapshot", "depth_charts_2025.parquet")
+    snap_dc_base = pl.read_parquet(snap_dc_path)
+    whole_2026_snaps = [
+        pl.DataFrame(
+            {
+                "dt": ["2026-09-06T15:00:00Z"] * 6,
+                "team": [team_code] * 6,
+                "gsis_id": [qb_id, "", "", "", "", ""],
+                "espn_id": ["", "9101", "9102", "9103", "9104", "9105"],
+                "player_name": [f"{team_code} QB", "RB1", "WR1", "TE1", "K1", "CB1"],
+                "pos_grp_id": ["1", "1", "1", "1", "3", "2"],
+                "pos_grp": ["Offense", "Offense", "Offense", "Offense", "Special Teams", "Base 4-3 D"],
+                "pos_id": ["10", "11", "12", "13", "30", "40"],
+                "pos_name": ["QB", "RB", "WR", "TE", "PK", "CB"],
+                "pos_abb": ["QB", "RB", "WR", "TE", "PK", "CB"],
+                "pos_slot": [1, 1, 1, 1, 1, 1],
+                "pos_rank": [1, 1, 1, 1, 1, 1],
+            }
+        )
+        for team_code, qb_id in (("OAK", "00-LVQB"), ("KC", "00-KCQB"), ("BUF", "00-BUFQB"), ("LAR", "00-LAQB"))
+    ]
+    pl.concat([snap_dc_base, *whole_2026_snaps]).write_parquet(snap_dc_path)
+
+    for ngs_name in ("ngs_passing", "ngs_rushing", "ngs_receiving"):
+        ngs_path = lake.clean_file_path(ngs_name, f"{ngs_name}.parquet")
+        ngs_df = pl.read_parquet(ngs_path)
+        ngs_2025_extra = _clone_from_frame(ngs_df, 2025, game_ids_2025_extra, weeks_2025_extra)
+        ngs_2026 = ngs_df.with_columns(pl.lit(2026, dtype=ngs_df.schema["season"]).alias("season"))
+        pl.concat([ngs_df, ngs_2025_extra, ngs_2026]).write_parquet(ngs_path)
+
+    for pfr_kind, extra_pfr_ids in (
+        ("pass", ["LvQb00"]),
+        ("rush", ["LvRb00", "KcRb00"]),
+        ("rec", ["LvWr00", "KcWr00", "LvRb00"]),
+        ("def", ["KcQb00", "KCOl01", "KCOl02", "KCOl03", "KCOl04"]),
+    ):
+        pfr_path = lake.clean_file_path(f"pfr_week_{pfr_kind}", f"advstats_week_{pfr_kind}_2025.parquet")
+        base_pfr = pl.read_parquet(pfr_path)
+        pfr_tmpl = base_pfr.filter(pl.col("game_id") == GAME_1).head(1)
+        extra_pfr = pl.concat(
+            [
+                pfr_tmpl.with_columns(pl.lit(gid).alias("game_id"), pl.lit(pid).alias("pfr_player_id"))
+                for gid in game_ids_2025_extra
+                for pid in extra_pfr_ids
+            ]
+        )
+        pl.concat([base_pfr, extra_pfr]).write_parquet(pfr_path)
+        _write_clean(
+            lake,
+            f"pfr_week_{pfr_kind}",
+            f"advstats_week_{pfr_kind}_2026.parquet",
+            _clone_from_frame(base_pfr, 2026, ["2026_01_KC_OAK"], drop_game_2=False),
+        )
+
+    build_core_tables(lake)
+    report = lake.load_quality_report()
+    assert report is not None
+
+    game_profile = report.table_profiles["game"]
+    assert (game_profile.season_min, game_profile.season_max, game_profile.latest_season) == (2015, 2026, 2026)
+    assert game_profile.null_rates_latest_season["temp"] == 0.5
+    assert game_profile.null_rates_since_2016["temp"] == round(1 / 275, 6)
+    assert game_profile.null_rates["temp"] == round(257 / 531, 6)
+
+    play_profile = report.table_profiles["play"]
+    assert (play_profile.season_min, play_profile.season_max, play_profile.latest_season) == (2015, 2026, 2026)
+    assert play_profile.null_rates_latest_season["epa"] == round(1 / 6, 6)
+    assert play_profile.null_rates_since_2016["epa"] == round(1 / (12 + 271 * 4), 6)
+    assert play_profile.null_rates["epa"] > play_profile.null_rates_since_2016["epa"] > 0.0
+
+    availability_profile = report.table_profiles["player_week_availability"]
+    assert availability_profile.season_min == 2025
+    assert availability_profile.latest_season == 2026
+    assert availability_profile.null_rates == availability_profile.null_rates_since_2016
+
+    player_profile = report.table_profiles["player"]
+    assert player_profile.latest_season is None
+    assert player_profile.null_rates_since_2016 == {}
+    assert player_profile.null_rates_latest_season == {}
+
+
+def test_quality_report_handles_pre_2016_lake_without_recent_rows(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+
+    sched_path = lake.clean_file_path("schedules", "games.parquet")
+    pl.read_parquet(sched_path).with_columns(
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit("2015_01_KC_OAK"))
+        .otherwise(pl.lit("2015_22_LAR_BUF"))
+        .alias("game_id"),
+        pl.lit(2015).alias("season"),
+        pl.Series("gameday", ["2015-09-07", "2016-02-07"]),
+        pl.Series("temp", [None, 0]),
+    ).write_parquet(sched_path)
+
+    for dataset, old_name, new_name in (
+        ("stats_team_week", "stats_team_week_2025.parquet", "stats_team_week_2015.parquet"),
+        ("stats_player_week", "stats_player_week_2025.parquet", "stats_player_week_2015.parquet"),
+        ("snap_counts", "snap_counts_2025.parquet", "snap_counts_2015.parquet"),
+        ("pbp", "play_by_play_2025.parquet", "play_by_play_2015.parquet"),
+        ("weekly_rosters", "roster_weekly_2025.parquet", "roster_weekly_2015.parquet"),
+        ("injuries", "injuries_2025.parquet", "injuries_2015.parquet"),
+        ("pbp_participation", "pbp_participation_2025.parquet", "pbp_participation_2015.parquet"),
+        ("ftn_charting", "ftn_charting_2025.parquet", "ftn_charting_2015.parquet"),
+        ("pfr_week_pass", "advstats_week_pass_2025.parquet", "advstats_week_pass_2015.parquet"),
+        ("pfr_week_rush", "advstats_week_rush_2025.parquet", "advstats_week_rush_2015.parquet"),
+        ("pfr_week_rec", "advstats_week_rec_2025.parquet", "advstats_week_rec_2015.parquet"),
+        ("pfr_week_def", "advstats_week_def_2025.parquet", "advstats_week_def_2015.parquet"),
+    ):
+        old_path = lake.clean_file_path(dataset, old_name)
+        frame = pl.read_parquet(old_path)
+        updates = []
+        for gid_col in ("game_id", "nflverse_game_id"):
+            if gid_col in frame.columns:
+                updates.append(
+                    pl.when(pl.col(gid_col) == GAME_1)
+                    .then(pl.lit("2015_01_KC_OAK"))
+                    .otherwise(pl.lit("2015_22_LAR_BUF"))
+                    .alias(gid_col)
+                )
+        if "season" in frame.columns:
+            updates.append(pl.lit(2015, dtype=frame.schema["season"]).alias("season"))
+        if "game_date" in frame.columns:
+            updates.append(
+                pl.when(pl.col("game_id") == GAME_1)
+                .then(pl.lit("2015-09-07"))
+                .otherwise(pl.lit("2016-02-07"))
+                .alias("game_date")
+            )
+        if updates:
+            frame = frame.with_columns(updates)
+        old_path.unlink()
+        _write_clean(lake, dataset, new_name, frame)
+
+    dc_week_path = lake.clean_file_path("depth_charts_week", "depth_charts_2025.parquet")
+    pl.read_parquet(dc_week_path).clear().write_parquet(dc_week_path)
+
+    for ngs_name in ("ngs_passing", "ngs_rushing", "ngs_receiving"):
+        ngs_path = lake.clean_file_path(ngs_name, f"{ngs_name}.parquet")
+        pl.read_parquet(ngs_path).clear().write_parquet(ngs_path)
+
+    build_core_tables(lake)
+    report = lake.load_quality_report()
+    assert report is not None
+
+    game_profile = report.table_profiles["game"]
+    assert (game_profile.season_min, game_profile.season_max, game_profile.latest_season) == (2015, 2015, 2015)
+    assert game_profile.null_rates_since_2016 == {}
+    assert game_profile.null_rates_latest_season == game_profile.null_rates
+    assert game_profile.null_rates["temp"] == 0.5
+
+    for empty_table in ("player_week_availability", "game_depth_chart"):
+        empty_profile = report.table_profiles[empty_table]
+        assert empty_profile.season_min is None
+        assert empty_profile.season_max is None
+        assert empty_profile.latest_season is None
+        assert empty_profile.null_rates == {}
+        assert empty_profile.null_rates_since_2016 == {}
+        assert empty_profile.null_rates_latest_season == {}
+
+
+def test_legacy_quality_report_loads_without_era_fields(lake: LakeStore, monkeypatch):
+    _populate_valid_clean_lake(lake)
+    monkeypatch.setenv("NFL_LAKE_ROOT", str(lake.root_dir))
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+    build_core_tables(lake)
+
+    report_path = lake.manifest_dir / "quality_report.json"
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    for profile in payload["table_profiles"].values():
+        profile.pop("null_rates_since_2016", None)
+        profile.pop("latest_season", None)
+        profile.pop("null_rates_latest_season", None)
+    report_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = lake.load_quality_report()
+    assert loaded is not None
+    assert loaded.table_profiles["game"].latest_season is None
+    assert loaded.table_profiles["game"].null_rates_since_2016 == {}
+    assert loaded.table_profiles["game"].null_rates_latest_season == {}
+    main(["status"])

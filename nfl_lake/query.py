@@ -1,0 +1,542 @@
+"""Read-only UTC DuckDB view catalog, SQL query execution, and per-season table profiling."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+import os
+import re
+import shutil
+import tempfile
+import weakref
+from collections.abc import Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+from typing import Literal
+
+import duckdb
+
+from .sql import sql_path
+from .store import LakeStore
+
+OutputFormat = Literal["table", "csv", "json"]
+
+_LAKE_SCHEMAS = ("core", "clean", "set_aside")
+_STATS_BATCH_SIZE = 60
+_DISTINCT_BATCH_SIZE = 3
+_NUMERIC_BASE_TYPES = frozenset(
+    {
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "FLOAT",
+        "DOUBLE",
+        "DECIMAL",
+        "NUMERIC",
+        "REAL",
+    }
+)
+_FLOAT_BASE_TYPES = frozenset({"FLOAT", "DOUBLE", "REAL"})
+_ASCII_DIGITS = re.compile(r"^[0-9]+$")
+
+
+@dataclass(frozen=True)
+class QueryResult:
+    columns: tuple[str, ...]
+    rows: tuple[tuple[object, ...], ...]
+
+
+@dataclass(frozen=True)
+class ColumnSeasonProfile:
+    season: int | str | None
+    column: str
+    data_type: str
+    row_count: int
+    non_null_count: int
+    null_rate: float
+    distinct_count: int
+    min_value: float | None = None
+    median_value: float | None = None
+    max_value: float | None = None
+
+
+@dataclass(frozen=True)
+class TableProfileResult:
+    table: str
+    has_season: bool
+    entries: tuple[ColumnSeasonProfile, ...]
+
+
+def _quote_ident(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _register_parquet_view(connection: duckdb.DuckDBPyConnection, schema: str, name: str, parquet_source: Path) -> None:
+    connection.execute(
+        f"CREATE VIEW {_quote_ident(schema)}.{_quote_ident(name)} AS "
+        f"SELECT * FROM read_parquet('{sql_path(parquet_source)}', union_by_name=true)"
+    )
+
+
+def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore) -> None:
+    for schema in _LAKE_SCHEMAS:
+        connection.execute(f"CREATE SCHEMA {_quote_ident(schema)}")
+
+    if lake.core_dir.is_dir():
+        registered_core: set[str] = set()
+        for parquet_file in sorted(lake.core_dir.glob("*.parquet")):
+            if parquet_file.is_file():
+                view_name = parquet_file.stem
+                if view_name in registered_core:
+                    raise ValueError(f"duplicate core table name {view_name!r} in {lake.core_dir}")
+                registered_core.add(view_name)
+                _register_parquet_view(connection, "core", view_name, parquet_file)
+        for subdir in sorted(lake.core_dir.iterdir()):
+            if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet")):
+                view_name = subdir.name
+                if view_name in registered_core:
+                    raise ValueError(f"duplicate core table name {view_name!r} in {lake.core_dir}")
+                registered_core.add(view_name)
+                _register_parquet_view(connection, "core", view_name, subdir / "*.parquet")
+
+    for schema, layer_dir in (("clean", lake.clean_dir), ("set_aside", lake.set_aside_dir)):
+        if not layer_dir.is_dir():
+            continue
+        for subdir in sorted(layer_dir.iterdir()):
+            if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet")):
+                _register_parquet_view(connection, schema, subdir.name, subdir / "*.parquet")
+
+
+def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = None) -> duckdb.DuckDBPyConnection:
+    """Open a read-only UTC DuckDB connection with `core`, `clean`, and `set_aside` views registered."""
+    lake = LakeStore(root_dir or os.getenv("NFL_LAKE_ROOT") or "data")
+    if not lake.root_dir.is_dir():
+        raise FileNotFoundError(f"lake directory not found: {lake.root_dir}")
+    if snapshot is not None:
+        lake = lake.snapshot_store(snapshot)
+
+    # DuckDB 2 cannot open `:memory:` with `read_only=True`, so stage views in a temp catalog file and reopen read-only.
+    catalog_dir = Path(tempfile.mkdtemp(prefix="nfl_lake_catalog_"))
+    catalog_path = catalog_dir / "catalog.duckdb"
+    read_conn: duckdb.DuckDBPyConnection | None = None
+    try:
+        write_conn = duckdb.connect(str(catalog_path))
+        try:
+            _register_lake_views(write_conn, lake)
+        finally:
+            write_conn.close()
+        read_conn = duckdb.connect(str(catalog_path), read_only=True)
+        read_conn.execute("SET TimeZone = 'UTC'")
+        read_conn.execute("SET search_path = 'core,clean,set_aside'")
+    except BaseException:
+        if read_conn is not None:
+            read_conn.close()
+        shutil.rmtree(catalog_dir, ignore_errors=True)
+        raise
+    weakref.finalize(read_conn, shutil.rmtree, catalog_dir, True)
+    return read_conn
+
+
+def run_read_only_query(connection: duckdb.DuckDBPyConnection, sql: str) -> QueryResult:
+    """Validate and execute a single read-only SELECT statement against the lake connection."""
+    if not sql or not sql.strip():
+        raise ValueError("SQL query must not be empty")
+    statements = duckdb.extract_statements(sql)
+    if not statements:
+        raise ValueError("SQL query must contain a SELECT statement")
+    if len(statements) != 1:
+        raise ValueError(f"expected a single SQL statement, got {len(statements)}")
+    # A `read_only=True` DuckDB connection still permits `COPY ... TO`, `CREATE TEMP TABLE`, `SET`, and `PRAGMA`.
+    if statements[0].type != duckdb.StatementType.SELECT:
+        raise ValueError(f"read-only SELECT queries only; {statements[0].type.name} statements are not allowed")
+    cursor = connection.execute(statements[0])
+    columns = tuple(description[0] for description in (cursor.description or ()))
+    rows = tuple(tuple(row) for row in cursor.fetchall())
+    return QueryResult(columns=columns, rows=rows)
+
+
+def _resolve_table(connection: duckdb.DuckDBPyConnection, table: str) -> tuple[str, str]:
+    if not table or not table.strip():
+        raise ValueError("table name must not be empty")
+    rows = connection.execute(
+        """
+        SELECT schema_name, view_name
+        FROM duckdb_views()
+        WHERE NOT internal
+          AND schema_name IN ('core', 'clean', 'set_aside')
+        ORDER BY schema_name, view_name
+        """
+    ).fetchall()
+    available = {(str(schema_name), str(view_name)) for schema_name, view_name in rows}
+    if "." in table:
+        parts = table.split(".")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"invalid table name: {table}")
+        schema_name, view_name = parts
+        if schema_name not in _LAKE_SCHEMAS or (schema_name, view_name) not in available:
+            raise ValueError(f"unknown table: {table}")
+        return schema_name, view_name
+    for schema_name in _LAKE_SCHEMAS:
+        if (schema_name, table) in available:
+            return schema_name, table
+    raise ValueError(f"unknown table: {table}")
+
+
+def _base_type(data_type: str) -> str:
+    return data_type.upper().split("(", 1)[0].strip()
+
+
+def _normalize_season(raw_season: object) -> int | str | None:
+    if raw_season is None:
+        return None
+    if isinstance(raw_season, bool):
+        return str(raw_season)
+    if isinstance(raw_season, int):
+        return raw_season
+    if isinstance(raw_season, float):
+        if math.isfinite(raw_season) and raw_season.is_integer():
+            return int(raw_season)
+        return str(raw_season)
+    if isinstance(raw_season, Decimal):
+        if raw_season.is_finite() and raw_season == int(raw_season):
+            return int(raw_season)
+        return str(raw_season)
+    if isinstance(raw_season, str):
+        stripped = raw_season.strip()
+        if _ASCII_DIGITS.match(stripped):
+            return int(stripped)
+        return raw_season
+    return str(raw_season)
+
+
+def _season_group_key(raw_season: object) -> tuple[object, ...]:
+    if raw_season is None:
+        return ("none",)
+    if isinstance(raw_season, float) and math.isnan(raw_season):
+        return ("nan",)
+    return ("value", type(raw_season), raw_season)
+
+
+def _finite_float(value: object) -> float | None:
+    if value is None:
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _chunked(items: Sequence[str], size: int) -> list[Sequence[str]]:
+    return [items[index : index + size] for index in range(0, len(items), size)]
+
+
+def profile_table(
+    connection: duckdb.DuckDBPyConnection,
+    table: str,
+    columns: Sequence[str] | None = None,
+) -> TableProfileResult:
+    """Profile per-season coverage, null rates, numeric summary stats, and distinct counts for a lake table."""
+    schema_name, view_name = _resolve_table(connection, table)
+    canonical_table = f"{schema_name}.{view_name}"
+    qualified_sql = f"{_quote_ident(schema_name)}.{_quote_ident(view_name)}"
+
+    describe_rows = connection.execute(f"DESCRIBE {qualified_sql}").fetchall()
+    column_types = {str(row[0]): str(row[1]) for row in describe_rows}
+    all_columns = [str(row[0]) for row in describe_rows]
+    if columns:
+        selected_columns: list[str] = []
+        seen_columns: set[str] = set()
+        for col in columns:
+            if col not in column_types:
+                raise ValueError(f"unknown column {col!r} in {canonical_table}")
+            if col not in seen_columns:
+                seen_columns.add(col)
+                selected_columns.append(col)
+    else:
+        selected_columns = all_columns
+
+    has_season = "season" in column_types
+    group_select = '"season", ' if has_season else ""
+    group_clause = (
+        ' GROUP BY "season" ORDER BY TRY_CAST("season" AS INTEGER) NULLS FIRST, "season" NULLS FIRST'
+        if has_season
+        else ""
+    )
+
+    ordered_groups: list[tuple[tuple[object, ...], int | str | None, int]] = []
+    stats_by_group: dict[tuple[object, ...], dict[str, tuple[int, float | None, float | None, float | None]]] = {}
+    distinct_by_group: dict[tuple[object, ...], dict[str, int]] = {}
+
+    for batch_index, batch_columns in enumerate(_chunked(selected_columns, _STATS_BATCH_SIZE)):
+        select_exprs = [f"{group_select}count(*) AS _row_count"]
+        numeric_flags: list[bool] = []
+        for col_index, col in enumerate(batch_columns):
+            col_ident = _quote_ident(col)
+            base = _base_type(column_types[col])
+            is_numeric = base in _NUMERIC_BASE_TYPES
+            numeric_flags.append(is_numeric)
+            select_exprs.append(f"count({col_ident}) AS _non_null_{col_index}")
+            if is_numeric:
+                metric_expr = (
+                    f"CASE WHEN isfinite({col_ident}) THEN {col_ident} END" if base in _FLOAT_BASE_TYPES else col_ident
+                )
+                select_exprs.append(f"CAST(min({metric_expr}) AS DOUBLE) AS _min_{col_index}")
+                select_exprs.append(f"CAST(median({metric_expr}) AS DOUBLE) AS _med_{col_index}")
+                select_exprs.append(f"CAST(max({metric_expr}) AS DOUBLE) AS _max_{col_index}")
+
+        sql = f"SELECT {', '.join(select_exprs)} FROM {qualified_sql}{group_clause}"
+        rows = connection.execute(sql).fetchall()
+        for row in rows:
+            offset = 0
+            if has_season:
+                raw_season = row[0]
+                group_key = _season_group_key(raw_season)
+                normalized_season = _normalize_season(raw_season)
+                offset = 1
+            else:
+                group_key = ("all",)
+                normalized_season = None
+            row_count = int(row[offset])
+            offset += 1
+            if batch_index == 0:
+                ordered_groups.append((group_key, normalized_season, row_count))
+                stats_by_group[group_key] = {}
+                distinct_by_group[group_key] = {}
+
+            group_stats = stats_by_group[group_key]
+            for col, is_numeric in zip(batch_columns, numeric_flags, strict=True):
+                non_null_count = int(row[offset])
+                offset += 1
+                if is_numeric:
+                    min_val = _finite_float(row[offset])
+                    median_val = _finite_float(row[offset + 1])
+                    max_val = _finite_float(row[offset + 2])
+                    offset += 3
+                else:
+                    min_val = median_val = max_val = None
+                group_stats[col] = (non_null_count, min_val, median_val, max_val)
+
+    if ordered_groups:
+        for batch_columns in _chunked(selected_columns, _DISTINCT_BATCH_SIZE):
+            select_exprs = []
+            if has_season:
+                select_exprs.append('"season"')
+            for col_index, col in enumerate(batch_columns):
+                select_exprs.append(f"count(DISTINCT {_quote_ident(col)}) AS _distinct_{col_index}")
+            sql = f"SELECT {', '.join(select_exprs)} FROM {qualified_sql}{group_clause}"
+            for row in connection.execute(sql).fetchall():
+                if has_season:
+                    group_key = _season_group_key(row[0])
+                    distinct_values = row[1:]
+                else:
+                    group_key = ("all",)
+                    distinct_values = row
+                group_distincts = distinct_by_group[group_key]
+                for col, distinct_val in zip(batch_columns, distinct_values, strict=True):
+                    group_distincts[col] = int(distinct_val)
+
+    entries: list[ColumnSeasonProfile] = []
+    for group_key, normalized_season, row_count in ordered_groups:
+        group_stats = stats_by_group[group_key]
+        group_distincts = distinct_by_group[group_key]
+        for col in selected_columns:
+            non_null_count, min_val, median_val, max_val = group_stats[col]
+            null_rate = 0.0 if row_count == 0 else (row_count - non_null_count) / row_count
+            entries.append(
+                ColumnSeasonProfile(
+                    season=normalized_season,
+                    column=col,
+                    data_type=column_types[col],
+                    row_count=row_count,
+                    non_null_count=non_null_count,
+                    null_rate=null_rate,
+                    distinct_count=group_distincts[col],
+                    min_value=min_val,
+                    median_value=median_val,
+                    max_value=max_val,
+                )
+            )
+    return TableProfileResult(table=canonical_table, has_season=has_season, entries=tuple(entries))
+
+
+def _json_scalar(value: object) -> bool | int | float | str | None:
+    if value is None or isinstance(value, bool | int | str):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return str(value)
+
+
+def _unique_column_keys(columns: Sequence[str]) -> tuple[str, ...]:
+    used: set[str] = set()
+    keys: list[str] = []
+    for col in columns:
+        candidate = col
+        suffix = 2
+        while candidate in used:
+            candidate = f"{col}_{suffix}"
+            suffix += 1
+        used.add(candidate)
+        keys.append(candidate)
+    return tuple(keys)
+
+
+def _format_table_grid(headers: Sequence[str], rows: Sequence[Sequence[str]], right_aligned: Sequence[bool]) -> str:
+    widths = [
+        max(len(header), *(len(row[col_index]) for row in rows)) if rows else len(header)
+        for col_index, header in enumerate(headers)
+    ]
+    lines = [
+        "  ".join(
+            header.rjust(widths[col_index]) if right_aligned[col_index] else header.ljust(widths[col_index])
+            for col_index, header in enumerate(headers)
+        ),
+        "  ".join("-" * widths[col_index] for col_index in range(len(headers))),
+    ]
+    for row in rows:
+        lines.append(
+            "  ".join(
+                cell.rjust(widths[col_index]) if right_aligned[col_index] else cell.ljust(widths[col_index])
+                for col_index, cell in enumerate(row)
+            )
+        )
+    return "\n".join(lines)
+
+
+def _is_numeric_cell(value: object) -> bool:
+    return isinstance(value, int | float | Decimal) and not isinstance(value, bool)
+
+
+def format_query_result(result: QueryResult, output_format: OutputFormat) -> str:
+    """Format a QueryResult as a fixed-width table, CSV, or JSON."""
+    if output_format == "json":
+        keys = _unique_column_keys(result.columns)
+        payload = [{key: _json_scalar(value) for key, value in zip(keys, row, strict=True)} for row in result.rows]
+        return json.dumps(payload, indent=2, allow_nan=False)
+    if output_format == "csv":
+        buffer = io.StringIO()
+        writer = csv.writer(buffer, lineterminator="\n")
+        writer.writerow(result.columns)
+        for row in result.rows:
+            writer.writerow(["" if value is None else str(value) for value in row])
+        return buffer.getvalue().rstrip("\n")
+    if output_format == "table":
+        if not result.columns:
+            return ""
+        text_rows = [["NULL" if value is None else str(value) for value in row] for row in result.rows]
+        right_aligned = [
+            any(row[col_index] is not None for row in result.rows)
+            and all(row[col_index] is None or _is_numeric_cell(row[col_index]) for row in result.rows)
+            for col_index in range(len(result.columns))
+        ]
+        return _format_table_grid(result.columns, text_rows, right_aligned)
+    raise ValueError(f"unsupported output format: {output_format}")
+
+
+def _format_metric(value: float | None) -> str:
+    if value is None:
+        return ""
+    if value == 0.0:
+        return "0"
+    if value.is_integer() and abs(value) < 1e12:
+        return str(int(value))
+    return f"{value:.6g}"
+
+
+def format_table_profile(profile: TableProfileResult, output_format: OutputFormat) -> str:
+    """Format a TableProfileResult as a fixed-width table, CSV, or JSON."""
+    if output_format == "json":
+        payload = {
+            "table": profile.table,
+            "has_season": profile.has_season,
+            "entries": [
+                {
+                    "season": _json_scalar(entry.season),
+                    "column": entry.column,
+                    "data_type": entry.data_type,
+                    "row_count": entry.row_count,
+                    "non_null_count": entry.non_null_count,
+                    "null_rate": _json_scalar(entry.null_rate),
+                    "distinct_count": entry.distinct_count,
+                    "min_value": _json_scalar(entry.min_value),
+                    "median_value": _json_scalar(entry.median_value),
+                    "max_value": _json_scalar(entry.max_value),
+                }
+                for entry in profile.entries
+            ],
+        }
+        return json.dumps(payload, indent=2, allow_nan=False)
+
+    csv_headers = (
+        "season",
+        "column",
+        "data_type",
+        "row_count",
+        "non_null_count",
+        "null_rate",
+        "distinct_count",
+        "min_value",
+        "median_value",
+        "max_value",
+    )
+    if output_format == "csv":
+        buffer = io.StringIO()
+        writer = csv.writer(buffer, lineterminator="\n")
+        writer.writerow(csv_headers)
+        for entry in profile.entries:
+            writer.writerow(
+                [
+                    "" if entry.season is None else str(entry.season),
+                    entry.column,
+                    entry.data_type,
+                    str(entry.row_count),
+                    str(entry.non_null_count),
+                    str(entry.null_rate),
+                    str(entry.distinct_count),
+                    "" if entry.min_value is None else str(entry.min_value),
+                    "" if entry.median_value is None else str(entry.median_value),
+                    "" if entry.max_value is None else str(entry.max_value),
+                ]
+            )
+        return buffer.getvalue().rstrip("\n")
+
+    if output_format == "table":
+        table_headers = (
+            "season",
+            "column",
+            "type",
+            "rows",
+            "non_null",
+            "null_rate",
+            "distinct",
+            "min",
+            "median",
+            "max",
+        )
+        rows = [
+            [
+                "ALL" if not profile.has_season else ("NULL" if entry.season is None else str(entry.season)),
+                entry.column,
+                entry.data_type,
+                f"{entry.row_count:,}",
+                f"{entry.non_null_count:,}",
+                f"{entry.null_rate:.4f}",
+                f"{entry.distinct_count:,}",
+                _format_metric(entry.min_value),
+                _format_metric(entry.median_value),
+                _format_metric(entry.max_value),
+            ]
+            for entry in profile.entries
+        ]
+        right_aligned = (True, False, False, True, True, True, True, True, True, True)
+        header_line = f"{profile.table} ({len(profile.entries)} entries)"
+        return f"{header_line}\n{_format_table_grid(table_headers, rows, right_aligned)}"
+
+    raise ValueError(f"unsupported output format: {output_format}")

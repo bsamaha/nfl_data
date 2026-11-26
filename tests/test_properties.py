@@ -5,6 +5,8 @@ thought of. What a whole run does with these parts is in test_update.py and test
 """
 
 import argparse
+import string
+from pathlib import PurePosixPath, PureWindowsPath
 
 import polars as pl
 import pytest
@@ -14,6 +16,7 @@ from hypothesis import strategies as st
 
 from nfl_lake.cli import parse_season_filter
 from nfl_lake.contract import ContractError, apply_clean_contract, count_key_violations
+from nfl_lake.store import validate_snapshot_id
 
 KEY_COLUMNS = ["player_id", "game_id"]
 player_ids = st.sampled_from(["a", "b", "c", "", None])
@@ -168,3 +171,55 @@ def test_single_file_dataset_matches_its_own_name_only(filename, extra):
     assert dataset.match_filename(filename) == (True, None)
     assert dataset.match_filename(filename + extra) == (False, None)
     assert dataset.match_filename(f"!{filename[1:]}") == (False, None)
+
+
+SNAPSHOT_ID_ALPHABET = frozenset(string.ascii_letters + string.digits + "._-")
+WINDOWS_RESERVED_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+snapshot_id_candidates = st.one_of(
+    st.text(max_size=140),
+    st.text(alphabet="abcABC019._-/\\:\x00 ", min_size=0, max_size=140),
+    st.sampled_from(["", ".", "..", "a..b", "snap.", "CON", "con.parquet", "LPT1.json", "a/b", "a\\b"]),
+)
+
+
+@given(candidate=snapshot_id_candidates)
+def test_validate_snapshot_id_accepts_only_safe_single_segments(candidate: str) -> None:
+    is_safe = (
+        1 <= len(candidate) <= 128
+        and candidate.isascii()
+        and candidate[0].isalnum()
+        and all(char in SNAPSHOT_ID_ALPHABET for char in candidate)
+        and ".." not in candidate
+        and not candidate.endswith(".")
+        and PurePosixPath(candidate).parts == (candidate,)
+        and PureWindowsPath(candidate).parts == (candidate,)
+        and candidate.split(".", 1)[0].upper() not in WINDOWS_RESERVED_STEMS
+    )
+    if not is_safe:
+        with pytest.raises(ValueError):
+            validate_snapshot_id(candidate)
+        return
+    assert validate_snapshot_id(candidate) == candidate
+
+
+@given(
+    stem=st.sampled_from(sorted(WINDOWS_RESERVED_STEMS)),
+    case_mask=st.lists(st.booleans(), min_size=4, max_size=4),
+    extension=st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_-", min_size=0, max_size=8),
+)
+def test_validate_snapshot_id_rejects_windows_reserved_stems_case_insensitively(
+    stem: str, case_mask: list[bool], extension: str
+) -> None:
+    cased_stem = "".join(
+        char.lower() if (char.isalpha() and case_mask[index % len(case_mask)]) else char
+        for index, char in enumerate(stem)
+    )
+    with pytest.raises(ValueError):
+        validate_snapshot_id(cased_stem)
+    if extension:
+        with pytest.raises(ValueError):
+            validate_snapshot_id(f"{cased_stem}.{extension}")
+    suffixed = f"{cased_stem}_{extension or '1'}"
+    assert validate_snapshot_id(suffixed) == suffixed

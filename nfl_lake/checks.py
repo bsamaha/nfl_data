@@ -17,6 +17,7 @@ from typing import Literal
 
 import duckdb
 
+from .draftkings import dst_points_sql, kicker_points_sql, load_draftkings_rules, offense_points_sql
 from .sql import (
     NFL_FRANCHISE_CODES,
     NGS_WEEK_AS_SCHEDULE_WEEK,
@@ -369,8 +370,73 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
     return checks
 
 
+_PLAYER_GAME_BASELINE_FLOAT_COLUMNS = (
+    "target_share",
+    "air_yards_share",
+    "wopr",
+    "offense_pct",
+    "defense_pct",
+    "st_pct",
+    "expected_total_fantasy_points",
+    "expected_receptions",
+    "ngs_pass_cpoe",
+    "ngs_rush_ryoe",
+    "ngs_rec_avg_separation",
+)
+_PLAY_BASELINE_FLOAT_COLUMNS = ("epa", "wpa", "xpass", "air_yards", "cp", "cpoe")
+_FTN_CHARTED_PLAY_TYPES = "'pass', 'run', 'punt', 'field_goal', 'kickoff', 'extra_point', 'qb_kneel', 'qb_spike'"
+_DK_OFFENSE_ANCHORS = (
+    ("anchor_1_carr_dk", "2015_01_CIN_OAK", "00-0031280", 3.24, 3.24),
+    ("anchor_1_dalton_dk", "2015_01_CIN_OAK", "00-0027973", 18.86, 18.86),
+    ("anchor_3_adams_wk3_dk", "2024_03_CAR_LV", "00-0031381", 8.0, 8.0),
+    ("anchor_3_adams_wk7_dk", "2024_07_NYJ_PIT", "00-0031381", 6.0, 6.0),
+    ("anchor_3_adams_wk15_dk", "2024_15_NYJ_JAX", "00-0031381", 42.8, 45.8),
+    ("anchor_4_mahomes_dk", "2023_22_SF_KC", "00-0033873", 25.92, 29.92),
+    ("anchor_6_winston_dk", "2024_13_CLE_DEN", "00-0031503", 32.98, 38.98),
+    ("anchor_7_barkley_dk", "2024_09_JAX_PHI", "00-0034844", 32.9, 36.9),
+    ("anchor_10_otton_dk", "2025_03_NYJ_TB", "00-0038129", 0.0, 0.0),
+)
+_DK_DST_ANCHORS = (
+    ("anchor_8_den_dst_dk", "2024_13_CLE_DEN", "DEN", 20.0),
+    ("anchor_8_cle_dst_dk", "2024_13_CLE_DEN", "CLE", 3.0),
+)
+
+
+def _describe_parquet_columns(
+    connection: duckdb.DuckDBPyConnection | None, parquet_glob: str, *, union_by_name: bool = False
+) -> dict[str, str] | None:
+    read_options = ", union_by_name=true" if union_by_name else ""
+    describe_sql = f"DESCRIBE SELECT * FROM read_parquet('{parquet_glob}'{read_options})"
+    own_connection = connection is None
+    active_connection = duckdb.connect(":memory:") if own_connection else connection
+    try:
+        rows = active_connection.sql(describe_sql).fetchall()
+    except duckdb.Error:
+        return None
+    finally:
+        if own_connection:
+            active_connection.close()
+    return {row[0]: row[1] for row in rows}
+
+
+def _float_columns_for_parquet(columns: Mapping[str, str] | None, fallback_columns: Sequence[str]) -> list[str]:
+    if columns is None:
+        return list(fallback_columns)
+    float_columns = [name for name, col_type in columns.items() if col_type in ("FLOAT", "DOUBLE")]
+    return float_columns if float_columns else list(fallback_columns)
+
+
+def _nonfinite_where_sql(columns: Sequence[str]) -> str:
+    return "\n                   OR ".join(f'("{col}" IS NOT NULL AND NOT isfinite("{col}"))' for col in columns)
+
+
 def build_core_validation_checks(
-    core_dir: Path, clean_dir: Path, set_aside_dir: Path, table_keys: Mapping[str, Sequence[str]]
+    core_dir: Path,
+    clean_dir: Path,
+    set_aside_dir: Path,
+    table_keys: Mapping[str, Sequence[str]],
+    *,
+    connection: duckdb.DuckDBPyConnection | None = None,
 ) -> list[DataCheck]:
     """The checks a core build must pass, run against staged or published `core/` tables.
 
@@ -409,6 +475,15 @@ def build_core_validation_checks(
     clean_ngs_pass = sql_path(clean_dir / "ngs_passing" / "ngs_passing.parquet")
     clean_ngs_rush = sql_path(clean_dir / "ngs_rushing" / "ngs_rushing.parquet")
     clean_ngs_rec = sql_path(clean_dir / "ngs_receiving" / "ngs_receiving.parquet")
+    player_game_columns = _describe_parquet_columns(connection, player_game)
+    player_game_float_columns = _float_columns_for_parquet(player_game_columns, _PLAYER_GAME_BASELINE_FLOAT_COLUMNS)
+    team_game_columns = _describe_parquet_columns(connection, team_game)
+    play_columns = _describe_parquet_columns(connection, play, union_by_name=True)
+    play_float_columns = _float_columns_for_parquet(play_columns, _PLAY_BASELINE_FLOAT_COLUMNS)
+    has_expected_points = any((clean_dir / "expected_fantasy_points_week").glob("*.parquet"))
+    expected_points_coverage_sql = (
+        "\n                    OR count(expected_total_fantasy_points) < 0.15 * count(*)" if has_expected_points else ""
+    )
 
     checks = [
         DataCheck(
@@ -1153,21 +1228,94 @@ def build_core_validation_checks(
         DataCheck(
             name="core_no_nonfinite_floats_in_player_game",
             severity="error",
-            description="No NaN or Infinity values appear in player_game share, snap, NGS, or expected columns",
+            description="No NaN or Infinity values appear in any float column of player_game",
             query=f"""
                 SELECT game_id, gsis_id
                 FROM read_parquet('{player_game}')
-                WHERE (target_share IS NOT NULL AND NOT isfinite(target_share))
-                   OR (air_yards_share IS NOT NULL AND NOT isfinite(air_yards_share))
-                   OR (wopr IS NOT NULL AND NOT isfinite(wopr))
-                   OR (offense_pct IS NOT NULL AND NOT isfinite(offense_pct))
-                   OR (defense_pct IS NOT NULL AND NOT isfinite(defense_pct))
-                   OR (st_pct IS NOT NULL AND NOT isfinite(st_pct))
-                   OR (expected_total_fantasy_points IS NOT NULL AND NOT isfinite(expected_total_fantasy_points))
-                   OR (expected_receptions IS NOT NULL AND NOT isfinite(expected_receptions))
-                   OR (ngs_pass_cpoe IS NOT NULL AND NOT isfinite(ngs_pass_cpoe))
-                   OR (ngs_rush_ryoe IS NOT NULL AND NOT isfinite(ngs_rush_ryoe))
-                   OR (ngs_rec_avg_separation IS NOT NULL AND NOT isfinite(ngs_rec_avg_separation))
+                WHERE {_nonfinite_where_sql(player_game_float_columns)}
+            """,
+        ),
+        DataCheck(
+            name="core_no_nonfinite_floats_in_play",
+            severity="error",
+            description="No NaN or Infinity values appear in any float column of play",
+            query=f"""
+                SELECT game_id, play_id
+                FROM read_parquet('{play}', union_by_name=true)
+                WHERE {_nonfinite_where_sql(play_float_columns)}
+            """,
+        ),
+        DataCheck(
+            name="core_player_game_pass_through_coverage",
+            severity="error",
+            description=(
+                "Pass-through columns in player_game meet era fill-rate floors (2009+ shares, 2016+ roster/snaps/NGS, "
+                "2018+ RYOE/PFR) and snap counts are null or non-null together"
+            ),
+            query=f"""
+                SELECT season, count(*) AS n_rows,
+                       round(100.0 * count(roster_position) / count(*), 3) AS pct_roster_position,
+                       round(100.0 * count(offense_snaps) / count(*), 3) AS pct_offense_snaps,
+                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share,
+                       round(100.0 * count(ngs_rush_ryoe) / count(*), 3) AS pct_ngs_rush_ryoe,
+                       round(100.0 * count(pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass,
+                       round(100.0 * count(expected_total_fantasy_points) / count(*), 3) AS pct_expected
+                FROM read_parquet('{player_game}')
+                WHERE season >= 2009
+                GROUP BY season
+                HAVING count(*) >= 1000
+                   AND (
+                       count(target_share) < 0.99 * count(*)
+                       OR count(air_yards_share) < 0.99 * count(*)
+                       OR count(wopr) < 0.99 * count(*)
+                       OR (season >= {STRICT_MIN_SEASON} AND (
+                           count(roster_position) < 0.99 * count(*)
+                           OR count(offense_snaps) < 0.99 * count(*)
+                           OR count(defense_snaps) < 0.99 * count(*)
+                           OR count(st_snaps) < 0.99 * count(*)
+                           OR count(ngs_pass_cpoe) < 0.01 * count(*)
+                           OR count(ngs_rush_efficiency) < 0.01 * count(*)
+                           OR count(ngs_rec_avg_separation) < 0.01 * count(*){expected_points_coverage_sql}
+                       ))
+                       OR (season >= 2018 AND (
+                           count(ngs_rush_ryoe) < 0.01 * count(*)
+                           OR count(pfr_pass_times_pressured) < 0.01 * count(*)
+                           OR count(pfr_rush_yards_before_contact) < 0.05 * count(*)
+                           OR count(pfr_rec_drops) < 0.10 * count(*)
+                           OR count(pfr_def_pressures) < 0.20 * count(*)
+                       ))
+                   )
+                UNION ALL
+                SELECT season, count(*) AS n_rows,
+                       round(100.0 * count(roster_position) / count(*), 3) AS pct_roster_position,
+                       round(100.0 * count(offense_snaps) / count(*), 3) AS pct_offense_snaps,
+                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share,
+                       round(100.0 * count(ngs_rush_ryoe) / count(*), 3) AS pct_ngs_rush_ryoe,
+                       round(100.0 * count(pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass,
+                       round(100.0 * count(expected_total_fantasy_points) / count(*), 3) AS pct_expected
+                FROM read_parquet('{player_game}')
+                WHERE (offense_snaps IS NULL) != (defense_snaps IS NULL)
+                   OR (offense_snaps IS NULL) != (st_snaps IS NULL)
+                GROUP BY season
+            """,
+        ),
+        DataCheck(
+            name="core_play_pass_through_gating_valid",
+            severity="error",
+            description="Pass-gated, dropback-gated, and scrimmage-gated columns in play are null outside their valid play types",
+            query=f"""
+                SELECT game_id, play_id, play_type, qb_dropback
+                FROM read_parquet('{play}', union_by_name=true)
+                WHERE (play_type IS DISTINCT FROM 'pass'
+                       AND (was_pressure IS NOT NULL OR defense_man_zone_type IS NOT NULL
+                            OR defense_coverage_type IS NOT NULL OR ftn_read_thrown IS NOT NULL))
+                   OR (qb_dropback IS DISTINCT FROM 1
+                       AND (number_of_pass_rushers IS NOT NULL OR time_to_throw IS NOT NULL
+                            OR route IS NOT NULL OR ngs_air_yards IS NOT NULL))
+                   OR (play_type IN ('kickoff', 'punt', 'extra_point', 'field_goal')
+                       AND (offense_rb_count IS NOT NULL OR offense_te_count IS NOT NULL
+                            OR offense_wr_count IS NOT NULL OR defense_dl_count IS NOT NULL
+                            OR defense_lb_count IS NOT NULL OR defense_db_count IS NOT NULL))
             """,
         ),
         DataCheck(
@@ -1569,6 +1717,236 @@ def build_core_validation_checks(
                     LEFT JOIN player_safeties p USING (season, week)
                     LEFT JOIN set_aside_safeties s USING (season, week)
                     WHERE t.safeties != coalesce(p.safeties, 0) + coalesce(s.safeties, 0)
+                """,
+            )
+        )
+
+    if any((clean_dir / "pbp_participation").glob("*.parquet")):
+        checks.append(
+            DataCheck(
+                name="core_play_participation_coverage",
+                severity="error",
+                description="In seasons where pbp_participation is populated, at least 98% of pass and run plays carry participation fields",
+                query=f"""
+                    WITH seasons_with_participation AS (
+                        SELECT DISTINCT season
+                        FROM read_parquet('{play}', union_by_name=true)
+                        WHERE offense_personnel IS NOT NULL
+                    )
+                    SELECT season, count(*) AS scrimmage_plays,
+                           count(offense_personnel) AS with_off_personnel,
+                           count(defense_personnel) AS with_def_personnel,
+                           count(offense_formation) AS with_off_formation,
+                           count(defenders_in_box) AS with_box,
+                           count(offense_players) AS with_off_players,
+                           count(defense_players) AS with_def_players
+                    FROM read_parquet('{play}', union_by_name=true)
+                    WHERE season IN (SELECT season FROM seasons_with_participation)
+                      AND play_type IN ('pass', 'run')
+                    GROUP BY season
+                    HAVING count(*) >= 1000
+                       AND (count(offense_personnel) < 0.98 * count(*)
+                            OR count(defense_personnel) < 0.98 * count(*)
+                            OR count(offense_formation) < 0.98 * count(*)
+                            OR count(defenders_in_box) < 0.98 * count(*)
+                            OR count(offense_players) < 0.98 * count(*)
+                            OR count(defense_players) < 0.98 * count(*))
+                """,
+            )
+        )
+
+    if any((clean_dir / "ftn_charting").glob("*.parquet")):
+        checks.append(
+            DataCheck(
+                name="core_play_ftn_coverage_since_2023",
+                severity="error",
+                description="From 2023 onward, charted games fill FTN play-action, hash, and QB location on 100% of eligible plays and read_thrown on 100% of passes",
+                query=f"""
+                    WITH charted_games AS (
+                        SELECT game_id
+                        FROM read_parquet('{play}', union_by_name=true)
+                        WHERE season >= 2023
+                        GROUP BY game_id
+                        HAVING count(*) FILTER (
+                            WHERE ftn_is_play_action IS NOT NULL
+                               OR ftn_starting_hash IS NOT NULL
+                               OR ftn_qb_location IS NOT NULL
+                        ) > 0
+                           AND count(*) FILTER (WHERE play_type IN ({_FTN_CHARTED_PLAY_TYPES})) >= 50
+                    )
+                    SELECT p.season, p.game_id,
+                           count(*) FILTER (WHERE p.play_type IN ({_FTN_CHARTED_PLAY_TYPES})) AS eligible_plays,
+                           count(p.ftn_is_play_action) FILTER (WHERE p.play_type IN ({_FTN_CHARTED_PLAY_TYPES})) AS with_pa,
+                           count(p.ftn_starting_hash) FILTER (WHERE p.play_type IN ({_FTN_CHARTED_PLAY_TYPES})) AS with_hash,
+                           count(p.ftn_qb_location) FILTER (WHERE p.play_type IN ({_FTN_CHARTED_PLAY_TYPES})) AS with_qb_loc,
+                           count(*) FILTER (WHERE p.play_type = 'pass') AS pass_plays,
+                           count(p.ftn_read_thrown) FILTER (WHERE p.play_type = 'pass') AS with_read_thrown
+                    FROM read_parquet('{play}', union_by_name=true) p
+                    JOIN charted_games cg USING (game_id)
+                    GROUP BY p.season, p.game_id
+                    HAVING with_pa != eligible_plays
+                        OR with_hash != eligible_plays
+                        OR with_qb_loc != eligible_plays
+                        OR with_read_thrown != pass_plays
+                """,
+            )
+        )
+
+    if play_columns is not None and {"tackle_with_assist", "tackle_with_assist_1_player_id"} <= play_columns.keys():
+        checks.append(
+            DataCheck(
+                name="core_play_tackle_with_assist_consistent",
+                severity="error",
+                description=f"For {STRICT_MIN_SEASON}+, tackle_with_assist = 1 iff tackle_with_assist_1_player_id is non-null",
+                query=f"""
+                    SELECT game_id, play_id, tackle_with_assist, tackle_with_assist_1_player_id
+                    FROM read_parquet('{play}', union_by_name=true)
+                    WHERE season >= {STRICT_MIN_SEASON}
+                      AND coalesce(tackle_with_assist = 1, false) IS DISTINCT FROM (tackle_with_assist_1_player_id IS NOT NULL)
+                """,
+            )
+        )
+
+    dk_rules = load_draftkings_rules()
+    checks.append(
+        DataCheck(
+            name="dk_kicker_buckets_exact",
+            severity="error",
+            description=f"For {STRICT_MIN_SEASON}+, player_game.fg_made equals the sum of its six FG distance buckets",
+            query=f"""
+                SELECT game_id, gsis_id, fg_made,
+                       (coalesce(fg_made_0_19, 0) + coalesce(fg_made_20_29, 0) + coalesce(fg_made_30_39, 0)
+                        + coalesce(fg_made_40_49, 0) + coalesce(fg_made_50_59, 0)
+                        + coalesce(fg_made_60_, 0)) AS bucket_sum
+                FROM read_parquet('{player_game}')
+                WHERE season >= {STRICT_MIN_SEASON}
+                  AND coalesce(fg_made, 0) IS DISTINCT FROM (
+                      coalesce(fg_made_0_19, 0) + coalesce(fg_made_20_29, 0) + coalesce(fg_made_30_39, 0)
+                      + coalesce(fg_made_40_49, 0) + coalesce(fg_made_50_59, 0) + coalesce(fg_made_60_, 0)
+                  )
+            """,
+        )
+    )
+
+    if player_game_columns is None or "fantasy_points_ppr" in player_game_columns:
+        dk_offense_pg_sql = offense_points_sql(dk_rules, alias="pg")
+        o = dk_rules.offense
+        ppr_expected_dk_sql = (
+            f"(CAST(pg.fantasy_points_ppr AS DOUBLE)"
+            f" + (CAST({float(o.passing_yards) - 0.04!r} AS DOUBLE) * CAST(coalesce(pg.passing_yards, 0) AS DOUBLE))"
+            f" + (CAST({float(o.passing_tds) - 4.0!r} AS DOUBLE) * CAST(coalesce(pg.passing_tds, 0) AS DOUBLE))"
+            f" + (CASE WHEN coalesce(pg.passing_yards, 0) >= {o.passing_300_yards_bonus.threshold}"
+            f" THEN CAST({float(o.passing_300_yards_bonus.points)!r} AS DOUBLE) ELSE 0.0 END)"
+            f" + (CAST({float(o.passing_interceptions) + 2.0!r} AS DOUBLE) * CAST(coalesce(pg.passing_interceptions, 0) AS DOUBLE))"
+            f" + (CAST({float(o.rushing_yards) - 0.1!r} AS DOUBLE) * CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE))"
+            f" + (CAST({float(o.rushing_tds) - 6.0!r} AS DOUBLE) * CAST(coalesce(pg.rushing_tds, 0) AS DOUBLE))"
+            f" + (CASE WHEN coalesce(pg.rushing_yards, 0) >= {o.rushing_100_yards_bonus.threshold}"
+            f" THEN CAST({float(o.rushing_100_yards_bonus.points)!r} AS DOUBLE) ELSE 0.0 END)"
+            f" + (CAST({float(o.receiving_yards) - 0.1!r} AS DOUBLE) * CAST(coalesce(pg.receiving_yards, 0) AS DOUBLE))"
+            f" + (CAST({float(o.receiving_tds) - 6.0!r} AS DOUBLE) * CAST(coalesce(pg.receiving_tds, 0) AS DOUBLE))"
+            f" + (CASE WHEN coalesce(pg.receiving_yards, 0) >= {o.receiving_100_yards_bonus.threshold}"
+            f" THEN CAST({float(o.receiving_100_yards_bonus.points)!r} AS DOUBLE) ELSE 0.0 END)"
+            f" + (CAST({float(o.receptions) - 1.0!r} AS DOUBLE) * CAST(coalesce(pg.receptions, 0) AS DOUBLE))"
+            f" + (CAST({float(o.fumbles_lost)!r} AS DOUBLE) * CAST(coalesce(pg.fumbles_lost_total, 0) AS DOUBLE)"
+            f"    + 2.0 * CAST(coalesce(pg.sack_fumbles_lost, 0) + coalesce(pg.rushing_fumbles_lost, 0) + coalesce(pg.receiving_fumbles_lost, 0) AS DOUBLE))"
+            f" + (CAST({float(o.two_point_conversions) - 2.0!r} AS DOUBLE) * CAST(coalesce(pg.passing_2pt_conversions, 0) + coalesce(pg.rushing_2pt_conversions, 0) + coalesce(pg.receiving_2pt_conversions, 0) AS DOUBLE))"
+            f" + (CAST({float(o.return_tds) - 6.0!r} AS DOUBLE) * CAST(coalesce(pg.special_teams_tds, 0) AS DOUBLE))"
+            f" + (CAST({float(o.offensive_fumble_recovery_tds)!r} AS DOUBLE) * CAST(coalesce(pg.offensive_fumble_recovery_tds, 0) AS DOUBLE)))"
+        )
+        checks.append(
+            DataCheck(
+                name="dk_offense_reconciles_ppr",
+                severity="error",
+                description=f"For {STRICT_MIN_SEASON}+, DraftKings offensive points match fantasy_points_ppr plus documented rule deltas",
+                query=f"""
+                    SELECT pg.game_id, pg.gsis_id, pg.fantasy_points_ppr,
+                           {dk_offense_pg_sql} AS dk_offense_points,
+                           {ppr_expected_dk_sql} AS expected_from_ppr
+                    FROM read_parquet('{player_game}') pg
+                    WHERE pg.season >= {STRICT_MIN_SEASON}
+                      AND (
+                          pg.fantasy_points_ppr IS NULL
+                          OR abs(({dk_offense_pg_sql}) - ({ppr_expected_dk_sql})) > 1e-6
+                      )
+                """,
+            )
+        )
+
+    if (player_game_columns is None or "fantasy_points_ppr" in player_game_columns) and (
+        team_game_columns is None or "def_tds" in team_game_columns
+    ):
+        dk_offense_pg_sql = offense_points_sql(dk_rules, alias="pg")
+        dk_kicker_pg_sql = kicker_points_sql(dk_rules, alias="pg")
+        dk_dst_tg_sql = dst_points_sql(
+            dk_rules,
+            alias="tg",
+            offensive_fumble_recovery_tds_expr="coalesce(off_fr.offensive_fumble_recovery_tds, 0)",
+        )
+        offense_anchor_queries = [
+            f"""
+            SELECT '{label}' AS anchor, g.game_id, '{gsis_id}' AS entity_id,
+                   pg.fantasy_points_ppr AS actual_ppr,
+                   {dk_offense_pg_sql} AS actual_dk,
+                   CAST({expected_dk!r} AS DOUBLE) AS expected_dk
+            FROM g
+            LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '{gsis_id}'
+            WHERE g.game_id = '{game_id}'
+              AND (
+                  pg.gsis_id IS NULL
+                  OR pg.fantasy_points_ppr IS NULL
+                  OR abs(CAST(pg.fantasy_points_ppr AS DOUBLE) - CAST({expected_ppr!r} AS DOUBLE)) > 1e-6
+                  OR abs(({dk_offense_pg_sql}) - CAST({expected_dk!r} AS DOUBLE)) > 1e-6
+              )
+            """
+            for label, game_id, gsis_id, expected_ppr, expected_dk in _DK_OFFENSE_ANCHORS
+        ]
+        dst_anchor_queries = [
+            f"""
+            SELECT '{label}' AS anchor, g.game_id, '{team}' AS entity_id,
+                   CAST(NULL AS DOUBLE) AS actual_ppr,
+                   {dk_dst_tg_sql} AS actual_dk,
+                   CAST({expected_dk!r} AS DOUBLE) AS expected_dk
+            FROM g
+            LEFT JOIN tg ON g.game_id = tg.game_id AND tg.team = '{team}'
+            LEFT JOIN off_fr ON off_fr.game_id = tg.game_id AND off_fr.team = tg.team
+            WHERE g.game_id = '{game_id}'
+              AND (
+                  tg.team IS NULL
+                  OR ({dk_dst_tg_sql}) IS NULL
+                  OR abs(({dk_dst_tg_sql}) - CAST({expected_dk!r} AS DOUBLE)) > 1e-6
+              )
+            """
+            for label, game_id, team, expected_dk in _DK_DST_ANCHORS
+        ]
+        kicker_anchor_query = f"""
+            SELECT 'anchor_9_moody_dk' AS anchor, g.game_id, '00-0038562' AS entity_id,
+                   CAST(NULL AS DOUBLE) AS actual_ppr,
+                   {dk_kicker_pg_sql} AS actual_dk,
+                   CAST(26.0 AS DOUBLE) AS expected_dk
+            FROM g
+            LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '00-0038562'
+            WHERE g.game_id = '2024_01_NYJ_SF'
+              AND (
+                  pg.gsis_id IS NULL
+                  OR abs(({dk_kicker_pg_sql}) - 26.0) > 1e-6
+              )
+        """
+        checks.append(
+            DataCheck(
+                name="dk_anchor_scores_exact",
+                severity="error",
+                description="Pinned Section 5 anchor games match exact PPR and DraftKings offense, kicker, and DST scores",
+                query=f"""
+                    WITH g AS (SELECT game_id FROM read_parquet('{game}')),
+                         pg AS (SELECT * FROM read_parquet('{player_game}')),
+                         tg AS (SELECT * FROM read_parquet('{team_game}')),
+                         off_fr AS (
+                             SELECT game_id, team,
+                                    sum(coalesce(offensive_fumble_recovery_tds, 0)) AS offensive_fumble_recovery_tds
+                             FROM pg
+                             GROUP BY game_id, team
+                         )
+                    {" UNION ALL ".join([*offense_anchor_queries, *dst_anchor_queries, kicker_anchor_query])}
                 """,
             )
         )

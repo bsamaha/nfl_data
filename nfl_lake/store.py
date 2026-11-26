@@ -4,6 +4,7 @@
 <root>/clean/<dataset>/<file name>                                 latest version, contract applied
 <root>/set_aside/<dataset>/<file name>                             rows set aside for a null key
 <root>/core/                                                       joined, normalized core tables
+<root>/snapshots/<snapshot_id>/                                    frozen, immutable consumer snapshots
 <root>/manifest/ingest_manifest.json                               what each clean file was built from
 <root>/manifest/core_state.json                                    the published core build: tables, checksums, clean inputs
 <root>/manifest/quality_report.json                                checks, empty-value shares and changes of the published core build
@@ -27,9 +28,10 @@ import re
 import shutil
 import socket
 import time
+import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -60,6 +62,12 @@ _INGEST_MANIFEST_FIELDS = frozenset(
 _RUN_RECORD_FIELDS = frozenset(
     {"run_id", "status", "finished_at", "targeted", "fetched", "published", "skipped", "refreshed", "errors"}
 )
+_SNAPSHOT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", re.ASCII)
+_MAX_SNAPSHOT_ID_LENGTH = 128
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+_SNAPSHOT_MANIFEST_FILES = ("core_state.json", "ingest_manifest.json", "quality_report.json")
 
 LakeRelativePath = str
 Sha256Hex = str
@@ -72,6 +80,29 @@ class LakeLocked(RuntimeError):
 def compute_file_sha256(file_path: Path) -> str:
     with open(file_path, "rb") as file_handle:
         return hashlib.file_digest(file_handle, "sha256").hexdigest()
+
+
+def hash_lake_code() -> str:
+    """One SHA-256 over the `nfl_lake` modules, the same in every checkout of the same code."""
+    digest = hashlib.sha256()
+    for module_path in sorted(Path(__file__).parent.glob("*.py")):
+        digest.update(module_path.name.encode() + b"\0" + module_path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+def validate_snapshot_id(snapshot_id: str) -> str:
+    """Validate that `snapshot_id` is a safe single path segment on both POSIX and Windows."""
+    if (
+        not isinstance(snapshot_id, str)
+        or not snapshot_id
+        or len(snapshot_id) > _MAX_SNAPSHOT_ID_LENGTH
+        or not _SNAPSHOT_ID_PATTERN.fullmatch(snapshot_id)
+        or ".." in snapshot_id
+        or snapshot_id.endswith(".")
+        or snapshot_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_STEMS
+    ):
+        raise ValueError(f"invalid snapshot id: {snapshot_id!r}")
+    return snapshot_id
 
 
 class _CoreRecord(BaseModel):
@@ -108,6 +139,9 @@ class TableQualityRecord(_CoreRecord):
     season_min: int | None = None
     season_max: int | None = None
     null_rates: dict[str, float] = Field(default_factory=dict)
+    null_rates_since_2016: dict[str, float] = Field(default_factory=dict)
+    latest_season: int | None = None
+    null_rates_latest_season: dict[str, float] = Field(default_factory=dict)
 
 
 class TableChangeRecord(_CoreRecord):
@@ -132,6 +166,32 @@ class QualityReport(_CoreRecord):
     checks: list[CheckResultRecord]
     table_profiles: dict[str, TableQualityRecord]
     table_changes: dict[str, TableChangeRecord] | None = None
+
+
+class SnapshotFileEntry(_CoreRecord):
+    relative_path: LakeRelativePath
+    size_bytes: int = Field(ge=0)
+    sha256: Sha256Hex
+
+
+class SnapshotRecord(_CoreRecord):
+    snapshot_id: str
+    created_at: str
+    core_run_id: str | None = None
+    core_built_at: str | None = None
+    code_sha256: Sha256Hex = ""
+    note: str | None = None
+    file_count: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+    files: list[SnapshotFileEntry]
+
+
+class SnapshotVerification(_CoreRecord):
+    snapshot_id: str
+    valid: bool
+    checked_file_count: int = Field(ge=0)
+    errors: list[str] = Field(default_factory=list)
+    record: SnapshotRecord | None = None
 
 
 def utc_now() -> datetime:
@@ -205,18 +265,24 @@ def _lock_holder_is_running(lock_info: dict) -> bool:
 
 
 class LakeStore:
-    def __init__(self, root_dir: str | Path):
+    def __init__(self, root_dir: str | Path, read_only: bool = False):
         self.root_dir = Path(root_dir)
+        self.read_only = read_only
         self.raw_dir = self.root_dir / "raw"
         self.clean_dir = self.root_dir / "clean"
         self.set_aside_dir = self.root_dir / "set_aside"
         self.core_dir = self.root_dir / "core"
+        self.snapshots_dir = self.root_dir / "snapshots"
         self.manifest_dir = self.root_dir / "manifest"
         self.staging_dir = self.root_dir / "_staging"
         self.core_backup_dir = self.root_dir / "_core_backup"
         self.quarantine_dir = self.root_dir / "_quarantine"
         self.lock_path = self.root_dir / ".lake.lock"
         self.lock_takeover_path = self.root_dir / ".lake.lock.takeover"
+
+    def _require_writable(self) -> None:
+        if self.read_only:
+            raise PermissionError(f"{self.root_dir} is a read-only snapshot store")
 
     def raw_file_path(self, dataset_name: str, filename: str, upstream_updated_at: str, sha256: str) -> Path:
         file_path = Path(filename)
@@ -233,6 +299,7 @@ class LakeStore:
         return path.relative_to(self.root_dir).as_posix()
 
     def append_run_record(self, record: dict) -> None:
+        self._require_writable()
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
         with open(self.manifest_dir / "runs.jsonl", "a+b") as file_handle:
             if file_handle.seek(0, os.SEEK_END):
@@ -275,6 +342,7 @@ class LakeStore:
         return ingest_manifest
 
     def save_ingest_manifest(self, ingest_manifest: dict[str, dict]) -> None:
+        self._require_writable()
         self._write_json_manifest("ingest_manifest.json", ingest_manifest)
 
     def load_core_state(self) -> CoreState | None:
@@ -290,6 +358,7 @@ class LakeStore:
             ) from error
 
     def save_core_state(self, core_state: CoreState) -> None:
+        self._require_writable()
         self._write_json_manifest("core_state.json", core_state.model_dump())
 
     def load_quality_report(self) -> QualityReport | None:
@@ -305,6 +374,7 @@ class LakeStore:
             ) from error
 
     def save_quality_report(self, quality_report: QualityReport) -> None:
+        self._require_writable()
         self._write_json_manifest("quality_report.json", quality_report.model_dump())
 
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
@@ -349,9 +419,13 @@ class LakeStore:
         finally:
             self.lock_takeover_path.unlink(missing_ok=True)
 
-    @contextlib.contextmanager
-    def acquire_lock(self) -> Iterator[str | None]:
+    def acquire_lock(self) -> contextlib.AbstractContextManager[str | None]:
         """Acquire the exclusive lake lock, yielding a recovery note if an exited holder's lock was cleared."""
+        self._require_writable()
+        return self._acquire_lock_context()
+
+    @contextlib.contextmanager
+    def _acquire_lock_context(self) -> Iterator[str | None]:
         self.root_dir.mkdir(parents=True, exist_ok=True)
         lock_note: str | None = None
         try:
@@ -382,6 +456,25 @@ class LakeStore:
             yield lock_note
         finally:
             self.lock_path.unlink(missing_ok=True)
+
+    def snapshot_dir(self, snapshot_id: str) -> Path:
+        validate_snapshot_id(snapshot_id)
+        snap_dir = _exact_snapshot_dir(self, snapshot_id)
+        if snap_dir is None:
+            raise ValueError(f"snapshot not found: {snapshot_id}")
+        return snap_dir
+
+    def snapshot_store(self, snapshot_id: str) -> LakeStore:
+        return snapshot_store(self, snapshot_id)
+
+    def create_snapshot(self, name: str | None = None, note: str | None = None) -> SnapshotRecord:
+        return create_snapshot(self, name=name, note=note)
+
+    def list_snapshots(self) -> list[SnapshotRecord]:
+        return list_snapshots(self)
+
+    def verify_snapshot(self, snapshot_id: str) -> SnapshotVerification:
+        return verify_snapshot(self, snapshot_id)
 
 
 def replace_with_retry(src: Path, dst: Path) -> None:
@@ -444,3 +537,343 @@ def recover_interrupted_core_publish(lake: LakeStore) -> str | None:
     note = f"restored {lake.core_dir.name}/ from {lake.core_backup_dir.name}/ after interrupted core publish"
     logger.warning("%s", note)
     return note
+
+
+def _is_reparse_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def _exact_snapshot_dir(lake: LakeStore, snapshot_id: str) -> Path | None:
+    if _is_reparse_link(lake.snapshots_dir) or not lake.snapshots_dir.is_dir():
+        return None
+    for entry in lake.snapshots_dir.iterdir():
+        if entry.name == snapshot_id:
+            if _is_reparse_link(entry) or not entry.is_dir():
+                return None
+            return entry
+    return None
+
+
+def _snapshot_id_collides(lake: LakeStore, snapshot_id: str) -> bool:
+    if not lake.snapshots_dir.is_dir():
+        return False
+    if (lake.snapshots_dir / snapshot_id).exists():
+        return True
+    lowered = snapshot_id.lower()
+    return any(entry.name.lower() == lowered for entry in lake.snapshots_dir.iterdir())
+
+
+def _is_safe_snapshot_relative_path(relative_path: str, snap_dir: Path) -> bool:
+    if (
+        not relative_path
+        or relative_path == "snapshot.json"
+        or relative_path.startswith("/")
+        or relative_path.endswith("/")
+        or "//" in relative_path
+        or "\\" in relative_path
+        or ":" in relative_path
+        or "\x00" in relative_path
+    ):
+        return False
+    posix_path = PurePosixPath(relative_path)
+    if relative_path != posix_path.as_posix():
+        return False
+    parts = posix_path.parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        return False
+    resolved_root = snap_dir.resolve()
+    resolved_target = (snap_dir / relative_path).resolve()
+    return resolved_target.is_relative_to(resolved_root) and resolved_target != resolved_root
+
+
+def _validate_core_matches_state(lake: LakeStore, core_state: CoreState) -> list[Path]:
+    if _is_reparse_link(lake.core_dir):
+        raise ValueError(f"cannot create snapshot: {lake.core_dir.name}/ is a symlink or junction")
+    if not lake.core_dir.is_dir():
+        raise ValueError("cannot create snapshot: core/ directory is missing; run build-core first")
+    if not core_state.tables:
+        raise ValueError("cannot create snapshot: manifest/core_state.json records no core tables")
+
+    actual_core_files: dict[str, Path] = {}
+    for path in sorted(lake.core_dir.rglob("*")):
+        rel_posix = lake.relative_posix_path(path)
+        if _is_reparse_link(path):
+            raise ValueError(f"cannot create snapshot: {rel_posix} is a symlink or junction")
+        if path.is_file() and path.suffix == ".parquet":
+            actual_core_files[rel_posix] = path
+
+    if not actual_core_files:
+        raise ValueError("cannot create snapshot: core/ contains no parquet files; run build-core first")
+
+    root_table_names = {path.stem for path in lake.core_dir.glob("*.parquet") if path.is_file()}
+    dir_table_names = {
+        subdir.name
+        for subdir in lake.core_dir.iterdir()
+        if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet"))
+    }
+    if colliding_names := sorted(root_table_names & dir_table_names):
+        raise ValueError(f"cannot create snapshot: colliding core table name(s): {', '.join(colliding_names)}")
+
+    recorded_files: dict[str, str] = {}
+    for table_name, table_record in sorted(core_state.tables.items()):
+        if not table_record.files:
+            raise ValueError(f"cannot create snapshot: core/{table_name} has no files in manifest/core_state.json")
+        for rel_path, expected_sha256 in sorted(table_record.files.items()):
+            if (
+                not rel_path.startswith(f"{lake.core_dir.name}/")
+                or rel_path.endswith("/")
+                or "//" in rel_path
+                or "\\" in rel_path
+                or rel_path != PurePosixPath(rel_path).as_posix()
+                or any(part in {"", ".", ".."} for part in PurePosixPath(rel_path).parts)
+            ):
+                raise ValueError(f"cannot create snapshot: invalid core path {rel_path!r} in manifest/core_state.json")
+            if rel_path in recorded_files:
+                raise ValueError(
+                    f"cannot create snapshot: duplicate core path {rel_path!r} in manifest/core_state.json"
+                )
+            recorded_files[rel_path] = expected_sha256
+
+    for rel_path, expected_sha256 in sorted(recorded_files.items()):
+        file_path = actual_core_files.get(rel_path)
+        if file_path is None:
+            raise ValueError(f"cannot create snapshot: {rel_path} is missing from core/")
+        try:
+            actual_sha256 = compute_file_sha256(file_path)
+        except OSError as error:
+            raise ValueError(f"cannot create snapshot: {rel_path} cannot be read ({type(error).__name__})") from error
+        if actual_sha256 != expected_sha256:
+            raise ValueError(f"cannot create snapshot: {rel_path} does not match manifest/core_state.json")
+
+    untracked_files = sorted(actual_core_files.keys() - recorded_files.keys())
+    if untracked_files:
+        raise ValueError(f"cannot create snapshot: untracked core file(s) on disk: {', '.join(untracked_files)}")
+
+    return [actual_core_files[rel_path] for rel_path in sorted(actual_core_files)]
+
+
+def _validate_snapshot_manifest(manifest_path: Path, snapshot_id: str) -> SnapshotRecord:
+    if _is_reparse_link(manifest_path):
+        raise ValueError(f"{manifest_path} is a symlink or junction")
+    if not manifest_path.is_file():
+        raise ValueError(f"{manifest_path} is missing")
+    try:
+        record = SnapshotRecord.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{manifest_path} is damaged: {error}") from error
+    if record.snapshot_id != snapshot_id:
+        raise ValueError(f"{manifest_path} snapshot_id {record.snapshot_id!r} does not match {snapshot_id!r}")
+    return record
+
+
+def snapshot_store(lake: LakeStore, snapshot_id: str) -> LakeStore:
+    """Return a read-only `LakeStore` rooted inside `snapshots/<snapshot_id>/`."""
+    snap_dir = lake.snapshot_dir(snapshot_id)
+    _validate_snapshot_manifest(snap_dir / "snapshot.json", snapshot_id)
+    return LakeStore(snap_dir, read_only=True)
+
+
+def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None = None) -> SnapshotRecord:
+    """Create an immutable consumer snapshot under `snapshots/<snapshot_id>/`."""
+    if lake.read_only:
+        raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
+    if name is not None:
+        validate_snapshot_id(name)
+    if not lake.root_dir.is_dir():
+        raise ValueError(f"lake directory not found: {lake.root_dir}")
+
+    created_at = utc_now()
+    with lake.acquire_lock():
+        recover_interrupted_core_publish(lake)
+        if _is_reparse_link(lake.snapshots_dir):
+            raise ValueError(f"{lake.snapshots_dir} is a symlink or junction")
+        core_state = lake.load_core_state()
+        if core_state is None:
+            raise ValueError("cannot create snapshot: manifest/core_state.json is missing; run build-core first")
+        core_parquet_files = _validate_core_matches_state(lake, core_state)
+        lake.load_ingest_manifest()
+        lake.load_quality_report()
+
+        if name is not None:
+            snapshot_id = name
+            if _snapshot_id_collides(lake, snapshot_id):
+                raise ValueError(f"snapshot {snapshot_id!r} already exists")
+        else:
+            snapshot_id = ""
+            for _ in range(16):
+                candidate = f"snap_{created_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
+                if not _snapshot_id_collides(lake, candidate):
+                    snapshot_id = candidate
+                    break
+            if not snapshot_id:
+                raise ValueError("could not allocate a unique snapshot id")
+
+        source_files: list[Path] = list(core_parquet_files)
+        for layer_dir in (lake.clean_dir, lake.set_aside_dir):
+            if _is_reparse_link(layer_dir):
+                raise ValueError(f"cannot create snapshot: {layer_dir.name}/ is a symlink or junction")
+            if layer_dir.is_dir():
+                for path in sorted(layer_dir.rglob("*")):
+                    if _is_reparse_link(path):
+                        raise ValueError(
+                            f"cannot create snapshot: {lake.relative_posix_path(path)} is a symlink or junction"
+                        )
+                    if path.is_file() and path.suffix == ".parquet":
+                        source_files.append(path)
+        for manifest_name in _SNAPSHOT_MANIFEST_FILES:
+            manifest_path = lake.manifest_dir / manifest_name
+            if _is_reparse_link(manifest_path):
+                raise ValueError(
+                    f"cannot create snapshot: {lake.relative_posix_path(manifest_path)} is a symlink or junction"
+                )
+            if manifest_path.is_file():
+                source_files.append(manifest_path)
+
+        shutil.rmtree(lake.staging_dir, ignore_errors=True)
+        staged_dir = lake.staging_dir / f"snap_{created_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
+        try:
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            entries: list[SnapshotFileEntry] = []
+            for src_path in source_files:
+                rel_posix = lake.relative_posix_path(src_path)
+                dst_path = staged_dir / rel_posix
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_path, dst_path)
+                entries.append(
+                    SnapshotFileEntry(
+                        relative_path=rel_posix,
+                        size_bytes=dst_path.stat().st_size,
+                        sha256=compute_file_sha256(dst_path),
+                    )
+                )
+            entries.sort(key=lambda entry: entry.relative_path)
+            record = SnapshotRecord(
+                snapshot_id=snapshot_id,
+                created_at=format_utc_iso(created_at),
+                core_run_id=core_state.run_id,
+                core_built_at=core_state.built_at,
+                code_sha256=hash_lake_code(),
+                note=note,
+                file_count=len(entries),
+                total_bytes=sum(entry.size_bytes for entry in entries),
+                files=entries,
+            )
+            snapshot_manifest_path = staged_dir / "snapshot.json"
+            with open(snapshot_manifest_path, "w", encoding="utf-8") as file_handle:
+                file_handle.write(json.dumps(record.model_dump(), indent=1, sort_keys=True))
+                file_handle.flush()
+                os.fsync(file_handle.fileno())
+            lake.snapshots_dir.mkdir(parents=True, exist_ok=True)
+            replace_with_retry(staged_dir, lake.snapshots_dir / snapshot_id)
+            return record
+        finally:
+            shutil.rmtree(lake.staging_dir, ignore_errors=True)
+
+
+def list_snapshots(lake: LakeStore) -> list[SnapshotRecord]:
+    """Return all snapshots in `snapshots/` sorted by `(created_at, snapshot_id)`."""
+    if _is_reparse_link(lake.snapshots_dir):
+        raise ValueError(f"{lake.snapshots_dir} is a symlink or junction")
+    if not lake.snapshots_dir.is_dir():
+        return []
+    records: list[SnapshotRecord] = []
+    for child in sorted(lake.snapshots_dir.iterdir()):
+        if not child.is_dir() or _is_reparse_link(child):
+            continue
+        validate_snapshot_id(child.name)
+        records.append(_validate_snapshot_manifest(child / "snapshot.json", child.name))
+    records.sort(key=lambda item: (item.created_at, item.snapshot_id))
+    return records
+
+
+def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
+    """Verify `snapshots/<snapshot_id>/` against its `snapshot.json` manifest and checksums."""
+    validate_snapshot_id(snapshot_id)
+    snap_dir = _exact_snapshot_dir(lake, snapshot_id)
+    if snap_dir is None:
+        return SnapshotVerification(
+            snapshot_id=snapshot_id,
+            valid=False,
+            checked_file_count=0,
+            errors=[f"snapshot {snapshot_id!r} does not exist"],
+        )
+    manifest_path = snap_dir / "snapshot.json"
+    if _is_reparse_link(manifest_path) or not manifest_path.is_file():
+        return SnapshotVerification(
+            snapshot_id=snapshot_id,
+            valid=False,
+            checked_file_count=0,
+            errors=[f"snapshot {snapshot_id!r} is missing snapshot.json"],
+        )
+    try:
+        record = SnapshotRecord.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return SnapshotVerification(
+            snapshot_id=snapshot_id,
+            valid=False,
+            checked_file_count=0,
+            errors=[f"snapshot {snapshot_id!r} has corrupt snapshot.json: {error}"],
+        )
+
+    errors: list[str] = []
+    if record.snapshot_id != snapshot_id:
+        errors.append(f"snapshot.json records snapshot_id {record.snapshot_id!r}, expected {snapshot_id!r}")
+    if record.file_count != len(record.files):
+        errors.append(f"snapshot.json records file_count={record.file_count}, found {len(record.files)} entries")
+    actual_total_bytes = sum(entry.size_bytes for entry in record.files)
+    if record.total_bytes != actual_total_bytes:
+        errors.append(f"snapshot.json records total_bytes={record.total_bytes}, sum is {actual_total_bytes}")
+
+    actual_files: dict[str, Path] = {}
+    reparse_links: set[str] = set()
+    for path in sorted(snap_dir.rglob("*")):
+        rel_posix = path.relative_to(snap_dir).as_posix()
+        if _is_reparse_link(path):
+            reparse_links.add(rel_posix)
+            errors.append(f"{rel_posix}: symlink or junction is not allowed in snapshot")
+        elif path.is_file() and rel_posix != "snapshot.json":
+            actual_files[rel_posix] = path
+
+    checked_file_count = 0
+    seen_paths: set[str] = set()
+    seen_normcase: set[str] = set()
+    for entry in record.files:
+        normcase_path = os.path.normcase(entry.relative_path)
+        if entry.relative_path in seen_paths or normcase_path in seen_normcase:
+            errors.append(f"{entry.relative_path}: duplicate file entry in snapshot.json")
+            continue
+        seen_paths.add(entry.relative_path)
+        seen_normcase.add(normcase_path)
+        if not _is_safe_snapshot_relative_path(entry.relative_path, snap_dir):
+            errors.append(f"{entry.relative_path!r}: unsafe path in snapshot.json")
+            continue
+        checked_file_count += 1
+        file_path = actual_files.get(entry.relative_path)
+        if file_path is None:
+            if entry.relative_path not in reparse_links:
+                if _is_reparse_link(snap_dir / entry.relative_path):
+                    errors.append(f"{entry.relative_path}: symlink or junction is not allowed in snapshot")
+                else:
+                    errors.append(f"{entry.relative_path}: missing file in snapshot")
+            continue
+        try:
+            actual_size = file_path.stat().st_size
+            actual_sha256 = compute_file_sha256(file_path)
+        except OSError as error:
+            errors.append(f"{entry.relative_path}: file cannot be read ({type(error).__name__})")
+            continue
+        if actual_size != entry.size_bytes:
+            errors.append(f"{entry.relative_path}: size {actual_size} bytes does not match recorded {entry.size_bytes}")
+        if actual_sha256 != entry.sha256:
+            errors.append(f"{entry.relative_path}: checksum does not match recorded sha256")
+
+    for rel_posix in sorted(actual_files.keys() - seen_paths):
+        errors.append(f"{rel_posix}: unexpected file in snapshot")
+
+    return SnapshotVerification(
+        snapshot_id=snapshot_id,
+        valid=not errors,
+        checked_file_count=checked_file_count,
+        errors=errors,
+        record=record,
+    )

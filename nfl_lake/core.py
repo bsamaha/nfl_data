@@ -20,14 +20,13 @@ together with the checksum of every clean file the build read.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import math
 import re
 import shutil
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -63,6 +62,7 @@ from .store import (
     TableQualityRecord,
     compute_file_sha256,
     format_utc_iso,
+    hash_lake_code,
     recover_interrupted_core_publish,
     replace_with_retry,
     utc_now,
@@ -1472,14 +1472,6 @@ def list_changed_clean_inputs(lake: LakeStore, core_state: CoreState) -> list[st
     )
 
 
-def hash_lake_code() -> str:
-    """One SHA-256 over the `nfl_lake` modules, the same in every checkout of the same code."""
-    digest = hashlib.sha256()
-    for module_path in sorted(Path(__file__).parent.glob("*.py")):
-        digest.update(module_path.name.encode() + b"\0" + module_path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-    return digest.hexdigest()
-
-
 def core_was_built_by_this_code(core_state: CoreState) -> bool:
     """False when the published core tables came from other `nfl_lake` code, so a build now could publish others."""
     return core_state.code_sha256 == hash_lake_code()
@@ -1537,6 +1529,16 @@ def _json_scalar(value: object) -> bool | int | float | str | None:
     return str(value)
 
 
+def _aggregate_null_rates(null_rate_columns: tuple[str, ...], rows: Sequence[tuple]) -> dict[str, float]:
+    total_rows = sum(int(row[1]) for row in rows)
+    if total_rows <= 0:
+        return {}
+    return {
+        col: round(sum(int(row[2 + index]) for row in rows) / total_rows, 6)
+        for index, col in enumerate(null_rate_columns)
+    }
+
+
 def _profile_core_tables(connection: duckdb.DuckDBPyConnection, core_dir: Path) -> dict[str, TableQualityRecord]:
     profiles: dict[str, TableQualityRecord] = {}
     for spec in CORE_TABLE_SPECS:
@@ -1546,22 +1548,45 @@ def _profile_core_tables(connection: duckdb.DuckDBPyConnection, core_dir: Path) 
             missing_columns = [col for col in spec.null_rate_columns if col not in columns]
             if missing_columns:
                 raise CoreBuildFailed([f"core/{spec.name} is missing profiled column(s): {', '.join(missing_columns)}"])
-            season_exprs = "min(season), max(season)" if "season" in columns else "NULL, NULL"
-            null_exprs = "".join(
-                f', avg(CASE WHEN "{col}" IS NULL THEN 1.0 ELSE 0.0 END)' for col in spec.null_rate_columns
+            if "season" not in columns:
+                null_exprs = ", ".join(
+                    f'avg(CASE WHEN "{col}" IS NULL THEN 1.0 ELSE 0.0 END)' for col in spec.null_rate_columns
+                )
+                metrics_row = connection.sql(f"SELECT {null_exprs} FROM {table_sql}").fetchall()[0]
+                profiles[spec.name] = TableQualityRecord(
+                    null_rates={
+                        col: round(float(rate), 6)
+                        for col, rate in zip(spec.null_rate_columns, metrics_row, strict=True)
+                        if rate is not None
+                    }
+                )
+                continue
+            null_count_exprs = "".join(
+                f', sum(CASE WHEN "{col}" IS NULL THEN 1 ELSE 0 END)' for col in spec.null_rate_columns
             )
-            metrics_row = connection.sql(f"SELECT {season_exprs}{null_exprs} FROM {table_sql}").fetchall()[0]
+            season_rows = connection.sql(
+                f"SELECT season, count(*) AS row_count{null_count_exprs} FROM {table_sql} GROUP BY season"
+            ).fetchall()
         except duckdb.Error as error:
             logger.warning("core/%s is not in the quality report: %s", spec.name, str(error).partition("\n")[0])
             continue
+        seasons = [int(row[0]) for row in season_rows if row[0] is not None]
+        season_min = min(seasons) if seasons else None
+        season_max = max(seasons) if seasons else None
+        latest_season = season_max
+        since_2016_rows = [row for row in season_rows if row[0] is not None and int(row[0]) >= STRICT_MIN_SEASON]
+        latest_rows = (
+            [row for row in season_rows if row[0] is not None and int(row[0]) == latest_season]
+            if latest_season is not None
+            else []
+        )
         profiles[spec.name] = TableQualityRecord(
-            season_min=int(metrics_row[0]) if metrics_row[0] is not None else None,
-            season_max=int(metrics_row[1]) if metrics_row[1] is not None else None,
-            null_rates={
-                col: float(rate)
-                for col, rate in zip(spec.null_rate_columns, metrics_row[2:], strict=True)
-                if rate is not None
-            },
+            season_min=season_min,
+            season_max=season_max,
+            null_rates=_aggregate_null_rates(spec.null_rate_columns, season_rows),
+            null_rates_since_2016=_aggregate_null_rates(spec.null_rate_columns, since_2016_rows),
+            latest_season=latest_season,
+            null_rates_latest_season=_aggregate_null_rates(spec.null_rate_columns, latest_rows),
         )
     return profiles
 
@@ -1697,7 +1722,11 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
                     )
 
                 core_checks = build_core_validation_checks(
-                    staged_core_dir, lake.clean_dir, lake.set_aside_dir, table_keys=CORE_TABLE_KEYS
+                    staged_core_dir,
+                    lake.clean_dir,
+                    lake.set_aside_dir,
+                    table_keys=CORE_TABLE_KEYS,
+                    connection=connection,
                 )
                 logger.info("running %d core check(s)", len(core_checks))
                 core_checks_started = time.monotonic()
@@ -1882,7 +1911,7 @@ def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, lis
             connection,
             build_clean_readiness_checks(lake.clean_dir)
             + build_core_validation_checks(
-                lake.core_dir, lake.clean_dir, lake.set_aside_dir, table_keys=CORE_TABLE_KEYS
+                lake.core_dir, lake.clean_dir, lake.set_aside_dir, table_keys=CORE_TABLE_KEYS, connection=connection
             ),
         )
     finally:

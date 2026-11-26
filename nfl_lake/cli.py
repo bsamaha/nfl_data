@@ -9,8 +9,10 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import NoReturn
 
+import duckdb
 import yaml
 
 from .catalog import Catalog, load_catalog
@@ -28,6 +30,7 @@ from .core import (
     verify_core_tables,
 )
 from .ingest import UpdateFailed, format_name_sample, get_lake_status, run_update, verify_lake
+from .query import connect_lake, format_query_result, format_table_profile, profile_table, run_read_only_query
 from .source import GitHubReleasesSource, LocalFolderSource, ReleaseRoutedSource, SourceError, UpstreamSource
 from .store import LakeLocked, LakeStore, format_utc_iso, utc_now
 
@@ -171,7 +174,7 @@ def _handle_cli_errors() -> Iterator[None]:
         _exit_with_errors(error.errors + [publish_outcome])
     except CoreBuildFailed as error:
         _exit_with_errors(error.errors + ["nothing was published; the core layer is unchanged"])
-    except (LakeLocked, SourceError, ValueError, OSError, yaml.YAMLError) as error:
+    except (LakeLocked, SourceError, ValueError, OSError, yaml.YAMLError, duckdb.Error) as error:
         _exit_with_errors([str(error)])
 
 
@@ -431,6 +434,32 @@ def _cmd_sync(args: argparse.Namespace) -> None:
 def _cmd_verify(args: argparse.Namespace) -> None:
     catalog = load_catalog(args.catalog)
     lake = _open_lake()
+    if args.snapshot is not None:
+        snap_verification = lake.verify_snapshot(args.snapshot)
+        if snap_verification.errors:
+            _exit_with_errors(snap_verification.errors)
+        target_lake = lake.snapshot_store(args.snapshot)
+        errors: list[str] = []
+        checked_file_count = 0
+        if (target_lake.manifest_dir / "ingest_manifest.json").exists() or args.datasets is not None:
+            verification = verify_lake(catalog, target_lake, args.datasets, False)
+            errors.extend(verification.errors)
+            checked_file_count += verification.checked_file_count
+        if args.datasets is None and not errors:
+            core_checked_count, core_errors = verify_core_tables(target_lake, deep=args.deep)
+            checked_file_count += core_checked_count
+            errors.extend(core_errors)
+        elif args.datasets is not None and target_lake.core_dir.exists():
+            print(
+                "NOTE core tables skipped because --datasets was given; run `verify` without --datasets to check core",
+                file=sys.stderr,
+            )
+        if errors:
+            _exit_with_errors(errors)
+        checked_file_count = max(checked_file_count, snap_verification.checked_file_count)
+        print(f"verified snapshot {args.snapshot} ({checked_file_count} file(s)): ok")
+        return
+
     verification = verify_lake(catalog, lake, args.datasets, args.deep)
     errors = list(verification.errors)
     checked_file_count = verification.checked_file_count
@@ -457,6 +486,53 @@ def _cmd_unlock(_args: argparse.Namespace) -> None:
         print("no lock to remove")
     else:
         print(f"removed {lake.lock_path}")
+
+
+def _cmd_query(args: argparse.Namespace) -> None:
+    sql = args.file.read_text(encoding="utf-8") if args.file is not None else args.sql
+    lake = _open_lake()
+    with connect_lake(lake.root_dir, snapshot=args.snapshot) as connection:
+        result = run_read_only_query(connection, sql)
+    del connection
+    print(format_query_result(result, args.format))
+
+
+def _cmd_profile(args: argparse.Namespace) -> None:
+    lake = _open_lake()
+    with connect_lake(lake.root_dir, snapshot=args.snapshot) as connection:
+        profile = profile_table(connection, args.table, args.columns or None)
+    del connection
+    print(format_table_profile(profile, args.format))
+
+
+def _cmd_snapshot_create(args: argparse.Namespace) -> None:
+    lake = _open_lake()
+    record = lake.create_snapshot(name=args.name, note=args.note)
+    print(f"{record.snapshot_id}: ok ({record.file_count} file(s), {record.total_bytes} bytes)")
+
+
+def _cmd_snapshot_list(_args: argparse.Namespace) -> None:
+    lake = _open_lake()
+    records = lake.list_snapshots()
+    if not records:
+        print("no snapshots")
+        return
+    id_width = max(len("snapshot_id"), *(len(record.snapshot_id) for record in records)) + 2
+    print(f"{'snapshot_id':<{id_width}}{'created_at':<22}{'files':>6}  {'core_run_id':<22}note")
+    for record in records:
+        core_run = record.core_run_id or ""
+        note_text = record.note or ""
+        print(
+            f"{record.snapshot_id:<{id_width}}{record.created_at:<22}{record.file_count:>6}  {core_run:<22}{note_text}"
+        )
+
+
+def _cmd_snapshot_verify(args: argparse.Namespace) -> None:
+    lake = _open_lake()
+    verification = lake.verify_snapshot(args.snapshot_id)
+    if verification.errors:
+        _exit_with_errors(verification.errors)
+    print(f"verified snapshot {verification.snapshot_id} ({verification.checked_file_count} file(s)): ok")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -570,12 +646,84 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also re-hash every clean file, set-aside file, raw snapshot, and published core file.",
     )
+    verify_parser.add_argument(
+        "--snapshot",
+        help="Frozen snapshot ID to verify instead of the live lake.",
+    )
 
     add_command(
         "unlock",
         _cmd_unlock,
         "Clear the lock left behind by an update or core build that was killed. Only use when none is running.",
     )
+
+    query_parser = add_command(
+        "query",
+        _cmd_query,
+        "Run a read-only SQL SELECT query against the lake's core, clean, and set_aside views.",
+    )
+    query_source_group = query_parser.add_mutually_exclusive_group(required=True)
+    query_source_group.add_argument("sql", nargs="?", help="Inline SQL query to run.")
+    query_source_group.add_argument("--file", type=Path, help="Path to a SQL file to run.")
+    query_parser.add_argument(
+        "--format",
+        choices=("table", "csv", "json"),
+        default="table",
+        help="Output format (table, csv, json). Default: table.",
+    )
+    query_parser.add_argument(
+        "--snapshot",
+        help="Frozen snapshot ID to query instead of the live lake.",
+    )
+
+    profile_parser = add_command(
+        "profile",
+        _cmd_profile,
+        "Profile per-season coverage, null rates, numeric summary stats, and distinct counts for a lake table.",
+    )
+    profile_parser.add_argument("table", help="Table name (e.g. core.game, clean.pbp, or game).")
+    profile_parser.add_argument("columns", nargs="*", help="Columns to profile. Default: all columns.")
+    profile_parser.add_argument(
+        "--format",
+        choices=("table", "csv", "json"),
+        default="table",
+        help="Output format (table, csv, json). Default: table.",
+    )
+    profile_parser.add_argument(
+        "--snapshot",
+        help="Frozen snapshot ID to profile instead of the live lake.",
+    )
+
+    snapshot_parser = subparsers.add_parser(
+        "snapshot",
+        help="Create, list, or verify frozen consumer snapshots.",
+        allow_abbrev=False,
+    )
+    snapshot_subparsers = snapshot_parser.add_subparsers(dest="snapshot_command", required=True)
+
+    snapshot_create_parser = snapshot_subparsers.add_parser(
+        "create",
+        help="Create an immutable snapshot of core, clean, set_aside, and manifests.",
+        allow_abbrev=False,
+    )
+    snapshot_create_parser.set_defaults(handler=_cmd_snapshot_create)
+    snapshot_create_parser.add_argument("--name", help="Snapshot identifier. Default: generated UTC timestamp ID.")
+    snapshot_create_parser.add_argument("--note", help="Optional note stored in snapshot.json.")
+
+    snapshot_list_parser = snapshot_subparsers.add_parser(
+        "list",
+        help="List frozen consumer snapshots.",
+        allow_abbrev=False,
+    )
+    snapshot_list_parser.set_defaults(handler=_cmd_snapshot_list)
+
+    snapshot_verify_parser = snapshot_subparsers.add_parser(
+        "verify",
+        help="Verify a snapshot's manifest and file checksums.",
+        allow_abbrev=False,
+    )
+    snapshot_verify_parser.set_defaults(handler=_cmd_snapshot_verify)
+    snapshot_verify_parser.add_argument("snapshot_id", help="Snapshot identifier to verify.")
     return parser
 
 
