@@ -79,20 +79,12 @@ def normalize_franchise_code_sql(column_expr: str) -> str:
 
 
 def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
-    """A query of every snap_counts row with the gsis id of the player it is about, NULL where none is safe.
+    """SQL for every non-zero `snap_counts` row with its resolved `player_id` (`gsis_id`, NULL where unsafe).
 
-    Each row keeps the PFR id it came with, which is also how PFR's advanced stats name that player in that game.
-
-    snap_counts names a player by PFR id only. Where the weekly roster of that week and team pairs the PFR id with a
-    gsis id, the roster decides; the opponent's roster does not, because it can give the id to a namesake on the
-    other side. Otherwise player.pfr_id decides, unless it names someone else: upstream gives a few PFR ids to an
-    older player of the same name. Such a match is refused when the season falls outside that player's career, or
-    when the roster of that week lists the player with a third team and with neither team of the game. A listing as
-    cut (`CUT`) does not count, since a released player can sign elsewhere that week.
-
-    A row still without a player goes to the one player of that team in that game with the same name and a stat
-    line but no snaps, as the 2024 Detroit snaps of Chris Smith, whose PFR id `players` gives to a tackle of 2002.
-    Section 2.8 of docs/DATA_VERIFICATION.md has the measurements.
+    Each row keeps its `pfr_id`, which PFR advanced stats also key on. Because upstream `players.pfr_id` reuses a few
+    ids across namesakes and opponent rosters can collide, resolution prefers that week's own-team roster, gates
+    `player.pfr_id` on career span, non-`CUT` third-team roster listings, and OL/defense mismatches, then falls back
+    to unique same-team name matches in game stats or that week's roster (section 2.8 of docs/DATA_VERIFICATION.md).
     """
     snaps = sql_path(clean_dir / "snap_counts" / "*.parquet")
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")

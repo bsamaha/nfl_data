@@ -326,12 +326,8 @@ class LakeStore:
             return ""
 
     def _clear_lock_of_exited_process(self) -> str | None:
-        """Remove the lock when the process that wrote it has exited, returning a note when cleared.
-
-        Two starters that both find such a lock must not both remove "it": the second would remove the lock the
-        first has just written. So the lock is read and removed only while holding a second file that one starter
-        at a time can create. A starter that finds that file taken does not clear anything.
-        """
+        # Hold an exclusive takeover file while clearing the stale lock so two starters cannot race and delete
+        # the new lock the winner just created.
         try:
             os.close(os.open(self.lock_takeover_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
         except FileExistsError:

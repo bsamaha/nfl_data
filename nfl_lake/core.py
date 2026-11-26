@@ -1354,8 +1354,6 @@ def _build_game_depth_chart_table(connection: duckdb.DuckDBPyConnection, clean_d
 
 @dataclass(frozen=True)
 class CoreTableSpec:
-    """Definition of one core table: its key, builder, profiled columns, and file layout."""
-
     name: str
     key_columns: tuple[str, ...]
     build: Callable[[duckdb.DuckDBPyConnection, Path, Path], int]
@@ -1540,27 +1538,18 @@ def _json_scalar(value: object) -> bool | int | float | str | None:
 
 
 def _profile_core_tables(connection: duckdb.DuckDBPyConnection, core_dir: Path) -> dict[str, TableQualityRecord]:
-    """Season span and share of empty values per table.
-
-    Every column in `spec.null_rate_columns` must exist in the built table; any other read failure leaves that
-    table out with a warning so a quality-report issue after checks pass does not stop the build.
-    """
     profiles: dict[str, TableQualityRecord] = {}
     for spec in CORE_TABLE_SPECS:
         table_sql = f"read_parquet('{sql_path(spec.parquet_glob(core_dir))}', union_by_name=true)"
         try:
             columns = [row[0] for row in connection.sql(f"DESCRIBE SELECT * FROM {table_sql}").fetchall()]
-        except duckdb.Error as error:
-            logger.warning("core/%s is not in the quality report: %s", spec.name, str(error).partition("\n")[0])
-            continue
-        missing_columns = [col for col in spec.null_rate_columns if col not in columns]
-        if missing_columns:
-            raise CoreBuildFailed([f"core/{spec.name} is missing profiled column(s): {', '.join(missing_columns)}"])
-        season_exprs = "min(season), max(season)" if "season" in columns else "NULL, NULL"
-        null_exprs = "".join(
-            f', avg(CASE WHEN "{col}" IS NULL THEN 1.0 ELSE 0.0 END)' for col in spec.null_rate_columns
-        )
-        try:
+            missing_columns = [col for col in spec.null_rate_columns if col not in columns]
+            if missing_columns:
+                raise CoreBuildFailed([f"core/{spec.name} is missing profiled column(s): {', '.join(missing_columns)}"])
+            season_exprs = "min(season), max(season)" if "season" in columns else "NULL, NULL"
+            null_exprs = "".join(
+                f', avg(CASE WHEN "{col}" IS NULL THEN 1.0 ELSE 0.0 END)' for col in spec.null_rate_columns
+            )
             metrics_row = connection.sql(f"SELECT {season_exprs}{null_exprs} FROM {table_sql}").fetchall()[0]
         except duckdb.Error as error:
             logger.warning("core/%s is not in the quality report: %s", spec.name, str(error).partition("\n")[0])
