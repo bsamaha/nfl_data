@@ -1444,6 +1444,8 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     assert features_needs_rebuild(lake) is None
     code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
     assert code == 0
+    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "snapshot", "create", "--name", "after_unchanged_core")
+    assert code == 0
 
     games_path = upstream_dir / "schedules" / "games.parquet"
     pl.read_parquet(games_path).with_columns(

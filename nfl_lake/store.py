@@ -617,6 +617,28 @@ def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
     )
 
 
+def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> list[str]:
+    """The core files whose checksum in `core_state.json` is not the one `features_state.json` records, sorted.
+
+    Empty when the features were built from the published core tables, whatever run published them. A core file
+    that no longer matches `core_state.json` is damage of the core layer, not a change of it, so it is left to
+    `find_core_damage`. A `core_state.json` that cannot be read records no file, so every input counts as changed.
+    """
+    try:
+        core_state = lake.load_core_state()
+    except ValueError:
+        core_state = None
+    published: dict[str, str] = {}
+    if core_state is not None:
+        for table_record in core_state.tables.values():
+            published.update(table_record.files)
+    return sorted(
+        rel_path
+        for rel_path in published.keys() | features_state.core_inputs.keys()
+        if published.get(rel_path) != features_state.core_inputs.get(rel_path)
+    )
+
+
 def _is_reparse_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
@@ -670,7 +692,7 @@ def _validate_published_layer_matches_state(
     tables: dict[str, CoreTableRecord],
     manifest_rel_path: str,
     build_command: str,
-) -> tuple[dict[str, str], list[Path]]:
+) -> list[Path]:
     layer_name = layer_dir.name
     if _is_reparse_link(layer_dir):
         raise ValueError(f"cannot create snapshot: {layer_name}/ is a symlink or junction")
@@ -721,7 +743,6 @@ def _validate_published_layer_matches_state(
                 )
             recorded_files[rel_path] = expected_sha256
 
-    actual_hashes: dict[str, str] = {}
     for rel_path, expected_sha256 in sorted(recorded_files.items()):
         file_path = actual_files.get(rel_path)
         if file_path is None:
@@ -732,7 +753,6 @@ def _validate_published_layer_matches_state(
             raise ValueError(f"cannot create snapshot: {rel_path} cannot be read ({type(error).__name__})") from error
         if actual_sha256 != expected_sha256:
             raise ValueError(f"cannot create snapshot: {rel_path} does not match {manifest_rel_path}")
-        actual_hashes[rel_path] = actual_sha256
 
     untracked_files = sorted(actual_files.keys() - recorded_files.keys())
     if untracked_files:
@@ -740,7 +760,7 @@ def _validate_published_layer_matches_state(
             f"cannot create snapshot: untracked {layer_name} file(s) on disk: {', '.join(untracked_files)}"
         )
 
-    return actual_hashes, [actual_files[rel_path] for rel_path in sorted(actual_files)]
+    return [actual_files[rel_path] for rel_path in sorted(actual_files)]
 
 
 def _validate_snapshot_manifest(manifest_path: Path, snapshot_id: str) -> SnapshotRecord:
@@ -838,7 +858,7 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         core_state = lake.load_core_state()
         if core_state is None:
             raise ValueError("cannot create snapshot: manifest/core_state.json is missing; run build-core first")
-        actual_core_hashes, core_parquet_files = _validate_published_layer_matches_state(
+        core_parquet_files = _validate_published_layer_matches_state(
             lake, lake.core_dir, core_state.tables, "manifest/core_state.json", "build-core"
         )
 
@@ -851,14 +871,10 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         features_parquet_files: list[Path] = []
         include_features_quality_report = False
         if features_state is not None:
-            _, features_parquet_files = _validate_published_layer_matches_state(
+            features_parquet_files = _validate_published_layer_matches_state(
                 lake, lake.features_dir, features_state.tables, "manifest/features_state.json", "build-features"
             )
-            stale_core_inputs = sorted(
-                rel_path
-                for rel_path in actual_core_hashes.keys() | features_state.core_inputs.keys()
-                if actual_core_hashes.get(rel_path) != features_state.core_inputs.get(rel_path)
-            )
+            stale_core_inputs = list_changed_core_inputs(lake, features_state)
             if stale_core_inputs:
                 raise ValueError(
                     f"cannot create snapshot: features/ is behind core/ ({', '.join(stale_core_inputs)}); "

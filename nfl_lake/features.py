@@ -39,6 +39,7 @@ from .store import (
     compute_file_sha256,
     format_utc_iso,
     hash_lake_code,
+    list_changed_core_inputs,
     recover_interrupted_features_publish,
     replace_with_retry,
     utc_now,
@@ -155,15 +156,6 @@ def _hash_core_inputs(lake: LakeStore) -> dict[str, str]:
         for file_path in spec.list_files(lake.core_dir):
             hashes[lake.relative_posix_path(file_path)] = compute_file_sha256(file_path)
     return hashes
-
-
-def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> list[str]:
-    current_inputs = _hash_core_inputs(lake)
-    return sorted(
-        core_path
-        for core_path in current_inputs.keys() | features_state.core_inputs.keys()
-        if current_inputs.get(core_path) != features_state.core_inputs.get(core_path)
-    )
 
 
 def features_was_built_by_this_code(

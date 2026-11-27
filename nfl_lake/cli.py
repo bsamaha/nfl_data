@@ -36,13 +36,12 @@ from .features import (
     features_needs_rebuild,
     features_was_built_by_this_code,
     find_features_damage,
-    list_changed_core_inputs,
     verify_feature_tables,
 )
 from .ingest import UpdateFailed, format_name_sample, get_lake_status, run_update, verify_lake
 from .query import connect_lake, format_query_result, format_table_profile, profile_table, run_read_only_query
 from .source import GitHubReleasesSource, LocalFolderSource, ReleaseRoutedSource, SourceError, UpstreamSource
-from .store import LakeLocked, LakeStore, format_utc_iso, utc_now
+from .store import LakeLocked, LakeStore, format_utc_iso, list_changed_core_inputs, utc_now
 
 
 class _CurrentStderrHandler(logging.StreamHandler):
@@ -322,6 +321,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
             else:
                 print(f"{table_name:<{core_width}}{len(table_record.files):>6}{table_record.rows:>12,}")
         print(f"core built {core_state.built_at} by {core_state.run_id}")
+        core_damage = find_core_damage(lake)
+        if core_damage is not None:
+            print(f"core needs repair: {core_damage}; run build-core")
         changed_inputs = list_changed_clean_inputs(lake, core_state)
         if changed_inputs:
             print(
