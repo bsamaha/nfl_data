@@ -151,8 +151,7 @@ def _exit_with_errors(error_lines: list[str]) -> NoReturn:
     raise SystemExit(1)
 
 
-def _report_deferral(lake: LakeStore, deferred: CoreBuildDeferred, errors: list[str]) -> None:
-    """Print why the core build waits, or exit 1 when the core that stays in place is damaged."""
+def _report_deferral_or_exit_on_core_damage(lake: LakeStore, deferred: CoreBuildDeferred, errors: list[str]) -> None:
     timestamp = format_utc_iso(utc_now())
     for reason in deferred.reasons:
         print(f"{timestamp} DEFERRED {reason}", file=sys.stderr)
@@ -167,7 +166,6 @@ def _report_deferral(lake: LakeStore, deferred: CoreBuildDeferred, errors: list[
 
 
 def _exit_after_sync(errors: list[str], core_deferred: CoreBuildDeferred | None) -> None:
-    """Exit 1 when sync reported errors, and with EXIT_DEFERRED when only the core build waits."""
     if errors:
         _exit_with_errors(errors)
     if core_deferred is not None:
@@ -436,7 +434,7 @@ def _cmd_build_core(args: argparse.Namespace) -> None:
     try:
         summary = build_core_tables(lake, dry_run=args.dry_run)
     except CoreBuildDeferred as deferred:
-        _report_deferral(lake, deferred, [])
+        _report_deferral_or_exit_on_core_damage(lake, deferred, [])
         raise SystemExit(EXIT_DEFERRED) from None
     _print_core_summary(summary)
 
@@ -503,7 +501,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
                 )
             if core_deferred is not None:
                 print(f"core: would wait for recent games to reach every feed ({rebuild_reason})")
-                _report_deferral(lake, core_deferred, update_errors)
+                _report_deferral_or_exit_on_core_damage(lake, core_deferred, update_errors)
             else:
                 print(f"core: would rebuild ({rebuild_reason})")
         else:
@@ -532,7 +530,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
         try:
             core_summary = build_core_tables(lake)
         except CoreBuildDeferred as deferred:
-            _report_deferral(lake, deferred, update_errors)
+            _report_deferral_or_exit_on_core_damage(lake, deferred, update_errors)
             core_deferred = deferred
         except CoreBuildFailed as core_error:
             _exit_with_errors(
