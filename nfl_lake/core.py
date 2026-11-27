@@ -48,6 +48,7 @@ from .sql import (
     WIND_IN_WEATHER_TEXT,
     clean_text_sql,
     depth_chart_slot_sql,
+    fumble_recovery_touchdowns_sql,
     normalize_franchise_code_sql,
     snap_counts_with_player_sql,
     sql_path,
@@ -531,38 +532,18 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
                    {norm_defteam} AS defteam,
                    play_type, touchdown,
                    {norm_td_team} AS td_team,
-                   pass_touchdown, rush_touchdown, fumble, fumble_recovery_1_player_id,
-                   td_player_id, interception, interception_player_id, safety,
+                   safety,
                    -- Score delta identifies the scoring team (handles muffed punts recovered in the end zone; section 4.2 of docs/DATA_VERIFICATION.md).
                    coalesce(posteam_score_post > posteam_score, false) AS posteam_gained
             FROM read_parquet('{pbp}')
             WHERE touchdown = 1 OR safety = 1
         ),
-        def_fr AS (
-            SELECT game_id, defteam AS team,
-                   CAST(count(*) AS INTEGER) AS defensive_fumble_recovery_tds
-            FROM scoring_play
-            WHERE defteam IS NOT NULL
-              AND touchdown = 1 AND fumble = 1
-              AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
-              AND fumble_recovery_1_player_id IS NOT NULL
-              AND play_type IN ('pass', 'run')
-              AND td_team = defteam
-              AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)
-            GROUP BY game_id, defteam
-        ),
-        off_fr AS (
-            SELECT game_id, posteam AS team,
-                   CAST(count(*) AS INTEGER) AS offensive_fumble_recovery_tds
-            FROM scoring_play
-            WHERE posteam IS NOT NULL
-              AND touchdown = 1 AND fumble = 1
-              AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
-              AND fumble_recovery_1_player_id IS NOT NULL
-              AND td_player_id IS NOT NULL
-              AND play_type IN ('pass', 'run')
-              AND td_team = posteam
-            GROUP BY game_id, posteam
+        fumble_recovery_td AS (
+            SELECT game_id, team,
+                   CAST(count(*) FILTER (WHERE by_offense) AS INTEGER) AS offensive_fumble_recovery_tds,
+                   CAST(count(*) FILTER (WHERE NOT by_offense) AS INTEGER) AS defensive_fumble_recovery_tds
+            FROM ({fumble_recovery_touchdowns_sql(clean_dir)})
+            GROUP BY game_id, team
         ),
         -- Excluded per catalog/draftkings.yml and section 4.2 of docs/DATA_VERIFICATION.md.
         opponent_points_not_allowed_by_defense AS (
@@ -607,8 +588,8 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
             g.surface,
             g.temp,
             g.wind,
-            coalesce(ofr.offensive_fumble_recovery_tds, 0) AS offensive_fumble_recovery_tds,
-            coalesce(dfr.defensive_fumble_recovery_tds, 0) AS defensive_fumble_recovery_tds,
+            coalesce(fr.offensive_fumble_recovery_tds, 0) AS offensive_fumble_recovery_tds,
+            coalesce(fr.defensive_fumble_recovery_tds, 0) AS defensive_fumble_recovery_tds,
             coalesce(ond.opponent_defensive_td_points, 0) AS opponent_defensive_td_points,
             coalesce(ond.opponent_safety_points, 0) AS opponent_safety_points,
             CAST(CASE WHEN {norm_team} = g.home_team THEN g.away_score ELSE g.home_score END
@@ -618,8 +599,7 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
             t.* EXCLUDE (game_id, team, opponent_team, season, week, season_type)
         FROM read_parquet('{team_stats}') t
         JOIN read_parquet('{game_path}') g USING (game_id)
-        LEFT JOIN off_fr ofr ON ofr.game_id = t.game_id AND ofr.team = {norm_team}
-        LEFT JOIN def_fr dfr ON dfr.game_id = t.game_id AND dfr.team = {norm_team}
+        LEFT JOIN fumble_recovery_td fr ON fr.game_id = t.game_id AND fr.team = {norm_team}
         LEFT JOIN read_parquet('{team_stats}') opp
           ON opp.game_id = t.game_id AND {normalize_franchise_code_sql("opp.team")} = {norm_opp}
         LEFT JOIN opponent_points_not_allowed_by_defense ond ON ond.game_id = t.game_id AND ond.team = {norm_team}
@@ -704,7 +684,6 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     are empty for a game it has not published yet.
     """
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
-    pbp = sql_path(clean_dir / "pbp" / "*.parquet")
     game_path = sql_path(staged_core_dir / "game.parquet")
     player_path = sql_path(staged_core_dir / "player.parquet")
     rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
@@ -807,22 +786,11 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             GROUP BY ALL
         ),
         play_fumble_tds AS (
-            SELECT game_id, td_player_id AS player_id,
-                   {normalize_franchise_code_sql("td_team")} AS team,
-                   CAST(count(*) FILTER (
-                       WHERE {normalize_franchise_code_sql("td_team")} = {normalize_franchise_code_sql("posteam")}
-                         AND play_type IN ('pass', 'run')
-                   ) AS INTEGER) AS offensive_fumble_recovery_tds,
-                   CAST(count(*) FILTER (
-                       WHERE {normalize_franchise_code_sql("td_team")} = {normalize_franchise_code_sql("defteam")}
-                         AND play_type IN ('pass', 'run')
-                         AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)
-                   ) AS INTEGER) AS defensive_fumble_recovery_tds
-            FROM read_parquet('{pbp}')
-            WHERE touchdown = 1 AND fumble = 1
-              AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
-              AND fumble_recovery_1_player_id IS NOT NULL AND td_player_id IS NOT NULL
-            GROUP BY game_id, td_player_id, {normalize_franchise_code_sql("td_team")}
+            SELECT game_id, gsis_id AS player_id, team,
+                   CAST(count(*) FILTER (WHERE by_offense) AS INTEGER) AS offensive_fumble_recovery_tds,
+                   CAST(count(*) FILTER (WHERE NOT by_offense) AS INTEGER) AS defensive_fumble_recovery_tds
+            FROM ({fumble_recovery_touchdowns_sql(clean_dir)})
+            GROUP BY game_id, gsis_id, team
         )
         SELECT
             {game_id} AS game_id,

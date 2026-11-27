@@ -78,6 +78,29 @@ def normalize_franchise_code_sql(column_expr: str) -> str:
     )
 
 
+def fumble_recovery_touchdowns_sql(clean_dir: Path) -> str:
+    """SQL for one row per touchdown scored on a pass or run play by the player who recovered a fumble.
+
+    Each row has the scorer (`gsis_id`), his `team` and `by_offense`, true when his team had the ball. A touchdown by
+    the player who intercepted the pass is an interception return, which upstream counts in `def_tds` and this leaves
+    out (section 4.2 of docs/DATA_VERIFICATION.md).
+    """
+    pbp = sql_path(clean_dir / "pbp" / "*.parquet")
+    td_team = normalize_franchise_code_sql("td_team")
+    posteam = normalize_franchise_code_sql("posteam")
+    defteam = normalize_franchise_code_sql("defteam")
+    return f"""
+        SELECT game_id, td_player_id AS gsis_id, {td_team} AS team, {td_team} = {posteam} AS by_offense
+        FROM read_parquet('{pbp}')
+        WHERE touchdown = 1 AND fumble = 1 AND play_type IN ('pass', 'run')
+          AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
+          AND fumble_recovery_1_player_id IS NOT NULL AND td_player_id IS NOT NULL
+          AND ({td_team} = {posteam}
+               OR ({td_team} = {defteam}
+                   AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)))
+    """
+
+
 def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
     """SQL for every non-zero `snap_counts` row with its resolved `player_id` (`gsis_id`, NULL where unsafe).
 

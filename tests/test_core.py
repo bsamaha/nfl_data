@@ -2716,4 +2716,4 @@ def test_checks_catch_empty_columns_and_team_sack_and_fumble_mismatches(lake: La
     assert outcomes["core_injury_report_times_in_the_afternoon"].failure_count == 1
     assert outcomes["core_personnel_counts_steady_across_seasons"].failure_count == 1
     assert outcomes["core_team_def_sacks_matches_play"].failure_count == 1
-    assert outcomes["core_fumble_recovery_tds_split_reconciles"].failure_count == 1
+    assert outcomes["core_fumble_recovery_tds_add_up_to_upstream"].failure_count == 1

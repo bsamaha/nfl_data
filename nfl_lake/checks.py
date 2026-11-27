@@ -1432,35 +1432,35 @@ def build_core_validation_checks(
             """,
         ),
         DataCheck(
-            name="core_fumble_recovery_tds_split_reconciles",
+            name="core_fumble_recovery_tds_add_up_to_upstream",
             severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, offensive/defensive scrimmage fumble TDs stay within fumble_recovery_tds and reconcile with team_game",
+            description=f"For {STRICT_MIN_SEASON}+, every player's and every team's offensive plus defensive fumble-recovery touchdowns, plus those a kicking unit scored by recovering a fumble on its own kick, equal upstream's fumble_recovery_tds",
             query=f"""
-                SELECT game_id, gsis_id, team, offensive_fumble_recovery_tds, defensive_fumble_recovery_tds,
-                       fumble_recovery_tds
-                FROM read_parquet('{player_game}')
-                WHERE season >= {STRICT_MIN_SEASON}
-                  AND (offensive_fumble_recovery_tds < 0 OR defensive_fumble_recovery_tds < 0
-                       OR offensive_fumble_recovery_tds + defensive_fumble_recovery_tds
-                          > coalesce(fumble_recovery_tds, 0))
+                WITH kicking_unit AS (
+                    SELECT game_id, td_team AS team, td_player_id AS gsis_id, count(*) AS kicking_unit_tds
+                    FROM read_parquet('{play}', union_by_name=true)
+                    WHERE season >= {STRICT_MIN_SEASON} AND touchdown = 1 AND fumble = 1
+                      AND ((play_type IN ('punt', 'field_goal', 'extra_point') AND td_team = posteam)
+                           OR (play_type = 'kickoff' AND td_team = defteam))
+                    GROUP BY game_id, td_team, td_player_id
+                )
+                SELECT p.game_id, p.team, p.gsis_id, p.fumble_recovery_tds, p.offensive_fumble_recovery_tds,
+                       p.defensive_fumble_recovery_tds, coalesce(k.kicking_unit_tds, 0) AS kicking_unit_tds
+                FROM read_parquet('{player_game}') p
+                LEFT JOIN kicking_unit k USING (game_id, team, gsis_id)
+                WHERE p.season >= {STRICT_MIN_SEASON}
+                  AND coalesce(p.fumble_recovery_tds, 0) IS DISTINCT FROM p.offensive_fumble_recovery_tds
+                      + p.defensive_fumble_recovery_tds + coalesce(k.kicking_unit_tds, 0)
                 UNION ALL
-                SELECT t.game_id, NULL AS gsis_id, t.team,
-                       t.offensive_fumble_recovery_tds, t.defensive_fumble_recovery_tds,
-                       coalesce(p.off_fr, 0) + coalesce(p.def_fr, 0)
+                SELECT t.game_id, t.team, NULL, t.fumble_recovery_tds, t.offensive_fumble_recovery_tds,
+                       t.defensive_fumble_recovery_tds, coalesce(k.kicking_unit_tds, 0)
                 FROM read_parquet('{team_game}') t
                 LEFT JOIN (
-                    SELECT game_id, team,
-                           sum(offensive_fumble_recovery_tds) AS off_fr,
-                           sum(defensive_fumble_recovery_tds) AS def_fr
-                    FROM read_parquet('{player_game}')
-                    WHERE season >= {STRICT_MIN_SEASON}
-                    GROUP BY game_id, team
-                ) p USING (game_id, team)
+                    SELECT game_id, team, sum(kicking_unit_tds) AS kicking_unit_tds FROM kicking_unit GROUP BY game_id, team
+                ) k USING (game_id, team)
                 WHERE t.season >= {STRICT_MIN_SEASON}
-                  AND (
-                      t.offensive_fumble_recovery_tds IS DISTINCT FROM coalesce(p.off_fr, 0)
-                      OR t.defensive_fumble_recovery_tds IS DISTINCT FROM coalesce(p.def_fr, 0)
-                  )
+                  AND coalesce(t.fumble_recovery_tds, 0) IS DISTINCT FROM t.offensive_fumble_recovery_tds
+                      + t.defensive_fumble_recovery_tds + coalesce(k.kicking_unit_tds, 0)
             """,
         ),
         DataCheck(
