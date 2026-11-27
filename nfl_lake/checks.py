@@ -1532,7 +1532,7 @@ def build_core_validation_checks(
         DataCheck(
             name="core_anchor_games_exact",
             severity="error",
-            description="Pinned real NFL anchor games match measured ground truth (team codes, UTC kickoffs, trades, OT, snaps, NGS, depth charts)",
+            description="Pinned real NFL anchor games match measured ground truth (team codes, UTC kickoffs, trades, OT, snaps, NGS, depth charts, starting quarterbacks)",
             query=f"""
                 WITH g AS (SELECT * FROM read_parquet('{game}')),
                      tg AS (SELECT * FROM read_parquet('{team_game}')),
@@ -1696,6 +1696,14 @@ def build_core_validation_checks(
                       OR pg.offense_snaps IS DISTINCT FROM 66
                       OR pg.targets IS DISTINCT FROM 0
                   )
+                UNION ALL
+                SELECT 'anchor_11_brees_started', g.game_id
+                FROM g
+                WHERE g.game_id = '2019_18_MIN_NO' AND g.home_qb_id IS DISTINCT FROM '00-0020531'
+                UNION ALL
+                SELECT 'anchor_12_pryor_started', g.game_id
+                FROM g
+                WHERE g.game_id = '2013_03_OAK_DEN' AND g.away_qb_id IS DISTINCT FROM '00-0028825'
             """,
         ),
     ]
@@ -1836,7 +1844,7 @@ def build_core_validation_checks(
                 DataCheck(
                     name="core_starting_qb_took_the_first_snap",
                     severity="error",
-                    description="In seasons with participation, when one quarterback on the team's roster was on the field for its first pass, run, kneel or spike and dropped back in the game, he is game.home_qb_id / away_qb_id",
+                    description="In seasons with participation, when one quarterback on the team's roster was on the field for its first pass, run, kneel or spike other than a two-point try and dropped back in the game, he is game.home_qb_id / away_qb_id",
                     query=f"""
                         WITH first_snap AS (
                             SELECT game_id, posteam AS team, any_value(season) AS season, any_value(week) AS week,
@@ -1844,6 +1852,7 @@ def build_core_validation_checks(
                             FROM read_parquet('{play}', union_by_name=true)
                             WHERE season IN ({participation_seasons_sql})
                               AND play_type IN ('pass', 'run', 'qb_kneel', 'qb_spike') AND offense_players IS NOT NULL
+                              AND two_point_conv_result IS NULL
                             GROUP BY game_id, posteam
                         ),
                         on_the_field AS (
