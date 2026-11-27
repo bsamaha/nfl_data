@@ -1356,6 +1356,34 @@ def test_fullback_listed_beside_the_halfback_ranks_behind_him(tmp_path: Path):
     ]
 
 
+def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_snap_count_position(tmp_path: Path):
+    """KC's first back, Out in week 2, is a defensive back on the week-1 roster and on no week-1 depth chart, while
+    upstream labels him a running back today. The week-1 snap counts list him at receiver, so his week-1 snaps are
+    vacated for KC's receivers in week 2, not for its backs."""
+    lake = LakeStore(tmp_path / "lake")
+    _populate_multiweek_lake(lake)
+    in_week_1 = (pl.col("week") == 1) & (pl.col("gsis_id") == "00-KCRB1")
+    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    pl.read_parquet(rosters_path).with_columns(
+        pl.when(in_week_1).then(pl.lit("DB")).otherwise(pl.col("position")).alias("position")
+    ).write_parquet(rosters_path)
+    depth_path = lake.clean_file_path("depth_charts_week", "depth_charts_2025.parquet")
+    pl.read_parquet(depth_path).filter(~in_week_1).write_parquet(depth_path)
+    snaps_path = lake.clean_file_path("snap_counts", "snap_counts_2025.parquet")
+    in_the_week_1_snap_counts = (pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("pfr_player_id") == "KCRB1P")
+    pl.read_parquet(snaps_path).with_columns(
+        pl.when(in_the_week_1_snap_counts).then(pl.lit("WR")).otherwise(pl.col("position")).alias("position")
+    ).write_parquet(snaps_path)
+    assert build_core_tables(lake).published
+    assert build_feature_tables(lake).published
+
+    week_2 = pl.read_parquet(lake.features_dir / "player_game_features.parquet").filter(
+        pl.col("game_id") == "2025_02_BUF_KC"
+    )
+    vacated = dict(zip(week_2["gsis_id"], week_2["same_position_vacated_snap_share_l4"], strict=True))
+    assert (vacated["00-KCWR1"], vacated["00-KCRB2"]) == pytest.approx((1.0, 0.0))
+
+
 def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(tmp_path: Path):
     lake = LakeStore(tmp_path / "lake")
     _populate_multiweek_lake(lake)
