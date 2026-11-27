@@ -2097,7 +2097,7 @@ def build_feature_validation_checks(
         col
         for col in (tf_cols or {})
         if "_per_game_" in col and col not in _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN
-    ] or ["off_plays_per_game_l8"]
+    ]
 
     forbidden_found = sorted(
         f"{table_name}.{col}"
