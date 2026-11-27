@@ -1623,6 +1623,8 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     assert code == 3
 
     (lake.features_dir / "team_game_features.parquet").write_bytes(b"damaged")
+    _, status_out, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "status", "--catalog", str(catalog_path))
+    assert "features/team_game_features.parquet" in status_out
     code, _, _ = _run_cli(
         monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
     )

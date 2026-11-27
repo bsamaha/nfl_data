@@ -354,6 +354,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 for check in warnings:
                     print(f"  WARN {check.name} ({check.failure_count} failing): {check.description}")
     features_state = lake.load_features_state()
+    features_damage = find_features_damage(lake)
     if features_state is not None:
         feat_width = max(len("feature table"), *(len(name) for name in FEATURE_TABLE_NAMES)) + 2
         print()
@@ -365,6 +366,11 @@ def _cmd_status(args: argparse.Namespace) -> None:
             else:
                 print(f"{table_name:<{feat_width}}{len(table_record.files):>6}{table_record.rows:>12,}")
         print(f"features built {features_state.built_at} by {features_state.run_id}")
+    elif features_damage is not None:
+        print()
+    if features_damage is not None:
+        print(f"features needs repair: {features_damage}; run build-features")
+    if features_state is not None:
         changed_core = list_changed_core_inputs(lake, features_state)
         if changed_core:
             print(
