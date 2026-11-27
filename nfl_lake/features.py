@@ -544,28 +544,30 @@ def _build_team_game_features_table(
                 w16 AS (PARTITION BY team ORDER BY kickoff_utc, game_id ROWS BETWEEN 15 PRECEDING AND CURRENT ROW)
         ),
         team_rolling_season AS (
+            -- DuckDB's avg() OVER, ORDER BY inside or not, adds a frame of over 16 rows in an order that changes with
+            -- the thread count and other rows, so these average a list in game order (docs/DATA_VERIFICATION.md 3.4).
             SELECT
                 team,
                 season,
                 kickoff_utc,
                 CAST(count(*) OVER ws AS INTEGER) AS off_prior_games_season,
-                avg(off_plays) OVER ws AS off_plays_per_game_season,
+                list_avg(list(off_plays ORDER BY kickoff_utc, game_id) OVER ws) AS off_plays_per_game_season,
                 sum(neutral_pass_plays) OVER ws / NULLIF(sum(neutral_scrimmage_plays) OVER ws, 0) AS off_neutral_pass_rate_season,
-                avg(off_dropbacks) OVER ws AS off_dropbacks_per_game_season,
-                avg(off_carries) OVER ws AS off_carries_per_game_season,
-                avg(off_epa_per_play) OVER ws AS off_epa_per_play_season,
-                avg(off_points) OVER ws AS off_points_per_game_season,
+                list_avg(list(off_dropbacks ORDER BY kickoff_utc, game_id) OVER ws) AS off_dropbacks_per_game_season,
+                list_avg(list(off_carries ORDER BY kickoff_utc, game_id) OVER ws) AS off_carries_per_game_season,
+                list_avg(list(off_epa_per_play ORDER BY kickoff_utc, game_id) OVER ws) AS off_epa_per_play_season,
+                list_avg(list(off_points ORDER BY kickoff_utc, game_id) OVER ws) AS off_points_per_game_season,
                 sum(off_sacks_suffered) OVER ws / NULLIF(sum(off_dropbacks) OVER ws, 0) AS off_sack_rate_suffered_season,
-                avg(def_dk_dst_points) OVER ws AS def_draftkings_dst_points_per_game_season,
-                avg(def_pa_excl_off) OVER ws AS def_points_allowed_excluding_offense_per_game_season,
-                avg(def_sacks) OVER ws AS def_sacks_per_game_season,
+                list_avg(list(def_dk_dst_points ORDER BY kickoff_utc, game_id) OVER ws) AS def_draftkings_dst_points_per_game_season,
+                list_avg(list(def_pa_excl_off ORDER BY kickoff_utc, game_id) OVER ws) AS def_points_allowed_excluding_offense_per_game_season,
+                list_avg(list(def_sacks ORDER BY kickoff_utc, game_id) OVER ws) AS def_sacks_per_game_season,
                 sum(def_sacks) OVER ws / NULLIF(sum(opp_dropbacks_faced) OVER ws, 0) AS def_sack_rate_forced_season,
-                avg(def_takeaways) OVER ws AS def_takeaways_per_game_season,
-                avg(def_epa_per_play_allowed) OVER ws AS def_epa_per_play_allowed_season,
-                avg(def_qb_dk_allowed) OVER ws AS def_qb_draftkings_points_allowed_per_game_season,
-                avg(def_rb_dk_allowed) OVER ws AS def_rb_draftkings_points_allowed_per_game_season,
-                avg(def_wr_dk_allowed) OVER ws AS def_wr_draftkings_points_allowed_per_game_season,
-                avg(def_te_dk_allowed) OVER ws AS def_te_draftkings_points_allowed_per_game_season
+                list_avg(list(def_takeaways ORDER BY kickoff_utc, game_id) OVER ws) AS def_takeaways_per_game_season,
+                list_avg(list(def_epa_per_play_allowed ORDER BY kickoff_utc, game_id) OVER ws) AS def_epa_per_play_allowed_season,
+                list_avg(list(def_qb_dk_allowed ORDER BY kickoff_utc, game_id) OVER ws) AS def_qb_draftkings_points_allowed_per_game_season,
+                list_avg(list(def_rb_dk_allowed ORDER BY kickoff_utc, game_id) OVER ws) AS def_rb_draftkings_points_allowed_per_game_season,
+                list_avg(list(def_wr_dk_allowed ORDER BY kickoff_utc, game_id) OVER ws) AS def_wr_draftkings_points_allowed_per_game_season,
+                list_avg(list(def_te_dk_allowed ORDER BY kickoff_utc, game_id) OVER ws) AS def_te_draftkings_points_allowed_per_game_season
             FROM played_team_stats
             WINDOW ws AS (PARTITION BY team, season ORDER BY kickoff_utc, game_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
         ),
@@ -1163,23 +1165,25 @@ def _build_player_game_features_table(
             FROM candidate_played_outcomes
         ),
         player_rolling_season AS (
+            -- DuckDB's avg() OVER, ORDER BY inside or not, adds a frame of over 16 rows in an order that changes with
+            -- the thread count and other rows, so these average a list in game order (docs/DATA_VERIFICATION.md 3.4).
             SELECT
                 gsis_id,
                 season,
                 kickoff_utc,
                 CAST(count(*) OVER ws AS INTEGER) AS prior_played_games_season,
-                avg(offense_snaps) OVER ws AS offense_snaps_season,
-                avg(offense_pct) OVER ws AS offense_pct_season,
-                avg(pass_attempts) OVER ws AS pass_attempts_season,
-                avg(passing_yards) OVER ws AS passing_yards_season,
-                avg(carries) OVER ws AS carries_season,
-                avg(coalesce(team_carry_share, 0.0)) OVER ws AS team_carry_share_season,
-                avg(rushing_yards) OVER ws AS rushing_yards_season,
-                avg(targets) OVER ws AS targets_season,
-                avg(coalesce(target_share, 0.0)) OVER ws AS receiving_target_share_season,
-                avg(receptions) OVER ws AS receptions_season,
-                avg(receiving_yards) OVER ws AS receiving_yards_season,
-                avg(dk_offense_points) OVER ws AS draftkings_offense_points_season
+                list_avg(list(offense_snaps ORDER BY kickoff_utc, game_id) OVER ws) AS offense_snaps_season,
+                list_avg(list(offense_pct ORDER BY kickoff_utc, game_id) OVER ws) AS offense_pct_season,
+                list_avg(list(pass_attempts ORDER BY kickoff_utc, game_id) OVER ws) AS pass_attempts_season,
+                list_avg(list(passing_yards ORDER BY kickoff_utc, game_id) OVER ws) AS passing_yards_season,
+                list_avg(list(carries ORDER BY kickoff_utc, game_id) OVER ws) AS carries_season,
+                list_avg(list(coalesce(team_carry_share, 0.0) ORDER BY kickoff_utc, game_id) OVER ws) AS team_carry_share_season,
+                list_avg(list(rushing_yards ORDER BY kickoff_utc, game_id) OVER ws) AS rushing_yards_season,
+                list_avg(list(targets ORDER BY kickoff_utc, game_id) OVER ws) AS targets_season,
+                list_avg(list(coalesce(target_share, 0.0) ORDER BY kickoff_utc, game_id) OVER ws) AS receiving_target_share_season,
+                list_avg(list(receptions ORDER BY kickoff_utc, game_id) OVER ws) AS receptions_season,
+                list_avg(list(receiving_yards ORDER BY kickoff_utc, game_id) OVER ws) AS receiving_yards_season,
+                list_avg(list(dk_offense_points ORDER BY kickoff_utc, game_id) OVER ws) AS draftkings_offense_points_season
             FROM player_played_stats
             WINDOW ws AS (PARTITION BY gsis_id, season ORDER BY kickoff_utc, game_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
         ),
