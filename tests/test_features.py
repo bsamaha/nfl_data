@@ -1485,8 +1485,12 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     pl.read_parquet(game_path).write_parquet(game_path, compression="uncompressed")
     assert compute_file_sha256(game_path) != recorded_game_sha256
     assert features_needs_rebuild(lake) is None
+    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
+    assert code == 1
     build_core_tables(lake)
     assert compute_file_sha256(game_path) == recorded_game_sha256
+    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
+    assert code == 0
 
     _change_a_total_line_upstream(upstream_dir)
     for args in (("update", "--catalog", str(catalog_path)), ("build-core",)):

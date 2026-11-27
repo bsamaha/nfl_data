@@ -589,6 +589,10 @@ def _cmd_verify(args: argparse.Namespace) -> None:
         core_checked_count, core_errors = verify_core_tables(lake, deep=args.deep)
         checked_file_count += core_checked_count
         errors.extend(core_errors)
+        if not errors and not args.deep:
+            core_damage = find_core_damage(lake)
+            if core_damage is not None:
+                errors.append(f"core needs repair: {core_damage}; run build-core")
         if not errors:
             feat_checked_count, feat_errors = verify_feature_tables(lake, deep=args.deep)
             checked_file_count += feat_checked_count
