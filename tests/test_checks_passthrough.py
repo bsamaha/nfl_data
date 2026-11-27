@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
 
 import duckdb
 import polars as pl
+from conftest import filler, write_clean
 
 from nfl_lake.checks import CheckOutcome, build_core_validation_checks, run_checks
 from nfl_lake.core import CORE_TABLE_KEYS, build_core_tables
@@ -16,19 +16,8 @@ GAME_1 = "2025_01_KC_OAK"
 GAME_2 = "2025_22_LAR_BUF"
 
 
-def _write_clean(lake: LakeStore, dataset_name: str, filename: str, frame: pl.DataFrame) -> Path:
-    dest_path = lake.clean_file_path(dataset_name, filename)
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    frame.write_parquet(dest_path)
-    return dest_path
-
-
-def _filler(column_names: str, value, row_count: int) -> dict[str, list]:
-    return {column_name: [value] * row_count for column_name in column_names.split()}
-
-
 def _build_baseline_lake(lake: LakeStore) -> None:
-    _write_clean(
+    write_clean(
         lake,
         "schedules",
         "games.parquet",
@@ -55,12 +44,12 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "total_line": [45.5, 41.5],
                 "home_moneyline": [140, -150],
                 "away_moneyline": [-160, 130],
-                **_filler(
+                **filler(
                     "weekday roof surface home_coach away_coach referee stadium_id stadium old_game_id pfr espn",
                     "x",
                     2,
                 ),
-                **_filler(
+                **filler(
                     "result total overtime div_game home_spread_odds away_spread_odds over_odds under_odds temp wind",
                     0,
                     2,
@@ -69,7 +58,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         ),
     )
 
-    _write_clean(
+    write_clean(
         lake,
         "stats_team_week",
         "stats_team_week_2025.parquet",
@@ -95,7 +84,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "receiving_tds": [1, 2, 1, 1],
                 "fg_made": [0, 0, 1, 1],
                 "pat_made": [2, 3, 2, 1],
-                **_filler(
+                **filler(
                     "fg_att pat_att def_tds special_teams_tds fumble_recovery_tds fumble_recovery_opp "
                     "rushing_2pt_conversions receiving_2pt_conversions def_2pt_made def_safeties def_sacks "
                     "sacks_suffered def_interceptions def_punt_blocks def_pat_blocks def_fg_blocks",
@@ -121,7 +110,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         (GAME_2, "00-LAWR", 2025, 22, "POST", "LAR", "BUF", 0, 0, 0, 0, 0, 0, 0, 0, 18, 26, 195, 1),
     ]
     names = {row[1]: f"{row[1][3:-2]} {row[1][-2:]}" for row in player_rows}
-    _write_clean(
+    write_clean(
         lake,
         "stats_player_week",
         "stats_player_week_2025.parquet",
@@ -222,7 +211,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                     f"9{team_code[0]}{slot}",
                 )
             )
-    _write_clean(
+    write_clean(
         lake,
         "players",
         "players.parquet",
@@ -237,7 +226,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         ),
     )
 
-    _write_clean(
+    write_clean(
         lake,
         "weekly_rosters",
         "roster_weekly_2025.parquet",
@@ -262,7 +251,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         ),
     )
 
-    _write_clean(
+    write_clean(
         lake,
         "injuries",
         "injuries_2025.parquet",
@@ -296,7 +285,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
             snap_rows.append((game_id, 2025, team_code, opponent_code, pfr_player_id, position, 60, 1.0))
         for slot in range(1, 9):
             snap_rows.append((game_id, 2025, team_code, opponent_code, f"{team_code}Ol0{slot}", "OL", 60, 1.0))
-    _write_clean(
+    write_clean(
         lake,
         "snap_counts",
         "snap_counts_2025.parquet",
@@ -329,7 +318,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         (GAME_2, 1.0, 2025, 22, "BUF", "LAR", "BUF", "LAR", 240.0, 115.0, 0.0, 1, 1),
         (GAME_2, 2.0, 2025, 22, "BUF", "LAR", "LAR", "BUF", 195.0, 88.0, 0.0, 1, 0),
     ]
-    _write_clean(
+    write_clean(
         lake,
         "pbp",
         "play_by_play_2025.parquet",
@@ -387,7 +376,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         ),
     )
 
-    _write_clean(
+    write_clean(
         lake,
         "pbp_participation",
         "pbp_participation_2025.parquet",
@@ -397,19 +386,19 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "play_id": [1.0],
                 "offense_formation": ["SHOTGUN"],
                 "was_pressure": [False],
-                **_filler(
+                **filler(
                     "offense_personnel defense_personnel offense_players defense_players route "
                     "defense_man_zone_type defense_coverage_type",
                     "x",
                     1,
                 ),
-                **_filler("defenders_in_box number_of_pass_rushers n_offense n_defense", 11, 1),
-                **_filler("ngs_air_yards time_to_throw", 2.5, 1),
+                **filler("defenders_in_box number_of_pass_rushers n_offense n_defense", 11, 1),
+                **filler("ngs_air_yards time_to_throw", 2.5, 1),
             }
         ),
     )
 
-    _write_clean(
+    write_clean(
         lake,
         "ftn_charting",
         "ftn_charting_2025.parquet",
@@ -418,9 +407,9 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "nflverse_game_id": [GAME_1, GAME_2],
                 "nflverse_play_id": [1, 1],
                 "is_play_action": [True, False],
-                **_filler("starting_hash qb_location read_thrown", "x", 2),
-                **_filler("n_offense_backfield n_defense_box n_blitzers n_pass_rushers", 1, 2),
-                **_filler(
+                **filler("starting_hash qb_location read_thrown", "x", 2),
+                **filler("n_offense_backfield n_defense_box n_blitzers n_pass_rushers", 1, 2),
+                **filler(
                     "is_no_huddle is_motion is_screen_pass is_rpo is_trick_play is_qb_out_of_pocket "
                     "is_interception_worthy is_throw_away is_catchable_ball is_contested_ball is_created_reception "
                     "is_drop is_qb_sneak is_qb_fault_sack",
@@ -431,7 +420,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         ),
     )
 
-    _write_clean(
+    write_clean(
         lake,
         "depth_charts_snapshot",
         "depth_charts_2025.parquet",
@@ -453,7 +442,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         ),
     )
 
-    _write_clean(
+    write_clean(
         lake,
         "depth_charts_week",
         "depth_charts_2025.parquet",
@@ -469,12 +458,12 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "gsis_id": ["00-LVQB", "00-KCQB", "00-BUFQB", "00-LAQB"],
                 "jersey_number": ["4", "15", "17", "9"],
                 "position": ["QB"] * 4,
-                **_filler("last_name first_name football_name full_name elias_id", "x", 4),
+                **filler("last_name first_name football_name full_name elias_id", "x", 4),
             }
         ),
     )
 
-    _write_clean(
+    write_clean(
         lake,
         "ngs_passing",
         "ngs_passing.parquet",
@@ -487,7 +476,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "attempts": [30],
                 "aggressiveness": [15.0],
                 "expected_completion_percentage": [65.0],
-                **_filler(
+                **filler(
                     "avg_time_to_throw avg_completed_air_yards avg_intended_air_yards avg_air_yards_differential "
                     "max_completed_air_distance avg_air_yards_to_sticks completion_percentage_above_expectation "
                     "avg_air_distance max_air_distance",
@@ -497,7 +486,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
             }
         ),
     )
-    _write_clean(
+    write_clean(
         lake,
         "ngs_rushing",
         "ngs_rushing.parquet",
@@ -508,7 +497,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "week": [1],
                 "player_gsis_id": ["00-LVRB"],
                 "percent_attempts_gte_eight_defenders": [25.0],
-                **_filler(
+                **filler(
                     "efficiency avg_time_to_los expected_rush_yards rush_yards_over_expected "
                     "rush_yards_over_expected_per_att rush_pct_over_expected",
                     1.5,
@@ -517,7 +506,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
             }
         ),
     )
-    _write_clean(
+    write_clean(
         lake,
         "ngs_receiving",
         "ngs_receiving.parquet",
@@ -528,7 +517,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "week": [1],
                 "player_gsis_id": ["00-LVWR"],
                 "percent_share_of_intended_air_yards": [25.0],
-                **_filler(
+                **filler(
                     "avg_cushion avg_separation avg_intended_air_yards avg_yac avg_expected_yac "
                     "avg_yac_above_expectation",
                     1.5,
@@ -538,7 +527,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         ),
     )
 
-    _write_clean(
+    write_clean(
         lake,
         "pfr_week_pass",
         "advstats_week_pass_2025.parquet",
@@ -547,7 +536,7 @@ def _build_baseline_lake(lake: LakeStore) -> None:
                 "game_id": [GAME_1],
                 "pfr_player_id": ["LvQb00"],
                 "passing_drops": [1],
-                **_filler(
+                **filler(
                     "passing_drop_pct passing_bad_throws passing_bad_throw_pct times_sacked times_blitzed "
                     "times_hurried times_hit times_pressured times_pressured_pct",
                     1.0,
@@ -576,11 +565,11 @@ def _build_baseline_lake(lake: LakeStore) -> None:
             ),
         ),
     ):
-        _write_clean(
+        write_clean(
             lake,
             f"pfr_week_{stat_kind}",
             f"advstats_week_{stat_kind}_2025.parquet",
-            pl.DataFrame({"game_id": [GAME_1], "pfr_player_id": [pfr_player_id], **_filler(stat_columns, 1.0, 1)}),
+            pl.DataFrame({"game_id": [GAME_1], "pfr_player_id": [pfr_player_id], **filler(stat_columns, 1.0, 1)}),
         )
 
     build_core_tables(lake)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -13,9 +14,9 @@ import duckdb
 import polars as pl
 import pytest
 import yaml
+from conftest import CliResult, filler, words, write_clean
 
 from nfl_lake.checks import build_feature_validation_checks, run_checks
-from nfl_lake.cli import main
 from nfl_lake.core import build_core_tables
 from nfl_lake.features import (
     FEATURE_TABLE_KEYS,
@@ -27,44 +28,6 @@ from nfl_lake.features import (
 )
 from nfl_lake.query import connect_lake, profile_table, run_read_only_query
 from nfl_lake.store import LakeStore, compute_file_sha256, list_snapshots, recover_interrupted_features_publish
-
-
-def _words(text: str) -> list[str]:
-    return text.split()
-
-
-def _filler(column_names: str, value: object, row_count: int) -> dict[str, list[object]]:
-    return {column_name: [value] * row_count for column_name in _words(column_names)}
-
-
-def _write_clean_parquet(lake: LakeStore, dataset_name: str, filename: str, frame: pl.DataFrame) -> Path:
-    dest = lake.clean_file_path(dataset_name, filename)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    frame.write_parquet(dest)
-    return dest
-
-
-def _run_cli(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    lake_root: Path,
-    *args: str,
-    source_dir: Path | None = None,
-) -> tuple[int, str, str]:
-    monkeypatch.setenv("NFL_LAKE_ROOT", str(lake_root))
-    if source_dir is not None:
-        monkeypatch.setenv("NFL_LAKE_SOURCE_DIR", str(source_dir))
-    else:
-        monkeypatch.delenv("NFL_LAKE_SOURCE_DIR", raising=False)
-    monkeypatch.delenv("LOG_LEVEL", raising=False)
-    capsys.readouterr()
-    exit_code = 0
-    try:
-        main(list(args))
-    except SystemExit as exit_signal:
-        exit_code = exit_signal.code if isinstance(exit_signal.code, int) else 1
-    captured = capsys.readouterr()
-    return exit_code, captured.out, captured.err
 
 
 def _populate_multiweek_lake(lake: LakeStore) -> None:
@@ -178,13 +141,13 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             "00-BUFQB1",
         ),
     ]
-    _write_clean_parquet(
+    write_clean(
         lake,
         "schedules",
         "games.parquet",
         pl.DataFrame(
             games,
-            schema=_words(
+            schema=words(
                 """game_id season game_type week gameday gametime home_team away_team home_score away_score
                 spread_line total_line home_moneyline away_moneyline home_qb_id away_qb_id"""
             ),
@@ -207,10 +170,10 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             .alias("wind"),
             pl.col("home_team").alias("stadium_id"),
             pl.col("home_team").alias("stadium"),
-            *[pl.lit("x").alias(col) for col in _words("weekday home_coach away_coach referee old_game_id pfr espn")],
+            *[pl.lit("x").alias(col) for col in words("weekday home_coach away_coach referee old_game_id pfr espn")],
             *[
                 pl.lit(0).alias(col)
-                for col in _words(
+                for col in words(
                     "result total overtime div_game home_spread_odds away_spread_odds over_odds under_odds"
                 )
             ],
@@ -235,7 +198,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             player_specs.append(
                 (f"00-{team}OL{slot}", f"{team} OL{slot}", "OL", team, team, f"{team}Ol0{slot}", f"9{team[:2]}{slot}")
             )
-    _write_clean_parquet(
+    write_clean(
         lake,
         "players",
         "players.parquet",
@@ -634,13 +597,13 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             ]
         )
 
-    _write_clean_parquet(
+    write_clean(
         lake,
         "stats_team_week",
         "stats_team_week_2025.parquet",
         pl.DataFrame(
             team_records,
-            schema=_words(
+            schema=words(
                 """game_id team opponent_team season week season_type completions attempts passing_yards
                 passing_tds passing_interceptions carries rushing_yards rushing_tds receptions targets
                 receiving_yards receiving_tds fg_made pat_made sacks_suffered def_interceptions"""
@@ -654,7 +617,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             pl.lit(0).alias("fumbles_lost_total"),
             *[
                 pl.lit(0).alias(col)
-                for col in _words(
+                for col in words(
                     """def_tds special_teams_tds fumble_recovery_tds fumble_recovery_opp
                     rushing_2pt_conversions receiving_2pt_conversions def_2pt_made def_safeties
                     def_sacks def_punt_blocks def_pat_blocks def_fg_blocks"""
@@ -664,13 +627,13 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
     )
 
     display_by_id = {spec[0]: spec[1] for spec in player_specs}
-    _write_clean_parquet(
+    write_clean(
         lake,
         "stats_player_week",
         "stats_player_week_2025.parquet",
         pl.DataFrame(
             player_records,
-            schema=_words(
+            schema=words(
                 """game_id player_id season week season_type team opponent_team position completions attempts
                 passing_yards passing_tds passing_interceptions carries rushing_yards rushing_tds receptions
                 targets receiving_yards receiving_tds target_share air_yards_share wopr fg_made pat_made"""
@@ -691,7 +654,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             pl.lit(180.0).alias("passing_air_yards"),
             *[
                 pl.lit(0).alias(col)
-                for col in _words(
+                for col in words(
                     """passing_2pt_conversions rushing_2pt_conversions receiving_2pt_conversions
                     rushing_fumbles_lost sack_fumbles_lost receiving_fumbles_lost fumbles_lost_total
                     fumble_recovery_tds special_teams_tds def_sack_yards
@@ -713,13 +676,13 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         ),
     )
 
-    _write_clean_parquet(
+    write_clean(
         lake,
         "snap_counts",
         "snap_counts_2025.parquet",
         pl.DataFrame(
             snap_records,
-            schema=_words("game_id season team opponent pfr_player_id position offense_snaps offense_pct"),
+            schema=words("game_id season team opponent pfr_player_id position offense_snaps offense_pct"),
             orient="row",
         ).with_columns(
             pl.col("pfr_player_id").alias("player"),
@@ -730,13 +693,13 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         ),
     )
 
-    _write_clean_parquet(
+    write_clean(
         lake,
         "pbp",
         "play_by_play_2025.parquet",
         pl.DataFrame(
             pbp_records,
-            schema=_words(
+            schema=words(
                 """game_id play_id season week home_team away_team posteam defteam passing_yards rushing_yards
                 lateral_rushing_yards pass_touchdown rush_touchdown play_type qb_dropback passer_player_id
                 rusher_player_id receiver_player_id yardline_100 wp qtr total_home_score total_away_score
@@ -813,13 +776,13 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                         f"Y{team}{idx}",
                     )
                 )
-    _write_clean_parquet(
+    write_clean(
         lake,
         "weekly_rosters",
         "roster_weekly_2025.parquet",
         pl.DataFrame(
             r_rows,
-            schema=_words(
+            schema=words(
                 """season week game_type team gsis_id espn_id full_name pfr_id position depth_chart_position
                 status status_description_abbr jersey_number sleeper_id yahoo_id"""
             ),
@@ -827,7 +790,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         ),
     )
 
-    _write_clean_parquet(
+    write_clean(
         lake,
         "injuries",
         "injuries_2025.parquet",
@@ -915,20 +878,20 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             dc_week_rows.append(
                 (2025, team, wk, "REG", "1", "Offense", "TE", f"00-{team}TE1", "87", "TE", f"{team} TE1")
             )
-    _write_clean_parquet(
+    write_clean(
         lake,
         "depth_charts_week",
         "depth_charts_2025.parquet",
         pl.DataFrame(
             dc_week_rows,
-            schema=_words(
+            schema=words(
                 "season club_code week game_type depth_team formation depth_position gsis_id jersey_number position full_name"
             ),
             orient="row",
         ).with_columns(
             pl.col("season").cast(pl.Int32),
             pl.col("week").cast(pl.Int32),
-            *[pl.lit("x").alias(col) for col in _words("last_name first_name football_name elias_id")],
+            *[pl.lit("x").alias(col) for col in words("last_name first_name football_name elias_id")],
         ),
     )
 
@@ -966,20 +929,20 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                         prank,
                     )
                 )
-    _write_clean_parquet(
+    write_clean(
         lake,
         "depth_charts_snapshot",
         "depth_charts_2025.parquet",
         pl.DataFrame(
             snap_dc_rows,
-            schema=_words(
+            schema=words(
                 "dt team gsis_id espn_id player_name pos_grp_id pos_grp pos_id pos_name pos_abb pos_slot pos_rank"
             ),
             orient="row",
         ),
     )
 
-    _write_clean_parquet(
+    write_clean(
         lake,
         "ngs_passing",
         "ngs_passing.parquet",
@@ -992,7 +955,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 "attempts": [32],
                 "aggressiveness": [15.0],
                 "expected_completion_percentage": [66.0],
-                **_filler(
+                **filler(
                     """avg_time_to_throw avg_completed_air_yards avg_intended_air_yards avg_air_yards_differential
                     max_completed_air_distance avg_air_yards_to_sticks completion_percentage_above_expectation
                     avg_air_distance max_air_distance""",
@@ -1002,7 +965,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             }
         ),
     )
-    _write_clean_parquet(
+    write_clean(
         lake,
         "ngs_rushing",
         "ngs_rushing.parquet",
@@ -1013,7 +976,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 "week": [1],
                 "player_gsis_id": ["00-KCRB1"],
                 "percent_attempts_gte_eight_defenders": [20.0],
-                **_filler(
+                **filler(
                     """efficiency avg_time_to_los expected_rush_yards rush_yards_over_expected
                     rush_yards_over_expected_per_att rush_pct_over_expected""",
                     0.5,
@@ -1022,7 +985,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             }
         ),
     )
-    _write_clean_parquet(
+    write_clean(
         lake,
         "ngs_receiving",
         "ngs_receiving.parquet",
@@ -1033,7 +996,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 "week": [1],
                 "player_gsis_id": ["00-KCWR1"],
                 "percent_share_of_intended_air_yards": [30.0],
-                **_filler(
+                **filler(
                     "avg_cushion avg_separation avg_intended_air_yards avg_yac avg_expected_yac avg_yac_above_expectation",
                     2.8,
                     1,
@@ -1068,7 +1031,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         ),
     ):
         pfr_pid = f"KC{role}P" if pos_code != "OL" else "KCOl01"
-        _write_clean_parquet(
+        write_clean(
             lake,
             ds_name,
             f"advstats_{ds_name[4:]}_2025.parquet",
@@ -1080,12 +1043,12 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                     "week": [1],
                     "team": ["KC"],
                     "opponent": ["BUF"],
-                    **_filler(stat_cols, 0.2, 1),
+                    **filler(stat_cols, 0.2, 1),
                 }
             ),
         )
 
-    _write_clean_parquet(
+    write_clean(
         lake,
         "expected_fantasy_points_week",
         "ep_weekly_2025.parquet",
@@ -1101,7 +1064,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 "total_fantasy_points": [19.0, 39.5],
                 "total_fantasy_points_exp": [18.5, 21.0],
                 "total_touchdown_exp": [1.8, 0.9],
-                **_filler(
+                **filler(
                     """pass_completions_exp pass_yards_gained_exp rec_yards_gained_exp rush_yards_gained_exp
                     pass_touchdown_exp rec_touchdown_exp rush_touchdown_exp pass_two_point_conv_exp
                     rec_two_point_conv_exp rush_two_point_conv_exp pass_first_down_exp rec_first_down_exp
@@ -1495,9 +1458,7 @@ def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(t
     assert kc_qb1_wk3["fantasy_points_over_expected_l8"] == pytest.approx(19.0 + 0.04 - 18.5)
 
 
-def _sync_a_new_lake(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> tuple[LakeStore, Path, Path]:
+def _sync_a_new_lake(tmp_path: Path, run_cli: Callable[..., CliResult]) -> tuple[LakeStore, Path, Path]:
     seed_lake = LakeStore(tmp_path / "seed_lake")
     _populate_multiweek_lake(seed_lake)
 
@@ -1525,9 +1486,7 @@ def _sync_a_new_lake(
     )
 
     lake = LakeStore(tmp_path / "lake")
-    code, _, _ = _run_cli(
-        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
-    )
+    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir)
     assert code == 0
     return lake, catalog_path, upstream_dir
 
@@ -1556,32 +1515,30 @@ def _add_a_game_played_today_missing_from_feeds(upstream_dir: Path) -> None:
     pl.concat([games, played_today_missing_from_feeds], how="vertical_relaxed").write_parquet(games_path)
 
 
-def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
-    lake, catalog_path, upstream_dir = _sync_a_new_lake(tmp_path, monkeypatch, capsys)
+def test_cli_build_features_query_profile_snapshot_sync_and_recovery(tmp_path: Path, run_cli: Callable[..., CliResult]):
+    lake, catalog_path, upstream_dir = _sync_a_new_lake(tmp_path, run_cli)
 
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "build-features", "--dry-run")
+    code, _, _ = run_cli(lake.root_dir, "build-features", "--dry-run")
     assert code == 0
     assert not lake.features_dir.exists()
     assert lake.load_features_state() is None
 
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "build-features")
+    code, _, _ = run_cli(lake.root_dir, "build-features")
     assert code == 0
     features_state = lake.load_features_state()
     assert features_state is not None
     assert set(features_state.tables) == set(FEATURE_TABLE_NAMES)
     assert features_needs_rebuild(lake) is None
 
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "build-features")
+    code, _, _ = run_cli(lake.root_dir, "build-features")
     assert code == 0
 
-    code, status_out, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "status", "--catalog", str(catalog_path))
+    code, status_out, _ = run_cli(lake.root_dir, "status", "--catalog", str(catalog_path))
     assert code == 0
     assert "team_game_features" in status_out
     assert "player_game_features" in status_out
 
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path), "--deep")
+    code, _, _ = run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path), "--deep")
     assert code == 0
 
     with connect_lake(lake.root_dir) as conn:
@@ -1592,14 +1549,12 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
         assert [e.season for e in p_res.entries] == [2025]
 
     lake.save_core_state(lake.load_core_state().model_copy(update={"code_sha256": "a" * 64}))
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "snapshot", "create", "--name", "feat_snap_1")
+    code, _, _ = run_cli(lake.root_dir, "snapshot", "create", "--name", "feat_snap_1")
     assert code == 0
     feat_snap = next(record for record in list_snapshots(lake).records if record.snapshot_id == "feat_snap_1")
     assert feat_snap.code_sha256 == "a" * 64
     assert feat_snap.features_code_sha256 == features_state.code_sha256
-    code, _, _ = _run_cli(
-        monkeypatch,
-        capsys,
+    code, _, _ = run_cli(
         lake.root_dir,
         "verify",
         "--catalog",
@@ -1615,9 +1570,9 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
 
     build_core_tables(lake)
     assert features_needs_rebuild(lake) is None
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
+    code, _, _ = run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path))
     assert code == 0
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "snapshot", "create", "--name", "after_unchanged_core")
+    code, _, _ = run_cli(lake.root_dir, "snapshot", "create", "--name", "after_unchanged_core")
     assert code == 0
 
     game_path = lake.core_dir / "game.parquet"
@@ -1625,30 +1580,26 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     pl.read_parquet(game_path).write_parquet(game_path, compression="uncompressed")
     assert compute_file_sha256(game_path) != recorded_game_sha256
     assert features_needs_rebuild(lake) is None
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
+    code, _, _ = run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path))
     assert code == 1
     build_core_tables(lake)
     assert compute_file_sha256(game_path) == recorded_game_sha256
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
+    code, _, _ = run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path))
     assert code == 0
 
     _change_a_total_line_upstream(upstream_dir)
     for args in (("update", "--catalog", str(catalog_path)), ("build-core",)):
-        code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, *args, source_dir=upstream_dir)
+        code, _, _ = run_cli(lake.root_dir, *args, source_dir=upstream_dir)
         assert code == 0
     assert features_needs_rebuild(lake) is not None
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
+    code, _, _ = run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path))
     assert code == 1
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "snapshot", "create", "--name", "stale_snap")
+    code, _, _ = run_cli(lake.root_dir, "snapshot", "create", "--name", "stale_snap")
     assert code == 1
 
-    code, _, _ = _run_cli(
-        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir
-    )
+    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir)
     assert code == 0
-    code, _, _ = _run_cli(
-        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
-    )
+    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir)
     assert code == 0
     assert features_needs_rebuild(lake) is None
 
@@ -1660,9 +1611,7 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
 
     (lake.manifest_dir / "features_state.json").write_text("{", encoding="utf-8")
     for dry_run in (("--dry-run",), ()):
-        code, _, _ = _run_cli(
-            monkeypatch,
-            capsys,
+        code, _, _ = run_cli(
             lake.root_dir,
             "sync",
             "--catalog",
@@ -1675,42 +1624,34 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
 
     _change_a_total_line_upstream(upstream_dir)
     for args in (("update", "--catalog", str(catalog_path)), ("build-core",)):
-        code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, *args, source_dir=upstream_dir)
+        code, _, _ = run_cli(lake.root_dir, *args, source_dir=upstream_dir)
         assert code == 0
     assert features_needs_rebuild(lake) is not None
     _add_a_game_played_today_missing_from_feeds(upstream_dir)
-    code, _, _ = _run_cli(
-        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
-    )
+    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir)
     assert code == 3
     assert features_needs_rebuild(lake) is None
-    code, _, _ = _run_cli(
-        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir
-    )
+    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir)
     assert code == 3
 
     (lake.features_dir / "team_game_features.parquet").write_bytes(b"damaged")
-    _, status_out, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "status", "--catalog", str(catalog_path))
+    _, status_out, _ = run_cli(lake.root_dir, "status", "--catalog", str(catalog_path))
     assert "features/team_game_features.parquet" in status_out
-    code, _, _ = _run_cli(
-        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
-    )
+    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir)
     assert code == 3
     assert features_needs_rebuild(lake) is None
 
     (lake.core_dir / "game.parquet").unlink()
-    code, _, _ = _run_cli(
-        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir
-    )
+    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir)
     assert code == 1
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move a folder that holds an open file")
 def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_waits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, run_cli: Callable[..., CliResult]
 ):
-    lake, catalog_path, upstream_dir = _sync_a_new_lake(tmp_path, monkeypatch, capsys)
-    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "build-features")
+    lake, catalog_path, upstream_dir = _sync_a_new_lake(tmp_path, run_cli)
+    code, _, _ = run_cli(lake.root_dir, "build-features")
     assert code == 0
     published_core = {path: compute_file_sha256(path) for path in lake.core_dir.rglob("*.parquet")}
     _add_a_game_played_today_missing_from_feeds(upstream_dir)
@@ -1718,9 +1659,7 @@ def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_wai
     team_features_path.write_bytes(b"damaged")
 
     with open(team_features_path, "rb"):
-        code, _, stderr = _run_cli(
-            monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
-        )
+        code, _, stderr = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir)
 
     assert code == 1
     assert any(re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z DEFERRED ", line) for line in stderr.splitlines())
