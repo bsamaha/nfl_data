@@ -726,6 +726,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
 
     `career_position` comes from upstream player stats, which label every season with the player's position today.
     `roster_position` is the position on that week's roster of his team (2016 on), the one known at the time.
+    `snap_count_position` is the position snap_counts lists him at in that game (2013 on).
 
     snap_counts lists every player of a few games under the other team. The stat lines of the same game show
     which games, and those are turned back, so a player who is only in snap_counts gets the right team.
@@ -873,6 +874,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             g.location,
             (s.player_id IS NOT NULL) AS has_stat_line,
             rw.roster_position,
+            snap.position AS snap_count_position,
             {_player_game_stat_selects(connection, player_stats)},
             CAST(snap.offense_snaps AS INTEGER) AS offense_snaps,
             CASE WHEN snap.offense_pct > 1.0 THEN 1.0 ELSE snap.offense_pct END AS offense_pct,

@@ -623,6 +623,47 @@ def build_core_validation_checks(
             """,
         ),
         DataCheck(
+            name="core_snap_count_position_agrees_with_the_roster",
+            severity="error",
+            description=(
+                f"For {STRICT_MIN_SEASON}+ rows with snap counts, snap_count_position names the weekly roster's QB, RB, "
+                "WR or TE (FB and HB as RB) on at least 95% of those rows in each season with 100 or more, and where "
+                "career_position, the position today, names another one, it names the roster's more often than "
+                "career_position's in each season with 10 or more such rows"
+            ),
+            query=f"""
+                WITH skill_positions AS (
+                    SELECT season,
+                           CASE WHEN roster_position IN ('QB', 'RB', 'WR', 'TE') THEN roster_position END AS on_roster,
+                           CASE WHEN snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                                WHEN snap_count_position IN ('QB', 'WR', 'TE') THEN snap_count_position
+                           END AS in_snap_counts,
+                           CASE WHEN career_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                                WHEN career_position IN ('QB', 'WR', 'TE') THEN career_position
+                           END AS today
+                    FROM read_parquet('{player_game}')
+                    WHERE season >= {STRICT_MIN_SEASON} AND offense_snaps IS NOT NULL
+                )
+                SELECT 'snap counts against the roster' AS comparison, season, count(*) AS rows_compared,
+                       count(*) FILTER (WHERE in_snap_counts = on_roster) AS rows_naming_the_roster_position,
+                       NULL AS rows_naming_the_position_today
+                FROM skill_positions
+                WHERE on_roster IS NOT NULL
+                GROUP BY season
+                HAVING count(*) >= 100 AND count(*) FILTER (WHERE in_snap_counts = on_roster) < 0.95 * count(*)
+                UNION ALL
+                SELECT 'snap counts where the position today is not the roster''s', season, count(*),
+                       count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM on_roster),
+                       count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM today)
+                FROM skill_positions
+                WHERE today IS DISTINCT FROM on_roster
+                GROUP BY season
+                HAVING count(*) >= 10
+                   AND count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM on_roster)
+                       <= count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM today)
+            """,
+        ),
+        DataCheck(
             name="core_participation_lists_eleven_per_side",
             severity="warn",
             description=f"Outside {_SEASONS_WITH_PARTICIPATION_COUNTS_OFF}, no team-season has more than 20 pass or run plays whose participation lists other than 11 players on offense or on defense",
