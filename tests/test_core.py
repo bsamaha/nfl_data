@@ -365,6 +365,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             pl.lit(0).alias("defensive_two_point_conv"),
             *[pl.lit(0).alias(name) for name in ("posteam_score", "posteam_score_post")],
             pl.lit(None, dtype=pl.String).alias("fumble_recovery_1_player_id"),
+            pl.lit(None, dtype=pl.String).alias("fumbled_1_team"),
             pl.lit(None, dtype=pl.String).alias("td_team"),
             pl.lit(None, dtype=pl.String).alias("td_player_id"),
             pl.lit(None, dtype=pl.String).alias("interception_player_id"),
@@ -1612,6 +1613,75 @@ def test_fumble_recovery_td_split_and_points_allowed_excluding_offense(lake: Lak
     assert lv_team["defensive_fumble_recovery_tds"] == 1
     assert lv_team["opponent_defensive_td_points"] == 0
     assert lv_team["points_allowed_excluding_offense"] == 27
+
+
+def test_build_core_publishes_a_touchdown_returned_after_the_kicking_teams_fumble(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    _rewrite_clean(
+        lake,
+        "schedules",
+        "games.parquet",
+        pl.when(pl.col("game_id") == GAME_1).then(pl.lit(27)).otherwise(pl.col("away_score")).alias("away_score"),
+    )
+    _rewrite_clean(
+        lake,
+        "stats_team_week",
+        "stats_team_week_2025.parquet",
+        pl.when((pl.col("game_id") == GAME_1) & (pl.col("team") == "KC"))
+        .then(pl.lit(1))
+        .otherwise(pl.col("fumble_recovery_tds"))
+        .alias("fumble_recovery_tds"),
+    )
+    _rewrite_clean(
+        lake,
+        "stats_player_week",
+        "stats_player_week_2025.parquet",
+        pl.when((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-KCRB"))
+        .then(pl.lit(1))
+        .otherwise(pl.col("fumble_recovery_tds"))
+        .alias("fumble_recovery_tds"),
+    )
+    pbp_path = lake.clean_file_path("pbp", "play_by_play_2025.parquet")
+    plays = pl.read_parquet(pbp_path)
+    blocked_punt_returned_after_the_punters_fumble = plays.head(1).with_columns(
+        pl.lit(5.0).alias("play_id"),
+        pl.lit(5.0).alias("order_sequence"),
+        pl.lit("LV").alias("posteam"),
+        pl.lit("KC").alias("defteam"),
+        pl.lit("punt").alias("play_type"),
+        pl.lit(0.0).alias("qb_dropback"),
+        pl.lit(None, dtype=pl.String).alias("passer_player_id"),
+        pl.lit(0.0).alias("passing_yards"),
+        pl.lit(0, dtype=plays.schema["pass_touchdown"]).alias("pass_touchdown"),
+        pl.lit(1, dtype=plays.schema["touchdown"]).alias("touchdown"),
+        pl.lit(1, dtype=plays.schema["fumble"]).alias("fumble"),
+        pl.lit("LV").alias("fumbled_1_team"),
+        pl.lit("00-KCRB").alias("fumble_recovery_1_player_id"),
+        pl.lit("KC").alias("td_team"),
+        pl.lit("00-KCRB").alias("td_player_id"),
+        pl.lit(14.0).alias("total_home_score"),
+        pl.lit(27.0).alias("total_away_score"),
+    )
+    pl.concat([plays, blocked_punt_returned_after_the_punters_fumble]).write_parquet(pbp_path)
+
+    build_core_tables(lake)
+
+    kc_team = (
+        pl.read_parquet(lake.core_dir / "team_game.parquet")
+        .filter((pl.col("game_id") == GAME_1) & (pl.col("team") == "KC"))
+        .row(0, named=True)
+    )
+    kc_returner = (
+        pl.read_parquet(lake.core_dir / "player_game.parquet")
+        .filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-KCRB"))
+        .row(0, named=True)
+    )
+    for row in (kc_team, kc_returner):
+        assert (
+            row["fumble_recovery_tds"],
+            row["offensive_fumble_recovery_tds"],
+            row["defensive_fumble_recovery_tds"],
+        ) == (1, 0, 0)
 
 
 def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: LakeStore):

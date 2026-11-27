@@ -1514,33 +1514,44 @@ def build_core_validation_checks(
         DataCheck(
             name="core_fumble_recovery_tds_add_up_to_upstream",
             severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, every player's and every team's offensive plus defensive fumble-recovery touchdowns, plus those a kicking unit scored by recovering a fumble on its own kick, equal upstream's fumble_recovery_tds",
+            description=(
+                f"For {STRICT_MIN_SEASON}+, every player's and every team's offensive plus defensive fumble-recovery "
+                "touchdowns, plus those scored on a kick after a fumble by the kicking team or by the player who "
+                "recovered the kicking team's fumble, equal upstream's fumble_recovery_tds"
+            ),
             query=f"""
-                WITH kicking_unit AS (
-                    SELECT game_id, td_team AS team, td_player_id AS gsis_id, count(*) AS kicking_unit_tds
+                WITH kick AS (
+                    SELECT game_id, td_team, td_player_id, fumble_recovery_1_player_id, fumbled_1_team,
+                           CASE play_type WHEN 'kickoff' THEN defteam ELSE posteam END AS kicking_team
                     FROM read_parquet('{play}', union_by_name=true)
                     WHERE season >= {STRICT_MIN_SEASON} AND touchdown = 1 AND fumble = 1
-                      AND ((play_type IN ('punt', 'field_goal', 'extra_point') AND td_team = posteam)
-                           OR (play_type = 'kickoff' AND td_team = defteam))
+                      AND play_type IN ('kickoff', 'punt', 'field_goal', 'extra_point')
+                ),
+                kick_fumble_recovery AS (
+                    SELECT game_id, td_team AS team, td_player_id AS gsis_id, count(*) AS kick_fumble_recovery_tds
+                    FROM kick
+                    WHERE td_team = kicking_team
+                       OR (td_player_id = fumble_recovery_1_player_id AND fumbled_1_team = kicking_team)
                     GROUP BY game_id, td_team, td_player_id
                 )
                 SELECT p.game_id, p.team, p.gsis_id, p.fumble_recovery_tds, p.offensive_fumble_recovery_tds,
-                       p.defensive_fumble_recovery_tds, coalesce(k.kicking_unit_tds, 0) AS kicking_unit_tds
+                       p.defensive_fumble_recovery_tds, coalesce(k.kick_fumble_recovery_tds, 0) AS kick_fumble_recovery_tds
                 FROM read_parquet('{player_game}') p
-                LEFT JOIN kicking_unit k USING (game_id, team, gsis_id)
+                LEFT JOIN kick_fumble_recovery k USING (game_id, team, gsis_id)
                 WHERE p.season >= {STRICT_MIN_SEASON}
                   AND coalesce(p.fumble_recovery_tds, 0) IS DISTINCT FROM p.offensive_fumble_recovery_tds
-                      + p.defensive_fumble_recovery_tds + coalesce(k.kicking_unit_tds, 0)
+                      + p.defensive_fumble_recovery_tds + coalesce(k.kick_fumble_recovery_tds, 0)
                 UNION ALL
                 SELECT t.game_id, t.team, NULL, t.fumble_recovery_tds, t.offensive_fumble_recovery_tds,
-                       t.defensive_fumble_recovery_tds, coalesce(k.kicking_unit_tds, 0)
+                       t.defensive_fumble_recovery_tds, coalesce(k.kick_fumble_recovery_tds, 0)
                 FROM read_parquet('{team_game}') t
                 LEFT JOIN (
-                    SELECT game_id, team, sum(kicking_unit_tds) AS kicking_unit_tds FROM kicking_unit GROUP BY game_id, team
+                    SELECT game_id, team, sum(kick_fumble_recovery_tds) AS kick_fumble_recovery_tds
+                    FROM kick_fumble_recovery GROUP BY game_id, team
                 ) k USING (game_id, team)
                 WHERE t.season >= {STRICT_MIN_SEASON}
                   AND coalesce(t.fumble_recovery_tds, 0) IS DISTINCT FROM t.offensive_fumble_recovery_tds
-                      + t.defensive_fumble_recovery_tds + coalesce(k.kicking_unit_tds, 0)
+                      + t.defensive_fumble_recovery_tds + coalesce(k.kick_fumble_recovery_tds, 0)
             """,
         ),
         DataCheck(

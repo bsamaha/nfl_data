@@ -723,7 +723,7 @@ PLAY_SCHEMA = (
     | _columns("weather stadium game_stadium stadium_id roof surface", TEXT)
     | _columns("temp wind", WHOLE)
     | _columns("fumble safety defensive_two_point_conv tackle_with_assist", REAL)
-    | _columns("tackle_with_assist_1_player_id fumble_recovery_1_player_id interception_player_id", TEXT)
+    | _columns("tackle_with_assist_1_player_id fumble_recovery_1_player_id fumbled_1_team interception_player_id", TEXT)
     | _columns("extra_point_result two_point_conv_result", TEXT)
 )
 STAT_LINE_COLUMNS = (
