@@ -976,7 +976,7 @@ def _build_player_game_features_table(
                 CAST(pg.expected_total_fantasy_points AS DOUBLE) AS expected_total_fp,
                 CAST(pg.expected_receptions AS DOUBLE) AS expected_receptions,
                 CAST(pg.expected_total_touchdown AS DOUBLE) AS expected_total_td,
-                CAST(pg.fantasy_points_ppr AS DOUBLE) - CAST(pg.expected_total_fantasy_points AS DOUBLE) AS fp_over_expected,
+                CAST(pg.total_fantasy_points_over_expected AS DOUBLE) AS fp_over_expected,
                 {pg_ngs_pass_agg} AS ngs_pass_aggressiveness,
                 {pg_ngs_rush_ryoe} AS ngs_rush_ryoe_per_att,
                 {pg_ngs_rec_sep} AS ngs_rec_avg_separation,

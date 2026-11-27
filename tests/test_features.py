@@ -1356,6 +1356,28 @@ def test_fullback_listed_beside_the_halfback_ranks_behind_him(tmp_path: Path):
     ]
 
 
+def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(tmp_path: Path):
+    lake = LakeStore(tmp_path / "lake")
+    _populate_multiweek_lake(lake)
+    expected_points_path = lake.clean_file_path("expected_fantasy_points_week", "ep_weekly_2025.parquet")
+    ffverse_counts_one_more_passing_yard = pl.col("player_id") == "00-KCQB1"
+    pl.read_parquet(expected_points_path).with_columns(
+        pl.when(ffverse_counts_one_more_passing_yard)
+        .then(pl.col("total_fantasy_points") + 0.04)
+        .otherwise(pl.col("total_fantasy_points"))
+        .alias("total_fantasy_points")
+    ).write_parquet(expected_points_path)
+    assert build_core_tables(lake).published
+    assert build_feature_tables(lake).published
+
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    kc_qb1_wk3 = pf.filter((pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCQB1")).row(
+        0, named=True
+    )
+    assert kc_qb1_wk3["prior_exp_fp_games_l8"] == 1
+    assert kc_qb1_wk3["fantasy_points_over_expected_l8"] == pytest.approx(19.0 + 0.04 - 18.5)
+
+
 def _sync_a_new_lake(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> tuple[LakeStore, Path, Path]:
