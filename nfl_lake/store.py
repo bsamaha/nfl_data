@@ -149,9 +149,9 @@ class CoreState(_CoreRecord):
 
 
 class FeaturesState(_CoreRecord):
-    """What `manifest/features_state.json` holds: one feature build, the checksums of every core file as it was when
-    the build ran (`depth_chart_snapshot` and `depth_chart_week` included, which the build does not read), of the
-    DraftKings rules and of the `nfl_lake` code, the DuckDB version that built it, and what it published.
+    """What `manifest/features_state.json` holds: one feature build, the checksums of the files of the core tables
+    the build reads as they were when it ran, of the DraftKings rules and of the `nfl_lake` code, the DuckDB version
+    that built it, and what it published.
 
     `core_run_id` is the core run that was published when the features were built. Whether they are behind the core
     tables is judged by `core_inputs`, not by it, because a `build-core` that rewrites the same files publishes them

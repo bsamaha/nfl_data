@@ -18,7 +18,6 @@ from nfl_lake.checks import run_checks
 from nfl_lake.cli import main
 from nfl_lake.core import build_core_tables
 from nfl_lake.features import (
-    FEATURE_TABLE_KEYS,
     FEATURE_TABLE_NAMES,
     FeaturesBuildFailed,
     build_feature_tables,
@@ -1775,19 +1774,13 @@ def test_feature_checks_block_bad_publish_and_keep_previous_features(tmp_path: P
     try:
         report = run_checks(
             conn,
-            build_feature_validation_checks(bad_dir, lake.core_dir, table_keys=FEATURE_TABLE_KEYS, connection=conn),
+            build_feature_validation_checks(bad_dir, lake.core_dir, conn),
         )
     finally:
         conn.close()
     failing_names = {err.name for err in report.errors}
     assert "features_no_post_kickoff_columns_exposed" in failing_names
     assert "features_no_nonfinite_floats_and_valid_ranges" in failing_names
-
-    bad_dk_path = tmp_path / "bad_dk.yml"
-    bad_dk_path.write_text("offense: {}", encoding="utf-8")
-    with pytest.raises(ValueError):
-        build_feature_tables(lake, draftkings_path=bad_dk_path)
-    assert compute_file_sha256(lake.features_dir / "player_game_features.parquet") == original_sha
 
     (lake.core_dir / "player_game.parquet").unlink()
     with pytest.raises(FeaturesBuildFailed):

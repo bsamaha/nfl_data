@@ -6,8 +6,8 @@ Tables built from `data/core/` (`2015` lookback buffer + `2016+` published rows)
 
 Every table is built into `_staging/<run_id>/features/` first. Only if every `error` check passes is that folder
 published, by two renames (`features/` to `_features_backup/`, then the staged folder to `features/`), and recorded in
-`manifest/features_state.json`, with the checksum of every core file and of the DraftKings rule file, and in
-`manifest/features_quality_report.json`.
+`manifest/features_state.json`, with the checksums of the files of the core tables the build reads and of the
+DraftKings rule file, and in `manifest/features_quality_report.json`.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import math
 import shutil
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,7 +55,7 @@ from .store import (
 logger = logging.getLogger("nfl_lake")
 
 _LOOKBACK_MIN_SEASON = 2015
-_REQUIRED_CORE_TABLES = (
+_CORE_TABLES_READ = (
     "game",
     "team_game",
     "player",
@@ -86,7 +86,7 @@ class FeaturesBuildSummary:
 class FeatureTableSpec:
     name: str
     key_columns: tuple[str, ...]
-    build: Callable[[duckdb.DuckDBPyConnection, Path, Path, Path], int]
+    build: Callable[[duckdb.DuckDBPyConnection, Path, Path], int]
     null_rate_columns: tuple[str, ...]
 
     def parquet_path(self, features_dir: Path) -> Path:
@@ -107,7 +107,7 @@ def _quote_name(column_name: str) -> str:
     return '"' + column_name.replace('"', '""') + '"'
 
 
-def _depth_chart_listing_is_candidate_sql(pwa_path: Path, *, listing: str, season: str, week: str) -> str:
+def _depth_chart_listing_is_candidate_sql(*, listing: str, season: str, week: str) -> str:
     return f"""(
                 pwa.roster_status IS NULL
                 OR pwa.roster_status IN ('ACT', 'INA')
@@ -115,15 +115,14 @@ def _depth_chart_listing_is_candidate_sql(pwa_path: Path, *, listing: str, seaso
             )
               AND NOT EXISTS (
                 SELECT 1
-                FROM read_parquet('{sql_path(pwa_path)}') other
+                FROM core.player_week_availability other
                 WHERE other.season = {season} AND other.week = {week} AND other.gsis_id = {listing}.gsis_id
                   AND other.team != {listing}.team AND other.roster_status IN ('ACT', 'INA')
             )"""
 
 
-def _team_games_sql(game_path: Path) -> str:
-    return "\n            UNION ALL".join(
-        f"""
+_TEAM_GAMES_SQL = "\n            UNION ALL".join(
+    f"""
             SELECT
                 g.game_id,
                 g.{own}_team AS team,
@@ -152,10 +151,10 @@ def _team_games_sql(game_path: Path) -> str:
                 CAST(g.{other}_implied_total AS DOUBLE) AS opponent_implied_total,
                 CAST(g.{own}_vig_free_win_probability AS DOUBLE) AS team_vig_free_win_probability,
                 CASE WHEN g.home_score IS NOT NULL THEN g.{own}_qb_id END AS played_actual_qb_id
-            FROM read_parquet('{sql_path(game_path)}') g
+            FROM core.game g
             WHERE g.season >= {_LOOKBACK_MIN_SEASON}"""
-        for own, other, is_home, spread_sign in (("home", "away", "true", ""), ("away", "home", "false", "-"))
-    )
+    for own, other, is_home, spread_sign in (("home", "away", "true", ""), ("away", "home", "false", "-"))
+)
 
 
 def _recent_games_weighted_average_sql(value: str) -> str:
@@ -191,7 +190,7 @@ def _require_core_inputs(lake: LakeStore) -> None:
     core_dir = lake.core_dir
     missing: list[str] = []
     for spec in CORE_TABLE_SPECS:
-        if spec.name not in _REQUIRED_CORE_TABLES:
+        if spec.name not in _CORE_TABLES_READ:
             continue
         if not spec.list_files(core_dir):
             missing.append(spec.name)
@@ -201,49 +200,45 @@ def _require_core_inputs(lake: LakeStore) -> None:
         )
 
 
-def _hash_core_inputs(lake: LakeStore) -> dict[str, str]:
-    hashes: dict[str, str] = {}
+def _register_core_views(connection: duckdb.DuckDBPyConnection, core_dir: Path) -> None:
+    connection.execute("CREATE SCHEMA IF NOT EXISTS core")
     for spec in CORE_TABLE_SPECS:
-        for file_path in spec.list_files(lake.core_dir):
-            hashes[lake.relative_posix_path(file_path)] = compute_file_sha256(file_path)
-    return hashes
+        if spec.name in _CORE_TABLES_READ:
+            union_by_name = ", union_by_name=true" if spec.partitioned else ""
+            connection.execute(
+                f"CREATE OR REPLACE VIEW core.{spec.name} AS "
+                f"SELECT * FROM read_parquet('{sql_path(spec.parquet_glob(core_dir))}'{union_by_name})"
+            )
 
 
-def features_was_built_by_this_code(
-    features_state: FeaturesState, draftkings_path: Path = DEFAULT_DRAFTKINGS_PATH
-) -> bool:
+def _hash_core_inputs(lake: LakeStore) -> dict[str, str]:
+    return {
+        lake.relative_posix_path(file_path): compute_file_sha256(file_path)
+        for spec in CORE_TABLE_SPECS
+        if spec.name in _CORE_TABLES_READ
+        for file_path in spec.list_files(lake.core_dir)
+    }
+
+
+def features_was_built_by_this_code(features_state: FeaturesState) -> bool:
     if features_state.code_sha256 != hash_features_code():
         return False
-    try:
-        dk_sha = compute_file_sha256(draftkings_path)
-    except OSError:
-        return False
-    return features_state.draftkings_sha256 == dk_sha
+    return features_state.draftkings_sha256 == compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
 
 
 def _build_team_game_features_table(
-    connection: duckdb.DuckDBPyConnection,
-    core_dir: Path,
-    staged_features_dir: Path,
-    draftkings_path: Path,
+    connection: duckdb.DuckDBPyConnection, core_dir: Path, staged_features_dir: Path
 ) -> int:
-    rules = load_draftkings_rules(draftkings_path)
-    game_path = core_dir / "game.parquet"
-    team_game_path = core_dir / "team_game.parquet"
-    player_game_path = core_dir / "player_game.parquet"
-    play_glob = core_dir / "play" / "*.parquet"
-    pwa_path = core_dir / "player_week_availability.parquet"
-    gdc_path = core_dir / "game_depth_chart.parquet"
+    _register_core_views(connection, core_dir)
+    rules = load_draftkings_rules()
 
     dk_dst_expr = dst_points_sql(rules, alias="tg")
     dk_off_expr = offense_points_sql(rules, alias="pg")
 
-    qb_listing_is_candidate = _depth_chart_listing_is_candidate_sql(
-        pwa_path, listing="gdc", season="gdc.season", week="gdc.week"
-    )
+    qb_listing_is_candidate = _depth_chart_listing_is_candidate_sql(listing="gdc", season="gdc.season", week="gdc.week")
 
     query = f"""
-        WITH team_games AS ({_team_games_sql(game_path)}),
+        WITH team_games AS ({_TEAM_GAMES_SQL}),
         dc_qbs AS (
             SELECT
                 gdc.game_id,
@@ -252,8 +247,8 @@ def _build_team_game_features_table(
                 min(gdc.depth_rank) AS best_rank,
                 pwa.roster_status,
                 pwa.report_status
-            FROM read_parquet('{sql_path(gdc_path)}') gdc
-            LEFT JOIN read_parquet('{sql_path(pwa_path)}') pwa
+            FROM core.game_depth_chart gdc
+            LEFT JOIN core.player_week_availability pwa
               ON pwa.season = gdc.season AND pwa.week = gdc.week
              AND pwa.team = gdc.team AND pwa.gsis_id = gdc.gsis_id
             WHERE gdc.formation = 'Offense' AND gdc.depth_position = 'QB' AND gdc.gsis_id IS NOT NULL
@@ -290,7 +285,7 @@ def _build_team_game_features_table(
                 CAST(coalesce(pg.passing_interceptions, 0) AS DOUBLE) AS interceptions,
                 pg.passing_epa AS passing_epa,
                 (st.played_actual_qb_id = pg.gsis_id) AS was_starter
-            FROM read_parquet('{sql_path(player_game_path)}') pg
+            FROM core.player_game pg
             JOIN team_games st ON st.game_id = pg.game_id AND st.team = pg.team
             WHERE st.is_played
               AND (pg.roster_position = 'QB' OR coalesce(pg.attempts, 0) > 0)
@@ -328,7 +323,7 @@ def _build_team_game_features_table(
                 avg(pl.epa ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play,
                 CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND coalesce(pl.was_pressure, false)) AS DOUBLE) AS pressured_passes,
                 CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND pl.was_pressure IS NOT NULL) AS DOUBLE) AS charted_pressure_passes
-            FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
+            FROM core.play pl
             WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL
             GROUP BY pl.game_id, pl.posteam
         ),
@@ -353,7 +348,7 @@ def _build_team_game_features_table(
                     CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE) AS rushing_yards,
                     CAST(coalesce(pg.targets, 0) AS DOUBLE) AS targets,
                     coalesce(pg.roster_position, {skill_position_sql("pg.snap_count_position")}) AS classic_position
-                FROM read_parquet('{sql_path(player_game_path)}') pg
+                FROM core.player_game pg
                 WHERE pg.season >= {_LOOKBACK_MIN_SEASON}
             )
             GROUP BY game_id, def_team
@@ -408,9 +403,9 @@ def _build_team_game_features_table(
                 coalesce(pa.te_dk_allowed, 0.0) AS def_te_dk_allowed,
                 coalesce(pa.te_targets_allowed, 0.0) AS def_te_targets_allowed
             FROM team_games st
-            JOIN read_parquet('{sql_path(team_game_path)}') tg
+            JOIN core.team_game tg
               ON tg.game_id = st.game_id AND tg.team = st.team
-            LEFT JOIN read_parquet('{sql_path(team_game_path)}') opp_tg
+            LEFT JOIN core.team_game opp_tg
               ON opp_tg.game_id = st.game_id AND opp_tg.team = st.opponent
             LEFT JOIN play_off_agg po ON po.game_id = st.game_id AND po.team = st.team
             LEFT JOIN play_off_agg opp_po ON opp_po.game_id = st.game_id AND opp_po.team = st.opponent
@@ -648,7 +643,7 @@ def _build_team_game_features_table(
             CASE WHEN oc.is_played THEN {dk_dst_expr} END AS target_draftkings_dst_points
         FROM own_context oc
         LEFT JOIN own_context opp ON opp.game_id = oc.game_id AND opp.team = oc.opponent
-        LEFT JOIN read_parquet('{sql_path(team_game_path)}') tg
+        LEFT JOIN core.team_game tg
           ON oc.is_played AND tg.game_id = oc.game_id AND tg.team = oc.team
         ORDER BY oc.game_id, oc.team
     """
@@ -656,19 +651,10 @@ def _build_team_game_features_table(
 
 
 def _build_player_game_features_table(
-    connection: duckdb.DuckDBPyConnection,
-    core_dir: Path,
-    staged_features_dir: Path,
-    draftkings_path: Path,
+    connection: duckdb.DuckDBPyConnection, core_dir: Path, staged_features_dir: Path
 ) -> int:
-    rules = load_draftkings_rules(draftkings_path)
-    game_path = core_dir / "game.parquet"
-    team_game_path = core_dir / "team_game.parquet"
-    player_path = core_dir / "player.parquet"
-    player_game_path = core_dir / "player_game.parquet"
-    play_glob = core_dir / "play" / "*.parquet"
-    pwa_path = core_dir / "player_week_availability.parquet"
-    gdc_path = core_dir / "game_depth_chart.parquet"
+    _register_core_views(connection, core_dir)
+    rules = load_draftkings_rules()
     team_features_path = staged_features_dir / "team_game_features.parquet"
 
     dk_off_expr = offense_points_sql(rules, alias="pg")
@@ -676,12 +662,10 @@ def _build_player_game_features_table(
     rush_bonus_threshold = rules.offense.rushing_100_yards_bonus.threshold
     rec_bonus_threshold = rules.offense.receiving_100_yards_bonus.threshold
 
-    listing_is_candidate = _depth_chart_listing_is_candidate_sql(
-        pwa_path, listing="dc", season="tg.season", week="tg.week"
-    )
+    listing_is_candidate = _depth_chart_listing_is_candidate_sql(listing="dc", season="tg.season", week="tg.week")
 
     query = f"""
-        WITH team_games AS ({_team_games_sql(game_path)}),
+        WITH team_games AS ({_TEAM_GAMES_SQL}),
         played_team_seq AS (
             SELECT
                 game_id,
@@ -707,7 +691,7 @@ def _build_player_game_features_table(
                     WHEN gdc.depth_position IN ('WR', 'LWR', 'RWR', 'SWR') THEN 'WR'
                     WHEN gdc.depth_position = 'TE' THEN 'TE'
                 END AS dc_classic_position
-            FROM read_parquet('{sql_path(gdc_path)}') gdc
+            FROM core.game_depth_chart gdc
             WHERE gdc.formation = 'Offense'
               AND gdc.depth_position IN ('QB', 'RB', 'FB', 'HB', 'WR', 'LWR', 'RWR', 'SWR', 'TE')
               AND gdc.gsis_id IS NOT NULL
@@ -718,12 +702,12 @@ def _build_player_game_features_table(
         ),
         pwa_team_weeks AS (
             SELECT DISTINCT season, week, team
-            FROM read_parquet('{sql_path(pwa_path)}')
+            FROM core.player_week_availability
         ),
         candidate_keys AS (
             SELECT tg.game_id, tg.team, pwa.gsis_id
             FROM (SELECT game_id, season, week, team FROM team_games WHERE season >= {STRICT_MIN_SEASON}) tg
-            JOIN read_parquet('{sql_path(pwa_path)}') pwa
+            JOIN core.player_week_availability pwa
               ON pwa.season = tg.season AND pwa.week = tg.week AND pwa.team = tg.team
             WHERE pwa.roster_position IN ('QB', 'RB', 'WR', 'TE')
               AND pwa.roster_status IN ('ACT', 'INA')
@@ -732,7 +716,7 @@ def _build_player_game_features_table(
             FROM (SELECT game_id, season, week, team FROM team_games WHERE season >= {STRICT_MIN_SEASON}) tg
             JOIN dc_skill dc
               ON dc.game_id = tg.game_id AND dc.team = tg.team
-            LEFT JOIN read_parquet('{sql_path(pwa_path)}') pwa
+            LEFT JOIN core.player_week_availability pwa
               ON pwa.season = tg.season AND pwa.week = tg.week
              AND pwa.team = tg.team AND pwa.gsis_id = dc.gsis_id
             WHERE {listing_is_candidate}
@@ -768,7 +752,7 @@ def _build_player_game_features_table(
             JOIN team_games tg ON tg.game_id = ck.game_id AND tg.team = ck.team
             LEFT JOIN pwa_team_weeks ptw
               ON ptw.season = tg.season AND ptw.week = tg.week AND ptw.team = tg.team
-            LEFT JOIN read_parquet('{sql_path(pwa_path)}') pwa
+            LEFT JOIN core.player_week_availability pwa
               ON pwa.season = tg.season AND pwa.week = tg.week
              AND pwa.team = tg.team AND pwa.gsis_id = ck.gsis_id
             LEFT JOIN dc_skill dc
@@ -787,7 +771,7 @@ def _build_player_game_features_table(
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 20) AS DOUBLE) AS rz20_pass_att,
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 10) AS DOUBLE) AS rz10_pass_att,
                        0.0 AS rz20_carries, 0.0 AS rz5_carries, 0.0 AS rz20_targets, 0.0 AS rz10_targets
-                FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
+                FROM core.play pl
                 WHERE pl.season >= {_LOOKBACK_MIN_SEASON}
                   AND coalesce(CAST(pl.pass_attempt AS INTEGER), 0) = 1 AND coalesce(CAST(pl.sack AS INTEGER), 0) = 0 AND pl.passer_player_id IS NOT NULL
                 GROUP BY pl.game_id, pl.passer_player_id
@@ -797,7 +781,7 @@ def _build_player_game_features_table(
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 20) AS DOUBLE),
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 5) AS DOUBLE),
                        0.0, 0.0
-                FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
+                FROM core.play pl
                 WHERE pl.season >= {_LOOKBACK_MIN_SEASON}
                   AND coalesce(CAST(pl.rush_attempt AS INTEGER), 0) = 1 AND pl.rusher_player_id IS NOT NULL
                 GROUP BY pl.game_id, pl.rusher_player_id
@@ -806,7 +790,7 @@ def _build_player_game_features_table(
                        0.0, 0.0, 0.0, 0.0,
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 20) AS DOUBLE),
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 10) AS DOUBLE)
-                FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
+                FROM core.play pl
                 WHERE pl.season >= {_LOOKBACK_MIN_SEASON}
                   AND coalesce(CAST(pl.pass_attempt AS INTEGER), 0) = 1 AND coalesce(CAST(pl.sack AS INTEGER), 0) = 0 AND pl.receiver_player_id IS NOT NULL
                 GROUP BY pl.game_id, pl.receiver_player_id
@@ -821,7 +805,7 @@ def _build_player_game_features_table(
                     WHERE pl.yardline_100 <= 20
                       AND ((coalesce(CAST(pl.pass_attempt AS INTEGER), 0) = 1 AND coalesce(CAST(pl.sack AS INTEGER), 0) = 0) OR coalesce(CAST(pl.rush_attempt AS INTEGER), 0) = 1)
                 ) AS DOUBLE) AS team_rz20_opps
-            FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
+            FROM core.play pl
             WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL
             GROUP BY pl.game_id, pl.posteam
         ),
@@ -886,10 +870,10 @@ def _build_player_game_features_table(
                 CASE WHEN coalesce(pg.passing_yards, 0) >= {pass_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_300_pass,
                 CASE WHEN coalesce(pg.rushing_yards, 0) >= {rush_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_100_rush,
                 CASE WHEN coalesce(pg.receiving_yards, 0) >= {rec_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_100_rec
-            FROM read_parquet('{sql_path(player_game_path)}') pg
+            FROM core.player_game pg
             JOIN team_games atg ON atg.game_id = pg.game_id AND atg.team = pg.team
             JOIN played_team_seq pts ON pts.game_id = pg.game_id AND pts.team = pg.team
-            LEFT JOIN read_parquet('{sql_path(team_game_path)}') tg ON tg.game_id = pg.game_id AND tg.team = pg.team
+            LEFT JOIN core.team_game tg ON tg.game_id = pg.game_id AND tg.team = pg.team
             LEFT JOIN play_rz_player rzp ON rzp.game_id = pg.game_id AND rzp.gsis_id = pg.gsis_id
             LEFT JOIN play_rz_team rzt ON rzt.game_id = pg.game_id AND rzt.team = pg.team
             LEFT JOIN dc_skill dc ON dc.game_id = pg.game_id AND dc.team = pg.team AND dc.gsis_id = pg.gsis_id
@@ -1019,7 +1003,7 @@ def _build_player_game_features_table(
                 (coalesce(pg.offense_snaps, 0) > 0 OR coalesce(pg.has_stat_line, false)) AS was_active_offense
             FROM candidates c
             JOIN team_games atg ON atg.game_id = c.game_id AND atg.team = c.team
-            LEFT JOIN read_parquet('{sql_path(player_game_path)}') pg
+            LEFT JOIN core.player_game pg
               ON pg.game_id = c.game_id AND pg.gsis_id = c.gsis_id
             WHERE atg.is_played
         ),
@@ -1099,7 +1083,7 @@ def _build_player_game_features_table(
             FROM prior_l4_contributors plc
             JOIN pwa_team_weeks ptw
               ON ptw.season = plc.season AND ptw.week = plc.week AND ptw.team = plc.team
-            LEFT JOIN read_parquet('{sql_path(pwa_path)}') pwa
+            LEFT JOIN core.player_week_availability pwa
               ON pwa.season = plc.season AND pwa.week = plc.week
              AND pwa.team = plc.team AND pwa.gsis_id = plc.gsis_id
             WHERE pwa.gsis_id IS NULL
@@ -1318,7 +1302,7 @@ def _build_player_game_features_table(
                 AS target_hit_100_receiving_yards,
             CASE WHEN c.is_played THEN {dk_off_expr} END AS target_draftkings_offense_points
         FROM candidates c
-        LEFT JOIN read_parquet('{sql_path(player_path)}') p ON p.gsis_id = c.gsis_id
+        LEFT JOIN core.player p ON p.gsis_id = c.gsis_id
         LEFT JOIN read_parquet('{sql_path(team_features_path)}') tf
           ON tf.game_id = c.game_id AND tf.team = c.team
         LEFT JOIN read_parquet('{sql_path(team_features_path)}') opp_tf
@@ -1333,7 +1317,7 @@ def _build_player_game_features_table(
           ON car.gsis_id = c.gsis_id AND car.kickoff_utc < c.kickoff_utc
         LEFT JOIN vacated_by_candidate vac
           ON vac.game_id = c.game_id AND vac.gsis_id = c.gsis_id
-        LEFT JOIN read_parquet('{sql_path(player_game_path)}') pg
+        LEFT JOIN core.player_game pg
           ON c.is_played AND pg.game_id = c.game_id AND pg.gsis_id = c.gsis_id
         ORDER BY c.game_id, c.gsis_id
     """
@@ -1390,27 +1374,14 @@ def _any_nonfinite_sql(columns: list[str]) -> str:
 
 
 def build_feature_validation_checks(
-    features_dir: Path,
-    core_dir: Path,
-    table_keys: Mapping[str, Sequence[str]],
-    *,
-    draftkings_path: Path = DEFAULT_DRAFTKINGS_PATH,
-    connection: duckdb.DuckDBPyConnection,
+    features_dir: Path, core_dir: Path, connection: duckdb.DuckDBPyConnection
 ) -> list[DataCheck]:
     """Publish-time validation and anti-leakage checks on staged or published `data/features/` tables."""
+    _register_core_views(connection, core_dir)
     team_features = sql_path(features_dir / "team_game_features.parquet")
     player_features = sql_path(features_dir / "player_game_features.parquet")
-    table_paths = {
-        "team_game_features": team_features,
-        "player_game_features": player_features,
-    }
-    if set(table_keys) != set(table_paths):
-        raise ValueError(f"table_keys {sorted(table_keys)} does not match {sorted(table_paths)}")
 
-    core_game = sql_path(core_dir / "game.parquet")
-    core_player_game = sql_path(core_dir / "player_game.parquet")
-
-    dk_rules = load_draftkings_rules(draftkings_path)
+    dk_rules = load_draftkings_rules()
     dk_off_pg_sql = offense_points_sql(dk_rules, alias="pg")
 
     tf_cols = _parquet_column_types(connection, team_features)
@@ -1498,7 +1469,7 @@ def build_feature_validation_checks(
                        count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false))
                            AS snap_takers_off_the_active_roster
                 FROM read_parquet('{player_features}') pf
-                LEFT JOIN read_parquet('{core_player_game}') pg USING (game_id, gsis_id)
+                LEFT JOIN core.player_game pg USING (game_id, gsis_id)
                 WHERE pf.is_played
                 GROUP BY pf.season
                 HAVING count(*) >= 200
@@ -1518,7 +1489,7 @@ def build_feature_validation_checks(
             query=f"""
                 WITH pg_skill AS (
                     SELECT pg.season, pg.game_id, pg.gsis_id, {dk_off_pg_sql} AS dk_pts
-                    FROM read_parquet('{core_player_game}') pg
+                    FROM core.player_game pg
                     WHERE pg.season >= {STRICT_MIN_SEASON}
                       AND pg.roster_position IN ('QB', 'RB', 'WR', 'TE')
                 ),
@@ -1679,7 +1650,7 @@ def build_feature_validation_checks(
                            tf.expected_starting_qb_id,
                            CASE WHEN tf.is_designated_home THEN g.home_qb_id ELSE g.away_qb_id END AS actual_qb_id
                     FROM read_parquet('{team_features}') tf
-                    JOIN read_parquet('{core_game}') g USING (game_id)
+                    JOIN core.game g USING (game_id)
                     WHERE tf.is_played
                 ),
                 with_prev AS (
@@ -1751,7 +1722,6 @@ FEATURE_TABLE_SPECS: tuple[FeatureTableSpec, ...] = (
     ),
 )
 FEATURE_TABLE_NAMES = tuple(spec.name for spec in FEATURE_TABLE_SPECS)
-FEATURE_TABLE_KEYS = {spec.name: spec.key_columns for spec in FEATURE_TABLE_SPECS}
 
 
 def _json_scalar(value: object) -> bool | int | float | str | None:
@@ -1913,12 +1883,7 @@ def _publish_staged_features(
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 
-def build_feature_tables(
-    lake: LakeStore,
-    *,
-    dry_run: bool = False,
-    draftkings_path: Path = DEFAULT_DRAFTKINGS_PATH,
-) -> FeaturesBuildSummary:
+def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> FeaturesBuildSummary:
     """Build every Classic feature table into staging, run checks, and publish only if all errors pass."""
     build_started = time.monotonic()
     started_at = utc_now()
@@ -1940,7 +1905,7 @@ def build_feature_tables(
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:
             core_inputs = _hash_core_inputs(lake)
-            draftkings_sha256 = compute_file_sha256(draftkings_path)
+            draftkings_sha256 = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
             code_sha256 = hash_features_code()
             rebuilt_from_published_inputs = published_state is not None and (
                 published_state.core_inputs,
@@ -1955,9 +1920,7 @@ def build_feature_tables(
                     logger.info("building features/%s (%d/%d)", spec.name, index, len(FEATURE_TABLE_SPECS))
                     table_started = time.monotonic()
                     try:
-                        row_counts[spec.name] = spec.build(
-                            connection, lake.core_dir, staged_features_dir, draftkings_path
-                        )
+                        row_counts[spec.name] = spec.build(connection, lake.core_dir, staged_features_dir)
                     except duckdb.Error as error:
                         reason = str(error).partition("\n")[0]
                         raise FeaturesBuildFailed([f"features/{spec.name} could not be built: {reason}"]) from error
@@ -1968,13 +1931,7 @@ def build_feature_tables(
                         time.monotonic() - table_started,
                     )
 
-                feature_checks = build_feature_validation_checks(
-                    staged_features_dir,
-                    lake.core_dir,
-                    table_keys=FEATURE_TABLE_KEYS,
-                    draftkings_path=draftkings_path,
-                    connection=connection,
-                )
+                feature_checks = build_feature_validation_checks(staged_features_dir, lake.core_dir, connection)
                 logger.info("running %d feature check(s)", len(feature_checks))
                 checks_started = time.monotonic()
                 report = run_checks(connection, feature_checks)
@@ -2078,9 +2035,7 @@ def find_features_damage(lake: LakeStore) -> str | None:
     return None
 
 
-def features_needs_rebuild(
-    lake: LakeStore, *, draftkings_path: Path = DEFAULT_DRAFTKINGS_PATH, after_recovery: bool = False
-) -> str | None:
+def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a short reason why `data/features/` needs rebuilding, or None when intact and current.
 
     With `after_recovery`, damage that `recover_interrupted_features_publish` repairs is no reason, since `update`,
@@ -2095,17 +2050,12 @@ def features_needs_rebuild(
     changed_core = list_changed_core_inputs(lake, features_state)
     if changed_core:
         return f"{len(changed_core)} core input file(s) changed"
-    if not features_was_built_by_this_code(features_state, draftkings_path=draftkings_path):
+    if not features_was_built_by_this_code(features_state):
         return "features was built by other nfl_lake code or DraftKings rules"
     return None
 
 
-def verify_feature_tables(
-    lake: LakeStore,
-    *,
-    deep: bool = False,
-    draftkings_path: Path = DEFAULT_DRAFTKINGS_PATH,
-) -> tuple[int, list[str]]:
+def verify_feature_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, list[str]]:
     """Verify published `data/features/` tables against `features_state.json`, `data/core/`, and feature checks."""
     features_state = lake.load_features_state()
     if features_state is None:
@@ -2174,13 +2124,7 @@ def verify_feature_tables(
             return checked_files, [f"{built_from_earlier_core}, such as {changed_core[0]}; run build-features"]
         report = run_checks(
             connection,
-            build_feature_validation_checks(
-                lake.features_dir,
-                lake.core_dir,
-                table_keys=FEATURE_TABLE_KEYS,
-                draftkings_path=draftkings_path,
-                connection=connection,
-            ),
+            build_feature_validation_checks(lake.features_dir, lake.core_dir, connection),
         )
     finally:
         connection.close()

@@ -426,19 +426,13 @@ _DK_DST_ANCHORS = (
 
 
 def _describe_parquet_columns(
-    connection: duckdb.DuckDBPyConnection | None, parquet_glob: str, *, union_by_name: bool = False
+    connection: duckdb.DuckDBPyConnection, parquet_glob: str, *, union_by_name: bool = False
 ) -> dict[str, str] | None:
     read_options = ", union_by_name=true" if union_by_name else ""
-    describe_sql = f"DESCRIBE SELECT * FROM read_parquet('{parquet_glob}'{read_options})"
-    own_connection = connection is None
-    active_connection = duckdb.connect(":memory:") if own_connection else connection
     try:
-        rows = active_connection.sql(describe_sql).fetchall()
+        rows = connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{parquet_glob}'{read_options})").fetchall()
     except duckdb.Error:
         return None
-    finally:
-        if own_connection:
-            active_connection.close()
     return {row[0]: row[1] for row in rows}
 
 
@@ -459,7 +453,7 @@ def build_core_validation_checks(
     set_aside_dir: Path,
     table_keys: Mapping[str, Sequence[str]],
     *,
-    connection: duckdb.DuckDBPyConnection | None = None,
+    connection: duckdb.DuckDBPyConnection,
 ) -> list[DataCheck]:
     """The checks a core build must pass, run against staged or published `core/` tables.
 
