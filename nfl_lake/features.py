@@ -377,8 +377,8 @@ def _build_team_game_features_table(
                     CAST(coalesce(pg.targets, 0) AS DOUBLE) AS targets,
                     CASE
                         WHEN pg.roster_position IS NOT NULL THEN pg.roster_position
-                        WHEN pg.career_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                        WHEN pg.career_position IN ('QB', 'WR', 'TE') THEN pg.career_position
+                        WHEN pg.snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                        WHEN pg.snap_count_position IN ('QB', 'WR', 'TE') THEN pg.snap_count_position
                     END AS classic_position
                 FROM read_parquet('{sql_path(player_game_path)}') pg
                 WHERE pg.season >= {_LOOKBACK_MIN_SEASON}
@@ -937,8 +937,8 @@ def _build_player_game_features_table(
                 pts.team_played_seq,
                 CASE
                     WHEN pg.roster_position IN ('QB', 'RB', 'WR', 'TE') THEN pg.roster_position
-                    WHEN pg.career_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                    WHEN pg.career_position IN ('QB', 'WR', 'TE') THEN pg.career_position
+                    WHEN pg.snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                    WHEN pg.snap_count_position IN ('QB', 'WR', 'TE') THEN pg.snap_count_position
                 END AS hist_classic_position,
                 row_number() OVER (PARTITION BY pg.gsis_id ORDER BY atg.kickoff_utc, pg.game_id) AS player_game_seq,
                 CAST(coalesce(pg.offense_snaps, 0) AS DOUBLE) AS offense_snaps,
