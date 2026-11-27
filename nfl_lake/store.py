@@ -633,6 +633,14 @@ def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
     )
 
 
+def recovery_restores_recorded_features(lake: LakeStore) -> bool:
+    """True when `recover_interrupted_features_publish` would put back `_features_backup/` and it holds every file
+    `features_state.json` records, so that `features/` is intact once the recovery has run."""
+    if not lake.features_backup_dir.exists() or not _holds_recorded_features(lake, lake.features_backup_dir):
+        return False
+    return not lake.features_dir.exists() or not _holds_recorded_features(lake, lake.features_dir)
+
+
 def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> list[str]:
     """The core files whose checksum in `core_state.json` is not the one `features_state.json` records, sorted.
 

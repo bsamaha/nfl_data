@@ -509,12 +509,15 @@ def _cmd_sync(args: argparse.Namespace) -> None:
         else:
             print("core: up to date")
         core_would_rebuild = update_would_publish or (rebuild_reason is not None and core_deferred is None)
-        if find_features_damage(lake) is not None or lake.load_features_state() is not None:
-            feat_reason = features_needs_rebuild(lake)
+        features_damage = find_features_damage(lake)
+        if features_damage is not None or lake.load_features_state() is not None:
+            feat_reason = features_needs_rebuild(lake, after_recovery=True)
             if feat_reason is not None:
                 print(f"features: would rebuild ({feat_reason})")
             elif core_would_rebuild:
                 print("features: would rebuild if the core build changes a core file")
+            elif features_damage is not None:
+                print("features: up to date once update puts back features/ from _features_backup/")
             else:
                 print("features: up to date")
         _exit_after_sync(update_errors, core_deferred)

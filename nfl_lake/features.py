@@ -41,6 +41,7 @@ from .store import (
     hash_lake_code,
     list_changed_core_inputs,
     recover_interrupted_features_publish,
+    recovery_restores_recorded_features,
     replace_with_retry,
     utc_now,
 )
@@ -1811,10 +1812,16 @@ def find_features_damage(lake: LakeStore) -> str | None:
     return None
 
 
-def features_needs_rebuild(lake: LakeStore, *, draftkings_path: Path = DEFAULT_DRAFTKINGS_PATH) -> str | None:
-    """Return a short reason why `data/features/` needs rebuilding, or None when intact and current."""
+def features_needs_rebuild(
+    lake: LakeStore, *, draftkings_path: Path = DEFAULT_DRAFTKINGS_PATH, after_recovery: bool = False
+) -> str | None:
+    """Return a short reason why `data/features/` needs rebuilding, or None when intact and current.
+
+    With `after_recovery`, damage that `recover_interrupted_features_publish` repairs is no reason, since `update`,
+    and so `sync`, runs that recovery before it looks.
+    """
     damage = find_features_damage(lake)
-    if damage is not None:
+    if damage is not None and not (after_recovery and recovery_restores_recorded_features(lake)):
         return damage
     features_state = lake.load_features_state()
     if features_state is None:
