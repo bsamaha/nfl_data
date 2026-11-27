@@ -1787,7 +1787,6 @@ def test_build_core_fails_on_a_game_ftn_lacks_after_60_days_and_verify_judges_as
     pl.read_parquet(ftn_path).filter(pl.col("nflverse_game_id") != GAME_2).write_parquet(ftn_path)
 
     assert build_core_tables(lake, as_of_date=date(2026, 4, 9)).published
-    lake.save_core_state(lake.load_core_state().model_copy(update={"built_at": "2026-04-09T12:00:00Z"}))
     assert verify_core_tables(lake) == (9, [])
 
     published_hashes = _hash_core_files(lake)

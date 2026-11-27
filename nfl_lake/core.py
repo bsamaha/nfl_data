@@ -1670,6 +1670,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
     build_started = time.monotonic()
     started_at = utc_now()
     run_id = f"core_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
+    checks_as_of = as_of_date or started_at.date()
     staged_core_dir = lake.staging_dir / run_id / "core"
 
     with lake.acquire_lock():
@@ -1679,7 +1680,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:
             clean_inputs = _hash_clean_inputs(lake)
-            clean_report = check_clean_readiness(lake, as_of_date=as_of_date)
+            clean_report = check_clean_readiness(lake, as_of_date=checks_as_of)
             connection = _open_utc_duckdb()
             try:
                 row_counts: dict[str, int] = {}
@@ -1733,6 +1734,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
             core_state = CoreState(
                 run_id=run_id,
                 built_at=format_utc_iso(utc_now()),
+                checks_as_of=checks_as_of.isoformat(),
                 clean_inputs=clean_inputs,
                 tables={
                     spec.name: CoreTableRecord(
@@ -1817,8 +1819,8 @@ def find_core_damage(lake: LakeStore) -> str | None:
 def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, list[str]]:
     """Verify published `data/core/` tables against `core_state.json`, the clean layer and the core checks.
 
-    The clean checks that depend on the date are run as of the UTC date the core was built, so a frozen snapshot
-    gets the same answer whenever it is verified.
+    The clean checks that depend on the date take the date the build took as today, which `core_state.json`
+    records, so a frozen snapshot gets the same answer whenever it is verified.
     """
     core_state = lake.load_core_state()
     if core_state is None:
@@ -1888,9 +1890,14 @@ def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, lis
                 f"file(s) have changed since, such as {changed_inputs[0]}; run build-core"
             )
             return checked_files, [stale_core]
+        checks_as_of = (
+            date.fromisoformat(core_state.checks_as_of)
+            if core_state.checks_as_of
+            else datetime.fromisoformat(core_state.built_at).date()
+        )
         report = run_checks(
             connection,
-            build_clean_readiness_checks(lake.clean_dir, as_of_date=datetime.fromisoformat(core_state.built_at).date())
+            build_clean_readiness_checks(lake.clean_dir, as_of_date=checks_as_of)
             + build_core_validation_checks(
                 lake.core_dir, lake.clean_dir, lake.set_aside_dir, table_keys=CORE_TABLE_KEYS, connection=connection
             ),

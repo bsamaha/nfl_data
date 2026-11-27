@@ -119,13 +119,20 @@ class CoreTableRecord(_CoreRecord):
 
 
 class CoreState(_CoreRecord):
-    """What `manifest/core_state.json` holds: one core build, what it read and what it published."""
+    """What `manifest/core_state.json` holds: one core build, what it read and what it published.
+
+    `checks_as_of` is the UTC date that the build's clean-layer checks that depend on the date, such as the FTN error
+    for a game played more than 60 days before, took as today: the date the build started, or the `as_of_date` it
+    was given. `verify` runs them as of the same date. A record written before builds kept that date has none, and
+    `verify` then takes the date of `built_at`.
+    """
 
     run_id: str
     built_at: str
     clean_inputs: dict[LakeRelativePath, Sha256Hex]
     tables: dict[str, CoreTableRecord]
     code_sha256: Sha256Hex = ""
+    checks_as_of: str = ""
 
 
 class FeaturesState(_CoreRecord):
