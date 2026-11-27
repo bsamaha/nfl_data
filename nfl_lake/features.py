@@ -1796,9 +1796,6 @@ def features_needs_rebuild(lake: LakeStore, *, draftkings_path: Path = DEFAULT_D
     features_state = lake.load_features_state()
     if features_state is None:
         return "feature tables have not been built yet"
-    core_state = lake.load_core_state()
-    if core_state is not None and features_state.core_run_id != core_state.run_id:
-        return f"core was rebuilt ({core_state.run_id})"
     changed_core = list_changed_core_inputs(lake, features_state)
     if changed_core:
         return f"{len(changed_core)} core input file(s) changed"
@@ -1876,12 +1873,9 @@ def verify_feature_tables(
         if errors:
             return checked_files, errors
         changed_core = list_changed_core_inputs(lake, features_state)
-        core_state = lake.load_core_state()
-        if changed_core or (core_state is not None and features_state.core_run_id != core_state.run_id):
-            sample = f", such as {changed_core[0]}" if changed_core else ""
-            return checked_files, [
-                f"features was built at {features_state.built_at} from an earlier core layer{sample}; run build-features"
-            ]
+        if changed_core:
+            built_from_earlier_core = f"features was built at {features_state.built_at} from an earlier core layer"
+            return checked_files, [f"{built_from_earlier_core}, such as {changed_core[0]}; run build-features"]
         report = run_checks(
             connection,
             build_feature_validation_checks(

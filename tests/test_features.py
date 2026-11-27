@@ -1440,6 +1440,20 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
         assert snap_q.rows[0][0] > 0
 
     build_core_tables(lake)
+    assert features_needs_rebuild(lake) is None
+    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
+    assert code == 0
+
+    games_path = upstream_dir / "schedules" / "games.parquet"
+    pl.read_parquet(games_path).with_columns(
+        pl.when(pl.col("game_id") == "2025_04_KC_MIA")
+        .then(pl.col("total_line") + 1.0)
+        .otherwise(pl.col("total_line"))
+        .alias("total_line")
+    ).write_parquet(games_path)
+    for args in (("update", "--catalog", str(catalog_path)), ("build-core",)):
+        code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, *args, source_dir=upstream_dir)
+        assert code == 0
     assert features_needs_rebuild(lake) is not None
     code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
     assert code == 1

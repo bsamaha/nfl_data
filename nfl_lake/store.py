@@ -859,9 +859,11 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 for rel_path in actual_core_hashes.keys() | features_state.core_inputs.keys()
                 if actual_core_hashes.get(rel_path) != features_state.core_inputs.get(rel_path)
             )
-            if stale_core_inputs or features_state.core_run_id != core_state.run_id:
-                detail = f" ({', '.join(stale_core_inputs)})" if stale_core_inputs else ""
-                raise ValueError(f"cannot create snapshot: features/ is behind core/{detail}; run build-features first")
+            if stale_core_inputs:
+                raise ValueError(
+                    f"cannot create snapshot: features/ is behind core/ ({', '.join(stale_core_inputs)}); "
+                    "run build-features first"
+                )
             features_quality_report_path = lake.manifest_dir / "features_quality_report.json"
             if _is_reparse_link(features_quality_report_path):
                 raise ValueError(

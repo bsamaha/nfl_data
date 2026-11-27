@@ -358,13 +358,11 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 print(f"{table_name:<{feat_width}}{len(table_record.files):>6}{table_record.rows:>12,}")
         print(f"features built {features_state.built_at} by {features_state.run_id}")
         changed_core = list_changed_core_inputs(lake, features_state)
-        if changed_core or (core_state is not None and features_state.core_run_id != core_state.run_id):
-            detail = (
-                f": {len(changed_core)} core file(s) changed since ({format_name_sample(changed_core)})"
-                if changed_core
-                else ""
+        if changed_core:
+            print(
+                f"features is behind core: {len(changed_core)} core file(s) changed since "
+                f"({format_name_sample(changed_core)}); run build-features"
             )
-            print(f"features is behind core{detail}; run build-features")
         if not features_was_built_by_this_code(features_state):
             print(
                 "features was built by other nfl_lake code or DraftKings rules than this checkout's; "
