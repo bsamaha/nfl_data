@@ -415,17 +415,17 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         "ftn_charting_2025.parquet",
         pl.DataFrame(
             {
-                "nflverse_game_id": [GAME_1],
-                "nflverse_play_id": [1],
-                "is_play_action": [True],
-                **_filler("starting_hash qb_location read_thrown", "x", 1),
-                **_filler("n_offense_backfield n_defense_box n_blitzers n_pass_rushers", 1, 1),
+                "nflverse_game_id": [GAME_1, GAME_2],
+                "nflverse_play_id": [1, 1],
+                "is_play_action": [True, False],
+                **_filler("starting_hash qb_location read_thrown", "x", 2),
+                **_filler("n_offense_backfield n_defense_box n_blitzers n_pass_rushers", 1, 2),
                 **_filler(
                     "is_no_huddle is_motion is_screen_pass is_rpo is_trick_play is_qb_out_of_pocket "
                     "is_interception_worthy is_throw_away is_catchable_ball is_contested_ball is_created_reception "
                     "is_drop is_qb_sneak is_qb_fault_sack",
                     False,
-                    1,
+                    2,
                 ),
             }
         ),

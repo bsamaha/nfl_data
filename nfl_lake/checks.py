@@ -52,6 +52,8 @@ _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP = (
 )
 # Seasons where upstream participation lists hold other than 11 players on hundreds of plays (section 2.11 of docs/DATA_VERIFICATION.md).
 _SEASONS_WITH_PARTICIPATION_COUNTS_OFF = "2016, 2018, 2019"
+# No in-season FTN pull of a game came later than 52.5 days after its kickoff (section 2.20 of docs/DATA_VERIFICATION.md).
+_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME = 60
 _SAMPLE_ROW_LIMIT = 5
 
 
@@ -150,8 +152,9 @@ def format_check_outcome(outcome: CheckOutcome) -> str:
 
 def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = None) -> list[DataCheck]:
     """Readiness checks across the datasets in `data/clean/`."""
-    cutoff_date = (as_of_date or datetime.now(UTC).date()) - timedelta(days=2)
-    cutoff_sql = cutoff_date.isoformat()
+    today = as_of_date or datetime.now(UTC).date()
+    cutoff_sql = (today - timedelta(days=2)).isoformat()
+    ftn_cutoff_sql = (today - timedelta(days=_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME)).isoformat()
     sched = sql_path(clean_dir / "schedules" / "games.parquet")
     pbp = sql_path(clean_dir / "pbp" / "*.parquet")
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
@@ -326,17 +329,39 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
                 """,
             )
         )
+        uncharted_games = f"""
+            SELECT played.*
+            FROM (
+                SELECT game_id, season, week, CAST(gameday AS DATE) AS gameday, max(season) OVER () AS latest_season
+                FROM read_parquet('{sched}')
+                WHERE home_score IS NOT NULL
+            ) played
+            LEFT JOIN (SELECT DISTINCT nflverse_game_id AS game_id FROM read_parquet('{ftn}')) charted USING (game_id)
+            WHERE played.season >= 2022 AND charted.game_id IS NULL
+        """
+        checks.append(
+            DataCheck(
+                name="clean_ftn_covers_played_games",
+                severity="error",
+                description=f"Every played game since 2022 from before the latest season, or played more than {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before today's UTC date, is in ftn_charting",
+                query=f"""
+                    SELECT game_id, season, week, gameday
+                    FROM ({uncharted_games})
+                    WHERE season < latest_season OR gameday < DATE '{ftn_cutoff_sql}'
+                    ORDER BY season, week, game_id
+                """,
+            )
+        )
         checks.append(
             DataCheck(
                 name="clean_ftn_in_season_lag",
                 severity="warn",
-                description="Played games since 2022 not yet charted in ftn_charting",
+                description=f"Latest-season games played today or in the {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before (UTC dates) that ftn_charting does not have yet",
                 query=f"""
-                    SELECT g.game_id, g.season, g.week
-                    FROM read_parquet('{sched}') g
-                    LEFT JOIN (SELECT DISTINCT nflverse_game_id AS game_id FROM read_parquet('{ftn}')) f USING (game_id)
-                    WHERE g.season >= 2022 AND g.home_score IS NOT NULL AND f.game_id IS NULL
-                    ORDER BY g.season, g.week, g.game_id
+                    SELECT game_id, season, week, gameday
+                    FROM ({uncharted_games})
+                    WHERE season = latest_season AND gameday >= DATE '{ftn_cutoff_sql}'
+                    ORDER BY season, week, game_id
                 """,
             )
         )

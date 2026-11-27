@@ -2157,6 +2157,15 @@ def test_quality_report_separates_all_era_since_2016_and_latest_season_null_rate
         .alias("epa"),
     )
     write_clean(lake, "pbp", "play_by_play_2026.parquet", pbp_2026)
+    ftn_2025_path = lake.clean_file_path("ftn_charting", "ftn_charting_2025.parquet")
+    base_ftn_2025 = pl.read_parquet(ftn_2025_path)
+    pl.concat([base_ftn_2025, _clone_from_frame(base_ftn_2025, 2025, game_ids_2025_extra)]).write_parquet(ftn_2025_path)
+    write_clean(
+        lake,
+        "ftn_charting",
+        "ftn_charting_2026.parquet",
+        _clone_from_frame(base_ftn_2025, 2026, ["2026_01_KC_OAK"], drop_game_2=False),
+    )
 
     part_2025_path = lake.clean_file_path("pbp_participation", "pbp_participation_2025.parquet")
     part_template = pl.read_parquet(part_2025_path).head(1)
