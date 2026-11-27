@@ -2076,6 +2076,7 @@ _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
         "def_draftkings_dst_points_per_game_l8",
         "def_draftkings_dst_points_per_game_season",
         "def_fumble_recoveries_per_game_l8",
+        "def_interceptions_per_game_l8",
         "def_sacks_per_game_l3",
         "def_sacks_per_game_season",
         "def_takeaways_per_game_l3",
@@ -2132,6 +2133,7 @@ def build_feature_validation_checks(
             SELECT season, week,
                    min(games_played_earlier_this_season) AS fewest_games_played_earlier,
                    max(games_played_earlier_this_season) AS most_games_played_earlier,
+                   bool_or(is_played) AS a_game_was_played,
                    {", ".join(f'avg("{col}") AS "{col}"' for col in tf_per_game)}
             FROM team_rows
             GROUP BY season, week
@@ -2146,7 +2148,7 @@ def build_feature_validation_checks(
             FROM weekly_league_means
             UNPIVOT INCLUDE NULLS (
                 league_mean FOR column_name IN (COLUMNS(* EXCLUDE (
-                    season, week, fewest_games_played_earlier, most_games_played_earlier
+                    season, week, fewest_games_played_earlier, most_games_played_earlier, a_game_was_played
                 )))
             )
         ),
@@ -2332,24 +2334,36 @@ def build_feature_validation_checks(
             description=(
                 "For each column features_per_game_league_means_near_their_median holds to the band, the band's limits "
                 "lie at least 4 standard deviations of the column's weekly ratio to its reference from that ratio's "
-                "mean, over the weeks held to the band"
+                "mean, over the weeks held to the band in which a game was played (a week with none repeats each "
+                "team's latest window). A _season window's weeks are judged in groups by the games every team played "
+                "earlier that season (1, 2, 3 to 6, 7 or more), as a mean over fewer games spreads more"
             ),
             query=f"""
-                {per_game_league_mean_ratios}
-                SELECT column_name, count(ratio_to_reference) AS weeks_held,
+                {per_game_league_mean_ratios},
+                played_weeks_held AS (
+                    SELECT column_name, ratio_to_reference,
+                           CASE
+                               WHEN NOT ends_with(column_name, '_season') THEN NULL
+                               WHEN fewest_games_played_earlier >= 7 THEN '7 or more'
+                               WHEN fewest_games_played_earlier >= 3 THEN '3 to 6'
+                               ELSE fewest_games_played_earlier::VARCHAR
+                           END AS games_every_team_played_earlier
+                    FROM league_mean_ratios
+                    WHERE held_to_the_band AND a_game_was_played
+                )
+                SELECT column_name, games_every_team_played_earlier, count(ratio_to_reference) AS weeks_held,
                        round(avg(ratio_to_reference), 3) AS mean_ratio,
                        round(stddev_samp(ratio_to_reference), 4) AS sd_of_ratio,
                        round((avg(ratio_to_reference) - {_LEAGUE_MEAN_BAND_FLOOR}) / stddev_samp(ratio_to_reference), 2)
                            AS sds_above_the_floor,
                        round((1 / {_LEAGUE_MEAN_BAND_FLOOR} - avg(ratio_to_reference)) / stddev_samp(ratio_to_reference), 2)
                            AS sds_below_the_ceiling
-                FROM league_mean_ratios
-                WHERE held_to_the_band
-                GROUP BY column_name
+                FROM played_weeks_held
+                GROUP BY column_name, games_every_team_played_earlier
                 HAVING least(avg(ratio_to_reference) - {_LEAGUE_MEAN_BAND_FLOOR},
                              1 / {_LEAGUE_MEAN_BAND_FLOOR} - avg(ratio_to_reference))
                        < 4 * stddev_samp(ratio_to_reference)
-                ORDER BY column_name
+                ORDER BY column_name, games_every_team_played_earlier
             """,
         ),
         DataCheck(
