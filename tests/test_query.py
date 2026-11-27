@@ -5,7 +5,6 @@ import gc
 import io
 import json
 import math
-import tempfile
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -15,6 +14,7 @@ import polars as pl
 import pytest
 
 from nfl_lake.query import (
+    LakeConnection,
     QueryResult,
     TableProfileResult,
     connect_lake,
@@ -98,17 +98,17 @@ def _write_sample_snapshot(lake: LakeStore, snapshot_id: str, game_frame: pl.Dat
     (snapshot_dir / "snapshot.json").write_text(record.model_dump_json(indent=1), encoding="utf-8")
 
 
+def _catalog_dir(connection: LakeConnection) -> Path:
+    (catalog_row,) = run_read_only_query(connection, "SELECT path FROM duckdb_databases() WHERE NOT internal").rows
+    return Path(catalog_row[0]).parent
+
+
 def test_connect_lake_registers_views_enforces_utc_read_only_and_cleans_temp_catalog(tmp_path: Path):
     lake = _write_sample_lake(tmp_path / "lake")
-    temp_root = Path(tempfile.gettempdir())
-    before_dirs = set(temp_root.glob("nfl_lake_catalog_*"))
 
     conn = connect_lake(lake.root_dir)
-    after_dirs = set(temp_root.glob("nfl_lake_catalog_*"))
-    created_dirs = after_dirs - before_dirs
-    assert len(created_dirs) == 1
-    created_dir = next(iter(created_dirs))
-    assert created_dir.is_dir()
+    catalog_dir = _catalog_dir(conn)
+    assert catalog_dir.is_dir()
     assert not list(lake.root_dir.glob("*.duckdb*"))
 
     tz = run_read_only_query(conn, "SELECT current_setting('TimeZone') AS tz")
@@ -132,7 +132,7 @@ def test_connect_lake_registers_views_enforces_utc_read_only_and_cleans_temp_cat
         conn.execute("CREATE TABLE hack (x INTEGER)")
 
     conn.close()
-    assert not created_dir.exists()
+    assert not catalog_dir.exists()
 
 
 def test_connect_lake_resolves_relative_root_and_cleans_on_context_exit_and_gc(
@@ -141,21 +141,21 @@ def test_connect_lake_resolves_relative_root_and_cleans_on_context_exit_and_gc(
     lake = _write_sample_lake(tmp_path / "lake")
     other_dir = tmp_path / "other"
     other_dir.mkdir()
-    temp_root = Path(tempfile.gettempdir())
-    before_dirs = set(temp_root.glob("nfl_lake_catalog_*"))
 
     monkeypatch.chdir(tmp_path)
     with connect_lake(Path("lake")) as conn:
+        catalog_dir = _catalog_dir(conn)
+        assert catalog_dir.is_dir()
         monkeypatch.chdir(other_dir)
         assert run_read_only_query(conn, "SELECT count(*) FROM core.game").rows == ((2,),)
-    assert set(temp_root.glob("nfl_lake_catalog_*")) == before_dirs
+    assert not catalog_dir.exists()
 
     dangling = connect_lake(lake.root_dir)
-    created_dirs = set(temp_root.glob("nfl_lake_catalog_*")) - before_dirs
-    assert len(created_dirs) == 1
+    dangling_catalog_dir = _catalog_dir(dangling)
+    assert dangling_catalog_dir.is_dir()
     del dangling
     gc.collect()
-    assert set(temp_root.glob("nfl_lake_catalog_*")) == before_dirs
+    assert not dangling_catalog_dir.exists()
 
 
 def test_connect_lake_rejects_missing_root_core_name_collision_and_bad_snapshots(tmp_path: Path):
