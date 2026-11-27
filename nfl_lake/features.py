@@ -23,7 +23,7 @@ from pathlib import Path
 
 import duckdb
 
-from .changes import TableChange, compare_table
+from .changes import TableChange, compare_table, format_table_change
 from .checks import CheckReport, build_feature_validation_checks, format_check_outcome, run_checks
 from .core import CORE_TABLE_SPECS, find_core_damage
 from .draftkings import DEFAULT_DRAFTKINGS_PATH, dst_points_sql, load_draftkings_rules, offense_points_sql
@@ -1672,10 +1672,12 @@ def build_feature_tables(
         _require_core_inputs(lake)
         core_state = lake.load_core_state()
         core_run_id = core_state.run_id if core_state is not None else ""
+        published_state = lake.load_features_state() if find_features_damage(lake) is None else None
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:
             core_inputs = _hash_core_inputs(lake)
             draftkings_sha256 = compute_file_sha256(draftkings_path)
+            code_sha256 = hash_lake_code()
             connection = _open_utc_duckdb()
             try:
                 row_counts: dict[str, int] = {}
@@ -1723,6 +1725,20 @@ def build_feature_tables(
                 logger.warning("%s", format_check_outcome(warning))
             if not report.passed:
                 raise FeaturesBuildFailed([format_check_outcome(err) for err in report.errors], report)
+            rebuilt_from_published_inputs = published_state is not None and (
+                published_state.core_inputs,
+                published_state.code_sha256,
+                published_state.draftkings_sha256,
+            ) == (core_inputs, code_sha256, draftkings_sha256)
+            changed_tables = [change for change in table_changes or [] if not change.unchanged]
+            if rebuilt_from_published_inputs and changed_tables:
+                raise FeaturesBuildFailed(
+                    [
+                        "the published feature tables were built from the same core files with the same code and "
+                        "DraftKings rules, so a rebuild must change nothing, but: "
+                        + "; ".join(" ".join(format_table_change(change).split()) for change in changed_tables)
+                    ]
+                )
             if dry_run:
                 logger.info("%s dry run finished in %.1fs", run_id, time.monotonic() - build_started)
                 return FeaturesBuildSummary(run_id, row_counts, report, published=False, changes=table_changes)
@@ -1745,7 +1761,7 @@ def build_feature_tables(
                     )
                     for spec in FEATURE_TABLE_SPECS
                 },
-                code_sha256=hash_lake_code(),
+                code_sha256=code_sha256,
             )
             quality_report = _assemble_quality_report(run_id, report, table_profiles or {}, table_changes)
             _publish_staged_features(lake, staged_features_dir, features_state, quality_report)
