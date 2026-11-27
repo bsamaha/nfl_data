@@ -23,6 +23,7 @@ from .core import (
     CoreBuildDeferred,
     CoreBuildFailed,
     build_core_tables,
+    check_clean_readiness,
     core_needs_rebuild,
     core_was_built_by_this_code,
     find_core_damage,
@@ -36,13 +37,12 @@ from .features import (
     features_needs_rebuild,
     features_was_built_by_this_code,
     find_features_damage,
-    list_changed_core_inputs,
     verify_feature_tables,
 )
 from .ingest import UpdateFailed, format_name_sample, get_lake_status, run_update, verify_lake
 from .query import connect_lake, format_query_result, format_table_profile, profile_table, run_read_only_query
 from .source import GitHubReleasesSource, LocalFolderSource, ReleaseRoutedSource, SourceError, UpstreamSource
-from .store import LakeLocked, LakeStore, format_utc_iso, utc_now
+from .store import LakeLocked, LakeStore, format_utc_iso, list_changed_core_inputs, utc_now
 
 
 class _CurrentStderrHandler(logging.StreamHandler):
@@ -151,22 +151,27 @@ def _exit_with_errors(error_lines: list[str]) -> NoReturn:
     raise SystemExit(1)
 
 
-def _exit_deferred(lake: LakeStore, deferred: CoreBuildDeferred, update_errors: list[str]) -> NoReturn:
-    """Exit with EXIT_DEFERRED when waiting costs nothing, and with 1 when the core that stays in place is damaged."""
+def _report_deferral(lake: LakeStore, deferred: CoreBuildDeferred, errors: list[str]) -> None:
+    """Print why the core build waits, or exit 1 when the core that stays in place is damaged."""
     timestamp = format_utc_iso(utc_now())
     for reason in deferred.reasons:
         print(f"{timestamp} DEFERRED {reason}", file=sys.stderr)
     damage = find_core_damage(lake)
     if damage is not None:
         _exit_with_errors(
-            [*update_errors, f"core build deferred until recent games land, but data/core needs repair now: {damage}"]
+            [*errors, f"core build deferred until recent games land, but data/core needs repair now: {damage}"]
         )
     print(
         f"{timestamp} DEFERRED core build deferred until recent games land; data/core was not changed", file=sys.stderr
     )
-    if update_errors:
-        _exit_with_errors(update_errors)
-    raise SystemExit(EXIT_DEFERRED)
+
+
+def _exit_after_sync(errors: list[str], core_deferred: CoreBuildDeferred | None) -> None:
+    """Exit 1 when sync reported errors, and with EXIT_DEFERRED when only the core build waits."""
+    if errors:
+        _exit_with_errors(errors)
+    if core_deferred is not None:
+        raise SystemExit(EXIT_DEFERRED)
 
 
 @contextmanager
@@ -322,6 +327,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
             else:
                 print(f"{table_name:<{core_width}}{len(table_record.files):>6}{table_record.rows:>12,}")
         print(f"core built {core_state.built_at} by {core_state.run_id}")
+        core_damage = find_core_damage(lake)
+        if core_damage is not None:
+            print(f"core needs repair: {core_damage}; run build-core")
         changed_inputs = list_changed_clean_inputs(lake, core_state)
         if changed_inputs:
             print(
@@ -422,7 +430,8 @@ def _cmd_build_core(args: argparse.Namespace) -> None:
     try:
         summary = build_core_tables(lake, dry_run=args.dry_run)
     except CoreBuildDeferred as deferred:
-        _exit_deferred(lake, deferred, [])
+        _report_deferral(lake, deferred, [])
+        raise SystemExit(EXIT_DEFERRED) from None
     _print_core_summary(summary)
 
 
@@ -472,39 +481,49 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             for file_id in update_summary.fetched_file_ids:
                 print(f"  fetch {file_id}")
             update_errors.extend(update_summary.plan_errors)
+        update_would_publish = update_summary is not None and bool(update_summary.published_file_ids)
         rebuild_reason = core_needs_rebuild(lake)
-        core_would_rebuild = (update_summary is not None and bool(update_summary.published_file_ids)) or (
-            rebuild_reason is not None
-        )
-        if update_summary is not None and update_summary.published_file_ids:
-            print("core: would rebuild (clean files would change)")
+        core_deferred: CoreBuildDeferred | None = None
+        if update_would_publish:
+            print("core: would rebuild (clean files would change), or wait if a recent game has not reached every feed")
         elif rebuild_reason is not None:
-            print(f"core: would rebuild ({rebuild_reason})")
+            try:
+                check_clean_readiness(lake)
+            except CoreBuildDeferred as deferred:
+                core_deferred = deferred
+            except CoreBuildFailed as core_error:
+                _exit_with_errors(
+                    update_errors + core_error.errors + ["nothing was published; the core layer is unchanged"]
+                )
+            if core_deferred is not None:
+                print(f"core: would wait for recent games to reach every feed ({rebuild_reason})")
+                _report_deferral(lake, core_deferred, update_errors)
+            else:
+                print(f"core: would rebuild ({rebuild_reason})")
         else:
             print("core: up to date")
+        core_would_rebuild = update_would_publish or (rebuild_reason is not None and core_deferred is None)
         if find_features_damage(lake) is not None or lake.load_features_state() is not None:
             feat_reason = features_needs_rebuild(lake)
-            if core_would_rebuild:
-                print("features: would rebuild (core tables would change)")
-            elif feat_reason is not None:
+            if feat_reason is not None:
                 print(f"features: would rebuild ({feat_reason})")
+            elif core_would_rebuild:
+                print("features: would rebuild if the core build changes a core file")
             else:
                 print("features: up to date")
-        if update_errors:
-            _exit_with_errors(update_errors)
+        _exit_after_sync(update_errors, core_deferred)
         return
 
     if update_summary is not None:
         _print_update_summary(update_summary, lake, failed=bool(update_errors))
     rebuild_reason = core_needs_rebuild(lake)
-    core_deferred: CoreBuildDeferred | None = None
+    core_deferred = None
     if rebuild_reason is not None or (update_summary is not None and update_summary.published_file_ids):
         print(f"core: rebuilding ({rebuild_reason or 'clean files changed'})")
         try:
             core_summary = build_core_tables(lake)
         except CoreBuildDeferred as deferred:
-            if find_core_damage(lake) is not None:
-                _exit_deferred(lake, deferred, update_errors)
+            _report_deferral(lake, deferred, update_errors)
             core_deferred = deferred
         except CoreBuildFailed as core_error:
             _exit_with_errors(
@@ -527,10 +546,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             _print_features_summary(features_summary)
         else:
             print("features: up to date")
-    if core_deferred is not None:
-        _exit_deferred(lake, core_deferred, update_errors)
-    if update_errors:
-        _exit_with_errors(update_errors)
+    _exit_after_sync(update_errors, core_deferred)
 
 
 def _cmd_verify(args: argparse.Namespace) -> None:
@@ -573,6 +589,10 @@ def _cmd_verify(args: argparse.Namespace) -> None:
         core_checked_count, core_errors = verify_core_tables(lake, deep=args.deep)
         checked_file_count += core_checked_count
         errors.extend(core_errors)
+        if not errors and not args.deep:
+            core_damage = find_core_damage(lake)
+            if core_damage is not None:
+                errors.append(f"core needs repair: {core_damage}; run build-core")
         if not errors:
             feat_checked_count, feat_errors = verify_feature_tables(lake, deep=args.deep)
             checked_file_count += feat_checked_count
@@ -621,18 +641,23 @@ def _cmd_snapshot_create(args: argparse.Namespace) -> None:
 
 def _cmd_snapshot_list(_args: argparse.Namespace) -> None:
     lake = _open_lake()
-    records = lake.list_snapshots()
-    if not records:
+    listing = lake.list_snapshots()
+    records = listing.records
+    if records:
+        id_width = max(len("snapshot_id"), *(len(record.snapshot_id) for record in records)) + 2
+        run_width = max(len("core_run_id"), *(len(record.core_run_id or "") for record in records)) + 2
+        print(f"{'snapshot_id':<{id_width}}{'created_at':<22}{'files':>6}  {'core_run_id':<{run_width}}note")
+        for record in records:
+            core_run = record.core_run_id or ""
+            note_text = record.note or ""
+            print(
+                f"{record.snapshot_id:<{id_width}}{record.created_at:<22}{record.file_count:>6}  {core_run:<{run_width}}{note_text}"
+            )
+    elif not listing.unreadable:
         print("no snapshots")
-        return
-    id_width = max(len("snapshot_id"), *(len(record.snapshot_id) for record in records)) + 2
-    run_width = max(len("core_run_id"), *(len(record.core_run_id or "") for record in records)) + 2
-    print(f"{'snapshot_id':<{id_width}}{'created_at':<22}{'files':>6}  {'core_run_id':<{run_width}}note")
-    for record in records:
-        core_run = record.core_run_id or ""
-        note_text = record.note or ""
-        print(
-            f"{record.snapshot_id:<{id_width}}{record.created_at:<22}{record.file_count:>6}  {core_run:<{run_width}}{note_text}"
+    if listing.unreadable:
+        _exit_with_errors(
+            [f"snapshots/{name} is not listed: {problem}" for name, problem in sorted(listing.unreadable.items())]
         )
 
 
@@ -739,7 +764,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Show what update and build-core would do, and change nothing.",
+        help="Show what update, build-core and build-features would do, and change nothing.",
     )
     sync_parser.add_argument("--workers", type=_parse_workers, default=8, help="Parallel downloads (1-16).")
 

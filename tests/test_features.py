@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1392,9 +1394,9 @@ def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_b
     assert kc_wrs.select("gsis_id", "slot_depth_rank").rows() == [("00-KCWR2", 1), ("00-KCWR1", 1)]
 
 
-def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
+def _sync_a_new_lake(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
+) -> tuple[LakeStore, Path, Path]:
     seed_lake = LakeStore(tmp_path / "seed_lake")
     _populate_multiweek_lake(seed_lake)
 
@@ -1426,6 +1428,37 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
         monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
     )
     assert code == 0
+    return lake, catalog_path, upstream_dir
+
+
+def _change_a_total_line_upstream(upstream_dir: Path) -> None:
+    games_path = upstream_dir / "schedules" / "games.parquet"
+    pl.read_parquet(games_path).with_columns(
+        pl.when(pl.col("game_id") == "2025_04_KC_MIA")
+        .then(pl.col("total_line") + 1.0)
+        .otherwise(pl.col("total_line"))
+        .alias("total_line")
+    ).write_parquet(games_path)
+
+
+def _add_a_game_played_today_missing_from_feeds(upstream_dir: Path) -> None:
+    games_path = upstream_dir / "schedules" / "games.parquet"
+    games = pl.read_parquet(games_path)
+    played_today_missing_from_feeds = games.filter(pl.col("game_id") == "2025_19_BUF_KC").with_columns(
+        pl.lit("2025_20_BUF_KC").alias("game_id"),
+        pl.lit(20).alias("week"),
+        pl.lit("DIV").alias("game_type"),
+        pl.lit(datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date().isoformat()).alias("gameday"),
+        pl.lit(24).alias("home_score"),
+        pl.lit(20).alias("away_score"),
+    )
+    pl.concat([games, played_today_missing_from_feeds], how="vertical_relaxed").write_parquet(games_path)
+
+
+def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    lake, catalog_path, upstream_dir = _sync_a_new_lake(tmp_path, monkeypatch, capsys)
 
     code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "build-features", "--dry-run")
     assert code == 0
@@ -1460,7 +1493,7 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     lake.save_core_state(lake.load_core_state().model_copy(update={"code_sha256": "a" * 64}))
     code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "snapshot", "create", "--name", "feat_snap_1")
     assert code == 0
-    feat_snap = next(record for record in list_snapshots(lake) if record.snapshot_id == "feat_snap_1")
+    feat_snap = next(record for record in list_snapshots(lake).records if record.snapshot_id == "feat_snap_1")
     assert feat_snap.code_sha256 == "a" * 64
     assert feat_snap.features_code_sha256 == features_state.code_sha256
     code, _, _ = _run_cli(
@@ -1483,14 +1516,22 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     assert features_needs_rebuild(lake) is None
     code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
     assert code == 0
+    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "snapshot", "create", "--name", "after_unchanged_core")
+    assert code == 0
 
-    games_path = upstream_dir / "schedules" / "games.parquet"
-    pl.read_parquet(games_path).with_columns(
-        pl.when(pl.col("game_id") == "2025_04_KC_MIA")
-        .then(pl.col("total_line") + 1.0)
-        .otherwise(pl.col("total_line"))
-        .alias("total_line")
-    ).write_parquet(games_path)
+    game_path = lake.core_dir / "game.parquet"
+    recorded_game_sha256 = lake.load_core_state().tables["game"].files[lake.relative_posix_path(game_path)]
+    pl.read_parquet(game_path).write_parquet(game_path, compression="uncompressed")
+    assert compute_file_sha256(game_path) != recorded_game_sha256
+    assert features_needs_rebuild(lake) is None
+    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
+    assert code == 1
+    build_core_tables(lake)
+    assert compute_file_sha256(game_path) == recorded_game_sha256
+    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
+    assert code == 0
+
+    _change_a_total_line_upstream(upstream_dir)
     for args in (("update", "--catalog", str(catalog_path)), ("build-core",)):
         code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, *args, source_dir=upstream_dir)
         assert code == 0
@@ -1531,23 +1572,84 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
         assert code == 0
     assert features_needs_rebuild(lake) is None
 
-    games_path = upstream_dir / "schedules" / "games.parquet"
-    games = pl.read_parquet(games_path)
-    played_today_missing_from_feeds = games.filter(pl.col("game_id") == "2025_19_BUF_KC").with_columns(
-        pl.lit("2025_20_BUF_KC").alias("game_id"),
-        pl.lit(20).alias("week"),
-        pl.lit("DIV").alias("game_type"),
-        pl.lit(datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date().isoformat()).alias("gameday"),
-        pl.lit(24).alias("home_score"),
-        pl.lit(20).alias("away_score"),
+    _change_a_total_line_upstream(upstream_dir)
+    for args in (("update", "--catalog", str(catalog_path)), ("build-core",)):
+        code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, *args, source_dir=upstream_dir)
+        assert code == 0
+    assert features_needs_rebuild(lake) is not None
+    _add_a_game_played_today_missing_from_feeds(upstream_dir)
+    code, _, _ = _run_cli(
+        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
     )
-    pl.concat([games, played_today_missing_from_feeds], how="vertical_relaxed").write_parquet(games_path)
+    assert code == 3
+    assert features_needs_rebuild(lake) is None
+    code, _, _ = _run_cli(
+        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir
+    )
+    assert code == 3
+
     (lake.features_dir / "team_game_features.parquet").write_bytes(b"damaged")
     code, _, _ = _run_cli(
         monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
     )
     assert code == 3
     assert features_needs_rebuild(lake) is None
+
+    (lake.core_dir / "game.parquet").unlink()
+    code, _, _ = _run_cli(
+        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir
+    )
+    assert code == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move a folder that holds an open file")
+def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    lake, catalog_path, upstream_dir = _sync_a_new_lake(tmp_path, monkeypatch, capsys)
+    code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "build-features")
+    assert code == 0
+    published_core = {path: compute_file_sha256(path) for path in lake.core_dir.rglob("*.parquet")}
+    _add_a_game_played_today_missing_from_feeds(upstream_dir)
+    team_features_path = lake.features_dir / "team_game_features.parquet"
+    team_features_path.write_bytes(b"damaged")
+
+    with open(team_features_path, "rb"):
+        code, _, stderr = _run_cli(
+            monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
+        )
+
+    assert code == 1
+    assert any(re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z DEFERRED ", line) for line in stderr.splitlines())
+    assert {path: compute_file_sha256(path) for path in lake.core_dir.rglob("*.parquet")} == published_core
+    assert team_features_path.read_bytes() == b"damaged"
+
+
+def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_nothing(tmp_path: Path):
+    lake = LakeStore(tmp_path / "lake")
+    _populate_multiweek_lake(lake)
+    build_feature_tables(lake)
+    team_path = lake.features_dir / "team_game_features.parquet"
+    pl.read_parquet(team_path).with_columns(pl.col("total_line") + 1.0).write_parquet(team_path)
+    edited_bytes = team_path.read_bytes()
+    features_state = lake.load_features_state()
+    team_record = features_state.tables["team_game_features"]
+    edited_files = {rel_path: compute_file_sha256(team_path) for rel_path in team_record.files}
+    edited_tables = {
+        **features_state.tables,
+        "team_game_features": team_record.model_copy(update={"files": edited_files}),
+    }
+    lake.save_features_state(features_state.model_copy(update={"tables": edited_tables}))
+    assert features_needs_rebuild(lake) is None
+
+    for dry_run in (True, False):
+        with pytest.raises(FeaturesBuildFailed):
+            build_feature_tables(lake, dry_run=dry_run)
+        assert team_path.read_bytes() == edited_bytes
+
+    lake.save_features_state(lake.load_features_state().model_copy(update={"duckdb_version": "1.5.6"}))
+    assert build_feature_tables(lake).published
+    assert team_path.read_bytes() != edited_bytes
 
 
 def test_feature_checks_block_bad_publish_and_keep_previous_features(tmp_path: Path):

@@ -1691,6 +1691,38 @@ def _compare_with_published(
     return table_changes
 
 
+def check_clean_readiness(lake: LakeStore, *, as_of_date: date | None = None) -> CheckReport:
+    """Run the clean-layer checks that a core build starts with, on the published clean files.
+
+    Raises CoreBuildFailed when one of them fails, and CoreBuildDeferred when a recent game has not reached every
+    feed yet, which is when a core build waits.
+    """
+    connection = _open_utc_duckdb()
+    try:
+        clean_checks = build_clean_readiness_checks(lake.clean_dir, as_of_date=as_of_date)
+        logger.info("running %d clean readiness check(s)", len(clean_checks))
+        clean_checks_started = time.monotonic()
+        clean_report = run_checks(connection, clean_checks)
+        logger.info(
+            "clean readiness checks finished in %.1fs (%d error(s), %d warning(s))",
+            time.monotonic() - clean_checks_started,
+            len(clean_report.errors),
+            len(clean_report.warnings),
+        )
+    finally:
+        connection.close()
+    lag_warnings = [
+        outcome for outcome in clean_report.warnings if outcome.name == "clean_played_games_in_core_feeds_recent_lag"
+    ]
+    for warning in clean_report.warnings:
+        logger.warning("%s", format_check_outcome(warning))
+    if not clean_report.passed:
+        raise CoreBuildFailed([format_check_outcome(err) for err in clean_report.errors], clean_report)
+    if lag_warnings:
+        raise CoreBuildDeferred([format_check_outcome(outcome) for outcome in lag_warnings])
+    return clean_report
+
+
 def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: date | None = None) -> CoreBuildSummary:
     """Build every core table into staging, run the checks, and publish only if all errors pass.
 
@@ -1709,30 +1741,9 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:
             clean_inputs = _hash_clean_inputs(lake)
+            clean_report = check_clean_readiness(lake, as_of_date=as_of_date)
             connection = _open_utc_duckdb()
             try:
-                clean_checks = build_clean_readiness_checks(lake.clean_dir, as_of_date=as_of_date)
-                logger.info("running %d clean readiness check(s)", len(clean_checks))
-                clean_checks_started = time.monotonic()
-                clean_report = run_checks(connection, clean_checks)
-                logger.info(
-                    "clean readiness checks finished in %.1fs (%d error(s), %d warning(s))",
-                    time.monotonic() - clean_checks_started,
-                    len(clean_report.errors),
-                    len(clean_report.warnings),
-                )
-                lag_warnings = [
-                    outcome
-                    for outcome in clean_report.warnings
-                    if outcome.name == "clean_played_games_in_core_feeds_recent_lag"
-                ]
-                for warning in clean_report.warnings:
-                    logger.warning("%s", format_check_outcome(warning))
-                if not clean_report.passed:
-                    raise CoreBuildFailed([format_check_outcome(err) for err in clean_report.errors], clean_report)
-                if lag_warnings:
-                    raise CoreBuildDeferred([format_check_outcome(outcome) for outcome in lag_warnings])
-
                 row_counts: dict[str, int] = {}
                 for index, spec in enumerate(CORE_TABLE_SPECS, start=1):
                     logger.info("building core/%s (%d/%d)", spec.name, index, len(CORE_TABLE_SPECS))
