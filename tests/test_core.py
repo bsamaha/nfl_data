@@ -2719,9 +2719,9 @@ def test_checks_catch_empty_columns_and_team_sack_and_fumble_mismatches(lake: La
         .otherwise(pl.col("team_def_sacks"))
         .alias("team_def_sacks"),
         pl.when((pl.col("game_id") == GAME_1) & (pl.col("team") == "KC"))
-        .then(pl.lit(1, dtype=tg.schema["offensive_fumble_recovery_tds"]))
-        .otherwise(pl.col("offensive_fumble_recovery_tds"))
-        .alias("offensive_fumble_recovery_tds"),
+        .then(pl.lit(1, dtype=tg.schema["fumble_recovery_tds"]))
+        .otherwise(pl.col("fumble_recovery_tds"))
+        .alias("fumble_recovery_tds"),
     ).write_parquet(tg_path)
 
     connection = duckdb.connect(":memory:")
