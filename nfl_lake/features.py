@@ -937,6 +937,7 @@ def _build_player_game_features_table(
                 pts.team_played_seq,
                 CASE
                     WHEN pg.roster_position IN ('QB', 'RB', 'WR', 'TE') THEN pg.roster_position
+                    WHEN dc.dc_classic_position IS NOT NULL THEN dc.dc_classic_position
                     WHEN pg.snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
                     WHEN pg.snap_count_position IN ('QB', 'WR', 'TE') THEN pg.snap_count_position
                 END AS hist_classic_position,
@@ -994,6 +995,7 @@ def _build_player_game_features_table(
             LEFT JOIN read_parquet('{sql_path(team_game_path)}') tg ON tg.game_id = pg.game_id AND tg.team = pg.team
             LEFT JOIN play_rz_player rzp ON rzp.game_id = pg.game_id AND rzp.gsis_id = pg.gsis_id
             LEFT JOIN play_rz_team rzt ON rzt.game_id = pg.game_id AND rzt.team = pg.team
+            LEFT JOIN dc_skill dc ON dc.game_id = pg.game_id AND dc.team = pg.team AND dc.gsis_id = pg.gsis_id
             WHERE atg.is_played AND atg.box_scores_add_up
             QUALIFY row_number() OVER (PARTITION BY pg.gsis_id, atg.kickoff_utc ORDER BY pg.game_id DESC) = 1
         ),

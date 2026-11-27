@@ -99,7 +99,7 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Links:** every `game_id` is in the schedule and no played game is missing from 2013 to 2025.
 - **Player join:** there is no gsis ID. Join through that week's roster of the player's team (`weekly_rosters.pfr_id`, 2016 on) where it has the PFR ID, and otherwise through `players.pfr_id`. In 2025 `players.pfr_id` maps 628 of 630 QB, RB, WR and TE players; 6 of 2,189 IDs overall have no match. `players` gives a few PFR IDs to an older player of the same name, such as the id of a 2026 Kansas City lineman to a quarterback from 1980; `player_game` refuses those matches (section 2.8 of `docs/DATA_VERIFICATION.md`).
 - **Team:** three Super Bowls (`2014_21_NE_SEA`, `2015_21_CAR_DEN`, `2018_21_NE_LA`) list every player under the other team, with `team` and `opponent` exchanged. No other game from 2013 to 2026 disagrees with the player stats about a team. `player_game` turns those games back.
-- **Position:** the player's position in that game, not today's: Jordan Matthews is `WR` from 2014 to 2021 and `TE` in 2023 and 2024, where `players` has `TE`. The 2020 file gives some players two positions in at most four characters, such as `WR/R` and `FB/D` (section 2.9 of `docs/DATA_VERIFICATION.md`).
+- **Position:** the position PFR lists the player at in that game, not today's: Jordan Matthews is `WR` from 2014 to 2021 and `TE` in 2023 and 2024, where `players` has `TE`. It can lag a move within a season: Bo Melton is `CB` in all his 2025 rows, where he played only on offense. The 2020 file gives some players two positions in at most four characters, such as `WR/R` and `FB/D` (section 2.9 of `docs/DATA_VERIFICATION.md`).
 
 ### Injuries
 
