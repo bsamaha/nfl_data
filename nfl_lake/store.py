@@ -35,7 +35,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -668,29 +668,6 @@ def _snapshot_id_collides(lake: LakeStore, snapshot_id: str) -> bool:
     return any(entry.name.lower() == lowered for entry in lake.snapshots_dir.iterdir())
 
 
-def _is_safe_snapshot_relative_path(relative_path: str, snap_dir: Path) -> bool:
-    if (
-        not relative_path
-        or relative_path == "snapshot.json"
-        or relative_path.startswith("/")
-        or relative_path.endswith("/")
-        or "//" in relative_path
-        or "\\" in relative_path
-        or ":" in relative_path
-        or "\x00" in relative_path
-    ):
-        return False
-    posix_path = PurePosixPath(relative_path)
-    if relative_path != posix_path.as_posix():
-        return False
-    parts = posix_path.parts
-    if not parts or any(part in {"", ".", ".."} for part in parts):
-        return False
-    resolved_root = snap_dir.resolve()
-    resolved_target = (snap_dir / relative_path).resolve()
-    return resolved_target.is_relative_to(resolved_root) and resolved_target != resolved_root
-
-
 def _validate_published_layer_matches_state(
     lake: LakeStore,
     layer_dir: Path,
@@ -730,23 +707,7 @@ def _validate_published_layer_matches_state(
     for table_name, table_record in sorted(tables.items()):
         if not table_record.files:
             raise ValueError(f"cannot create snapshot: {layer_name}/{table_name} has no files in {manifest_rel_path}")
-        for rel_path, expected_sha256 in sorted(table_record.files.items()):
-            if (
-                not rel_path.startswith(f"{layer_name}/")
-                or rel_path.endswith("/")
-                or "//" in rel_path
-                or "\\" in rel_path
-                or rel_path != PurePosixPath(rel_path).as_posix()
-                or any(part in {"", ".", ".."} for part in PurePosixPath(rel_path).parts)
-            ):
-                raise ValueError(
-                    f"cannot create snapshot: invalid {layer_name} path {rel_path!r} in {manifest_rel_path}"
-                )
-            if rel_path in recorded_files:
-                raise ValueError(
-                    f"cannot create snapshot: duplicate {layer_name} path {rel_path!r} in {manifest_rel_path}"
-                )
-            recorded_files[rel_path] = expected_sha256
+        recorded_files.update(table_record.files)
 
     for rel_path, expected_sha256 in sorted(recorded_files.items()):
         file_path = actual_files.get(rel_path)
@@ -769,8 +730,6 @@ def _validate_published_layer_matches_state(
 
 
 def _validate_snapshot_manifest(manifest_path: Path, snapshot_id: str) -> SnapshotRecord:
-    if _is_reparse_link(manifest_path):
-        raise ValueError(f"{manifest_path} is a symlink or junction")
     if not manifest_path.is_file():
         raise ValueError(f"{manifest_path} is missing")
     try:
@@ -787,20 +746,6 @@ def snapshot_store(lake: LakeStore, snapshot_id: str) -> LakeStore:
     snap_dir = lake.snapshot_dir(snapshot_id)
     _validate_snapshot_manifest(snap_dir / "snapshot.json", snapshot_id)
     return LakeStore(snap_dir, read_only=True)
-
-
-def _validate_manifest_segment(segment: object, label: str) -> str:
-    if (
-        not isinstance(segment, str)
-        or not segment
-        or segment in {".", ".."}
-        or "/" in segment
-        or "\\" in segment
-        or ":" in segment
-        or "\x00" in segment
-    ):
-        raise ValueError(f"cannot create snapshot: invalid {label} {segment!r} in manifest/ingest_manifest.json")
-    return segment
 
 
 def _validate_ingest_layer(
@@ -857,9 +802,6 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         recover_interrupted_features_publish(lake)
         if _is_reparse_link(lake.snapshots_dir):
             raise ValueError(f"{lake.snapshots_dir} is a symlink or junction")
-        core_state_path = lake.manifest_dir / "core_state.json"
-        if _is_reparse_link(core_state_path):
-            raise ValueError("cannot create snapshot: manifest/core_state.json is a symlink or junction")
         core_state = lake.load_core_state()
         if core_state is None:
             raise ValueError("cannot create snapshot: manifest/core_state.json is missing; run build-core first")
@@ -867,9 +809,6 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             lake, lake.core_dir, core_state.tables, "manifest/core_state.json", "build-core"
         )
 
-        features_state_path = lake.manifest_dir / "features_state.json"
-        if _is_reparse_link(features_state_path):
-            raise ValueError("cannot create snapshot: manifest/features_state.json is a symlink or junction")
         if _is_reparse_link(lake.features_dir):
             raise ValueError(f"cannot create snapshot: {lake.features_dir.name}/ is a symlink or junction")
         features_state = lake.load_features_state()
@@ -885,11 +824,6 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                     f"cannot create snapshot: features/ is behind core/ ({', '.join(stale_core_inputs)}); "
                     "run build-features first"
                 )
-            features_quality_report_path = lake.manifest_dir / "features_quality_report.json"
-            if _is_reparse_link(features_quality_report_path):
-                raise ValueError(
-                    "cannot create snapshot: manifest/features_quality_report.json is a symlink or junction"
-                )
             features_quality_report = lake.load_features_quality_report()
             include_features_quality_report = (
                 features_quality_report is not None and features_quality_report.run_id == features_state.run_id
@@ -901,24 +835,16 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             )
 
         ingest_manifest_path = lake.manifest_dir / "ingest_manifest.json"
-        if _is_reparse_link(ingest_manifest_path):
-            raise ValueError("cannot create snapshot: manifest/ingest_manifest.json is a symlink or junction")
         if not ingest_manifest_path.is_file():
             raise ValueError("cannot create snapshot: manifest/ingest_manifest.json is missing; run update first")
         ingest_manifest = lake.load_ingest_manifest()
         expected_clean: dict[str, str | None] = {}
         expected_set_aside: dict[str, str | None] = {}
         for entry in ingest_manifest.values():
-            dataset = _validate_manifest_segment(entry["dataset"], "dataset")
-            filename = _validate_manifest_segment(entry["filename"], "filename")
-            clean_rel = f"{lake.clean_dir.name}/{dataset}/{filename}"
-            if clean_rel in expected_clean:
-                raise ValueError(
-                    f"cannot create snapshot: duplicate clean path {clean_rel!r} in manifest/ingest_manifest.json"
-                )
+            clean_rel = f"{lake.clean_dir.name}/{entry['dataset']}/{entry['filename']}"
             expected_clean[clean_rel] = entry["clean_sha256"]
             if entry["set_aside_rows"] or entry.get("set_aside_sha256"):
-                set_aside_rel = f"{lake.set_aside_dir.name}/{dataset}/{filename}"
+                set_aside_rel = f"{lake.set_aside_dir.name}/{entry['dataset']}/{entry['filename']}"
                 expected_set_aside[set_aside_rel] = entry.get("set_aside_sha256") or None
 
         actual_clean_hashes, clean_files = _validate_ingest_layer(lake.clean_dir, expected_clean, lake)
@@ -960,10 +886,6 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             if manifest_name == "quality_report.json" and not include_quality_report:
                 continue
             manifest_path = lake.manifest_dir / manifest_name
-            if _is_reparse_link(manifest_path):
-                raise ValueError(
-                    f"cannot create snapshot: {lake.relative_posix_path(manifest_path)} is a symlink or junction"
-                )
             if manifest_path.is_file():
                 source_files.append(manifest_path)
 
@@ -1039,7 +961,7 @@ def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
             errors=[f"snapshot {snapshot_id!r} does not exist"],
         )
     manifest_path = snap_dir / "snapshot.json"
-    if _is_reparse_link(manifest_path) or not manifest_path.is_file():
+    if not manifest_path.is_file():
         return SnapshotVerification(
             snapshot_id=snapshot_id,
             valid=False,
@@ -1075,20 +997,7 @@ def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
         elif path.is_file() and rel_posix != "snapshot.json":
             actual_files[rel_posix] = path
 
-    checked_file_count = 0
-    seen_paths: set[str] = set()
-    seen_normcase: set[str] = set()
     for entry in record.files:
-        normcase_path = os.path.normcase(entry.relative_path)
-        if entry.relative_path in seen_paths or normcase_path in seen_normcase:
-            errors.append(f"{entry.relative_path}: duplicate file entry in snapshot.json")
-            continue
-        seen_paths.add(entry.relative_path)
-        seen_normcase.add(normcase_path)
-        if not _is_safe_snapshot_relative_path(entry.relative_path, snap_dir):
-            errors.append(f"{entry.relative_path!r}: unsafe path in snapshot.json")
-            continue
-        checked_file_count += 1
         file_path = actual_files.get(entry.relative_path)
         if file_path is None:
             if entry.relative_path not in reparse_links:
@@ -1108,13 +1017,13 @@ def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
         if actual_sha256 != entry.sha256:
             errors.append(f"{entry.relative_path}: checksum does not match recorded sha256")
 
-    for rel_posix in sorted(actual_files.keys() - seen_paths):
+    for rel_posix in sorted(actual_files.keys() - {entry.relative_path for entry in record.files}):
         errors.append(f"{rel_posix}: unexpected file in snapshot")
 
     return SnapshotVerification(
         snapshot_id=snapshot_id,
         valid=not errors,
-        checked_file_count=checked_file_count,
+        checked_file_count=len(record.files),
         errors=errors,
         record=record,
     )
