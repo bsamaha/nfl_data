@@ -634,9 +634,11 @@ def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
 def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> list[str]:
     """The core files whose checksum in `core_state.json` is not the one `features_state.json` records, sorted.
 
-    Empty when the features were built from the published core tables, whatever run published them. A core file
-    that no longer matches `core_state.json` is damage of the core layer, not a change of it, so it is left to
-    `find_core_damage`. A `core_state.json` that cannot be read records no file, so every input counts as changed.
+    Empty when the features were built from the published core tables, whatever run published them. Only the core
+    tables of which `features_state.json` records a file are compared, so a table the features were not built from
+    does not count, while a new or missing file of one they were built from does. A core file that no longer
+    matches `core_state.json` is damage of the core layer, not a change of it, so it is left to `find_core_damage`.
+    A `core_state.json` that cannot be read records no file, so every input counts as changed.
     """
     try:
         core_state = lake.load_core_state()
@@ -645,7 +647,8 @@ def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> 
     published: dict[str, str] = {}
     if core_state is not None:
         for table_record in core_state.tables.values():
-            published.update(table_record.files)
+            if table_record.files.keys() & features_state.core_inputs.keys():
+                published.update(table_record.files)
     return sorted(
         rel_path
         for rel_path in published.keys() | features_state.core_inputs.keys()
