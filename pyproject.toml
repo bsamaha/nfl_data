@@ -18,6 +18,7 @@ dependencies = [
 dev = [
     "hypothesis>=6.170.17",
     "pytest>=9",
+    "pytest-xdist>=3.8.0",
     "ruff>=0.17.6",
 ]
 
@@ -37,3 +38,4 @@ package = false
 testpaths = ["tests"]
 # Tests import `nfl_lake` from the repo root.
 pythonpath = ["."]
+addopts = "-n 8 --dist worksteal"
