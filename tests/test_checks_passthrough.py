@@ -666,8 +666,8 @@ def test_play_ftn_coverage_since_2023_flags_missing_play_types_in_charted_games(
     base_plays = pl.read_parquet(play_path)
     pass_template = base_plays.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 1))
     charted_rows = []
-    for index in range(1, 51):
-        play_type = "pass" if index <= 25 else ("run" if index <= 45 else "kickoff")
+    for index in range(1, 121):
+        play_type = "pass" if index <= 60 else ("run" if index <= 110 else "kickoff")
         charted_rows.append(
             pass_template.with_columns(
                 pl.lit(100 + index, dtype=base_plays.schema["play_id"]).alias("play_id"),
@@ -759,7 +759,7 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
     wr_row = base_pg.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVWR"))
 
     def _season_slice(
-        season_value: int, *, include_pfr_and_ryoe: bool, include_ngs_and_expected: bool = True
+        season_value: int, *, include_pfr_and_ryoe: bool, include_ngs_and_expected: bool = True, week: int = 1
     ) -> pl.DataFrame:
         rows = []
         for index in range(1000):
@@ -770,9 +770,10 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
             else:
                 base = wr_row
             row = base.with_columns(
-                pl.lit(f"{season_value}_01_{index:04d}").alias("game_id"),
+                pl.lit(f"{season_value}_{week:02d}_{index:04d}").alias("game_id"),
                 pl.lit(f"00-P{index:04d}").alias("gsis_id"),
                 pl.lit(season_value, dtype=base_pg.schema["season"]).alias("season"),
+                pl.lit(week, dtype=base_pg.schema["week"]).alias("week"),
                 pl.lit("QB" if index < 50 else ("RB" if index < 300 else "WR")).alias("roster_position"),
                 pl.lit(
                     0.1 if include_ngs_and_expected and index < 50 else None, dtype=base_pg.schema["ngs_pass_cpoe"]
@@ -826,6 +827,12 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
         .alias("pfr_pass_times_pressured")
     )
     missing_pfr.write_parquet(pg_path)
+    assert _run_core_checks(lake)["core_player_game_feed_coverage_by_week"].failure_count == 1
+
+    latest_season_weeks_2_and_3_with_feeds = pl.concat(
+        [_season_slice(2026, include_pfr_and_ryoe=True, week=week) for week in (2, 3)]
+    )
+    pl.concat([valid_pg, latest_season_weeks_2_and_3_with_feeds]).write_parquet(pg_path)
     assert _run_core_checks(lake)["core_player_game_feed_coverage_by_week"].failure_count == 1
 
     missing_latest_roster = valid_pg.with_columns(

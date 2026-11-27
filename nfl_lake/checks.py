@@ -916,18 +916,30 @@ def build_core_validation_checks(
         DataCheck(
             name="core_injury_report_times_in_the_afternoon",
             severity="error",
-            description=f"Every season from {STRICT_MIN_SEASON} to 2024 has injury report timestamps, and in every season that has them the median injury_report_modified_utc falls between 13:00 and 18:00 US Eastern",
+            description=(
+                f"Every season from {STRICT_MIN_SEASON} to 2024 has injury report times, on at least 99% of its rows "
+                "on the injury report (report_status or practice_status filled), and in every season that has them "
+                "the median injury_report_modified_utc falls between 13:00 and 18:00 US Eastern"
+            ),
             query=f"""
                 WITH report_time AS (
-                    SELECT season, injury_report_modified_utc AT TIME ZONE 'America/New_York' AS eastern
+                    SELECT season,
+                           report_status IS NOT NULL OR practice_status IS NOT NULL AS on_injury_report,
+                           injury_report_modified_utc AT TIME ZONE 'America/New_York' AS eastern
                     FROM read_parquet('{player_week_availability}')
                 )
-                SELECT season, count(eastern) AS reports,
+                SELECT season,
+                       count(*) FILTER (WHERE on_injury_report) AS injury_report_rows,
+                       count(eastern) FILTER (WHERE on_injury_report) AS injury_report_rows_with_time,
                        round(median(hour(eastern) + minute(eastern) / 60.0), 2) AS median_eastern_hour
                 FROM report_time
                 GROUP BY season
                 HAVING (count(eastern) > 0 AND median(hour(eastern) + minute(eastern) / 60.0) NOT BETWEEN 13 AND 18)
-                    OR (season BETWEEN {STRICT_MIN_SEASON} AND 2024 AND count(eastern) = 0)
+                    OR (season BETWEEN {STRICT_MIN_SEASON} AND 2024 AND (
+                        count(eastern) = 0
+                        OR count(eastern) FILTER (WHERE on_injury_report)
+                           < 0.99 * count(*) FILTER (WHERE on_injury_report)
+                    ))
             """,
         ),
         DataCheck(
@@ -1321,10 +1333,17 @@ def build_core_validation_checks(
                 SELECT pg.season,
                        CASE WHEN pg.game_type = 'REG' THEN 'week ' || pg.week ELSE 'postseason' END AS period,
                        count(*) AS n_rows,
-                       round(100.0 * count(pg.ngs_pass_cpoe) / count(*), 3) AS pct_ngs_pass,
+                       round(100.0 * count(pg.ngs_pass_cpoe) / count(*), 3) AS pct_ngs_pass_cpoe,
+                       round(100.0 * count(pg.ngs_rush_efficiency) / count(*), 3) AS pct_ngs_rush_efficiency,
+                       round(100.0 * count(pg.ngs_rec_avg_separation) / count(*), 3) AS pct_ngs_rec_avg_separation,
+                       round(100.0 * count(pg.expected_total_fantasy_points) / count(*), 3)
+                           AS pct_expected_total_fantasy_points,
                        round(100.0 * count(pg.ngs_rush_ryoe) / count(*), 3) AS pct_ngs_rush_ryoe,
-                       round(100.0 * count(pg.pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass,
-                       round(100.0 * count(pg.expected_total_fantasy_points) / count(*), 3) AS pct_expected
+                       round(100.0 * count(pg.pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass_times_pressured,
+                       round(100.0 * count(pg.pfr_rush_yards_before_contact) / count(*), 3)
+                           AS pct_pfr_rush_yards_before_contact,
+                       round(100.0 * count(pg.pfr_rec_drops) / count(*), 3) AS pct_pfr_rec_drops,
+                       round(100.0 * count(pg.pfr_def_pressures) / count(*), 3) AS pct_pfr_def_pressures
                 FROM read_parquet('{player_game}') pg
                 CROSS JOIN latest_week
                 WHERE pg.season >= {STRICT_MIN_SEASON}
@@ -2202,7 +2221,12 @@ def build_feature_validation_checks(
         DataCheck(
             name="features_week5_plus_rolling_coverage",
             severity="error",
-            description="On full seasons (>= 200 team-games in Week 5+), team rolling features are 100% filled and starter skill rolling features are >= 90% filled",
+            description=(
+                "In every season with 200+ played team_game_features rows from week 5, off_plays_per_game_l8 and "
+                "def_draftkings_dst_points_per_game_l8 are filled on all of them, and in every season with 200+ played "
+                "player_game_features rows from week 5 of listed starters on the active roster not ruled Out or "
+                "Doubtful, offense_pct_l8 and draftkings_offense_points_l8 are both filled on at least 90% of them"
+            ),
             query=f"""
                 SELECT 'team_wk5_nulls' AS scope, season, count(*) AS rows_checked,
                        count(*) FILTER (
