@@ -788,7 +788,7 @@ def _frame(rows: list[dict[str, object]], schema: dict[str, pl.DataType]) -> pl.
 def league_files() -> FileSet:
     """Every upstream file of the league as nflverse would publish it just before the first game of 2025 week 7.
 
-    The week in progress has its rosters and depth charts but no injury reports yet.
+    Unlike upstream, the week in progress has its rosters and depth charts but no injury reports.
     """
     played = [game for game in schedule() if game.played]
     frames = {("schedules", "games.parquet"): _schedule_frame(), ("players", "players.parquet"): _players_frame()}
