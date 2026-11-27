@@ -1,10 +1,14 @@
-"""What a core build changes: a staged table compared with the published one, row by row on its key.
+"""What a core or feature build changes: a staged table compared with the published one, row by row on its key.
 
-The result is for a person to read before trusting a build. It blocks nothing; the checks do that.
+The result is for a person to read before trusting a build; the checks decide whether a build publishes. The one
+exception is a feature build from the same core files, code, DraftKings rules and DuckDB version as the published
+one: `build_feature_tables` compares it with a tolerance of 0 and publishes nothing when the comparison reports a
+change.
 
-Two floating-point values are the same when they differ by at most `SAME_FLOAT_TOLERANCE` times the larger of 1
-and their size. Upstream republishes play-by-play and player stats with sums such as EPA a few units of the last
-binary digit apart; section 2.21 of docs/DATA_VERIFICATION.md has the measurements.
+Two floating-point values are the same when they differ by at most the tolerance, `SAME_FLOAT_TOLERANCE` unless the
+caller passes another, times the larger of 1 and their size. Upstream republishes play-by-play and player stats with
+sums such as EPA a few units of the last binary digit apart; section 2.21 of docs/DATA_VERIFICATION.md has the
+measurements.
 """
 
 from __future__ import annotations

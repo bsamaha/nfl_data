@@ -764,8 +764,14 @@ def test_dry_run_does_not_count_a_column_that_only_changed_type_as_changed_rows(
 
 
 @pytest.mark.usefixtures("built_lake")
-def test_dry_run_reports_a_line_that_moved_and_not_the_last_digits_of_one_that_did_not(lake: LakeStore):
-    _rewrite_clean(lake, "schedules", "games.parquet", pl.col("spread_line") * (1 + 1e-15), pl.col("total_line") + 0.5)
+def test_dry_run_reports_a_line_that_moved_or_went_empty_and_not_the_last_digits_of_one_that_did_not(lake: LakeStore):
+    _rewrite_clean(
+        lake,
+        "schedules",
+        "games.parquet",
+        pl.col("spread_line") * (1 + 1e-15),
+        pl.when(pl.col("game_id") == GAME_1).then(None).otherwise(pl.col("total_line") + 0.5).alias("total_line"),
+    )
 
     summary = build_core_tables(lake, dry_run=True)
 
