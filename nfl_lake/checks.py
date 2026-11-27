@@ -626,13 +626,30 @@ def build_core_validation_checks(
             name="core_snap_count_position_agrees_with_the_roster",
             severity="error",
             description=(
-                f"For {STRICT_MIN_SEASON}+ rows with snap counts, snap_count_position names the weekly roster's QB, RB, "
-                "WR or TE (FB and HB as RB) on at least 95% of those rows in each season with 100 or more, and where "
-                "career_position, the position today, names another one, it names the roster's more often than "
-                "career_position's in each season with 10 or more such rows"
+                "On rows with snap counts, snap_count_position names the roster's QB, RB, WR or TE (FB and HB as RB) on "
+                "at least 95% of those rows in each season with 100 or more, and where career_position, the position "
+                "today, names another one, it names the roster's more often than career_position's in each season with "
+                f"10 or more such rows. From {STRICT_MIN_SEASON} the roster is that week's; before, it is the player's "
+                f"first {STRICT_MIN_SEASON} roster row, for players who have one"
             ),
             query=f"""
-                WITH skill_positions AS (
+                WITH first_roster_position AS (
+                    SELECT gsis_id, roster_position
+                    FROM read_parquet('{player_week_availability}')
+                    WHERE season = {STRICT_MIN_SEASON} AND roster_status IS NOT NULL
+                    QUALIFY row_number() OVER (PARTITION BY gsis_id ORDER BY week, team, roster_position) = 1
+                ),
+                rows_with_snap_counts AS (
+                    SELECT pg.season, pg.snap_count_position, pg.career_position,
+                           CASE WHEN pg.season >= {STRICT_MIN_SEASON} THEN pg.roster_position
+                                ELSE first_roster.roster_position
+                           END AS roster_position
+                    FROM read_parquet('{player_game}') pg
+                    LEFT JOIN first_roster_position first_roster ON first_roster.gsis_id = pg.gsis_id
+                    WHERE pg.offense_snaps IS NOT NULL
+                      AND (pg.season >= {STRICT_MIN_SEASON} OR first_roster.gsis_id IS NOT NULL)
+                ),
+                skill_positions AS (
                     SELECT season,
                            CASE WHEN roster_position IN ('QB', 'RB', 'WR', 'TE') THEN roster_position END AS on_roster,
                            CASE WHEN snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
@@ -641,8 +658,7 @@ def build_core_validation_checks(
                            CASE WHEN career_position IN ('RB', 'FB', 'HB') THEN 'RB'
                                 WHEN career_position IN ('QB', 'WR', 'TE') THEN career_position
                            END AS today
-                    FROM read_parquet('{player_game}')
-                    WHERE season >= {STRICT_MIN_SEASON} AND offense_snaps IS NOT NULL
+                    FROM rows_with_snap_counts
                 )
                 SELECT 'snap counts against the roster' AS comparison, season, count(*) AS rows_compared,
                        count(*) FILTER (WHERE in_snap_counts = on_roster) AS rows_naming_the_roster_position,
