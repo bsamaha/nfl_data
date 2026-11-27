@@ -32,7 +32,7 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 - Quoting breaks in `python -c`. Put multi-line Python or SQL in a script file, and write a commit message to a file for `git commit -F <file>`.
 - A script outside the repo imports `nfl_lake` only with `PYTHONPATH` set to the repo root, because the project is not an installed package.
 - In the Antigravity sandbox `uv run` may fail on the uv cache ("Access is denied" on `uv\.lock`). Use the same environment directly: `.venv\Scripts\python.exe -m pytest`, `-m nfl_lake`, `-m ruff`. Git writes and network access need the sandbox bypass.
-- A DuckDB 2 relation (`connection.sql(...)`) has `fetchall()` but no `fetchone()`; `connection.execute(sql).fetchone()` works. `pyarrow` is not installed; read Parquet with polars or DuckDB.
+- A DuckDB 2 relation (`connection.sql(...)`) has `fetchall()` but no `fetchone()`. `connection.execute(sql).fetchone()` leaves its result unfinished, and the next relation run on that connection raises `ResourceInUseException`; take one row with `connection.execute(sql).fetchall()[0]`. `pyarrow` is not installed; read Parquet with polars or DuckDB.
 
 ## Rules
 
