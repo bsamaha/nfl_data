@@ -116,6 +116,8 @@ def _col_or_null(columns: Mapping[str, str], alias: str, column_name: str, sql_t
 
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
+    # DuckDB adds up a window's floats in an order that depends on its thread count (docs/DATA_VERIFICATION.md 3.4).
+    connection.execute("SET threads = 1")
     relation = connection.sql(query)
     selects: list[str] = []
     for column_name, column_type in zip(relation.columns, relation.types, strict=True):
