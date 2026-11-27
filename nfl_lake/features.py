@@ -1188,10 +1188,10 @@ def _build_player_game_features_table(
                 ttps.week,
                 pps.gsis_id,
                 max(pps.hist_classic_position) AS contributor_position,
-                sum(coalesce(pps.target_share, 0.0)) / least(ttps.last_team_seq, 4) AS contrib_target_share_l4,
-                sum(coalesce(pps.air_yards_share, 0.0)) / least(ttps.last_team_seq, 4) AS contrib_air_yards_share_l4,
-                sum(coalesce(pps.team_carry_share, 0.0)) / least(ttps.last_team_seq, 4) AS contrib_carry_share_l4,
-                sum(coalesce(pps.offense_pct, 0.0)) / least(ttps.last_team_seq, 4) AS contrib_offense_pct_l4
+                sum(coalesce(pps.target_share, 0.0) ORDER BY pps.team_played_seq) / least(ttps.last_team_seq, 4) AS contrib_target_share_l4,
+                sum(coalesce(pps.air_yards_share, 0.0) ORDER BY pps.team_played_seq) / least(ttps.last_team_seq, 4) AS contrib_air_yards_share_l4,
+                sum(coalesce(pps.team_carry_share, 0.0) ORDER BY pps.team_played_seq) / least(ttps.last_team_seq, 4) AS contrib_carry_share_l4,
+                sum(coalesce(pps.offense_pct, 0.0) ORDER BY pps.team_played_seq) / least(ttps.last_team_seq, 4) AS contrib_offense_pct_l4
             FROM target_team_prior_seq ttps
             JOIN player_played_stats pps
               ON pps.team = ttps.team
@@ -1229,13 +1229,13 @@ def _build_player_game_features_table(
             SELECT
                 c.game_id,
                 c.gsis_id,
-                coalesce(sum(ac.contrib_target_share_l4) FILTER (WHERE ac.absent_gsis_id != c.gsis_id), 0.0)
+                coalesce(sum(ac.contrib_target_share_l4 ORDER BY ac.absent_gsis_id) FILTER (WHERE ac.absent_gsis_id != c.gsis_id), 0.0)
                     AS team_vacated_target_share_l4,
-                coalesce(sum(ac.contrib_air_yards_share_l4) FILTER (WHERE ac.absent_gsis_id != c.gsis_id), 0.0)
+                coalesce(sum(ac.contrib_air_yards_share_l4 ORDER BY ac.absent_gsis_id) FILTER (WHERE ac.absent_gsis_id != c.gsis_id), 0.0)
                     AS team_vacated_air_yards_share_l4,
-                coalesce(sum(ac.contrib_carry_share_l4) FILTER (WHERE ac.absent_gsis_id != c.gsis_id), 0.0)
+                coalesce(sum(ac.contrib_carry_share_l4 ORDER BY ac.absent_gsis_id) FILTER (WHERE ac.absent_gsis_id != c.gsis_id), 0.0)
                     AS team_vacated_carry_share_l4,
-                coalesce(sum(ac.contrib_offense_pct_l4) FILTER (
+                coalesce(sum(ac.contrib_offense_pct_l4 ORDER BY ac.absent_gsis_id) FILTER (
                     WHERE ac.absent_gsis_id != c.gsis_id AND ac.contributor_position = c.classic_position
                 ), 0.0) AS same_position_vacated_snap_share_l4
             FROM candidates c
