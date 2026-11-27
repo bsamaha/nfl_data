@@ -30,8 +30,9 @@ The cases, by the constant that names them:
 - 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows the same DraftKings
   points a game to wide receivers.
 
-Play EPA, expected pass rates, expected fantasy points and DraftKings points are not exact binary fractions, so a float
-sum of three or more of them taken in another row order can come out different in its last bit. That is why three or
+Play EPA, expected pass rates and expected fantasy points are almost never exact binary fractions, and most DraftKings
+points are not either (2015's identical receiver lines are), so a float sum of three or more of them taken in another
+row order can come out different in its last bit. That is why three or
 more players at each of QB, RB, WR and TE have stat lines in every team-game but QB_RULED_OUT's, which has two
 quarterbacks.
 """
