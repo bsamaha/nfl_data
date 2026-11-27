@@ -1327,6 +1327,40 @@ def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(t
     assert week2_rows.select("game_id", "team").rows() == [("2025_02_MIA_NYJ", "NYJ")]
 
 
+def test_quarterback_traded_before_his_old_team_redraws_its_chart_is_not_its_expected_starter(lake: LakeStore):
+    _populate_multiweek_lake(lake)
+    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    traded_to_nyj = (pl.col("week") == 19) & (pl.col("gsis_id") == "00-BUFQB1")
+    pl.read_parquet(rosters_path).with_columns(
+        pl.when(traded_to_nyj).then(pl.lit("NYJ")).otherwise(pl.col("team")).alias("team")
+    ).write_parquet(rosters_path)
+    assert build_core_tables(lake).published
+    assert build_feature_tables(lake).published
+
+    tf = pl.read_parquet(lake.features_dir / "team_game_features.parquet")
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    buf_game = (pl.col("game_id") == "2025_19_BUF_KC") & (pl.col("team") == "BUF")
+    assert tf.filter(buf_game)["expected_starting_qb_id"].to_list() == ["00-BUFQB2"]
+    assert pf.filter(buf_game & pl.col("is_expected_starting_qb"))["gsis_id"].to_list() == ["00-BUFQB2"]
+
+
+def test_team_whose_charted_quarterbacks_are_all_on_reserve_has_no_expected_starter(lake: LakeStore):
+    _populate_multiweek_lake(lake)
+    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    on_reserve = (pl.col("week") == 19) & pl.col("gsis_id").is_in(["00-BUFQB1", "00-BUFQB2"])
+    pl.read_parquet(rosters_path).with_columns(
+        pl.when(on_reserve).then(pl.lit("RES")).otherwise(pl.col("status")).alias("status")
+    ).write_parquet(rosters_path)
+    assert build_core_tables(lake).published
+    assert build_feature_tables(lake).published
+
+    tf = pl.read_parquet(lake.features_dir / "team_game_features.parquet")
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    buf_game = (pl.col("game_id") == "2025_19_BUF_KC") & (pl.col("team") == "BUF")
+    assert tf.filter(buf_game)["expected_starting_qb_id"].to_list() == [None]
+    assert pf.filter(buf_game & pl.col("is_expected_starting_qb")).height == 0
+
+
 def test_fullback_listed_beside_the_halfback_ranks_behind_him(tmp_path: Path):
     lake = LakeStore(tmp_path / "lake")
     _populate_multiweek_lake(lake)
