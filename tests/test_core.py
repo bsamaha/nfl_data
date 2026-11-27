@@ -2705,8 +2705,12 @@ def test_checks_catch_empty_columns_and_team_sack_and_fumble_mismatches(lake: La
     pwa = pl.read_parquet(pwa_path)
     pwa.with_columns(
         pl.lit(2024, dtype=pwa.schema["season"]).alias("season"),
-        pl.lit(None, dtype=pwa.schema["injury_report_modified_utc"]).alias("injury_report_modified_utc"),
+        pl.when(pl.col("gsis_id") == "00-LVQB")
+        .then(pl.col("injury_report_modified_utc"))
+        .alias("injury_report_modified_utc"),
     ).write_parquet(pwa_path)
+    for injuries_path in sorted((lake.clean_dir / "injuries").glob("*.parquet")):
+        pl.read_parquet(injuries_path).drop("date_modified").write_parquet(injuries_path)
 
     play_path = lake.core_dir / "play" / "play_2025.parquet"
     plays = pl.read_parquet(play_path)

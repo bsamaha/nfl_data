@@ -916,18 +916,30 @@ def build_core_validation_checks(
         DataCheck(
             name="core_injury_report_times_in_the_afternoon",
             severity="error",
-            description=f"Every season from {STRICT_MIN_SEASON} to 2024 has injury report timestamps, and in every season that has them the median injury_report_modified_utc falls between 13:00 and 18:00 US Eastern",
+            description=(
+                f"Every season from {STRICT_MIN_SEASON} to 2024 has injury report times, on at least 99% of its rows "
+                "on the injury report (report_status or practice_status filled), and in every season that has them "
+                "the median injury_report_modified_utc falls between 13:00 and 18:00 US Eastern"
+            ),
             query=f"""
                 WITH report_time AS (
-                    SELECT season, injury_report_modified_utc AT TIME ZONE 'America/New_York' AS eastern
+                    SELECT season,
+                           report_status IS NOT NULL OR practice_status IS NOT NULL AS on_injury_report,
+                           injury_report_modified_utc AT TIME ZONE 'America/New_York' AS eastern
                     FROM read_parquet('{player_week_availability}')
                 )
-                SELECT season, count(eastern) AS reports,
+                SELECT season,
+                       count(*) FILTER (WHERE on_injury_report) AS injury_report_rows,
+                       count(eastern) FILTER (WHERE on_injury_report) AS injury_report_rows_with_time,
                        round(median(hour(eastern) + minute(eastern) / 60.0), 2) AS median_eastern_hour
                 FROM report_time
                 GROUP BY season
                 HAVING (count(eastern) > 0 AND median(hour(eastern) + minute(eastern) / 60.0) NOT BETWEEN 13 AND 18)
-                    OR (season BETWEEN {STRICT_MIN_SEASON} AND 2024 AND count(eastern) = 0)
+                    OR (season BETWEEN {STRICT_MIN_SEASON} AND 2024 AND (
+                        count(eastern) = 0
+                        OR count(eastern) FILTER (WHERE on_injury_report)
+                           < 0.99 * count(*) FILTER (WHERE on_injury_report)
+                    ))
             """,
         ),
         DataCheck(
@@ -1321,10 +1333,17 @@ def build_core_validation_checks(
                 SELECT pg.season,
                        CASE WHEN pg.game_type = 'REG' THEN 'week ' || pg.week ELSE 'postseason' END AS period,
                        count(*) AS n_rows,
-                       round(100.0 * count(pg.ngs_pass_cpoe) / count(*), 3) AS pct_ngs_pass,
+                       round(100.0 * count(pg.ngs_pass_cpoe) / count(*), 3) AS pct_ngs_pass_cpoe,
+                       round(100.0 * count(pg.ngs_rush_efficiency) / count(*), 3) AS pct_ngs_rush_efficiency,
+                       round(100.0 * count(pg.ngs_rec_avg_separation) / count(*), 3) AS pct_ngs_rec_avg_separation,
+                       round(100.0 * count(pg.expected_total_fantasy_points) / count(*), 3)
+                           AS pct_expected_total_fantasy_points,
                        round(100.0 * count(pg.ngs_rush_ryoe) / count(*), 3) AS pct_ngs_rush_ryoe,
-                       round(100.0 * count(pg.pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass,
-                       round(100.0 * count(pg.expected_total_fantasy_points) / count(*), 3) AS pct_expected
+                       round(100.0 * count(pg.pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass_times_pressured,
+                       round(100.0 * count(pg.pfr_rush_yards_before_contact) / count(*), 3)
+                           AS pct_pfr_rush_yards_before_contact,
+                       round(100.0 * count(pg.pfr_rec_drops) / count(*), 3) AS pct_pfr_rec_drops,
+                       round(100.0 * count(pg.pfr_def_pressures) / count(*), 3) AS pct_pfr_def_pressures
                 FROM read_parquet('{player_game}') pg
                 CROSS JOIN latest_week
                 WHERE pg.season >= {STRICT_MIN_SEASON}
@@ -2054,15 +2073,21 @@ _PLAYER_FEATURE_FALLBACK_FLOATS = (
 _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
     {
         "def_draftkings_dst_points_per_game_l3",
+        "def_draftkings_dst_points_per_game_l8",
         "def_draftkings_dst_points_per_game_season",
         "def_fumble_recoveries_per_game_l8",
+        "def_interceptions_per_game_l8",
         "def_sacks_per_game_l3",
+        "def_sacks_per_game_season",
         "def_takeaways_per_game_l3",
         "def_takeaways_per_game_season",
         "def_td_and_safety_events_per_game_l16",
         "def_te_draftkings_points_allowed_per_game_season",
+        "off_goalline_plays_per_game_l8",
     }
 )
+_LEAGUE_MEAN_BAND_FLOOR = 0.75
+_SEASON_WINDOW_GAMES_HELD_TO_THE_BAND = 3
 
 
 def build_feature_validation_checks(
@@ -2093,11 +2118,53 @@ def build_feature_validation_checks(
     pf_cols = _describe_parquet_columns(connection, player_features)
     tf_floats = _float_columns_for_parquet(tf_cols, _TEAM_FEATURE_FALLBACK_FLOATS)
     pf_floats = _float_columns_for_parquet(pf_cols, _PLAYER_FEATURE_FALLBACK_FLOATS)
-    tf_per_game = [
-        col
-        for col in (tf_cols or {})
-        if "_per_game_" in col and col not in _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN
-    ]
+    tf_per_game = [col for col in (tf_cols or {}) if "_per_game_" in col]
+    unsteady_per_game_sql = ", ".join(f"'{col}'" for col in sorted(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN))
+    per_game_league_mean_ratios = f"""
+        WITH team_rows AS (
+            SELECT *,
+                   count(*) FILTER (WHERE is_played) OVER (
+                       PARTITION BY season, team ORDER BY kickoff_utc, game_id
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                   ) AS games_played_earlier_this_season
+            FROM read_parquet('{team_features}')
+        ),
+        weekly_league_means AS (
+            SELECT season, week,
+                   min(games_played_earlier_this_season) AS fewest_games_played_earlier,
+                   max(games_played_earlier_this_season) AS most_games_played_earlier,
+                   bool_or(is_played) AS a_game_was_played,
+                   {", ".join(f'avg("{col}") AS "{col}"' for col in tf_per_game)}
+            FROM team_rows
+            GROUP BY season, week
+            HAVING count(*) >= 20
+        ),
+        league_means AS (
+            SELECT *,
+                   column_name NOT IN ({unsteady_per_game_sql}) AND (
+                       NOT ends_with(column_name, '_season')
+                       OR fewest_games_played_earlier >= {_SEASON_WINDOW_GAMES_HELD_TO_THE_BAND}
+                   ) AS held_to_the_band
+            FROM weekly_league_means
+            UNPIVOT INCLUDE NULLS (
+                league_mean FOR column_name IN (COLUMNS(* EXCLUDE (
+                    season, week, fewest_games_played_earlier, most_games_played_earlier, a_game_was_played
+                )))
+            )
+        ),
+        reference_means AS (
+            SELECT seasons.season, held.column_name, median(held.league_mean) AS reference_league_mean
+            FROM (SELECT DISTINCT season FROM league_means) seasons
+            JOIN league_means held
+              ON held.held_to_the_band AND held.season BETWEEN seasons.season - 2 AND seasons.season
+            GROUP BY seasons.season, held.column_name
+        ),
+        league_mean_ratios AS (
+            SELECT lm.*, r.reference_league_mean, lm.league_mean / r.reference_league_mean AS ratio_to_reference
+            FROM league_means lm
+            LEFT JOIN reference_means r USING (season, column_name)
+        )
+    """
 
     forbidden_found = sorted(
         f"{table_name}.{col}"
@@ -2207,7 +2274,12 @@ def build_feature_validation_checks(
         DataCheck(
             name="features_week5_plus_rolling_coverage",
             severity="error",
-            description="On full seasons (>= 200 team-games in Week 5+), team rolling features are 100% filled and starter skill rolling features are >= 90% filled",
+            description=(
+                "In every season with 200+ played team_game_features rows from week 5, off_plays_per_game_l8 and "
+                "def_draftkings_dst_points_per_game_l8 are filled on all of them, and in every season with 200+ played "
+                "player_game_features rows from week 5 of listed starters on the active roster not ruled Out or "
+                "Doubtful, offense_pct_l8 and draftkings_offense_points_l8 are both filled on at least 90% of them"
+            ),
             query=f"""
                 SELECT 'team_wk5_nulls' AS scope, season, count(*) AS rows_checked,
                        count(*) FILTER (
@@ -2233,56 +2305,71 @@ def build_feature_validation_checks(
             severity="error",
             description=(
                 "On every (season, week) with 20+ team_game_features rows, the league mean of each rolling *_per_game_* "
-                "column is filled and lies within a factor of 4/3 of that column's median weekly league mean; a _season "
-                "window is held to this only in a week whose every team played a game earlier that season, and its "
-                "league mean is empty in a week whose no team did"
+                "column is filled (a _season window's in a week whose every team played a game earlier that season, "
+                "and it is empty in a week whose no team did), and for each column held to the band it lies between "
+                f"{_LEAGUE_MEAN_BAND_FLOOR} and 1/{_LEAGUE_MEAN_BAND_FLOOR} times its reference, the median of the "
+                "column's weekly league means held to the band in that season and the two before it, so a lake's first "
+                "season is compared with itself and its second with the first two. A _season window "
+                f"is held to the band from the week whose every team played {_SEASON_WINDOW_GAMES_HELD_TO_THE_BAND} "
+                f"games earlier that season. The {len(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN)} columns of "
+                "_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN in nfl_lake/checks.py are not held to the band, as "
+                "their weekly ratio to the reference did not stay 4 standard deviations inside it when measured "
+                "(docs/DATA_VERIFICATION.md 3.4); features_per_game_league_means_four_sd_inside_the_band lists a held "
+                "column whose ratio no longer does"
             ),
             query=f"""
-                WITH team_rows AS (
-                    SELECT *,
-                           coalesce(bool_or(is_played) OVER (
-                               PARTITION BY season, team ORDER BY kickoff_utc, game_id
-                               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                           ), false) AS played_earlier_this_season
-                    FROM read_parquet('{team_features}')
-                ),
-                weekly_league_means AS (
-                    SELECT season, week,
-                           bool_and(played_earlier_this_season) AS every_team_played_earlier_this_season,
-                           bool_or(played_earlier_this_season) AS a_team_played_earlier_this_season,
-                           {", ".join(f'avg("{col}") AS "{col}"' for col in tf_per_game)}
-                    FROM team_rows
-                    GROUP BY season, week
-                    HAVING count(*) >= 20
-                ),
-                league_means AS (
-                    SELECT *,
-                           NOT ends_with(column_name, '_season') OR every_team_played_earlier_this_season
-                               AS held_to_the_band
-                    FROM weekly_league_means
-                    UNPIVOT INCLUDE NULLS (
-                        league_mean FOR column_name IN (COLUMNS(* EXCLUDE (
-                            season, week, every_team_played_earlier_this_season, a_team_played_earlier_this_season
-                        )))
-                    )
-                ),
-                medians AS (
-                    SELECT column_name, median(league_mean) AS median_league_mean
-                    FROM league_means
-                    WHERE held_to_the_band
-                    GROUP BY column_name
-                )
-                SELECT lm.season, lm.week, lm.column_name, round(lm.league_mean, 3) AS league_mean,
-                       round(m.median_league_mean, 3) AS median_league_mean
-                FROM league_means lm
-                LEFT JOIN medians m USING (column_name)
+                {per_game_league_mean_ratios}
+                SELECT season, week, column_name, round(league_mean, 3) AS league_mean,
+                       round(reference_league_mean, 3) AS reference_league_mean
+                FROM league_mean_ratios
                 WHERE CASE
-                    WHEN lm.held_to_the_band THEN lm.league_mean IS NULL
-                        OR lm.league_mean NOT BETWEEN 0.75 * m.median_league_mean AND m.median_league_mean / 0.75
-                    WHEN NOT lm.a_team_played_earlier_this_season THEN lm.league_mean IS NOT NULL
+                    WHEN held_to_the_band THEN league_mean IS NULL
+                        OR league_mean NOT BETWEEN {_LEAGUE_MEAN_BAND_FLOOR} * reference_league_mean
+                                               AND reference_league_mean / {_LEAGUE_MEAN_BAND_FLOOR}
+                    WHEN NOT ends_with(column_name, '_season') OR fewest_games_played_earlier > 0
+                        THEN league_mean IS NULL
+                    WHEN most_games_played_earlier = 0 THEN league_mean IS NOT NULL
                     ELSE false
                 END
-                ORDER BY lm.season, lm.week, lm.column_name
+                ORDER BY season, week, column_name
+            """,
+        ),
+        DataCheck(
+            name="features_per_game_league_means_four_sd_inside_the_band",
+            severity="warn",
+            description=(
+                "For each column features_per_game_league_means_near_their_median holds to the band, the band's limits "
+                "lie at least 4 standard deviations of the column's weekly ratio to its reference from that ratio's "
+                "mean, over the weeks held to the band in which a game was played (a week with none repeats each "
+                "team's latest window). A _season window's weeks are judged in groups by the games every team played "
+                "earlier that season (1, 2, 3 to 6, 7 or more), as a mean over fewer games spreads more"
+            ),
+            query=f"""
+                {per_game_league_mean_ratios},
+                played_weeks_held AS (
+                    SELECT column_name, ratio_to_reference,
+                           CASE
+                               WHEN NOT ends_with(column_name, '_season') THEN NULL
+                               WHEN fewest_games_played_earlier >= 7 THEN '7 or more'
+                               WHEN fewest_games_played_earlier >= 3 THEN '3 to 6'
+                               ELSE fewest_games_played_earlier::VARCHAR
+                           END AS games_every_team_played_earlier
+                    FROM league_mean_ratios
+                    WHERE held_to_the_band AND a_game_was_played
+                )
+                SELECT column_name, games_every_team_played_earlier, count(ratio_to_reference) AS weeks_held,
+                       round(avg(ratio_to_reference), 3) AS mean_ratio,
+                       round(stddev_samp(ratio_to_reference), 4) AS sd_of_ratio,
+                       round((avg(ratio_to_reference) - {_LEAGUE_MEAN_BAND_FLOOR}) / stddev_samp(ratio_to_reference), 2)
+                           AS sds_above_the_floor,
+                       round((1 / {_LEAGUE_MEAN_BAND_FLOOR} - avg(ratio_to_reference)) / stddev_samp(ratio_to_reference), 2)
+                           AS sds_below_the_ceiling
+                FROM played_weeks_held
+                GROUP BY column_name, games_every_team_played_earlier
+                HAVING least(avg(ratio_to_reference) - {_LEAGUE_MEAN_BAND_FLOOR},
+                             1 / {_LEAGUE_MEAN_BAND_FLOOR} - avg(ratio_to_reference))
+                       < 4 * stddev_samp(ratio_to_reference)
+                ORDER BY column_name, games_every_team_played_earlier
             """,
         ),
         DataCheck(

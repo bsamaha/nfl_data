@@ -1353,6 +1353,45 @@ def test_fullback_listed_beside_the_halfback_ranks_behind_him(tmp_path: Path):
     ]
 
 
+def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_before_kickoff(tmp_path: Path):
+    lake = LakeStore(tmp_path / "lake")
+    _populate_multiweek_lake(lake)
+    snaps_path = lake.clean_file_path("snap_counts", "snap_counts_2025.parquet")
+    snaps = pl.read_parquet(snaps_path)
+    kc_wr1_week1 = (pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("pfr_player_id") == "KCWR1P")
+    kc_wr2_week1 = snaps.filter(kc_wr1_week1).with_columns(
+        pl.lit("KCWR2P").alias("pfr_player_id"),
+        pl.lit("KCWR2P").alias("player"),
+        pl.lit(33, dtype=snaps.schema["offense_snaps"]).alias("offense_snaps"),
+        pl.lit(0.55, dtype=snaps.schema["offense_pct"]).alias("offense_pct"),
+    )
+    pl.concat(
+        [
+            snaps.with_columns(
+                pl.when(kc_wr1_week1).then(27).otherwise(pl.col("offense_snaps")).alias("offense_snaps"),
+                pl.when(kc_wr1_week1).then(0.45).otherwise(pl.col("offense_pct")).alias("offense_pct"),
+            ),
+            kc_wr2_week1,
+        ]
+    ).write_parquet(snaps_path)
+    depth_path = lake.clean_file_path("depth_charts_week", "depth_charts_2025.parquet")
+    kc_week2 = (pl.col("week") == 2) & (pl.col("club_code") == "KC")
+    pl.read_parquet(depth_path).with_columns(
+        pl.when(kc_week2 & (pl.col("gsis_id") == "00-KCWR2"))
+        .then(pl.lit("1"))
+        .otherwise(pl.col("depth_team"))
+        .alias("depth_team"),
+    ).write_parquet(depth_path)
+    assert build_core_tables(lake).published
+    assert build_feature_tables(lake).published
+
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    kc_wrs = pf.filter(
+        (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC") & (pl.col("classic_position") == "WR")
+    ).sort("position_order_rank")
+    assert kc_wrs.select("gsis_id", "slot_depth_rank").rows() == [("00-KCWR2", 1), ("00-KCWR1", 1)]
+
+
 def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
