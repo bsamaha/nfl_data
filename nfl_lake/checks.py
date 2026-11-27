@@ -2196,7 +2196,7 @@ def build_feature_validation_checks(
         DataCheck(
             name="features_expected_qb_pregame_integrity",
             severity="error",
-            description="expected_starting_qb_id matches actual starters in >= 88% of played team-games (>= 200 games) without leaking surprise weekly-era QB switches",
+            description="expected_starting_qb_id matches the actual starter in >= 88% of played team-games (>= 200 games), and in at most 60% of the 2016-2024 team-games whose starter differs from the team's previous game that season (>= 100 games), of which a pick made before kickoff gets about half",
             query=f"""
                 WITH played_qbs AS (
                     SELECT tf.game_id, tf.season, tf.week, tf.team, tf.kickoff_utc,
@@ -2223,7 +2223,7 @@ def build_feature_validation_checks(
                 WHERE season BETWEEN 2016 AND 2024
                   AND prev_qb_id IS NOT NULL AND actual_qb_id != prev_qb_id
                 HAVING count(*) >= 100
-                   AND count(*) FILTER (WHERE expected_starting_qb_id = actual_qb_id) > 0.90 * count(*)
+                   AND count(*) FILTER (WHERE expected_starting_qb_id = actual_qb_id) > 0.60 * count(*)
             """,
         ),
     ]
