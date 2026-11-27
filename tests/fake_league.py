@@ -26,8 +26,8 @@ The cases, by the constant that names them:
 - RETRACTABLE_ROOF: five stadiums whose schedule rows say open or closed once a game is played and nothing before.
   Each of the five teams has a 2025 home game still to play, and DAL's next game is one of them.
 - GAME_DAY_INACTIVE: every team's fifth receiver is inactive in every week it plays.
-- 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows
-  LOOKBACK_WR_POINTS_PER_GAME DraftKings points a game to wide receivers.
+- 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows the same DraftKings
+  points a game to wide receivers.
 
 Play EPA, expected pass rates, expected fantasy points and DraftKings points are not exact binary fractions, so a
 float sum taken in another row order can come out different in its last bit.
@@ -76,9 +76,9 @@ FIRST_SEASON_WITH = {"rosters": 2016, "next_gen_stats": 2016, "expected_points":
 
 TRADE = {"season": 2016, "week": 9, "player": "00-BUFWR2", "from": "BUF", "to": "NYJ"}
 QB_RULED_OUT = {"season": 2016, "week": 9, "team": "PIT", "starter": "00-PITQB1", "backup": "00-PITQB2"}
-SURPRISE_START = {"season": 2016, "weeks": (7, 8), "team": "NE", "starter": "00-NEQB1", "backup": "00-NEQB2"}
+SURPRISE_START = {"season": 2016, "weeks": (7, 8), "team": "NE", "backup": "00-NEQB2"}
 STALE_SUSPENSION = {"season": 2016, "week": 12, "team": "KC", "player": "00-KCWR3"}
-FULLBACK = {"team": "SF", "player": "00-SFFB1", "first_running_back": "00-SFRB1"}
+FULLBACK = {"team": "SF", "player": "00-SFFB1"}
 PRESEASON_CUTS = {
     "season": 2016,
     "week": 1,
@@ -90,7 +90,6 @@ NOT_IN_PLAYERS = {"season": 2025, "team": "MIA", "player": "00-MIAQB4"}
 RETRACTABLE_ROOF = {"ARI": "PHO00", "ATL": "ATL97", "DAL": "DAL00", "HOU": "HOU00", "IND": "IND00"}
 DOMES = frozenset({"DET", "LV", "MIN", "NO"})
 GAME_DAY_INACTIVE = "WR5"
-LOOKBACK_WR_POINTS_PER_GAME = 36.0
 
 PINNED_GAMES = {
     (2016, 9): (("NYJ", "JAX", "early"), ("BUF", "TEN", "late")),
