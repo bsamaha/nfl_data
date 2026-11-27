@@ -9,8 +9,8 @@ progress, never a bye. Box scores add up and equal the play-by-play sums, every 
 every played team-game has a game status on its injury report, and FTN charts every play of every 2025 game played.
 
 The cases, by the constant that names them:
-- TRADE: a receiver traded on the Tuesday of 2016 week 9. His old team's chart still lists him that week; his new
-  team plays the early Sunday game and his old team the late one.
+- TRADE: a receiver traded on the Tuesday of 2016 week 9, who stays with his new team in 2025. His old team's chart
+  still lists him that week; his new team plays the early Sunday game and his old team the late one.
 - QB_RULED_OUT: a starter ruled Out and inactive in 2016 week 9 while the chart lists him first; the backup starts. In
   week 10 the chart lists the backup and the starter is back.
 - SURPRISE_START: a backup who starts 2016 weeks 7 and 8 with no injury report; in week 9 the starter is back while
@@ -280,12 +280,16 @@ def previous_game_week(season: int, week: int, team: str) -> int | None:
     return weeks[0] if weeks else None
 
 
+def is_after_trade(season: int, week: int) -> bool:
+    return (season, week) >= (TRADE["season"], TRADE["week"])
+
+
 def roles_for(season: int, week: int, team: str) -> dict[str, str]:
     """The player in each offensive role of `team`'s game that week."""
     roles = {role: player_id(team, role) for role in OFFENSE_ROLES}
     if team == FULLBACK["team"]:
         roles["FB1"] = FULLBACK["player"]
-    after_trade = season == TRADE["season"] and week >= TRADE["week"]
+    after_trade = is_after_trade(season, week)
     if after_trade and team == TRADE["from"]:
         roles |= {"WR2": player_id(team, "WR3"), "WR3": player_id(team, "WR4"), "WR4": player_id(team, "WR6")}
     if after_trade and team == TRADE["to"]:
@@ -307,7 +311,7 @@ def roles_for(season: int, week: int, team: str) -> dict[str, str]:
 def skill_players(season: int, week: int, team: str) -> list[str]:
     """The skill players `team` has that week, in role order: the ones its chart lists."""
     listed = [player_id(team, role) for role in skill_roles(team)]
-    after_trade = season == TRADE["season"] and week >= TRADE["week"]
+    after_trade = is_after_trade(season, week)
     if after_trade and team == TRADE["from"]:
         listed.remove(TRADE["player"])
     if after_trade and team == TRADE["to"]:
