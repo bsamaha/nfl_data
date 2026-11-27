@@ -1556,6 +1556,12 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     assert code == 3
     assert features_needs_rebuild(lake) is None
 
+    (lake.core_dir / "game.parquet").unlink()
+    code, _, _ = _run_cli(
+        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir
+    )
+    assert code == 1
+
 
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move a folder that holds an open file")
 def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_waits(
