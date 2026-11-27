@@ -202,7 +202,6 @@ def _build_team_game_features_table(
                 g.game_type,
                 g.kickoff_utc,
                 (g.home_score IS NOT NULL) AS is_played,
-                coalesce(g.box_scores_add_up, false) AS box_scores_add_up,
                 true AS is_designated_home,
                 g.location,
                 CAST(coalesce(g.div_game, 0) AS INTEGER) AS div_game,
@@ -233,7 +232,6 @@ def _build_team_game_features_table(
                 g.game_type,
                 g.kickoff_utc,
                 (g.home_score IS NOT NULL) AS is_played,
-                coalesce(g.box_scores_add_up, false) AS box_scores_add_up,
                 false AS is_designated_home,
                 g.location,
                 CAST(coalesce(g.div_game, 0) AS INTEGER) AS div_game,
@@ -303,9 +301,8 @@ def _build_team_game_features_table(
                 (st.played_actual_qb_id = pg.gsis_id) AS was_starter
             FROM read_parquet('{sql_path(player_game_path)}') pg
             JOIN scheduled_teams st ON st.game_id = pg.game_id AND st.team = pg.team
-            WHERE st.is_played AND st.box_scores_add_up
+            WHERE st.is_played
               AND (pg.roster_position = 'QB' OR coalesce(pg.attempts, 0) > 0)
-            QUALIFY row_number() OVER (PARTITION BY pg.gsis_id, st.kickoff_utc ORDER BY pg.game_id DESC) = 1
         ),
         qb_rolling AS (
             SELECT
@@ -437,8 +434,7 @@ def _build_team_game_features_table(
             LEFT JOIN play_off_agg po ON po.game_id = st.game_id AND po.team = st.team
             LEFT JOIN play_off_agg opp_po ON opp_po.game_id = st.game_id AND opp_po.team = st.opponent
             LEFT JOIN pos_allowed_agg pa ON pa.game_id = st.game_id AND pa.def_team = st.team
-            WHERE st.is_played AND st.box_scores_add_up
-            QUALIFY row_number() OVER (PARTITION BY st.team, st.kickoff_utc ORDER BY st.game_id DESC) = 1
+            WHERE st.is_played
         ),
         team_rolling_cross AS (
             SELECT
@@ -660,13 +656,13 @@ def _build_team_game_features_table(
             CASE WHEN oc.is_played THEN CAST(tg.def_interceptions AS DOUBLE) END AS target_dst_interceptions,
             CASE WHEN oc.is_played THEN CAST(tg.fumble_recovery_opp AS DOUBLE) END AS target_dst_fumble_recoveries,
             CASE WHEN oc.is_played THEN CAST(tg.def_safeties AS DOUBLE) END AS target_dst_safeties,
-            CASE WHEN oc.is_played AND tg.game_id IS NOT NULL THEN CAST(
+            CASE WHEN oc.is_played THEN CAST(
                 coalesce(tg.def_tds, 0)
                 + coalesce(tg.special_teams_tds, 0)
                 + (coalesce(tg.fumble_recovery_tds, 0) - coalesce(tg.offensive_fumble_recovery_tds, 0))
                 AS DOUBLE
             ) END AS target_dst_touchdowns,
-            CASE WHEN oc.is_played AND tg.game_id IS NOT NULL THEN CAST(
+            CASE WHEN oc.is_played THEN CAST(
                 coalesce(tg.def_punt_blocks, 0) + coalesce(tg.def_pat_blocks, 0) + coalesce(tg.def_fg_blocks, 0)
                 AS DOUBLE
             ) END AS target_dst_blocked_kicks,
@@ -719,8 +715,7 @@ def _build_player_game_features_table(
                 g.game_type,
                 g.gameday,
                 g.kickoff_utc,
-                (g.home_score IS NOT NULL) AS is_played,
-                coalesce(g.box_scores_add_up, false) AS box_scores_add_up
+                (g.home_score IS NOT NULL) AS is_played
             FROM read_parquet('{sql_path(game_path)}') g
             WHERE g.season >= {_LOOKBACK_MIN_SEASON}
             UNION ALL
@@ -733,8 +728,7 @@ def _build_player_game_features_table(
                 g.game_type,
                 g.gameday,
                 g.kickoff_utc,
-                (g.home_score IS NOT NULL) AS is_played,
-                coalesce(g.box_scores_add_up, false) AS box_scores_add_up
+                (g.home_score IS NOT NULL) AS is_played
             FROM read_parquet('{sql_path(game_path)}') g
             WHERE g.season >= {_LOOKBACK_MIN_SEASON}
         ),
@@ -746,8 +740,7 @@ def _build_player_game_features_table(
                 kickoff_utc,
                 row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) AS team_played_seq
             FROM all_team_games
-            WHERE is_played AND box_scores_add_up
-            QUALIFY row_number() OVER (PARTITION BY team, kickoff_utc ORDER BY game_id DESC) = 1
+            WHERE is_played
         ),
         dc_skill AS (
             SELECT
@@ -951,8 +944,7 @@ def _build_player_game_features_table(
             LEFT JOIN play_rz_player rzp ON rzp.game_id = pg.game_id AND rzp.gsis_id = pg.gsis_id
             LEFT JOIN play_rz_team rzt ON rzt.game_id = pg.game_id AND rzt.team = pg.team
             LEFT JOIN dc_skill dc ON dc.game_id = pg.game_id AND dc.team = pg.team AND dc.gsis_id = pg.gsis_id
-            WHERE atg.is_played AND atg.box_scores_add_up
-            QUALIFY row_number() OVER (PARTITION BY pg.gsis_id, atg.kickoff_utc ORDER BY pg.game_id DESC) = 1
+            WHERE atg.is_played
         ),
         player_rolling_cross AS (
             SELECT
@@ -1057,10 +1049,6 @@ def _build_player_game_features_table(
             FROM candidates_raw c
             ASOF LEFT JOIN player_rolling_cross prc
               ON prc.gsis_id = c.gsis_id AND prc.kickoff_utc < c.kickoff_utc
-            QUALIFY row_number() OVER (
-                PARTITION BY c.game_id, c.gsis_id
-                ORDER BY c.on_active_roster DESC, coalesce(c.slot_depth_rank, 99), c.team
-            ) = 1
         ),
         candidates AS (
             SELECT
@@ -1087,8 +1075,7 @@ def _build_player_game_features_table(
             JOIN all_team_games atg ON atg.game_id = c.game_id AND atg.team = c.team
             LEFT JOIN read_parquet('{sql_path(player_game_path)}') pg
               ON pg.game_id = c.game_id AND pg.gsis_id = c.gsis_id
-            WHERE atg.is_played AND atg.box_scores_add_up
-            QUALIFY row_number() OVER (PARTITION BY c.gsis_id, c.kickoff_utc ORDER BY c.game_id DESC) = 1
+            WHERE atg.is_played
         ),
         candidate_active_rolling AS (
             SELECT
@@ -1202,8 +1189,7 @@ def _build_player_game_features_table(
             c.opponent,
             c.is_played,
             c.classic_position,
-            CASE WHEN p.birth_date IS NOT NULL AND c.gameday IS NOT NULL
-                 THEN round(date_diff('day', p.birth_date, c.gameday) / 365.25, 2) END AS age_years,
+            round(date_diff('day', p.birth_date, c.gameday) / 365.25, 2) AS age_years,
             CASE WHEN p.rookie_season IS NOT NULL THEN greatest(c.season - p.rookie_season, 0) END AS seasons_since_rookie,
             p.draft_round AS draft_round,
             p.draft_pick AS draft_pick,
@@ -1384,7 +1370,7 @@ def _build_player_game_features_table(
                 AS target_hit_100_rushing_yards,
             CASE WHEN c.is_played THEN coalesce(pg.receiving_yards, 0) >= {rec_bonus_threshold} END
                 AS target_hit_100_receiving_yards,
-            CASE WHEN c.is_played THEN coalesce({dk_off_expr}, 0.0) END AS target_draftkings_offense_points
+            CASE WHEN c.is_played THEN {dk_off_expr} END AS target_draftkings_offense_points
         FROM candidates c
         LEFT JOIN read_parquet('{sql_path(player_path)}') p ON p.gsis_id = c.gsis_id
         LEFT JOIN read_parquet('{sql_path(team_features_path)}') tf
@@ -1587,9 +1573,7 @@ def build_feature_validation_checks(
                 WITH pg_skill AS (
                     SELECT pg.season, pg.game_id, pg.gsis_id, {dk_off_pg_sql} AS dk_pts
                     FROM read_parquet('{core_player_game}') pg
-                    JOIN read_parquet('{core_game}') g USING (game_id)
                     WHERE pg.season >= {STRICT_MIN_SEASON}
-                      AND coalesce(g.box_scores_add_up, false)
                       AND pg.roster_position IN ('QB', 'RB', 'WR', 'TE')
                 ),
                 by_season AS (

@@ -596,6 +596,21 @@ def build_core_validation_checks(
             """,
         ),
         DataCheck(
+            name="core_one_game_per_team_week",
+            severity="error",
+            description="No team has played two games in the same week",
+            query=f"""
+                SELECT season, week, team, list(game_id ORDER BY game_id) AS game_ids
+                FROM (
+                    SELECT season, week, game_id, home_team AS team FROM read_parquet('{game}') WHERE home_score IS NOT NULL
+                    UNION ALL
+                    SELECT season, week, game_id, away_team FROM read_parquet('{game}') WHERE home_score IS NOT NULL
+                )
+                GROUP BY season, week, team
+                HAVING count(*) > 1
+            """,
+        ),
+        DataCheck(
             name="core_passers_are_quarterbacks_on_the_roster",
             severity="error",
             description=f"For {STRICT_MIN_SEASON}+, at least 99% of player_game rows with 10 or more pass attempts have roster_position QB",
