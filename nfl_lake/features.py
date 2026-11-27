@@ -5,8 +5,9 @@ Tables built from `data/core/` (`2015` lookback buffer + `2016+` published rows)
 - `player_game_features.parquet`  key: game_id, gsis_id (pre-kickoff 53-man + depth-chart QB/RB/WR/TE candidates)
 
 Every table is built into `_staging/<run_id>/features/` first. Only if every `error` check passes is that folder
-swapped in for `features/` as a whole and recorded in `manifest/features_state.json` and
-`manifest/features_quality_report.json`, together with the checksum of every core file and DraftKings rule file read.
+published, by two renames (`features/` to `_features_backup/`, then the staged folder to `features/`), and recorded in
+`manifest/features_state.json`, with the checksum of every core file and of the DraftKings rule file, and in
+`manifest/features_quality_report.json`.
 """
 
 from __future__ import annotations
