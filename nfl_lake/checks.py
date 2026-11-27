@@ -644,6 +644,63 @@ def build_core_validation_checks(
             """,
         ),
         DataCheck(
+            name="core_snap_count_position_agrees_with_the_roster",
+            severity="error",
+            description=(
+                "On rows with snap counts, snap_count_position names the roster's QB, RB, WR or TE (FB and HB as RB) on "
+                "at least 95% of those rows in each season with 100 or more, and where career_position, the position "
+                "today, names another one, it names the roster's more often than career_position's in each season with "
+                f"10 or more such rows. From {STRICT_MIN_SEASON} the roster is that week's; before, it is the player's "
+                f"first {STRICT_MIN_SEASON} roster row, for players who have one"
+            ),
+            query=f"""
+                WITH first_roster_position AS (
+                    SELECT gsis_id, roster_position
+                    FROM read_parquet('{player_week_availability}')
+                    WHERE season = {STRICT_MIN_SEASON} AND roster_status IS NOT NULL
+                    QUALIFY row_number() OVER (PARTITION BY gsis_id ORDER BY week, team, roster_position) = 1
+                ),
+                rows_with_snap_counts AS (
+                    SELECT pg.season, pg.snap_count_position, pg.career_position,
+                           CASE WHEN pg.season >= {STRICT_MIN_SEASON} THEN pg.roster_position
+                                ELSE first_roster.roster_position
+                           END AS roster_position
+                    FROM read_parquet('{player_game}') pg
+                    LEFT JOIN first_roster_position first_roster ON first_roster.gsis_id = pg.gsis_id
+                    WHERE pg.offense_snaps IS NOT NULL
+                      AND (pg.season >= {STRICT_MIN_SEASON} OR first_roster.gsis_id IS NOT NULL)
+                ),
+                skill_positions AS (
+                    SELECT season,
+                           CASE WHEN roster_position IN ('QB', 'RB', 'WR', 'TE') THEN roster_position END AS on_roster,
+                           CASE WHEN snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                                WHEN snap_count_position IN ('QB', 'WR', 'TE') THEN snap_count_position
+                           END AS in_snap_counts,
+                           CASE WHEN career_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                                WHEN career_position IN ('QB', 'WR', 'TE') THEN career_position
+                           END AS today
+                    FROM rows_with_snap_counts
+                )
+                SELECT 'snap counts against the roster' AS comparison, season, count(*) AS rows_compared,
+                       count(*) FILTER (WHERE in_snap_counts = on_roster) AS rows_naming_the_roster_position,
+                       NULL AS rows_naming_the_position_today
+                FROM skill_positions
+                WHERE on_roster IS NOT NULL
+                GROUP BY season
+                HAVING count(*) >= 100 AND count(*) FILTER (WHERE in_snap_counts = on_roster) < 0.95 * count(*)
+                UNION ALL
+                SELECT 'snap counts where the position today is not the roster''s', season, count(*),
+                       count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM on_roster),
+                       count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM today)
+                FROM skill_positions
+                WHERE today IS DISTINCT FROM on_roster
+                GROUP BY season
+                HAVING count(*) >= 10
+                   AND count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM on_roster)
+                       <= count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM today)
+            """,
+        ),
+        DataCheck(
             name="core_participation_lists_eleven_per_side",
             severity="warn",
             description=f"Outside {_SEASONS_WITH_PARTICIPATION_COUNTS_OFF}, no team-season has more than 20 pass or run plays whose participation lists other than 11 players on offense or on defense",
@@ -1734,7 +1791,7 @@ def build_core_validation_checks(
             )
         )
 
-    # expected_fantasy_points_week comes from ffverse's independent play-by-play build, so player_game cross-checks keys, teams and receptions (section 2.14 of docs/DATA_VERIFICATION.md).
+    # expected_fantasy_points_week comes from ffverse's independent play-by-play build, so player_game cross-checks keys, teams, receptions and scoring (section 2.14 of docs/DATA_VERIFICATION.md).
     expected_points_dir = clean_dir / "expected_fantasy_points_week"
     if any(expected_points_dir.glob("*.parquet")):
         clean_expected_points = sql_path(expected_points_dir / "*.parquet")
@@ -1763,6 +1820,24 @@ def build_core_validation_checks(
                       ON pg.game_id = ep.game_id AND pg.gsis_id = ep.player_id
                     GROUP BY pg.season
                     HAVING count(*) FILTER (WHERE ep.receptions IS DISTINCT FROM pg.receptions) > 0.005 * count(*)
+                """,
+            ),
+            DataCheck(
+                name="core_expected_points_actual_agrees_with_ppr",
+                severity="error",
+                description="Per season, at least 95% of player_game rows with expected points have ffverse's actual points (expected plus over expected) within 0.1 of fantasy_points_ppr",
+                query=f"""
+                    SELECT season, count(*) AS rows_with_expected_points,
+                           count(*) FILTER (WHERE agrees_with_ppr IS NOT TRUE) AS rows_off_ppr
+                    FROM (
+                        SELECT season,
+                               abs(expected_total_fantasy_points + total_fantasy_points_over_expected
+                                   - fantasy_points_ppr) <= 0.1 AS agrees_with_ppr
+                        FROM read_parquet('{player_game}')
+                        WHERE expected_total_fantasy_points IS NOT NULL
+                    )
+                    GROUP BY season
+                    HAVING count(*) FILTER (WHERE agrees_with_ppr IS NOT TRUE) > 0.05 * count(*)
                 """,
             ),
         ]

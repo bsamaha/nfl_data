@@ -377,8 +377,8 @@ def _build_team_game_features_table(
                     CAST(coalesce(pg.targets, 0) AS DOUBLE) AS targets,
                     CASE
                         WHEN pg.roster_position IS NOT NULL THEN pg.roster_position
-                        WHEN pg.career_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                        WHEN pg.career_position IN ('QB', 'WR', 'TE') THEN pg.career_position
+                        WHEN pg.snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                        WHEN pg.snap_count_position IN ('QB', 'WR', 'TE') THEN pg.snap_count_position
                     END AS classic_position
                 FROM read_parquet('{sql_path(player_game_path)}') pg
                 WHERE pg.season >= {_LOOKBACK_MIN_SEASON}
@@ -937,8 +937,9 @@ def _build_player_game_features_table(
                 pts.team_played_seq,
                 CASE
                     WHEN pg.roster_position IN ('QB', 'RB', 'WR', 'TE') THEN pg.roster_position
-                    WHEN pg.career_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                    WHEN pg.career_position IN ('QB', 'WR', 'TE') THEN pg.career_position
+                    WHEN dc.dc_classic_position IS NOT NULL THEN dc.dc_classic_position
+                    WHEN pg.snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                    WHEN pg.snap_count_position IN ('QB', 'WR', 'TE') THEN pg.snap_count_position
                 END AS hist_classic_position,
                 row_number() OVER (PARTITION BY pg.gsis_id ORDER BY atg.kickoff_utc, pg.game_id) AS player_game_seq,
                 CAST(coalesce(pg.offense_snaps, 0) AS DOUBLE) AS offense_snaps,
@@ -976,7 +977,7 @@ def _build_player_game_features_table(
                 CAST(pg.expected_total_fantasy_points AS DOUBLE) AS expected_total_fp,
                 CAST(pg.expected_receptions AS DOUBLE) AS expected_receptions,
                 CAST(pg.expected_total_touchdown AS DOUBLE) AS expected_total_td,
-                CAST(pg.fantasy_points_ppr AS DOUBLE) - CAST(pg.expected_total_fantasy_points AS DOUBLE) AS fp_over_expected,
+                CAST(pg.total_fantasy_points_over_expected AS DOUBLE) AS fp_over_expected,
                 {pg_ngs_pass_agg} AS ngs_pass_aggressiveness,
                 {pg_ngs_rush_ryoe} AS ngs_rush_ryoe_per_att,
                 {pg_ngs_rec_sep} AS ngs_rec_avg_separation,
@@ -994,6 +995,7 @@ def _build_player_game_features_table(
             LEFT JOIN read_parquet('{sql_path(team_game_path)}') tg ON tg.game_id = pg.game_id AND tg.team = pg.team
             LEFT JOIN play_rz_player rzp ON rzp.game_id = pg.game_id AND rzp.gsis_id = pg.gsis_id
             LEFT JOIN play_rz_team rzt ON rzt.game_id = pg.game_id AND rzt.team = pg.team
+            LEFT JOIN dc_skill dc ON dc.game_id = pg.game_id AND dc.team = pg.team AND dc.gsis_id = pg.gsis_id
             WHERE atg.is_played AND atg.box_scores_add_up
             QUALIFY row_number() OVER (PARTITION BY pg.gsis_id, atg.kickoff_utc ORDER BY pg.game_id DESC) = 1
         ),

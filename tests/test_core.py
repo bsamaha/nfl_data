@@ -844,6 +844,7 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
                     2,
                 ),
                 "receptions_exp": [17.4, 21.0],
+                "total_fantasy_points": [47.0, 64.0],
                 "total_fantasy_points_exp": [31.2, 40.8],
             }
         ),
@@ -854,9 +855,12 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
     expected_points = dict(zip(player_game["gsis_id"], player_game["expected_total_fantasy_points"], strict=True))
     expected_receptions = dict(zip(player_game["gsis_id"], player_game["expected_receptions"], strict=True))
+    over_expected = dict(zip(player_game["gsis_id"], player_game["total_fantasy_points_over_expected"], strict=True))
     assert (expected_points["00-LVWR"], expected_receptions["00-LVWR"]) == (31.2, 17.4)
     assert (expected_points["00-KCWR"], expected_receptions["00-KCWR"]) == (40.8, 21.0)
+    assert (over_expected["00-LVWR"], over_expected["00-KCWR"]) == (47.0 - 31.2, 64.0 - 40.8)
     assert expected_points["00-LVQB"] is None
+    assert over_expected["00-LVQB"] is None
 
 
 def test_padded_and_blank_text_from_upstream_is_trimmed_or_empty_in_core(lake: LakeStore):

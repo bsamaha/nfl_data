@@ -676,12 +676,15 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
 
     `career_position` comes from upstream player stats, which label every season with the player's position today.
     `roster_position` is the position on that week's roster of his team (2016 on), the one known at the time.
+    `snap_count_position` is the position snap_counts lists him at in that game (2013 on).
 
     snap_counts lists every player of a few games under the other team. The stat lines of the same game show
     which games, and those are turned back, so a player who is only in snap_counts gets the right team.
 
     The `expected_` columns are ffverse's expected fantasy points (PPR scoring) and their parts, from 2016; they
-    are empty for a game it has not published yet.
+    are empty for a game it has not published yet. `total_fantasy_points_over_expected` is ffverse's own count of
+    the player's points minus its expected points, so both sides are scored alike (section 2.14 of
+    docs/DATA_VERIFICATION.md).
     """
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
     game_path = sql_path(staged_core_dir / "game.parquet")
@@ -703,10 +706,13 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     # Prefer snap_counts's PFR id over players.pfr_id for PFR advanced-stats joins (section 2.8 of docs/DATA_VERIFICATION.md).
     pfr_id = "coalesce(snap.pfr_id, NULLIF(p.pfr_id, ''))"
     expected_points_dir = clean_dir / "expected_fantasy_points_week"
+    expected_points_columns = {f"expected_{column}": f"ep.{column}_exp" for column in _EXPECTED_POINTS_STAT_NAMES} | {
+        "total_fantasy_points_over_expected": "ep.total_fantasy_points - ep.total_fantasy_points_exp"
+    }
     if any(expected_points_dir.glob("*.parquet")):
         expected_points = sql_path(expected_points_dir / "*.parquet")
         expected_points_selects = ",\n            ".join(
-            f"ep.{column}_exp AS expected_{column}" for column in _EXPECTED_POINTS_STAT_NAMES
+            f"{expression} AS {name}" for name, expression in expected_points_columns.items()
         )
         expected_points_join = (
             f"LEFT JOIN read_parquet('{expected_points}', union_by_name=true) ep "
@@ -714,7 +720,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
         )
     else:
         expected_points_selects = ",\n            ".join(
-            f"CAST(NULL AS DOUBLE) AS expected_{column}" for column in _EXPECTED_POINTS_STAT_NAMES
+            f"CAST(NULL AS DOUBLE) AS {name}" for name in expected_points_columns
         )
         expected_points_join = ""
     query = f"""
@@ -806,6 +812,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             g.location,
             (s.player_id IS NOT NULL) AS has_stat_line,
             rw.roster_position,
+            snap.position AS snap_count_position,
             {_player_game_stat_selects(connection, player_stats)},
             CAST(snap.offense_snaps AS INTEGER) AS offense_snaps,
             CASE WHEN snap.offense_pct > 1.0 THEN 1.0 ELSE snap.offense_pct END AS offense_pct,
