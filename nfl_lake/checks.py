@@ -2303,8 +2303,11 @@ def build_feature_validation_checks(
                 f"{_LEAGUE_MEAN_BAND_FLOOR} and 1/{_LEAGUE_MEAN_BAND_FLOOR} times its reference, the median of the "
                 "column's weekly league means held to the band in that season and the two before it. A _season window "
                 f"is held to the band from the week whose every team played {_SEASON_WINDOW_GAMES_HELD_TO_THE_BAND} "
-                "games earlier that season. A column whose weekly ratio to its reference does not stay 4 standard "
-                "deviations inside the band is not held to it (docs/DATA_VERIFICATION.md 3.4)"
+                f"games earlier that season. The {len(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN)} columns of "
+                "_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN in nfl_lake/checks.py are not held to the band, as "
+                "their weekly ratio to the reference did not stay 4 standard deviations inside it when measured "
+                "(docs/DATA_VERIFICATION.md 3.4); features_per_game_league_means_four_sd_inside_the_band lists a held "
+                "column whose ratio no longer does"
             ),
             query=f"""
                 {per_game_league_mean_ratios}
