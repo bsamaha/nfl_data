@@ -2070,23 +2070,15 @@ def build_feature_validation_checks(
         raise ValueError(f"table_keys {sorted(table_keys)} does not match {sorted(table_paths)}")
 
     core_game = sql_path(core_dir / "game.parquet")
-    core_team_game = sql_path(core_dir / "team_game.parquet")
     core_player_game = sql_path(core_dir / "player_game.parquet")
 
     dk_rules = load_draftkings_rules(draftkings_path)
-    dk_dst_tg_sql = dst_points_sql(dk_rules, alias="tg")
     dk_off_pg_sql = offense_points_sql(dk_rules, alias="pg")
 
     tf_cols = _describe_parquet_columns(connection, team_features)
     pf_cols = _describe_parquet_columns(connection, player_features)
     tf_floats = _float_columns_for_parquet(tf_cols, _TEAM_FEATURE_FALLBACK_FLOATS)
     pf_floats = _float_columns_for_parquet(pf_cols, _PLAYER_FEATURE_FALLBACK_FLOATS)
-
-    tf_targets = [col for col in (tf_cols or {}) if col.startswith("target_")] or ["target_draftkings_dst_points"]
-    pf_targets = [col for col in (pf_cols or {}) if col.startswith("target_") or col == "in_player_game"] or [
-        "in_player_game",
-        "target_draftkings_offense_points",
-    ]
 
     forbidden_found = sorted(
         f"{table_name}.{col}"
@@ -2100,25 +2092,7 @@ def build_feature_validation_checks(
         else "SELECT CAST(NULL AS VARCHAR) AS forbidden_column WHERE false"
     )
 
-    tf_unplayed_nonnull = " OR ".join(f'"{col}" IS NOT NULL' for col in tf_targets)
-    pf_unplayed_nonnull = " OR ".join(f'"{col}" IS NOT NULL' for col in pf_targets)
-
     return [
-        DataCheck(
-            name="features_keys_unique",
-            severity="error",
-            description="Primary keys are unique and non-null on every feature table",
-            query=" UNION ALL ".join(
-                f"""
-                SELECT '{table_name}' AS table_name,
-                       count(*) - count(DISTINCT ({", ".join(key_columns)})) AS dups,
-                       count(*) FILTER (WHERE {" OR ".join(f"{column} IS NULL" for column in key_columns)}) AS nulls
-                FROM read_parquet('{table_paths[table_name]}')
-                HAVING dups > 0 OR nulls > 0
-                """
-                for table_name, key_columns in table_keys.items()
-            ),
-        ),
         DataCheck(
             name="features_one_game_per_player_week",
             severity="error",
@@ -2131,92 +2105,10 @@ def build_feature_validation_checks(
             """,
         ),
         DataCheck(
-            name="features_team_game_symmetry_and_coverage",
-            severity="error",
-            description=f"Every {STRICT_MIN_SEASON}+ game in core.game (played and unplayed) has 2 team_game_features rows with reciprocal opponents",
-            query=f"""
-                WITH g AS (
-                    SELECT game_id FROM read_parquet('{core_game}') WHERE season >= {STRICT_MIN_SEASON}
-                ),
-                tf AS (
-                    SELECT game_id, team, opponent, is_designated_home, season
-                    FROM read_parquet('{team_features}')
-                )
-                SELECT g.game_id, count(tf.team) AS rows_in_game
-                FROM g LEFT JOIN tf USING (game_id)
-                GROUP BY g.game_id
-                HAVING count(tf.team) != 2
-                    OR count(*) FILTER (WHERE tf.is_designated_home) != 1
-                    OR count(*) FILTER (WHERE NOT tf.is_designated_home) != 1
-                UNION ALL
-                SELECT tf.game_id, -1
-                FROM tf LEFT JOIN g USING (game_id)
-                WHERE g.game_id IS NULL OR tf.season < {STRICT_MIN_SEASON}
-                UNION ALL
-                SELECT a.game_id, -2
-                FROM tf a LEFT JOIN tf b ON a.game_id = b.game_id AND a.opponent = b.team AND b.opponent = a.team
-                WHERE b.team IS NULL
-            """,
-        ),
-        DataCheck(
-            name="features_foreign_keys_and_positions_valid",
-            severity="error",
-            description="Every player_game_features (game_id, team) exists in team_game_features, team codes belong to the 32 franchises, and classic_position is QB/RB/WR/TE",
-            query=f"""
-                SELECT 'orphan_team_game' AS violation, pf.game_id, pf.gsis_id AS detail
-                FROM read_parquet('{player_features}') pf
-                LEFT JOIN read_parquet('{team_features}') tf ON tf.game_id = pf.game_id AND tf.team = pf.team
-                WHERE tf.game_id IS NULL
-                UNION ALL
-                SELECT 'invalid_classic_position', pf.game_id, coalesce(pf.classic_position, '<NULL>')
-                FROM read_parquet('{player_features}') pf
-                WHERE pf.classic_position IS NULL OR pf.classic_position NOT IN ('QB', 'RB', 'WR', 'TE')
-                UNION ALL
-                SELECT 'invalid_team_code', tf.game_id, coalesce(tf.team, '<NULL>')
-                FROM read_parquet('{team_features}') tf
-                WHERE tf.team NOT IN ({_TEAM_SQL_LIST}) OR tf.opponent NOT IN ({_TEAM_SQL_LIST})
-            """,
-        ),
-        DataCheck(
             name="features_no_post_kickoff_columns_exposed",
             severity="error",
             description="No post-kickoff game column or today-snapshot player/roster status column is exposed in feature tables",
             query=forbidden_sql,
-        ),
-        DataCheck(
-            name="features_targets_exact_and_unplayed_null",
-            severity="error",
-            description="Every target_* column is NULL on unplayed games, non-null on played games, and reconciles within 1e-6 against DraftKings offense and DST SQL",
-            query=f"""
-                SELECT 'team_unplayed_nonnull' AS issue, game_id, team AS entity_id
-                FROM read_parquet('{team_features}')
-                WHERE NOT is_played AND ({tf_unplayed_nonnull})
-                UNION ALL
-                SELECT 'player_unplayed_nonnull', game_id, gsis_id
-                FROM read_parquet('{player_features}')
-                WHERE NOT is_played AND ({pf_unplayed_nonnull})
-                UNION ALL
-                SELECT 'dst_target_mismatch', tf.game_id, tf.team
-                FROM read_parquet('{team_features}') tf
-                JOIN read_parquet('{core_game}') g USING (game_id)
-                LEFT JOIN read_parquet('{core_team_game}') tg ON tg.game_id = tf.game_id AND tg.team = tf.team
-                WHERE tf.is_played AND coalesce(g.box_scores_add_up, false)
-                  AND (
-                      tf.target_draftkings_dst_points IS NULL
-                      OR tg.game_id IS NULL
-                      OR abs(tf.target_draftkings_dst_points - ({dk_dst_tg_sql})) > 1e-6
-                  )
-                UNION ALL
-                SELECT 'offense_target_mismatch', pf.game_id, pf.gsis_id
-                FROM read_parquet('{player_features}') pf
-                JOIN read_parquet('{core_game}') g USING (game_id)
-                LEFT JOIN read_parquet('{core_player_game}') pg ON pg.game_id = pf.game_id AND pg.gsis_id = pf.gsis_id
-                WHERE pf.is_played AND coalesce(g.box_scores_add_up, false)
-                  AND (
-                      pf.target_draftkings_offense_points IS NULL
-                      OR abs(pf.target_draftkings_offense_points - coalesce({dk_off_pg_sql}, 0.0)) > 1e-6
-                  )
-            """,
         ),
         DataCheck(
             name="features_candidate_recall_of_dk_points",

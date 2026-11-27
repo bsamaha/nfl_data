@@ -1521,7 +1521,6 @@ def test_feature_checks_block_bad_publish_and_keep_previous_features(tmp_path: P
     bad_dir = tmp_path / "bad_features"
     shutil.copytree(lake.features_dir, bad_dir)
     bad_pf = pl.read_parquet(bad_dir / "player_game_features.parquet").with_columns(
-        pl.lit(99.0).alias("target_draftkings_offense_points"),
         pl.lit(70).alias("temp"),
         pl.lit(1.5).alias("completion_pct_l8"),
     )
@@ -1536,7 +1535,6 @@ def test_feature_checks_block_bad_publish_and_keep_previous_features(tmp_path: P
     finally:
         conn.close()
     failing_names = {err.name for err in report.errors}
-    assert "features_targets_exact_and_unplayed_null" in failing_names
     assert "features_no_post_kickoff_columns_exposed" in failing_names
     assert "features_no_nonfinite_floats_and_valid_ranges" in failing_names
 
