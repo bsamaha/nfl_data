@@ -2228,31 +2228,55 @@ def build_feature_validation_checks(
             severity="error",
             description=(
                 "On every (season, week) with 20+ team_game_features rows, the league mean of each rolling *_per_game_* "
-                "column is filled (a _season window's in week 1 apart) and lies within a factor of 4/3 of that column's "
-                "median weekly league mean"
+                "column is filled and lies within a factor of 4/3 of that column's median weekly league mean; a _season "
+                "window is held to this only in a week whose every team played a game earlier that season, and its "
+                "league mean is empty in a week whose no team did"
             ),
             query=f"""
-                WITH weekly_league_means AS (
-                    SELECT season, week, {", ".join(f'avg("{col}") AS "{col}"' for col in tf_per_game)}
+                WITH team_rows AS (
+                    SELECT *,
+                           coalesce(bool_or(is_played) OVER (
+                               PARTITION BY season, team ORDER BY kickoff_utc, game_id
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                           ), false) AS played_earlier_this_season
                     FROM read_parquet('{team_features}')
+                ),
+                weekly_league_means AS (
+                    SELECT season, week,
+                           bool_and(played_earlier_this_season) AS every_team_played_earlier_this_season,
+                           bool_or(played_earlier_this_season) AS a_team_played_earlier_this_season,
+                           {", ".join(f'avg("{col}") AS "{col}"' for col in tf_per_game)}
+                    FROM team_rows
                     GROUP BY season, week
                     HAVING count(*) >= 20
                 ),
                 league_means AS (
+                    SELECT *,
+                           NOT ends_with(column_name, '_season') OR every_team_played_earlier_this_season
+                               AS held_to_the_band
                     FROM weekly_league_means
-                    UNPIVOT INCLUDE NULLS (league_mean FOR column_name IN (COLUMNS(* EXCLUDE (season, week))))
+                    UNPIVOT INCLUDE NULLS (
+                        league_mean FOR column_name IN (COLUMNS(* EXCLUDE (
+                            season, week, every_team_played_earlier_this_season, a_team_played_earlier_this_season
+                        )))
+                    )
                 ),
                 medians AS (
                     SELECT column_name, median(league_mean) AS median_league_mean
                     FROM league_means
+                    WHERE held_to_the_band
                     GROUP BY column_name
                 )
                 SELECT lm.season, lm.week, lm.column_name, round(lm.league_mean, 3) AS league_mean,
                        round(m.median_league_mean, 3) AS median_league_mean
                 FROM league_means lm
-                JOIN medians m USING (column_name)
-                WHERE lm.league_mean NOT BETWEEN 0.75 * m.median_league_mean AND m.median_league_mean / 0.75
-                   OR (lm.league_mean IS NULL AND NOT (lm.week = 1 AND ends_with(lm.column_name, '_season')))
+                LEFT JOIN medians m USING (column_name)
+                WHERE CASE
+                    WHEN lm.held_to_the_band THEN lm.league_mean IS NULL
+                        OR lm.league_mean NOT BETWEEN 0.75 * m.median_league_mean AND m.median_league_mean / 0.75
+                    WHEN NOT lm.a_team_played_earlier_this_season THEN lm.league_mean IS NOT NULL
+                    ELSE false
+                END
                 ORDER BY lm.season, lm.week, lm.column_name
             """,
         ),
