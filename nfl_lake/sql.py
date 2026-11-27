@@ -66,6 +66,15 @@ def depth_chart_slot_sql(depth_position_expr: str, position_expr: str) -> str:
     return f"CASE {slot} WHEN 'PK' THEN 'K' ELSE {slot} END"
 
 
+def skill_position_sql(position_expr: str) -> str:
+    """The DraftKings Classic position a position label names: `RB` for `RB`, `FB` and `HB`, and `QB`, `WR` or `TE` for
+    itself; NULL for any other label."""
+    return (
+        f"CASE WHEN {position_expr} IN ('RB', 'FB', 'HB') THEN 'RB' "
+        f"WHEN {position_expr} IN ('QB', 'WR', 'TE') THEN {position_expr} END"
+    )
+
+
 def normalize_franchise_code_sql(column_expr: str) -> str:
     """Normalize every historical/NGS NFL team code to the 32 current codes, turning blanks into NULL."""
     return (

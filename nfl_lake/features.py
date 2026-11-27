@@ -26,8 +26,14 @@ import duckdb
 from .changes import SAME_FLOAT_TOLERANCE, TableChange, compare_table, format_table_change
 from .checks import CheckReport, DataCheck, format_check_outcome, run_checks
 from .core import CORE_TABLE_SPECS, find_core_damage
-from .draftkings import DEFAULT_DRAFTKINGS_PATH, dst_points_sql, load_draftkings_rules, offense_points_sql
-from .sql import STRICT_MIN_SEASON, clean_text_sql, sql_path
+from .draftkings import (
+    DEFAULT_DRAFTKINGS_PATH,
+    dst_points_sql,
+    dst_touchdowns_sql,
+    load_draftkings_rules,
+    offense_points_sql,
+)
+from .sql import STRICT_MIN_SEASON, clean_text_sql, skill_position_sql, sql_path
 from .store import (
     CheckResultRecord,
     CoreTableRecord,
@@ -115,6 +121,51 @@ def _depth_chart_listing_is_candidate_sql(pwa_path: Path, *, listing: str, seaso
             )"""
 
 
+def _team_games_sql(game_path: Path) -> str:
+    return "\n            UNION ALL".join(
+        f"""
+            SELECT
+                g.game_id,
+                g.{own}_team AS team,
+                g.{other}_team AS opponent,
+                CAST(g.season AS INTEGER) AS season,
+                CAST(g.week AS INTEGER) AS week,
+                g.game_type,
+                g.gameday,
+                g.kickoff_utc,
+                (g.home_score IS NOT NULL) AS is_played,
+                {is_home} AS is_designated_home,
+                g.location,
+                CAST(coalesce(g.div_game, 0) AS INTEGER) AS div_game,
+                g.roof,
+                CASE WHEN g.roof IN ('dome', 'closed') THEN true
+                     WHEN g.roof IS NOT NULL THEN false END AS is_indoors,
+                g.surface AS pregame_surface,
+                CAST(g.{own}_rest AS INTEGER) AS team_rest,
+                CAST(g.{other}_rest AS INTEGER) AS opponent_rest,
+                CAST(g.{own}_rest - g.{other}_rest AS INTEGER) AS rest_advantage,
+                CASE WHEN g.{own}_rest IS NOT NULL THEN g.{own}_rest <= 5 END AS is_short_week,
+                CASE WHEN g.{own}_rest IS NOT NULL THEN g.{own}_rest >= 13 END AS is_post_bye,
+                CAST({spread_sign}g.spread_line AS DOUBLE) AS favored_by,
+                CAST(g.total_line AS DOUBLE) AS total_line,
+                CAST(g.{own}_implied_total AS DOUBLE) AS team_implied_total,
+                CAST(g.{other}_implied_total AS DOUBLE) AS opponent_implied_total,
+                CAST(g.{own}_vig_free_win_probability AS DOUBLE) AS team_vig_free_win_probability,
+                CASE WHEN g.home_score IS NOT NULL THEN g.{own}_qb_id END AS played_actual_qb_id
+            FROM read_parquet('{sql_path(game_path)}') g
+            WHERE g.season >= {_LOOKBACK_MIN_SEASON}"""
+        for own, other, is_home, spread_sign in (("home", "away", "true", ""), ("away", "home", "false", "-"))
+    )
+
+
+def _recent_games_weighted_average_sql(value: str) -> str:
+    weight_halving_every_four_games_back = "pow(2.0, (player_game_seq - 120.0) / 4.0)"
+    return (
+        f"sum({value} * {weight_halving_every_four_games_back}) OVER w16"
+        f" / NULLIF(sum({weight_halving_every_four_games_back}) OVER w16, 0)"
+    )
+
+
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     # DuckDB adds up a window's floats in an order that depends on its thread count (docs/DATA_VERIFICATION.md 3.4).
@@ -192,67 +243,7 @@ def _build_team_game_features_table(
     )
 
     query = f"""
-        WITH scheduled_teams AS (
-            SELECT
-                g.game_id,
-                g.home_team AS team,
-                g.away_team AS opponent,
-                CAST(g.season AS INTEGER) AS season,
-                CAST(g.week AS INTEGER) AS week,
-                g.game_type,
-                g.kickoff_utc,
-                (g.home_score IS NOT NULL) AS is_played,
-                true AS is_designated_home,
-                g.location,
-                CAST(coalesce(g.div_game, 0) AS INTEGER) AS div_game,
-                g.roof,
-                CASE WHEN g.roof IN ('dome', 'closed') THEN true
-                     WHEN g.roof IS NOT NULL THEN false END AS is_indoors,
-                g.surface AS pregame_surface,
-                CAST(g.home_rest AS INTEGER) AS team_rest,
-                CAST(g.away_rest AS INTEGER) AS opponent_rest,
-                CAST(g.home_rest - g.away_rest AS INTEGER) AS rest_advantage,
-                CASE WHEN g.home_rest IS NOT NULL THEN g.home_rest <= 5 END AS is_short_week,
-                CASE WHEN g.home_rest IS NOT NULL THEN g.home_rest >= 13 END AS is_post_bye,
-                CAST(g.spread_line AS DOUBLE) AS favored_by,
-                CAST(g.total_line AS DOUBLE) AS total_line,
-                CAST(g.home_implied_total AS DOUBLE) AS team_implied_total,
-                CAST(g.away_implied_total AS DOUBLE) AS opponent_implied_total,
-                CAST(g.home_vig_free_win_probability AS DOUBLE) AS team_vig_free_win_probability,
-                CASE WHEN g.home_score IS NOT NULL THEN g.home_qb_id END AS played_actual_qb_id
-            FROM read_parquet('{sql_path(game_path)}') g
-            WHERE g.season >= {_LOOKBACK_MIN_SEASON}
-            UNION ALL
-            SELECT
-                g.game_id,
-                g.away_team AS team,
-                g.home_team AS opponent,
-                CAST(g.season AS INTEGER) AS season,
-                CAST(g.week AS INTEGER) AS week,
-                g.game_type,
-                g.kickoff_utc,
-                (g.home_score IS NOT NULL) AS is_played,
-                false AS is_designated_home,
-                g.location,
-                CAST(coalesce(g.div_game, 0) AS INTEGER) AS div_game,
-                g.roof,
-                CASE WHEN g.roof IN ('dome', 'closed') THEN true
-                     WHEN g.roof IS NOT NULL THEN false END AS is_indoors,
-                g.surface AS pregame_surface,
-                CAST(g.away_rest AS INTEGER) AS team_rest,
-                CAST(g.home_rest AS INTEGER) AS opponent_rest,
-                CAST(g.away_rest - g.home_rest AS INTEGER) AS rest_advantage,
-                CASE WHEN g.away_rest IS NOT NULL THEN g.away_rest <= 5 END AS is_short_week,
-                CASE WHEN g.away_rest IS NOT NULL THEN g.away_rest >= 13 END AS is_post_bye,
-                CAST(-g.spread_line AS DOUBLE) AS favored_by,
-                CAST(g.total_line AS DOUBLE) AS total_line,
-                CAST(g.away_implied_total AS DOUBLE) AS team_implied_total,
-                CAST(g.home_implied_total AS DOUBLE) AS opponent_implied_total,
-                CAST(g.away_vig_free_win_probability AS DOUBLE) AS team_vig_free_win_probability,
-                CASE WHEN g.home_score IS NOT NULL THEN g.away_qb_id END AS played_actual_qb_id
-            FROM read_parquet('{sql_path(game_path)}') g
-            WHERE g.season >= {_LOOKBACK_MIN_SEASON}
-        ),
+        WITH team_games AS ({_team_games_sql(game_path)}),
         dc_qbs AS (
             SELECT
                 gdc.game_id,
@@ -300,7 +291,7 @@ def _build_team_game_features_table(
                 pg.passing_epa AS passing_epa,
                 (st.played_actual_qb_id = pg.gsis_id) AS was_starter
             FROM read_parquet('{sql_path(player_game_path)}') pg
-            JOIN scheduled_teams st ON st.game_id = pg.game_id AND st.team = pg.team
+            JOIN team_games st ON st.game_id = pg.game_id AND st.team = pg.team
             WHERE st.is_played
               AND (pg.roster_position = 'QB' OR coalesce(pg.attempts, 0) > 0)
         ),
@@ -361,11 +352,7 @@ def _build_team_game_features_table(
                     {dk_off_expr} AS dk_points,
                     CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE) AS rushing_yards,
                     CAST(coalesce(pg.targets, 0) AS DOUBLE) AS targets,
-                    CASE
-                        WHEN pg.roster_position IS NOT NULL THEN pg.roster_position
-                        WHEN pg.snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                        WHEN pg.snap_count_position IN ('QB', 'WR', 'TE') THEN pg.snap_count_position
-                    END AS classic_position
+                    coalesce(pg.roster_position, {skill_position_sql("pg.snap_count_position")}) AS classic_position
                 FROM read_parquet('{sql_path(player_game_path)}') pg
                 WHERE pg.season >= {_LOOKBACK_MIN_SEASON}
             )
@@ -405,13 +392,7 @@ def _build_team_game_features_table(
                 CAST(coalesce(tg.def_interceptions, 0) AS DOUBLE) AS def_interceptions,
                 CAST(coalesce(tg.fumble_recovery_opp, 0) AS DOUBLE) AS def_fumble_recoveries,
                 CAST(coalesce(tg.def_interceptions, 0) + coalesce(tg.fumble_recovery_opp, 0) AS DOUBLE) AS def_takeaways,
-                CAST(
-                    coalesce(tg.def_tds, 0)
-                    + coalesce(tg.special_teams_tds, 0)
-                    + (coalesce(tg.fumble_recovery_tds, 0) - coalesce(tg.offensive_fumble_recovery_tds, 0))
-                    + coalesce(tg.def_safeties, 0)
-                    AS DOUBLE
-                ) AS def_td_and_safety_events,
+                {dst_touchdowns_sql(alias="tg")} + CAST(coalesce(tg.def_safeties, 0) AS DOUBLE) AS def_td_and_safety_events,
                 opp_po.epa_per_play AS def_epa_per_play_allowed,
                 opp_tg.passing_epa AS def_pass_epa_allowed_sum,
                 opp_tg.rushing_epa AS def_rush_epa_allowed_sum,
@@ -426,7 +407,7 @@ def _build_team_game_features_table(
                 coalesce(pa.wr_targets_allowed, 0.0) AS def_wr_targets_allowed,
                 coalesce(pa.te_dk_allowed, 0.0) AS def_te_dk_allowed,
                 coalesce(pa.te_targets_allowed, 0.0) AS def_te_targets_allowed
-            FROM scheduled_teams st
+            FROM team_games st
             JOIN read_parquet('{sql_path(team_game_path)}') tg
               ON tg.game_id = st.game_id AND tg.team = st.team
             LEFT JOIN read_parquet('{sql_path(team_game_path)}') opp_tg
@@ -632,7 +613,7 @@ def _build_team_game_features_table(
                 tc.def_te_draftkings_points_allowed_per_game_l8,
                 ts.def_te_draftkings_points_allowed_per_game_season,
                 tc.def_te_targets_allowed_per_game_l8
-            FROM scheduled_teams st
+            FROM team_games st
             LEFT JOIN expected_qb_by_game eqb ON eqb.game_id = st.game_id AND eqb.team = st.team
             ASOF LEFT JOIN team_rolling_cross tc
               ON tc.team = st.team AND tc.kickoff_utc < st.kickoff_utc
@@ -656,12 +637,7 @@ def _build_team_game_features_table(
             CASE WHEN oc.is_played THEN CAST(tg.def_interceptions AS DOUBLE) END AS target_dst_interceptions,
             CASE WHEN oc.is_played THEN CAST(tg.fumble_recovery_opp AS DOUBLE) END AS target_dst_fumble_recoveries,
             CASE WHEN oc.is_played THEN CAST(tg.def_safeties AS DOUBLE) END AS target_dst_safeties,
-            CASE WHEN oc.is_played THEN CAST(
-                coalesce(tg.def_tds, 0)
-                + coalesce(tg.special_teams_tds, 0)
-                + (coalesce(tg.fumble_recovery_tds, 0) - coalesce(tg.offensive_fumble_recovery_tds, 0))
-                AS DOUBLE
-            ) END AS target_dst_touchdowns,
+            CASE WHEN oc.is_played THEN {dst_touchdowns_sql(alias="tg")} END AS target_dst_touchdowns,
             CASE WHEN oc.is_played THEN CAST(
                 coalesce(tg.def_punt_blocks, 0) + coalesce(tg.def_pat_blocks, 0) + coalesce(tg.def_fg_blocks, 0)
                 AS DOUBLE
@@ -705,33 +681,7 @@ def _build_player_game_features_table(
     )
 
     query = f"""
-        WITH all_team_games AS (
-            SELECT
-                g.game_id,
-                g.home_team AS team,
-                g.away_team AS opponent,
-                CAST(g.season AS INTEGER) AS season,
-                CAST(g.week AS INTEGER) AS week,
-                g.game_type,
-                g.gameday,
-                g.kickoff_utc,
-                (g.home_score IS NOT NULL) AS is_played
-            FROM read_parquet('{sql_path(game_path)}') g
-            WHERE g.season >= {_LOOKBACK_MIN_SEASON}
-            UNION ALL
-            SELECT
-                g.game_id,
-                g.away_team AS team,
-                g.home_team AS opponent,
-                CAST(g.season AS INTEGER) AS season,
-                CAST(g.week AS INTEGER) AS week,
-                g.game_type,
-                g.gameday,
-                g.kickoff_utc,
-                (g.home_score IS NOT NULL) AS is_played
-            FROM read_parquet('{sql_path(game_path)}') g
-            WHERE g.season >= {_LOOKBACK_MIN_SEASON}
-        ),
+        WITH team_games AS ({_team_games_sql(game_path)}),
         played_team_seq AS (
             SELECT
                 game_id,
@@ -739,7 +689,7 @@ def _build_player_game_features_table(
                 season,
                 kickoff_utc,
                 row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) AS team_played_seq
-            FROM all_team_games
+            FROM team_games
             WHERE is_played
         ),
         dc_skill AS (
@@ -772,14 +722,14 @@ def _build_player_game_features_table(
         ),
         candidate_keys AS (
             SELECT tg.game_id, tg.team, pwa.gsis_id
-            FROM (SELECT game_id, season, week, team FROM all_team_games WHERE season >= {STRICT_MIN_SEASON}) tg
+            FROM (SELECT game_id, season, week, team FROM team_games WHERE season >= {STRICT_MIN_SEASON}) tg
             JOIN read_parquet('{sql_path(pwa_path)}') pwa
               ON pwa.season = tg.season AND pwa.week = tg.week AND pwa.team = tg.team
             WHERE pwa.roster_position IN ('QB', 'RB', 'WR', 'TE')
               AND pwa.roster_status IN ('ACT', 'INA')
             UNION
             SELECT tg.game_id, tg.team, dc.gsis_id
-            FROM (SELECT game_id, season, week, team FROM all_team_games WHERE season >= {STRICT_MIN_SEASON}) tg
+            FROM (SELECT game_id, season, week, team FROM team_games WHERE season >= {STRICT_MIN_SEASON}) tg
             JOIN dc_skill dc
               ON dc.game_id = tg.game_id AND dc.team = tg.team
             LEFT JOIN read_parquet('{sql_path(pwa_path)}') pwa
@@ -815,7 +765,7 @@ def _build_player_game_features_table(
                 coalesce(dc.is_listed_fullback, false) AS is_listed_fullback,
                 dc.dc_full_name
             FROM candidate_keys ck
-            JOIN all_team_games tg ON tg.game_id = ck.game_id AND tg.team = ck.team
+            JOIN team_games tg ON tg.game_id = ck.game_id AND tg.team = ck.team
             LEFT JOIN pwa_team_weeks ptw
               ON ptw.season = tg.season AND ptw.week = tg.week AND ptw.team = tg.team
             LEFT JOIN read_parquet('{sql_path(pwa_path)}') pwa
@@ -886,8 +836,7 @@ def _build_player_game_features_table(
                 CASE
                     WHEN pg.roster_position IN ('QB', 'RB', 'WR', 'TE') THEN pg.roster_position
                     WHEN dc.dc_classic_position IS NOT NULL THEN dc.dc_classic_position
-                    WHEN pg.snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                    WHEN pg.snap_count_position IN ('QB', 'WR', 'TE') THEN pg.snap_count_position
+                    ELSE {skill_position_sql("pg.snap_count_position")}
                 END AS hist_classic_position,
                 row_number() OVER (PARTITION BY pg.gsis_id ORDER BY atg.kickoff_utc, pg.game_id) AS player_game_seq,
                 CAST(coalesce(pg.offense_snaps, 0) AS DOUBLE) AS offense_snaps,
@@ -938,7 +887,7 @@ def _build_player_game_features_table(
                 CASE WHEN coalesce(pg.rushing_yards, 0) >= {rush_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_100_rush,
                 CASE WHEN coalesce(pg.receiving_yards, 0) >= {rec_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_100_rec
             FROM read_parquet('{sql_path(player_game_path)}') pg
-            JOIN all_team_games atg ON atg.game_id = pg.game_id AND atg.team = pg.team
+            JOIN team_games atg ON atg.game_id = pg.game_id AND atg.team = pg.team
             JOIN played_team_seq pts ON pts.game_id = pg.game_id AND pts.team = pg.team
             LEFT JOIN read_parquet('{sql_path(team_game_path)}') tg ON tg.game_id = pg.game_id AND tg.team = pg.team
             LEFT JOIN play_rz_player rzp ON rzp.game_id = pg.game_id AND rzp.gsis_id = pg.gsis_id
@@ -960,8 +909,7 @@ def _build_player_game_features_table(
                 offense_pct AS offense_pct_l1,
                 avg(offense_pct) OVER w3 AS offense_pct_l3,
                 avg(offense_pct) OVER w8 AS offense_pct_l8,
-                sum(offense_pct * pow(2.0, (player_game_seq - 120.0) / 4.0)) OVER w16
-                    / NULLIF(sum(pow(2.0, (player_game_seq - 120.0) / 4.0)) OVER w16, 0) AS offense_pct_ewma,
+                {_recent_games_weighted_average_sql("offense_pct")} AS offense_pct_ewma,
                 pass_attempts AS pass_attempts_l1,
                 avg(pass_attempts) OVER w3 AS pass_attempts_l3,
                 avg(pass_attempts) OVER w8 AS pass_attempts_l8,
@@ -995,8 +943,7 @@ def _build_player_game_features_table(
                 coalesce(target_share, 0.0) AS receiving_target_share_l1,
                 avg(coalesce(target_share, 0.0)) OVER w3 AS receiving_target_share_l3,
                 avg(coalesce(target_share, 0.0)) OVER w8 AS receiving_target_share_l8,
-                sum(coalesce(target_share, 0.0) * pow(2.0, (player_game_seq - 120.0) / 4.0)) OVER w16
-                    / NULLIF(sum(pow(2.0, (player_game_seq - 120.0) / 4.0)) OVER w16, 0) AS receiving_target_share_ewma,
+                {_recent_games_weighted_average_sql("coalesce(target_share, 0.0)")} AS receiving_target_share_ewma,
                 avg(receptions) OVER w3 AS receptions_l3,
                 avg(receptions) OVER w8 AS receptions_l8,
                 sum(receptions) OVER w8 / NULLIF(sum(targets) OVER w8, 0) AS catch_rate_l8,
@@ -1031,8 +978,7 @@ def _build_player_game_features_table(
                 dk_offense_points AS draftkings_offense_points_l1,
                 avg(dk_offense_points) OVER w3 AS draftkings_offense_points_l3,
                 avg(dk_offense_points) OVER w8 AS draftkings_offense_points_l8,
-                sum(dk_offense_points * pow(2.0, (player_game_seq - 120.0) / 4.0)) OVER w16
-                    / NULLIF(sum(pow(2.0, (player_game_seq - 120.0) / 4.0)) OVER w16, 0) AS draftkings_offense_points_ewma,
+                {_recent_games_weighted_average_sql("dk_offense_points")} AS draftkings_offense_points_ewma,
                 stddev_samp(dk_offense_points) OVER w8 AS draftkings_offense_points_std_l8,
                 max(dk_offense_points) OVER w8 AS draftkings_offense_points_max_l8,
                 avg(hit_300_pass) OVER w16 AS hit_300_pass_yd_rate_l16,
@@ -1072,7 +1018,7 @@ def _build_player_game_features_table(
                 c.game_id,
                 (coalesce(pg.offense_snaps, 0) > 0 OR coalesce(pg.has_stat_line, false)) AS was_active_offense
             FROM candidates c
-            JOIN all_team_games atg ON atg.game_id = c.game_id AND atg.team = c.team
+            JOIN team_games atg ON atg.game_id = c.game_id AND atg.team = c.team
             LEFT JOIN read_parquet('{sql_path(player_game_path)}') pg
               ON pg.game_id = c.game_id AND pg.gsis_id = c.gsis_id
             WHERE atg.is_played
@@ -1117,7 +1063,7 @@ def _build_player_game_features_table(
                 tg.week,
                 tg.kickoff_utc,
                 pts.team_played_seq AS last_team_seq
-            FROM (SELECT * FROM all_team_games WHERE season >= {STRICT_MIN_SEASON}) tg
+            FROM (SELECT * FROM team_games WHERE season >= {STRICT_MIN_SEASON}) tg
             ASOF LEFT JOIN played_team_seq pts
               ON pts.team = tg.team AND pts.kickoff_utc < tg.kickoff_utc
         ),

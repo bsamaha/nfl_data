@@ -27,6 +27,7 @@ from .sql import (
     WIND_IN_WEATHER_TEXT,
     depth_chart_slot_sql,
     normalize_franchise_code_sql,
+    skill_position_sql,
     snap_counts_with_player_sql,
     sql_path,
 )
@@ -682,12 +683,8 @@ def build_core_validation_checks(
                 skill_positions AS (
                     SELECT season,
                            CASE WHEN roster_position IN ('QB', 'RB', 'WR', 'TE') THEN roster_position END AS on_roster,
-                           CASE WHEN snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                                WHEN snap_count_position IN ('QB', 'WR', 'TE') THEN snap_count_position
-                           END AS in_snap_counts,
-                           CASE WHEN career_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                                WHEN career_position IN ('QB', 'WR', 'TE') THEN career_position
-                           END AS today
+                           {skill_position_sql("snap_count_position")} AS in_snap_counts,
+                           {skill_position_sql("career_position")} AS today
                     FROM rows_with_snap_counts
                 )
                 SELECT 'snap counts against the roster' AS comparison, season, count(*) AS rows_compared,

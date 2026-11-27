@@ -193,12 +193,23 @@ def offense_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "")
     )
 
 
+def _defense_fumble_return_tds_sql(p: str) -> str:
+    return f"({_sql_col(p, 'fumble_recovery_tds')} - {_sql_col(p, 'offensive_fumble_recovery_tds')})"
+
+
+def dst_touchdowns_sql(*, alias: str = "") -> str:
+    """DuckDB SQL expression for the touchdowns a DraftKings DST scores: defensive, fumble return and kick or punt
+    return touchdowns (`DOUBLE`)."""
+    p = _col_prefix(alias)
+    return f"({_sql_col(p, 'def_tds')} + {_defense_fumble_return_tds_sql(p)} + {_sql_col(p, 'special_teams_tds')})"
+
+
 def dst_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> str:
     """DuckDB SQL expression for DraftKings DST points (`NULL` when `points_allowed_excluding_offense` is NULL, non-finite, or negative)."""
     d = _resolve_rules(rules).dst
     p = _col_prefix(alias)
     pa_col = f"{p}points_allowed_excluding_offense"
-    dst_fr_tds = f"({_sql_col(p, 'fumble_recovery_tds')} - {_sql_col(p, 'offensive_fumble_recovery_tds')})"
+    dst_fr_tds = _defense_fumble_return_tds_sql(p)
     blocked_kicks = (
         f"({_sql_col(p, 'def_punt_blocks')} + {_sql_col(p, 'def_pat_blocks')} + {_sql_col(p, 'def_fg_blocks')})"
     )
