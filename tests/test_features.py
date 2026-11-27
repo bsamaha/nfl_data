@@ -11,10 +11,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import duckdb
+import fake_league
 import polars as pl
 import pytest
 import yaml
-from conftest import CliResult, filler, words, write_clean
+from conftest import CliResult, LeagueBuild, filler, words, write_clean
 
 from nfl_lake.checks import build_feature_validation_checks, run_checks
 from nfl_lake.core import build_core_tables
@@ -1289,6 +1290,17 @@ def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(t
     pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
     week2_rows = pf.filter((pl.col("gsis_id") == "00-BUFWR2") & (pl.col("week") == 2))
     assert week2_rows.select("game_id", "team").rows() == [("2025_02_MIA_NYJ", "NYJ")]
+
+
+def test_the_2015_lookback_counts_a_receiver_who_is_a_tight_end_today_as_a_receiver(league_build: LeagueBuild):
+    """Every 2015 receiver line is the same, POSITION_TODAY's too, so every team starts 2016 having allowed receivers
+    the same DraftKings points a game."""
+    team_features = pl.read_parquet(league_build.lake.features_dir / "team_game_features.parquet")
+    week_1 = team_features.filter((pl.col("season") == 2016) & (pl.col("week") == 1))
+    receiver_points_allowed = week_1["def_wr_draftkings_points_allowed_per_game_l8"]
+    assert week_1.height == len(fake_league.TEAMS)
+    assert receiver_points_allowed.n_unique() == 1
+    assert receiver_points_allowed.min() > 0
 
 
 def test_quarterback_traded_before_his_old_team_redraws_its_chart_is_not_its_expected_starter(lake: LakeStore):

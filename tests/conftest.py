@@ -1,4 +1,5 @@
-"""Shared fixtures: a fake nflverse on disk, an empty lake, a catalog builder, a command runner and a clean-file writer.
+"""Shared fixtures: a fake nflverse on disk, an empty lake, the generated league built once, a catalog builder, a
+command runner and a clean-file writer.
 
 The tests check what a run did: which files are on disk, what was fetched and published, which exit code came back.
 None of them matches the wording of a message, so each bad input has exactly one fault.
@@ -6,17 +7,24 @@ None of them matches the wording of a message, so each bad input has exactly one
 
 import os
 import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
+import fake_league
 import polars as pl
 import pytest
+import yaml
 from hypothesis import settings
 
 from nfl_lake.catalog import Catalog
 from nfl_lake.cli import main
+from nfl_lake.core import CoreBuildSummary, build_core_tables
+from nfl_lake.features import FeaturesBuildSummary, build_feature_tables
+from nfl_lake.ingest import run_update
 from nfl_lake.source import LocalFolderSource
-from nfl_lake.store import LakeStore
+from nfl_lake.store import LakeStore, compute_file_sha256
 
 # Hypothesis fails an example that runs long. The first polars call in a process does, so the limit is off.
 settings.register_profile("nfl_lake", deadline=None)
@@ -96,6 +104,35 @@ def upstream(tmp_path: Path) -> FakeUpstream:
 @pytest.fixture
 def lake(tmp_path: Path) -> LakeStore:
     return LakeStore(tmp_path / "lake")
+
+
+REPO_CATALOG = Path(__file__).parents[1] / "catalog" / "datasets.yml"
+
+
+@dataclass(frozen=True)
+class LeagueBuild:
+    lake: LakeStore
+    core: CoreBuildSummary
+    features: FeaturesBuildSummary
+
+
+def _checksums_of_files_under(root_dir: Path) -> dict[Path, str]:
+    return {path: compute_file_sha256(path) for path in sorted(root_dir.rglob("*")) if path.is_file()}
+
+
+@pytest.fixture(scope="session")
+def league_build(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LeagueBuild]:
+    root = tmp_path_factory.mktemp("league")
+    fake_league.league_files().write_upstream(root / "upstream")
+    catalog_spec = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))
+    for dataset_name in fake_league.DATASETS_NOT_GENERATED:
+        del catalog_spec["datasets"][dataset_name]
+    lake = LakeStore(root / "lake")
+    run_update(Catalog.model_validate(catalog_spec), LocalFolderSource(root / "upstream"), lake)
+    build = LeagueBuild(lake=lake, core=build_core_tables(lake), features=build_feature_tables(lake))
+    published = _checksums_of_files_under(lake.root_dir)
+    yield build
+    assert _checksums_of_files_under(lake.root_dir) == published, "a test wrote to the league every test shares"
 
 
 def make_catalog(**datasets: dict) -> Catalog:
