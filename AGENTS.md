@@ -24,7 +24,7 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 - `git config core.hooksPath .githooks`, once per clone; worktrees share it. Before each commit the hook runs `ruff format --check`, `ruff check` and the tests. It stops a commit made on `master`, or one made while files on disk differ from what is staged. `uv run ruff format` lays the code out.
 - `uv run python -m nfl_lake update --dry-run` shows what a run would fetch and rebuild, and writes nothing.
 - `uv run python -m nfl_lake build-core --dry-run` builds and checks the core tables from the real clean layer and prints what would change against the published ones. It is safe for a reviewer: it publishes nothing, takes the lake lock while it runs, and builds in `data/_staging/`, which it empties before and after.
-- `uv run python -m nfl_lake status` says whether the published core was built from the current clean files and the current `nfl_lake` code.
+- `uv run python -m nfl_lake status` says whether the published core was built from the current clean files and the current core code (every `nfl_lake` module but `features.py`).
 
 ## Windows and sandboxes
 
@@ -38,14 +38,15 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 
 - Keep the repo small. Add a file, dependency, option or helper only when something needs it now, and delete what nothing uses.
 - Names say what a thing is: no abbreviations a reader has to guess. Words invented in a chat ("Strategy 1", "Option A", "Tier 2", "Stage 4", "checkbook") do not go in code or docs, because the reader has not seen the chat. Name what the thing does. `tests/test_rules_for_docs.py` fails on these words and on local file paths.
-- Keep comments to external upstream or library quirks that the code cannot show (prefer pointing to `docs/DATA_VERIFICATION.md`), public docstrings, and rule-specific suppressions that guard real correctness. Do not use a comment to explain confusing internal code or warn "do not remove": refactor the code or encode the rule in `nfl_lake/checks.py` or `tests/`, and run the `no-comments` skill on your branch diff before committing or handing off.
+- Keep comments to external upstream or library quirks that the code cannot show (prefer pointing to `docs/DATA_VERIFICATION.md`), public docstrings, and rule-specific suppressions that guard real correctness. Do not use a comment to explain confusing internal code or warn "do not remove": refactor the code or encode the rule in `nfl_lake/checks.py`, `nfl_lake/features.py` or `tests/`, and run the `no-comments` skill on your branch diff before committing or handing off.
 - Measure before you claim. A statement about upstream or GitHub behaviour, about atomicity, or about a speed-up goes in only with a measurement on real files. Label an inference as one.
 - Leave out numbers that go stale by themselves, such as test counts, run times and download sizes. A measured number about the data says what it was measured on.
 - Tests assert outcomes: files on disk, which files were fetched or rebuilt, counts, exit codes. `tests/test_rules_for_tests.py` fails a test that pins message wording, reads log lines, patches or mocks anything, or reaches for a private name, and says what to do instead. When you correct a test for a new reason, add the reason there.
 - Add a test for a promise to a user or a scheduler, or for a bug that happened. Do not add one per guard, per surviving mutation, or for an input nothing produces.
 - A test that needs a collaborator to misbehave passes one in: `GitHubReleasesSource` takes the function that performs its HTTP requests, and `tests/test_source_github.py` passes one that answers from memory.
 - Test a promise through the command or function a user calls. For a part that only computes (key rules, option parsing, file matching), write a Hypothesis property in `tests/test_properties.py`.
-- A new column or a new source of rows gets a check, in `nfl_lake/checks.py`, on what its values mean on the real lake, not only that they are filled in. The worst bugs so far passed every fill, key and diff check: Super Bowl players listed under the other team, and early injury times in Pacific time labelled UTC. Checks that caught them: teams agree within a game, report times fall in the afternoon.
+- A new column or a new source of rows gets a check on what its values mean on the real lake, not only that they are filled in. The worst bugs so far passed every fill, key and diff check: Super Bowl players listed under the other team, and early injury times in Pacific time labelled UTC. Checks that caught them: teams agree within a game, report times fall in the afternoon.
+- A core table's check goes in `nfl_lake/checks.py` and a feature table's in `nfl_lake/features.py`, as does any other code that only the feature build runs. The code fingerprint a core build records leaves `features.py` out, so editing that file leaves core current; an edit to any other module of `nfl_lake/` makes `status` say core was built by other code and `sync` rebuild it.
 - Check a change to ingest on real files: point `NFL_LAKE_ROOT` at a scratch folder and run `update --datasets injuries --seasons 2026`. Check a change to the core tables with `build-core --dry-run` and read its change report. A row or column that changed without a reason you can name is a bug.
 - Use the newest Python and package versions; hold one back only for a reason you have tested.
 - When behaviour changes, update `README.md`, the header of `catalog/datasets.yml` and `docs/SOURCE_INVENTORY.md` in the same commit.
@@ -78,8 +79,8 @@ Do not raise these again in a review:
   - `cli.py`: the commands.
   - `ingest.py`: update, verify, status.
   - `core.py`: builds and verifies the core tables.
-  - `features.py`: builds and verifies the point-in-time DraftKings Classic feature and target tables.
-  - `checks.py`: the DuckDB check runner and the clean-layer, core, and feature checks.
+  - `features.py`: builds, checks and verifies the point-in-time DraftKings Classic feature and target tables.
+  - `checks.py`: the DuckDB check runner and the clean-layer and core checks.
   - `changes.py`: what a core or feature build changes against the published tables.
   - `sql.py`: shared DuckDB SQL helpers and constants used by `core`, `features`, `checks`, and `changes`.
   - `query.py`: read-only UTC DuckDB view catalog (`core`, `features`, `clean`, `set_aside`), `query`, and `profile`.

@@ -72,6 +72,7 @@ _WINDOWS_RESERVED_STEMS = frozenset(
     {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 )
 _SNAPSHOT_MANIFEST_FILES = ("core_state.json", "ingest_manifest.json", "quality_report.json")
+_PACKAGE_DIR = Path(__file__).parent
 
 LakeRelativePath = str
 Sha256Hex = str
@@ -86,12 +87,24 @@ def compute_file_sha256(file_path: Path) -> str:
         return hashlib.file_digest(file_handle, "sha256").hexdigest()
 
 
-def hash_lake_code() -> str:
-    """One SHA-256 over the `nfl_lake` modules, the same in every checkout of the same code."""
+def _hash_modules(module_paths: list[Path]) -> str:
     digest = hashlib.sha256()
-    for module_path in sorted(Path(__file__).parent.glob("*.py")):
+    for module_path in sorted(module_paths):
         digest.update(module_path.name.encode() + b"\0" + module_path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return digest.hexdigest()
+
+
+def hash_core_code(package_dir: Path = _PACKAGE_DIR) -> str:
+    """One SHA-256 over the modules a core build runs, the same in every checkout of the same code.
+
+    `features.py` is left out, so editing it leaves core current.
+    """
+    return _hash_modules([path for path in package_dir.glob("*.py") if path.name != "features.py"])
+
+
+def hash_features_code(package_dir: Path = _PACKAGE_DIR) -> str:
+    """One SHA-256 over every `nfl_lake` module: a feature build runs `features.py` and the core code it imports."""
+    return _hash_modules(list(package_dir.glob("*.py")))
 
 
 def validate_snapshot_id(snapshot_id: str) -> str:

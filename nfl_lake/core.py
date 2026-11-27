@@ -63,7 +63,7 @@ from .store import (
     TableQualityRecord,
     compute_file_sha256,
     format_utc_iso,
-    hash_lake_code,
+    hash_core_code,
     recover_interrupted_core_publish,
     replace_with_retry,
     utc_now,
@@ -1446,8 +1446,11 @@ def list_changed_clean_inputs(lake: LakeStore, core_state: CoreState) -> list[st
 
 
 def core_was_built_by_this_code(core_state: CoreState) -> bool:
-    """False when the published core tables came from other `nfl_lake` code, so a build now could publish others."""
-    return core_state.code_sha256 == hash_lake_code()
+    """False when other core code built the published core tables, so a build now could publish others.
+
+    The core code is every `nfl_lake` module but `features.py`, which only the feature build runs.
+    """
+    return core_state.code_sha256 == hash_core_code()
 
 
 def _publish_staged_core(
@@ -1755,7 +1758,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
                     )
                     for spec in CORE_TABLE_SPECS
                 },
-                code_sha256=hash_lake_code(),
+                code_sha256=hash_core_code(),
             )
             quality_report = _assemble_quality_report(run_id, combined_report, table_profiles or {}, table_changes)
             _publish_staged_core(lake, staged_core_dir, core_state, quality_report)

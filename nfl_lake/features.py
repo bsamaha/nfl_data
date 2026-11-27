@@ -24,7 +24,7 @@ from pathlib import Path
 import duckdb
 
 from .changes import SAME_FLOAT_TOLERANCE, TableChange, compare_table, format_table_change
-from .checks import CheckReport, build_feature_validation_checks, format_check_outcome, run_checks
+from .checks import CheckReport, DataCheck, format_check_outcome, run_checks
 from .core import CORE_TABLE_SPECS, find_core_damage
 from .draftkings import DEFAULT_DRAFTKINGS_PATH, dst_points_sql, load_draftkings_rules, offense_points_sql
 from .sql import STRICT_MIN_SEASON, clean_text_sql, sql_path
@@ -38,7 +38,7 @@ from .store import (
     TableQualityRecord,
     compute_file_sha256,
     format_utc_iso,
-    hash_lake_code,
+    hash_features_code,
     list_changed_core_inputs,
     recover_interrupted_features_publish,
     recovery_restores_recorded_features,
@@ -176,7 +176,7 @@ def _hash_core_inputs(lake: LakeStore) -> dict[str, str]:
 def features_was_built_by_this_code(
     features_state: FeaturesState, draftkings_path: Path = DEFAULT_DRAFTKINGS_PATH
 ) -> bool:
-    if features_state.code_sha256 != hash_lake_code():
+    if features_state.code_sha256 != hash_features_code():
         return False
     try:
         dk_sha = compute_file_sha256(draftkings_path)
@@ -1468,6 +1468,392 @@ def _build_player_game_features_table(
     return _write_feature_parquet(connection, query, staged_features_dir / "player_game_features.parquet")
 
 
+_FORBIDDEN_FEATURE_COLUMNS = frozenset(
+    {
+        "home_score",
+        "away_score",
+        "points_scored",
+        "points_allowed",
+        "result",
+        "total",
+        "overtime",
+        "box_scores_add_up",
+        "temp",
+        "wind",
+        "home_qb_id",
+        "away_qb_id",
+        "roster_status",
+        "career_position",
+        "latest_team",
+        "years_of_experience",
+    }
+)
+_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
+    {
+        "def_draftkings_dst_points_per_game_l3",
+        "def_draftkings_dst_points_per_game_l8",
+        "def_draftkings_dst_points_per_game_season",
+        "def_fumble_recoveries_per_game_l8",
+        "def_interceptions_per_game_l8",
+        "def_sacks_per_game_l3",
+        "def_sacks_per_game_season",
+        "def_takeaways_per_game_l3",
+        "def_takeaways_per_game_season",
+        "def_td_and_safety_events_per_game_l16",
+        "def_te_draftkings_points_allowed_per_game_season",
+        "off_goalline_plays_per_game_l8",
+    }
+)
+_LEAGUE_MEAN_BAND_FLOOR = 0.75
+_SEASON_WINDOW_GAMES_HELD_TO_THE_BAND = 3
+
+
+def _parquet_column_types(connection: duckdb.DuckDBPyConnection, parquet_path: str) -> dict[str, str]:
+    rows = connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{parquet_path}')").fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def _any_nonfinite_sql(columns: list[str]) -> str:
+    return " OR ".join(f'("{col}" IS NOT NULL AND NOT isfinite("{col}"))' for col in columns)
+
+
+def build_feature_validation_checks(
+    features_dir: Path,
+    core_dir: Path,
+    table_keys: Mapping[str, Sequence[str]],
+    *,
+    draftkings_path: Path = DEFAULT_DRAFTKINGS_PATH,
+    connection: duckdb.DuckDBPyConnection,
+) -> list[DataCheck]:
+    """Publish-time validation and anti-leakage checks on staged or published `data/features/` tables."""
+    team_features = sql_path(features_dir / "team_game_features.parquet")
+    player_features = sql_path(features_dir / "player_game_features.parquet")
+    table_paths = {
+        "team_game_features": team_features,
+        "player_game_features": player_features,
+    }
+    if set(table_keys) != set(table_paths):
+        raise ValueError(f"table_keys {sorted(table_keys)} does not match {sorted(table_paths)}")
+
+    core_game = sql_path(core_dir / "game.parquet")
+    core_player_game = sql_path(core_dir / "player_game.parquet")
+
+    dk_rules = load_draftkings_rules(draftkings_path)
+    dk_off_pg_sql = offense_points_sql(dk_rules, alias="pg")
+
+    tf_cols = _parquet_column_types(connection, team_features)
+    pf_cols = _parquet_column_types(connection, player_features)
+    tf_floats = [col for col, col_type in tf_cols.items() if col_type in ("FLOAT", "DOUBLE")]
+    pf_floats = [col for col, col_type in pf_cols.items() if col_type in ("FLOAT", "DOUBLE")]
+    tf_per_game = [col for col in tf_cols if "_per_game_" in col]
+    unsteady_per_game_sql = ", ".join(f"'{col}'" for col in sorted(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN))
+    per_game_league_mean_ratios = f"""
+        WITH team_rows AS (
+            SELECT *,
+                   count(*) FILTER (WHERE is_played) OVER (
+                       PARTITION BY season, team ORDER BY kickoff_utc, game_id
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                   ) AS games_played_earlier_this_season
+            FROM read_parquet('{team_features}')
+        ),
+        weekly_league_means AS (
+            SELECT season, week,
+                   min(games_played_earlier_this_season) AS fewest_games_played_earlier,
+                   max(games_played_earlier_this_season) AS most_games_played_earlier,
+                   bool_or(is_played) AS a_game_was_played,
+                   {", ".join(f'avg("{col}") AS "{col}"' for col in tf_per_game)}
+            FROM team_rows
+            GROUP BY season, week
+            HAVING count(*) >= 20
+        ),
+        league_means AS (
+            SELECT *,
+                   column_name NOT IN ({unsteady_per_game_sql}) AND (
+                       NOT ends_with(column_name, '_season')
+                       OR fewest_games_played_earlier >= {_SEASON_WINDOW_GAMES_HELD_TO_THE_BAND}
+                   ) AS held_to_the_band
+            FROM weekly_league_means
+            UNPIVOT INCLUDE NULLS (
+                league_mean FOR column_name IN (COLUMNS(* EXCLUDE (
+                    season, week, fewest_games_played_earlier, most_games_played_earlier, a_game_was_played
+                )))
+            )
+        ),
+        reference_means AS (
+            SELECT seasons.season, held.column_name, median(held.league_mean) AS reference_league_mean
+            FROM (SELECT DISTINCT season FROM league_means) seasons
+            JOIN league_means held
+              ON held.held_to_the_band AND held.season BETWEEN seasons.season - 2 AND seasons.season
+            GROUP BY seasons.season, held.column_name
+        ),
+        league_mean_ratios AS (
+            SELECT lm.*, r.reference_league_mean, lm.league_mean / r.reference_league_mean AS ratio_to_reference
+            FROM league_means lm
+            LEFT JOIN reference_means r USING (season, column_name)
+        )
+    """
+
+    forbidden_found = sorted(
+        f"{table_name}.{col}"
+        for table_name, cols in (("team_game_features", tf_cols), ("player_game_features", pf_cols))
+        for col in cols
+        if col in _FORBIDDEN_FEATURE_COLUMNS
+    )
+    forbidden_sql = (
+        " UNION ALL ".join(f"SELECT '{item}' AS forbidden_column" for item in forbidden_found)
+        if forbidden_found
+        else "SELECT CAST(NULL AS VARCHAR) AS forbidden_column WHERE false"
+    )
+
+    return [
+        DataCheck(
+            name="features_one_game_per_player_week",
+            severity="error",
+            description="No player has player_game_features rows in two games of the same week",
+            query=f"""
+                SELECT season, week, gsis_id, list(game_id ORDER BY game_id) AS game_ids
+                FROM read_parquet('{player_features}')
+                GROUP BY season, week, gsis_id
+                HAVING count(*) > 1
+            """,
+        ),
+        DataCheck(
+            name="features_offensive_snap_takers_on_active_roster",
+            severity="error",
+            description="In each season with >= 200 played player_game_features rows, at most 0.5% of them have on_active_roster false and an offensive snap (core.player_game.offense_snaps > 0)",
+            query=f"""
+                SELECT pf.season, count(*) AS played_rows,
+                       count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false))
+                           AS snap_takers_off_the_active_roster
+                FROM read_parquet('{player_features}') pf
+                LEFT JOIN read_parquet('{core_player_game}') pg USING (game_id, gsis_id)
+                WHERE pf.is_played
+                GROUP BY pf.season
+                HAVING count(*) >= 200
+                   AND count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false)) > 0.005 * count(*)
+            """,
+        ),
+        DataCheck(
+            name="features_no_post_kickoff_columns_exposed",
+            severity="error",
+            description="No post-kickoff game column or today-snapshot player/roster status column is exposed in feature tables",
+            query=forbidden_sql,
+        ),
+        DataCheck(
+            name="features_candidate_recall_of_dk_points",
+            severity="error",
+            description="Per season with >= 100 played skill rows, player_game_features captures >= 99.8% (2016) and >= 99.95% (2017+) of realized skill DraftKings points",
+            query=f"""
+                WITH pg_skill AS (
+                    SELECT pg.season, pg.game_id, pg.gsis_id, {dk_off_pg_sql} AS dk_pts
+                    FROM read_parquet('{core_player_game}') pg
+                    JOIN read_parquet('{core_game}') g USING (game_id)
+                    WHERE pg.season >= {STRICT_MIN_SEASON}
+                      AND coalesce(g.box_scores_add_up, false)
+                      AND pg.roster_position IN ('QB', 'RB', 'WR', 'TE')
+                ),
+                by_season AS (
+                    SELECT p.season,
+                           count(*) AS skill_rows,
+                           sum(p.dk_pts) AS total_pts,
+                           sum(p.dk_pts) FILTER (WHERE pf.gsis_id IS NOT NULL) AS captured_pts
+                    FROM pg_skill p
+                    LEFT JOIN read_parquet('{player_features}') pf USING (game_id, gsis_id)
+                    GROUP BY p.season
+                )
+                SELECT season, skill_rows, round(total_pts, 2) AS total_pts, round(captured_pts, 2) AS captured_pts
+                FROM by_season
+                WHERE skill_rows >= 100
+                  AND total_pts > 0
+                  AND captured_pts / total_pts < CASE WHEN season = 2016 THEN 0.998 ELSE 0.9995 END
+            """,
+        ),
+        DataCheck(
+            name="features_no_nonfinite_floats_and_valid_ranges",
+            severity="error",
+            description="Zero NaN/Inf across all float feature columns, and bounded rate/probability features lie in [0, 1]",
+            query=f"""
+                SELECT 'team_nonfinite' AS check_kind, game_id, team AS entity_id
+                FROM read_parquet('{team_features}')
+                WHERE {_any_nonfinite_sql(tf_floats)}
+                UNION ALL
+                SELECT 'player_nonfinite', game_id, gsis_id
+                FROM read_parquet('{player_features}')
+                WHERE {_any_nonfinite_sql(pf_floats)}
+                UNION ALL
+                SELECT 'team_bounds', game_id, team
+                FROM read_parquet('{team_features}')
+                WHERE (team_vig_free_win_probability IS NOT NULL AND team_vig_free_win_probability NOT BETWEEN 0.0 AND 1.0)
+                   OR (off_neutral_pass_rate_l8 IS NOT NULL AND off_neutral_pass_rate_l8 NOT BETWEEN 0.0 AND 1.0)
+                   OR (off_sack_rate_suffered_l8 IS NOT NULL AND off_sack_rate_suffered_l8 NOT BETWEEN 0.0 AND 1.0)
+                   OR (def_sack_rate_forced_l8 IS NOT NULL AND def_sack_rate_forced_l8 NOT BETWEEN 0.0 AND 1.0)
+                UNION ALL
+                SELECT 'player_bounds', game_id, gsis_id
+                FROM read_parquet('{player_features}')
+                WHERE (prior_candidate_active_rate_l8 IS NOT NULL AND prior_candidate_active_rate_l8 NOT BETWEEN 0.0 AND 1.0)
+                   OR (offense_pct_l8 IS NOT NULL AND offense_pct_l8 NOT BETWEEN 0.0 AND 1.000001)
+                   OR (offense_pct_ewma IS NOT NULL AND offense_pct_ewma NOT BETWEEN 0.0 AND 1.000001)
+                   OR (completion_pct_l8 IS NOT NULL AND completion_pct_l8 NOT BETWEEN 0.0 AND 1.0)
+                   OR (catch_rate_l8 IS NOT NULL AND catch_rate_l8 NOT BETWEEN 0.0 AND 1.000001)
+                   OR (team_carry_share_l8 IS NOT NULL AND team_carry_share_l8 NOT BETWEEN 0.0 AND 1.000001)
+            """,
+        ),
+        DataCheck(
+            name="features_week5_plus_rolling_coverage",
+            severity="error",
+            description=(
+                "In every season with 200+ played team_game_features rows from week 5, off_plays_per_game_l8 and "
+                "def_draftkings_dst_points_per_game_l8 are filled on all of them, and in every season with 200+ played "
+                "player_game_features rows from week 5 of listed starters on the active roster not ruled Out or "
+                "Doubtful, offense_pct_l8 and draftkings_offense_points_l8 are both filled on at least 90% of them"
+            ),
+            query=f"""
+                SELECT 'team_wk5_nulls' AS scope, season, count(*) AS rows_checked,
+                       count(*) FILTER (
+                           WHERE off_plays_per_game_l8 IS NULL OR def_draftkings_dst_points_per_game_l8 IS NULL
+                       ) AS missing_rows
+                FROM read_parquet('{team_features}')
+                WHERE week >= 5 AND is_played
+                GROUP BY season
+                HAVING count(*) >= 200 AND missing_rows > 0
+                UNION ALL
+                SELECT 'starter_wk5_nulls', season, count(*),
+                       count(*) FILTER (WHERE offense_pct_l8 IS NULL OR draftkings_offense_points_l8 IS NULL)
+                FROM read_parquet('{player_features}')
+                WHERE week >= 5 AND is_played AND is_listed_starter AND on_active_roster
+                  AND coalesce(report_status, '') NOT IN ('Out', 'Doubtful')
+                GROUP BY season
+                HAVING count(*) >= 200
+                   AND count(*) FILTER (WHERE offense_pct_l8 IS NULL OR draftkings_offense_points_l8 IS NULL) > 0.10 * count(*)
+            """,
+        ),
+        DataCheck(
+            name="features_per_game_league_means_near_their_median",
+            severity="error",
+            description=(
+                "On every (season, week) with 20+ team_game_features rows, the league mean of each rolling *_per_game_* "
+                "column is filled (a _season window's in a week whose every team played a game earlier that season, "
+                "and it is empty in a week whose no team did), and for each column held to the band it lies between "
+                f"{_LEAGUE_MEAN_BAND_FLOOR} and 1/{_LEAGUE_MEAN_BAND_FLOOR} times its reference, the median of the "
+                "column's weekly league means held to the band in that season and the two before it, so a lake's first "
+                "season is compared with itself and its second with the first two. A _season window "
+                f"is held to the band from the week whose every team played {_SEASON_WINDOW_GAMES_HELD_TO_THE_BAND} "
+                f"games earlier that season. The {len(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN)} columns of "
+                "_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN in nfl_lake/features.py are not held to the band, as "
+                "their weekly ratio to the reference did not stay 4 standard deviations inside it when measured "
+                "(docs/DATA_VERIFICATION.md 3.4); features_per_game_league_means_four_sd_inside_the_band lists a held "
+                "column whose ratio no longer does"
+            ),
+            query=f"""
+                {per_game_league_mean_ratios}
+                SELECT season, week, column_name, round(league_mean, 3) AS league_mean,
+                       round(reference_league_mean, 3) AS reference_league_mean
+                FROM league_mean_ratios
+                WHERE CASE
+                    WHEN held_to_the_band THEN league_mean IS NULL
+                        OR league_mean NOT BETWEEN {_LEAGUE_MEAN_BAND_FLOOR} * reference_league_mean
+                                               AND reference_league_mean / {_LEAGUE_MEAN_BAND_FLOOR}
+                    WHEN NOT ends_with(column_name, '_season') OR fewest_games_played_earlier > 0
+                        THEN league_mean IS NULL
+                    WHEN most_games_played_earlier = 0 THEN league_mean IS NOT NULL
+                    ELSE false
+                END
+                ORDER BY season, week, column_name
+            """,
+        ),
+        DataCheck(
+            name="features_per_game_league_means_four_sd_inside_the_band",
+            severity="warn",
+            description=(
+                "For each column features_per_game_league_means_near_their_median holds to the band, the band's limits "
+                "lie at least 4 standard deviations of the column's weekly ratio to its reference from that ratio's "
+                "mean, over the weeks held to the band in which a game was played (a week with none repeats each "
+                "team's latest window). A _season window's weeks are judged in groups by the games every team played "
+                "earlier that season (1, 2, 3 to 6, 7 or more), as a mean over fewer games spreads more"
+            ),
+            query=f"""
+                {per_game_league_mean_ratios},
+                played_weeks_held AS (
+                    SELECT column_name, ratio_to_reference,
+                           CASE
+                               WHEN NOT ends_with(column_name, '_season') THEN NULL
+                               WHEN fewest_games_played_earlier >= 7 THEN '7 or more'
+                               WHEN fewest_games_played_earlier >= 3 THEN '3 to 6'
+                               ELSE fewest_games_played_earlier::VARCHAR
+                           END AS games_every_team_played_earlier
+                    FROM league_mean_ratios
+                    WHERE held_to_the_band AND a_game_was_played
+                )
+                SELECT column_name, games_every_team_played_earlier, count(ratio_to_reference) AS weeks_held,
+                       round(avg(ratio_to_reference), 3) AS mean_ratio,
+                       round(stddev_samp(ratio_to_reference), 4) AS sd_of_ratio,
+                       round((avg(ratio_to_reference) - {_LEAGUE_MEAN_BAND_FLOOR}) / stddev_samp(ratio_to_reference), 2)
+                           AS sds_above_the_floor,
+                       round((1 / {_LEAGUE_MEAN_BAND_FLOOR} - avg(ratio_to_reference)) / stddev_samp(ratio_to_reference), 2)
+                           AS sds_below_the_ceiling
+                FROM played_weeks_held
+                GROUP BY column_name, games_every_team_played_earlier
+                HAVING least(avg(ratio_to_reference) - {_LEAGUE_MEAN_BAND_FLOOR},
+                             1 / {_LEAGUE_MEAN_BAND_FLOOR} - avg(ratio_to_reference))
+                       < 4 * stddev_samp(ratio_to_reference)
+                ORDER BY column_name, games_every_team_played_earlier
+            """,
+        ),
+        DataCheck(
+            name="features_expected_qb_pregame_integrity",
+            severity="error",
+            description="expected_starting_qb_id matches the actual starter in >= 88% of played team-games (>= 200 games), and in at most 60% of the 2016-2024 team-games whose starter differs from the team's previous game that season (>= 100 games), of which a pick made before kickoff gets about half",
+            query=f"""
+                WITH played_qbs AS (
+                    SELECT tf.game_id, tf.season, tf.week, tf.team, tf.kickoff_utc,
+                           tf.expected_starting_qb_id,
+                           CASE WHEN tf.is_designated_home THEN g.home_qb_id ELSE g.away_qb_id END AS actual_qb_id
+                    FROM read_parquet('{team_features}') tf
+                    JOIN read_parquet('{core_game}') g USING (game_id)
+                    WHERE tf.is_played
+                ),
+                with_prev AS (
+                    SELECT *,
+                           lag(actual_qb_id) OVER (PARTITION BY season, team ORDER BY kickoff_utc, game_id) AS prev_qb_id
+                    FROM played_qbs
+                )
+                SELECT 'low_overall_accuracy' AS issue, count(*) AS games,
+                       count(*) FILTER (WHERE expected_starting_qb_id = actual_qb_id) AS matched
+                FROM with_prev
+                HAVING count(*) >= 200
+                   AND count(*) FILTER (WHERE expected_starting_qb_id = actual_qb_id) < 0.88 * count(*)
+                UNION ALL
+                SELECT 'weekly_era_switch_leakage', count(*),
+                       count(*) FILTER (WHERE expected_starting_qb_id = actual_qb_id)
+                FROM with_prev
+                WHERE season BETWEEN 2016 AND 2024
+                  AND prev_qb_id IS NOT NULL AND actual_qb_id != prev_qb_id
+                HAVING count(*) >= 100
+                   AND count(*) FILTER (WHERE expected_starting_qb_id = actual_qb_id) > 0.60 * count(*)
+            """,
+        ),
+        DataCheck(
+            name="features_expected_starting_qb_agrees_across_tables",
+            severity="error",
+            description="The player_game_features rows of a team-game with is_expected_starting_qb true are exactly the one row of its team_game_features expected_starting_qb_id, and none when that is empty",
+            query=f"""
+                WITH flagged AS (
+                    SELECT game_id, team, list(gsis_id ORDER BY gsis_id) AS flagged_gsis_ids
+                    FROM read_parquet('{player_features}')
+                    WHERE is_expected_starting_qb
+                    GROUP BY game_id, team
+                )
+                SELECT game_id, team, tf.expected_starting_qb_id, f.flagged_gsis_ids
+                FROM read_parquet('{team_features}') tf
+                FULL OUTER JOIN flagged f USING (game_id, team)
+                WHERE f.flagged_gsis_ids IS DISTINCT FROM
+                      CASE WHEN tf.expected_starting_qb_id IS NOT NULL THEN [tf.expected_starting_qb_id] END
+                ORDER BY game_id, team
+            """,
+        ),
+    ]
+
+
 FEATURE_TABLE_SPECS: tuple[FeatureTableSpec, ...] = (
     FeatureTableSpec(
         name="team_game_features",
@@ -1685,7 +2071,7 @@ def build_feature_tables(
         try:
             core_inputs = _hash_core_inputs(lake)
             draftkings_sha256 = compute_file_sha256(draftkings_path)
-            code_sha256 = hash_lake_code()
+            code_sha256 = hash_features_code()
             rebuilt_from_published_inputs = published_state is not None and (
                 published_state.core_inputs,
                 published_state.code_sha256,

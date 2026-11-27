@@ -14,7 +14,7 @@ import polars as pl
 import pytest
 import yaml
 
-from nfl_lake.checks import build_feature_validation_checks, run_checks
+from nfl_lake.checks import run_checks
 from nfl_lake.cli import main
 from nfl_lake.core import build_core_tables
 from nfl_lake.features import (
@@ -22,6 +22,7 @@ from nfl_lake.features import (
     FEATURE_TABLE_NAMES,
     FeaturesBuildFailed,
     build_feature_tables,
+    build_feature_validation_checks,
     features_needs_rebuild,
     verify_feature_tables,
 )
