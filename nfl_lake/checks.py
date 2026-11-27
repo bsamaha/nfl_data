@@ -2228,7 +2228,8 @@ def build_feature_validation_checks(
             severity="error",
             description=(
                 "On every (season, week) with 20+ team_game_features rows, the league mean of each rolling *_per_game_* "
-                "column lies within a factor of 4/3 of that column's median weekly league mean"
+                "column is filled (a _season window's in week 1 apart) and lies within a factor of 4/3 of that column's "
+                "median weekly league mean"
             ),
             query=f"""
                 WITH weekly_league_means AS (
@@ -2238,8 +2239,8 @@ def build_feature_validation_checks(
                     HAVING count(*) >= 20
                 ),
                 league_means AS (
-                    UNPIVOT weekly_league_means ON COLUMNS(* EXCLUDE (season, week))
-                    INTO NAME column_name VALUE league_mean
+                    FROM weekly_league_means
+                    UNPIVOT INCLUDE NULLS (league_mean FOR column_name IN (COLUMNS(* EXCLUDE (season, week))))
                 ),
                 medians AS (
                     SELECT column_name, median(league_mean) AS median_league_mean
@@ -2251,6 +2252,7 @@ def build_feature_validation_checks(
                 FROM league_means lm
                 JOIN medians m USING (column_name)
                 WHERE lm.league_mean NOT BETWEEN 0.75 * m.median_league_mean AND m.median_league_mean / 0.75
+                   OR (lm.league_mean IS NULL AND NOT (lm.week = 1 AND ends_with(lm.column_name, '_season')))
                 ORDER BY lm.season, lm.week, lm.column_name
             """,
         ),
