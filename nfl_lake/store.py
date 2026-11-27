@@ -635,8 +635,14 @@ def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
 
 def recovery_restores_recorded_features(lake: LakeStore) -> bool:
     """True when `recover_interrupted_features_publish` would put back `_features_backup/` and it holds every file
-    `features_state.json` records, so that `features/` is intact once the recovery has run."""
-    if not lake.features_backup_dir.exists() or not _holds_recorded_features(lake, lake.features_backup_dir):
+    `features_state.json` records and no other parquet file at its top level, so that `features/` is intact once the
+    recovery has run."""
+    backup_dir = lake.features_backup_dir
+    if not backup_dir.exists() or not _holds_recorded_features(lake, backup_dir):
+        return False
+    recorded = {rel_path for table in lake.load_features_state().tables.values() for rel_path in table.files}
+    top_level = {lake.relative_posix_path(lake.features_dir / path.name) for path in backup_dir.glob("*.parquet")}
+    if not top_level <= recorded:
         return False
     return not lake.features_dir.exists() or not _holds_recorded_features(lake, lake.features_dir)
 
