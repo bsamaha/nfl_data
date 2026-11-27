@@ -1591,7 +1591,7 @@ def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_noth
     _populate_multiweek_lake(lake)
     build_feature_tables(lake)
     team_path = lake.features_dir / "team_game_features.parquet"
-    pl.read_parquet(team_path).with_columns(pl.col("total_line") + 1.0).write_parquet(team_path)
+    pl.read_parquet(team_path).with_columns(pl.col("total_line") * (1 + 1e-15)).write_parquet(team_path)
     edited_bytes = team_path.read_bytes()
     features_state = lake.load_features_state()
     team_record = features_state.tables["team_game_features"]

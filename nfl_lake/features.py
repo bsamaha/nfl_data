@@ -23,7 +23,7 @@ from pathlib import Path
 
 import duckdb
 
-from .changes import TableChange, compare_table, format_table_change
+from .changes import SAME_FLOAT_TOLERANCE, TableChange, compare_table, format_table_change
 from .checks import CheckReport, build_feature_validation_checks, format_check_outcome, run_checks
 from .core import CORE_TABLE_SPECS, find_core_damage
 from .draftkings import DEFAULT_DRAFTKINGS_PATH, dst_points_sql, load_draftkings_rules, offense_points_sql
@@ -1582,7 +1582,7 @@ def _assemble_quality_report(
 
 
 def _compare_with_published(
-    connection: duckdb.DuckDBPyConnection, lake: LakeStore, staged_features_dir: Path
+    connection: duckdb.DuckDBPyConnection, lake: LakeStore, staged_features_dir: Path, *, float_tolerance: float
 ) -> list[TableChange] | None:
     if not lake.features_dir.exists():
         return None
@@ -1595,6 +1595,7 @@ def _compare_with_published(
                 spec.key_columns,
                 spec.list_files(lake.features_dir),
                 spec.list_files(staged_features_dir),
+                float_tolerance=float_tolerance,
             )
         except duckdb.Error as error:
             table_change = TableChange(spec.name, not_compared=str(error).partition("\n")[0])
@@ -1672,6 +1673,12 @@ def build_feature_tables(
             core_inputs = _hash_core_inputs(lake)
             draftkings_sha256 = compute_file_sha256(draftkings_path)
             code_sha256 = hash_lake_code()
+            rebuilt_from_published_inputs = published_state is not None and (
+                published_state.core_inputs,
+                published_state.code_sha256,
+                published_state.draftkings_sha256,
+                published_state.duckdb_version,
+            ) == (core_inputs, code_sha256, draftkings_sha256, duckdb.__version__)
             connection = _open_utc_duckdb()
             try:
                 row_counts: dict[str, int] = {}
@@ -1709,7 +1716,14 @@ def build_feature_tables(
                     len(report.warnings),
                 )
                 table_changes = (
-                    _compare_with_published(connection, lake, staged_features_dir) if report.passed else None
+                    _compare_with_published(
+                        connection,
+                        lake,
+                        staged_features_dir,
+                        float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
+                    )
+                    if report.passed
+                    else None
                 )
                 table_profiles = _profile_feature_tables(connection, staged_features_dir) if report.passed else None
             finally:
@@ -1719,12 +1733,6 @@ def build_feature_tables(
                 logger.warning("%s", format_check_outcome(warning))
             if not report.passed:
                 raise FeaturesBuildFailed([format_check_outcome(err) for err in report.errors], report)
-            rebuilt_from_published_inputs = published_state is not None and (
-                published_state.core_inputs,
-                published_state.code_sha256,
-                published_state.draftkings_sha256,
-                published_state.duckdb_version,
-            ) == (core_inputs, code_sha256, draftkings_sha256, duckdb.__version__)
             changed_tables = [change for change in table_changes or [] if not change.unchanged]
             if rebuilt_from_published_inputs and changed_tables:
                 raise FeaturesBuildFailed(

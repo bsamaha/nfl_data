@@ -764,6 +764,18 @@ def test_dry_run_does_not_count_a_column_that_only_changed_type_as_changed_rows(
 
 
 @pytest.mark.usefixtures("built_lake")
+def test_dry_run_reports_a_line_that_moved_and_not_the_last_digits_of_one_that_did_not(lake: LakeStore):
+    _rewrite_clean(lake, "schedules", "games.parquet", pl.col("spread_line") * (1 + 1e-15), pl.col("total_line") + 0.5)
+
+    summary = build_core_tables(lake, dry_run=True)
+
+    assert summary.changes is not None
+    game_change = next(change for change in summary.changes if change.table_name == "game")
+    assert game_change.changed_rows == 2
+    assert game_change.changed_columns == {"total_line": 2, "home_implied_total": 2, "away_implied_total": 2}
+
+
+@pytest.mark.usefixtures("built_lake")
 def test_dry_run_reports_the_other_tables_when_one_cannot_be_compared(lake: LakeStore):
     (lake.core_dir / "player.parquet").write_bytes(b"not a parquet file")
     _rewrite_clean(lake, "schedules", "games.parquet", pl.lit("Renamed Stadium").alias("stadium"))
