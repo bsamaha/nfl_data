@@ -1560,6 +1560,8 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     assert features_needs_rebuild(lake) is None
     code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
     assert code == 1
+    _, status_out, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "status", "--catalog", str(catalog_path))
+    assert "core/game.parquet" in status_out
     build_core_tables(lake)
     assert compute_file_sha256(game_path) == recorded_game_sha256
     code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
@@ -1572,6 +1574,8 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     assert features_needs_rebuild(lake) is not None
     code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "verify", "--catalog", str(catalog_path))
     assert code == 1
+    _, status_out, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "status", "--catalog", str(catalog_path))
+    assert "core/game.parquet" in status_out
     code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "snapshot", "create", "--name", "stale_snap")
     assert code == 1
 
