@@ -132,7 +132,8 @@ def _depth_chart_listing_is_candidate_sql(pwa_path: Path, *, listing: str, seaso
 
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    # DuckDB adds up a window's floats in an order that depends on its thread count (docs/DATA_VERIFICATION.md 3.4).
+    # From DuckDB's default thread count a build can run out of memory under a 2 GB memory_limit, and DuckDB adds up
+    # a window frame of over 16 rows in an order that depends on the thread count (docs/DATA_VERIFICATION.md 3.4).
     connection.execute("SET threads = 1")
     relation = connection.sql(query)
     selects: list[str] = []
