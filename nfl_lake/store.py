@@ -644,11 +644,13 @@ def recovery_restores_recorded_features(lake: LakeStore) -> bool:
 def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> list[str]:
     """The core files whose checksum in `core_state.json` is not the one `features_state.json` records, sorted.
 
-    Empty when the features were built from the published core tables, whatever run published them. Only the core
-    tables of which `features_state.json` records a file are compared, so a table the features were not built from
-    does not count, while a new or missing file of one they were built from does. A core file that no longer
-    matches `core_state.json` is damage of the core layer, not a change of it, so it is left to `find_core_damage`.
-    A `core_state.json` that cannot be read records no file, so every input counts as changed.
+    Empty when `core_state.json` records the checksums the features were built with, whatever run published them.
+    Only the core tables of which `features_state.json` records a file are compared, so a core table it records no
+    file of, such as one added after the build, does not count, while a new or missing file of a recorded table
+    does. The build records every core table, `depth_chart_snapshot` and `depth_chart_week` included, which it does
+    not read. A core file that no longer matches `core_state.json` is damage of the core layer, not a change of it,
+    so it is left to `find_core_damage`. A `core_state.json` that cannot be read records no file, so every input
+    counts as changed.
     """
     try:
         core_state = lake.load_core_state()
