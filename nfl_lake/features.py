@@ -114,13 +114,11 @@ def _col_or_null(columns: Mapping[str, str], alias: str, column_name: str, sql_t
     return f"CAST(NULL AS {sql_type})"
 
 
-def _depth_chart_listing_is_candidate_sql(
-    pwa_path: Path, *, listing: str, own_roster: str, season: str, week: str
-) -> str:
+def _depth_chart_listing_is_candidate_sql(pwa_path: Path, *, listing: str, season: str, week: str) -> str:
     return f"""(
-                {own_roster}.roster_status IS NULL
-                OR {own_roster}.roster_status IN ('ACT', 'INA')
-                OR ({season} = 2016 AND coalesce({own_roster}.report_status, '') != 'Out')
+                pwa.roster_status IS NULL
+                OR pwa.roster_status IN ('ACT', 'INA')
+                OR ({season} = 2016 AND coalesce(pwa.report_status, '') != 'Out')
             )
               AND NOT EXISTS (
                 SELECT 1
@@ -226,7 +224,7 @@ def _build_team_game_features_table(
     play_touchdown = _col_or_null(play_cols, "pl", "touchdown", "INTEGER")
 
     qb_listing_is_candidate = _depth_chart_listing_is_candidate_sql(
-        pwa_path, listing="gdc", own_roster="pwa", season="gdc.season", week="gdc.week"
+        pwa_path, listing="gdc", season="gdc.season", week="gdc.week"
     )
 
     query = f"""
@@ -772,7 +770,7 @@ def _build_player_game_features_table(
     pl_receiver = _col_or_null(play_cols, "pl", "receiver_player_id", "VARCHAR")
 
     listing_is_candidate = _depth_chart_listing_is_candidate_sql(
-        pwa_path, listing="dc", own_roster="pwa", season="tg.season", week="tg.week"
+        pwa_path, listing="dc", season="tg.season", week="tg.week"
     )
 
     query = f"""
