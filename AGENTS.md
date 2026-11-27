@@ -87,7 +87,8 @@ Do not raise these again in a review:
   - `source.py`: the GitHub and local-folder sources.
   - `store.py`: paths, manifests, and consumer snapshots.
   - `catalog.py`: the catalog model.
-- `catalog/datasets.yml`: one contract per dataset. `catalog/draftkings.yml`: DraftKings scoring and lineup rules read by `nfl_lake/draftkings.py`.
+  - `vocabulary.py`: domain vocabulary contract loader, DuckDB schema auditor, and Python model auditor read from `catalog/vocabulary.yml`.
+- `catalog/datasets.yml`: one contract per dataset. `catalog/draftkings.yml`: DraftKings scoring and lineup rules read by `nfl_lake/draftkings.py`. `catalog/vocabulary.yml`: domain vocabulary contract read by `nfl_lake/vocabulary.py`.
 - `docs/SOURCE_INVENTORY.md`: what each nflverse file holds, and the core tables.
 - `docs/DATA_VERIFICATION.md`: the measured numbers behind the core checks, team-code and join maps, DraftKings scoring differences, and pinned real games.
 - `.githooks/pre-commit`: the checks a commit must pass.

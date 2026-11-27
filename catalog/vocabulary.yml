@@ -1,0 +1,512 @@
+# Domain vocabulary contract for `nfl_lake` data schemas and Python models.
+# Unknown settings are refused when loaded.
+
+contexts:
+  clean:
+    time_boundary: upstream_as_published
+    strict_column_audit: false
+    pass_through_tables: []
+  core:
+    time_boundary: mixed_fact
+    strict_column_audit: false
+    pass_through_tables: [play]
+    owned_column_prefixes:
+      - expected_
+      - ngs_
+      - pfr_
+      - ftn_
+      - opponent_
+      - team_
+      - is_
+      - has_
+      - roster_
+      - career_
+      - depth_
+      - points_allowed_
+  features:
+    time_boundary: pre_kickoff_and_outcome
+    strict_column_audit: true
+    pass_through_tables: []
+  projections:
+    time_boundary: pre_kickoff
+    strict_column_audit: true
+    pass_through_tables: []
+  draftkings_contest:
+    time_boundary: pre_slate_lock_and_outcome
+    strict_column_audit: true
+    pass_through_tables: []
+  simulation:
+    time_boundary: pre_slate_lock
+    strict_column_audit: true
+    pass_through_tables: []
+  lineup_optimizer:
+    time_boundary: pre_slate_lock
+    strict_column_audit: true
+    pass_through_tables: []
+
+canonical_keys:
+  game_id:
+    data_type: VARCHAR
+    description: Schedule game identifier (`{season}_{week}_{away}_{home}`).
+  gsis_id:
+    data_type: VARCHAR
+    description: Canonical NFL player identifier across core, features, and projections (null for team DST).
+  team:
+    data_type: VARCHAR
+    description: Current 32 NFL franchise codes (`LV`, `LAC`, `LA`).
+  season:
+    data_type: INTEGER
+    description: NFL season year.
+  week:
+    data_type: INTEGER
+    description: Schedule week number (postseason continues consecutively).
+  kickoff_utc:
+    data_type: TIMESTAMP WITH TIME ZONE
+    description: UTC game kickoff cutoff timestamp.
+  projection_run_id:
+    data_type: VARCHAR
+    description: Immutable identifier of one projection build run.
+  model_id:
+    data_type: VARCHAR
+    description: Identifier of the projection model family and version.
+  projection_as_of_utc:
+    data_type: TIMESTAMP WITH TIME ZONE
+    description: UTC point-in-time cutoff at which projections were generated (before kickoff_utc).
+  slate_id:
+    data_type: VARCHAR
+    description: DraftKings slate / draft-group identifier (one game set, contest format, and salary table).
+  slate_lock_utc:
+    data_type: TIMESTAMP WITH TIME ZONE
+    description: UTC timestamp when a DraftKings slate locks (earliest kickoff_utc in the slate).
+  contest_id:
+    data_type: VARCHAR
+    description: DraftKings contest identifier (many contests can share one slate_id).
+  draftable_id:
+    data_type: VARCHAR
+    description: DraftKings slate- and slot-specific draftable item identifier.
+  draftkings_player_id:
+    data_type: VARCHAR
+    description: DraftKings persistent player or team-DST catalog identifier across slates.
+  pool_entity_type:
+    data_type: VARCHAR
+    description: Slate-pool entity discriminator (`PLAYER` with non-null gsis_id, or `DST` with null gsis_id and franchise team).
+  lineup_id:
+    data_type: VARCHAR
+    description: Identifier of a constructed DraftKings lineup (independent of contest entry assignment).
+  portfolio_id:
+    data_type: VARCHAR
+    description: Identifier of one lineup-optimizer batch built under shared exposure and correlation constraints.
+  entry_id:
+    data_type: VARCHAR
+    description: DraftKings paid contest entry identifier linking one slot in contest_id to a lineup_id.
+  scoring_period:
+    data_type: INTEGER
+    description: Best Ball Thursday-through-Wednesday scoring window (1-17, excluding Week 18 and postseason).
+  tournament_round:
+    data_type: INTEGER
+    description: Best Ball tournament advancement round (1-4 per catalog/draftkings.yml).
+  drafted_squad_id:
+    data_type: VARCHAR
+    description: Identifier of a 20-player season-long Best Ball drafted squad.
+  simulation_run_id:
+    data_type: VARCHAR
+    description: Identifier of one correlated Monte Carlo slate simulation batch.
+  trial_index:
+    data_type: INTEGER
+    description: Draw index within a simulation_run_id.
+
+prefixes:
+  expected_:
+    meaning: ffopportunity play-level expected stats model and trailing averages of it
+    time_boundary: post_play_model
+    allowed_schemas: [core, features]
+    forbidden_patterns:
+      - "(^|_)expected_(starting_)?qb_"
+      - "(^|_)expected_(ownership|points|value|salary|payout)"
+  is_expected_:
+    meaning: reserved; ambiguous with expected_* play-value model (use is_projected_*)
+    time_boundary: pre_kickoff
+    allowed_schemas: []
+    forbidden_patterns:
+      - "(^|_)is_expected_"
+  projected_:
+    meaning: pre-kickoff model forecast, starter attribute, or projected field ownership
+    time_boundary: pre_kickoff
+    allowed_schemas: [features, projections, lineup_optimizer]
+  is_projected_:
+    meaning: pre-kickoff boolean forecast or projected starter flag
+    time_boundary: pre_kickoff
+    allowed_schemas: [features, projections, lineup_optimizer]
+  implied_:
+    meaning: pre-kickoff betting-market or salary-implied expectation
+    time_boundary: pre_kickoff
+    allowed_schemas: [core, features, projections, draftkings_contest, lineup_optimizer]
+  realized_:
+    meaning: post-game or post-contest realized ground-truth outcome (null when unplayed or unsettled)
+    time_boundary: post_game
+    allowed_schemas: [features, draftkings_contest]
+  simulated_:
+    meaning: Monte Carlo simulated draw value or distribution statistic across pre-lock slate trials
+    time_boundary: pre_slate_lock
+    allowed_schemas: [simulation, lineup_optimizer]
+  ownership_:
+    meaning: reserved; ambiguous time boundary (use projected_ownership_* or realized_ownership_*)
+    time_boundary: ambiguous
+    allowed_schemas: []
+    forbidden_patterns:
+      - "(?<!projected)(?<!realized)(?<!implied)_ownership_"
+  target_:
+    meaning: football pass-target stat only; never use as a post-game ML label prefix (use realized_*)
+    time_boundary: mixed_fact
+    allowed_schemas: [core]
+
+bare_homographs:
+  - position
+  - status
+  - name
+  - id
+  - player_id
+  - roster
+  - lock
+  - points
+  - rank
+  - slot
+  - score
+  - date
+  - time
+  - total
+  - result
+  - ownership
+  - exposure
+  - leverage
+  - salary
+  - cap
+  - round
+  - period
+  - value
+  - payout
+  - fee
+  - entries
+  - slate
+  - contest
+  - lineup
+  - stack
+  - model
+  - trial
+  - floor
+  - ceiling
+
+overloaded_columns:
+  core.game_depth_chart.depth_rank: weekly source holds depth_team (1-3) while snapshot source holds within-slot rank
+
+forbidden_abbreviations:
+  - pattern: dk
+    canonical: draftkings
+    description: Spell out draftkings in full in derived layers.
+  - pattern: opp
+    canonical: opponent
+    description: Spell out opponent in full in derived layers.
+  - pattern: "rz\\d*"
+    canonical: "redzone_<yards>"
+    description: Spell out redzone_<yards> in derived layers.
+  - pattern: rec_yd
+    canonical: receiving_yards
+    description: Spell out receiving_yards in full.
+  - pattern: rush_yd
+    canonical: rushing_yards
+    description: Spell out rushing_yards in full.
+  - pattern: pass_yd
+    canonical: passing_yards
+    description: Spell out passing_yards in full.
+  - pattern: exp_fp
+    canonical: expected_fantasy_points
+    description: Spell out expected_fantasy_points in full.
+  - pattern: fumble_rec
+    canonical: fumble_recovery
+    description: Spell out fumble_recovery in full.
+  - pattern: pfr_pass_pressured_pct
+    canonical: pfr_pass_times_pressured_pct
+    description: Match core.player_game.pfr_pass_times_pressured_pct spelling.
+  - pattern: expected_total_touchdowns
+    canonical: expected_total_touchdown
+    description: Match core.player_game.expected_total_touchdown spelling.
+  - pattern: rush_yac
+    canonical: rush_yards_after_contact
+    description: Avoid overloading receiving yac (yards after catch) with rushing yards after contact.
+  - pattern: per_att
+    canonical: "per_attempt / per_carry"
+    description: Spell out per_attempt (passing) or per_carry (rushing) in strict schemas.
+    strict_schemas_only: true
+  - pattern: pred
+    canonical: projected
+    description: Use projected_* for pre-kickoff forecasts instead of pred_*.
+  - pattern: proj
+    canonical: projected
+    description: Spell out projected in full instead of proj.
+  - pattern: est
+    canonical: "projected / implied"
+    description: Use projected or implied instead of ambiguous est.
+  - pattern: forecast
+    canonical: projected
+    description: Use projected for pre-kickoff model forecasts instead of forecast.
+  - pattern: actual
+    canonical: realized
+    description: Use realized_* for post-game or post-contest outcomes instead of actual_*.
+  - pattern: label
+    canonical: realized
+    description: Use realized_* for post-event ground-truth outcomes instead of label_*.
+  - pattern: outcome
+    canonical: realized
+    description: Use realized_* for post-event ground-truth outcomes instead of outcome_*.
+  - pattern: fpts
+    canonical: "fantasy_points / draftkings_points"
+    description: Spell out fantasy_points or draftkings_points in full.
+  - pattern: fp
+    canonical: "fantasy_points / draftkings_points"
+    description: Spell out fantasy_points or draftkings_points in full.
+  - pattern: pts
+    canonical: points
+    description: Spell out points in full.
+  - pattern: yds
+    canonical: yards
+    description: Spell out yards in full.
+  - pattern: yd
+    canonical: yards
+    description: Spell out yards in full.
+  - pattern: own
+    canonical: "projected_ownership / realized_ownership"
+    description: Spell out projected_ownership or realized_ownership in full.
+  - pattern: sim
+    canonical: simulated
+    description: Spell out simulated in full.
+  - pattern: sal
+    canonical: draftkings_salary
+    description: Spell out draftkings_salary, salary_cap, or salary_remaining in full.
+  - pattern: pos
+    canonical: position
+    description: Spell out the qualified position name (classic_position, eligible_positions, lineup_slot).
+  - pattern: exp
+    canonical: "expected / exposure"
+    description: Spell out expected or exposure in full; bare exp is ambiguous.
+  - pattern: cpt
+    canonical: captain
+    description: Spell out captain in column names (reserve CPT for lineup_slot values).
+  - pattern: mult
+    canonical: multiplier
+    description: Spell out multiplier in full.
+  - pattern: corr
+    canonical: correlation
+    description: Spell out correlation in full.
+  - pattern: cov
+    canonical: covariance
+    description: Spell out covariance in full.
+  - pattern: prob
+    canonical: probability
+    description: Spell out probability in full.
+  - pattern: var
+    canonical: variance
+    description: Spell out variance in full.
+  - pattern: tgt
+    canonical: target
+    description: Spell out target or targets in full.
+  - pattern: ev
+    canonical: "simulated_mean_profit_usd / simulated_roi"
+    description: Spell out simulated_mean_profit_usd or simulated_roi instead of abbreviated ev.
+  - pattern: draft_group_id
+    canonical: slate_id
+    description: Map DraftKings draft_group_id to canonical slate_id at ingest.
+  - pattern: roster_slot_id
+    canonical: lineup_slot
+    description: Map DraftKings roster_slot_id to canonical lineup_slot at ingest.
+
+time_boundary_rules:
+  enforced_schemas:
+    - features
+    - projections
+    - simulation
+    - lineup_optimizer
+  lookback_suffix_pattern: "_(l\\d+|season|ewma)$"
+  post_kickoff_only:
+    - home_score
+    - away_score
+    - result
+    - total
+    - overtime
+    - box_scores_add_up
+    - temp
+    - wind
+    - home_qb_id
+    - away_qb_id
+    - home_qb_name
+    - away_qb_name
+    - referee
+    - points_scored
+    - points_allowed
+    - points_allowed_excluding_offense
+    - opponent_defensive_td_points
+    - opponent_safety_points
+    - team_def_sacks
+    - offensive_fumble_recovery_tds
+    - defensive_fumble_recovery_tds
+    - has_stat_line
+    - fantasy_points
+    - fantasy_points_ppr
+    - offense_snaps
+    - offense_pct
+    - defense_snaps
+    - defense_pct
+    - st_snaps
+    - st_pct
+    - roster_status
+    - status_description_abbr
+  today_snapshot_only:
+    - career_position
+    - position_group
+    - ngs_position
+    - ngs_position_group
+    - pff_position
+    - status
+    - ngs_status
+    - ngs_status_short_description
+    - pff_status
+    - latest_team
+    - years_of_experience
+    - last_season
+    - headshot
+    - headshot_url
+    - position
+  post_kickoff_source_tables:
+    core.team_game:
+      pre_kickoff_columns:
+        - game_id
+        - team
+        - opponent
+        - season
+        - week
+        - game_type
+        - season_type
+        - kickoff_utc
+        - is_designated_home
+        - location
+        - favored_by
+        - total_line
+        - team_implied_total
+        - opponent_implied_total
+        - team_moneyline
+        - team_vig_free_win_probability
+        - team_rest
+        - opponent_rest
+        - div_game
+        - roof
+        - surface
+    core.player_game:
+      pre_kickoff_columns:
+        - game_id
+        - gsis_id
+        - season
+        - week
+        - game_type
+        - season_type
+        - kickoff_utc
+        - team
+        - opponent
+        - is_designated_home
+        - location
+        - roster_position
+        - short_name
+        - full_name
+  require_lookback_prefixes:
+    - expected_
+    - ngs_
+    - pfr_
+
+retired_terms:
+  - pattern: 'clean_state\.json'
+    replacement: manifest/ingest_manifest.json
+    reason: Retired clean-layer manifest filename.
+  - pattern: '\.update\.lock'
+    replacement: .lake.lock
+    reason: Replaced by the single lake-wide lock filename.
+  - pattern: 'data[/\\]rejects'
+    replacement: data/set_aside
+    reason: Quarantined rows live under set_aside.
+  - pattern: 'pipeline\.py'
+    replacement: nfl_lake/ingest.py
+    reason: Removed module name.
+  - pattern: '\bnfl_lake\.pipeline\b'
+    replacement: nfl_lake.ingest
+    reason: Removed module import path.
+  - pattern: 'from \.pipeline\b'
+    replacement: from .ingest
+    reason: Removed relative module import path.
+  - pattern: '\bplayer_week_status\b'
+    replacement: player_week_availability
+    reason: Replaced ambiguous table name with availability semantics.
+  - pattern: '\breject_null_keys\b'
+    replacement: set_aside_null_keys
+    reason: Renamed dataset setting to match set_aside terminology.
+  - pattern: '\bmax_row_drop\b'
+    replacement: max_row_drop_share
+    reason: Renamed threshold to carry the explicit share unit.
+  - pattern: '\bmax_reject_share\b'
+    replacement: max_set_aside_share
+    reason: Renamed threshold to match set_aside terminology.
+  - pattern: 'win_prob_novig\b'
+    replacement: vig_free_win_probability
+    reason: Expanded abbreviated win probability and novig wording.
+  - pattern: '\bopp_(?:def_td|fg_return_td|def_td_pat|off_safety|def_2pt)_points\b'
+    replacement: opponent_*_points
+    reason: Expanded abbreviated opp prefix.
+  - pattern: '\bopponent_(?:offensive_safety|defensive_td_pat|fg_return_td|defensive_2pt)_points\b'
+    replacement: opponent_defensive_td_points / opponent_safety_points
+    reason: Retired scoring breakdown column names.
+  - pattern: '\bdef_fumble_recovery_tds\b'
+    replacement: defensive_fumble_recovery_tds
+    reason: Expanded abbreviated def prefix on core table columns.
+  - pattern: '\bpfr_rec_rat\b'
+    replacement: pfr_rec_target_passer_rating
+    reason: Expanded opaque PFR receiving passer-rating abbreviation.
+  - pattern: '\bscorecard\b'
+    replacement: quality_report
+    reason: Retired quality-report wording.
+
+python_audit:
+  infrastructure_modules:
+    - catalog
+    - changes
+    - checks
+    - cli
+    - contract
+    - core
+    - features
+    - ingest
+    - query
+    - source
+    - sql
+    - store
+    - vocabulary
+  module_contexts:
+    draftkings: draftkings_contest
+
+known_baseline:
+  homographs:
+    - core.game_depth_chart.depth_rank
+  bare_homographs:
+    - core.depth_chart_week.position
+    - core.game.result
+    - core.game.total
+    - core.player.status
+  abbreviation_drift: []
+  type_drift:
+    - jersey_number
+    - passing_yards
+    - penalty_yards
+    - receiving_yards
+    - rushing_yards
+  time_boundary_violations: []
+  retired_terms: []
+  code_fields:
+    - draftkings.YardageBonus.points
+    - draftkings.PointsAllowedBracket.points
+    - draftkings.CaptainMultiplier.points
+    - draftkings.CaptainMultiplier.salary

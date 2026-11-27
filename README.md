@@ -223,3 +223,16 @@ The command needs the repo as its working directory, which `uv run --directory` 
 The nflverse-data files are published under CC BY 4.0, so anything published from this lake must credit nflverse. Two datasets come from FTN under different terms: `ftn_charting`, and `pbp_participation` from the 2023 season on, are CC BY-SA 4.0 and must be credited to "FTN Data via nflverse". Checked on 21 Nov 2026 against the licence file in `nflverse/nflverse-data` and the nflreadr documentation for the two FTN datasets.
 
 `expected_fantasy_points_week` comes from `ffverse/ffopportunity`, whose repository is licensed GPL-3.0; it states no separate licence for its data files. Credit ffverse's ffopportunity when publishing anything built on it. Checked on 25 Nov 2026 against the repository's licence as GitHub reports it.
+
+## Domain vocabulary
+
+`catalog/vocabulary.yml` is the single domain vocabulary contract for table schemas, Python data models, and retired-term hygiene. It defines seven bounded contexts (`clean`, `core`, `features`, `projections`, `draftkings_contest`, `simulation`, `lineup_optimizer`), canonical entity keys (`game_id`, `gsis_id`, `team`, `slate_id`, `contest_id`, `draftable_id`, `draftkings_player_id`, `pool_entity_type`, `lineup_id`, `entry_id`, `scoring_period`, `tournament_round`, `drafted_squad_id`, `projection_run_id`, `simulation_run_id`), time-boundary prefixes (`projected_`, `is_projected_`, `expected_`, `realized_`, `implied_`, `simulated_`), pre-kickoff column isolation rules (`time_boundary_rules`), banned bare homographs and abbreviations, and `retired_terms` enforced by `tests/test_rules_for_docs.py`.
+
+```
+uv run python -m nfl_lake.vocabulary
+uv run python -m nfl_lake.vocabulary --code
+uv run python -m nfl_lake.vocabulary --schemas core --code --json
+uv run python -m nfl_lake.vocabulary --schemas core --tokens
+```
+
+Pass `--root`, `--snapshot`, or `--schemas` to audit an on-disk lake or published snapshot, `--code` to run the AST audit of Pydantic models, dataclasses, `TypedDict`s, and `NamedTuple`s in `nfl_lake/`, and `--tokens` to list rare terms, short tokens, singular/plural splits, and near-synonyms without failing the exit code.

@@ -7,19 +7,15 @@ A reader has not seen the chat, so "Strategy 1" or "the checkbook" tells them no
 import re
 from pathlib import Path
 
+from nfl_lake.vocabulary import load_vocabulary
+
 REPO_DIR = Path(__file__).resolve().parent.parent
 CHAT_WORDS = re.compile(
     r"(?<![a-z])(?:strategy|option|tier|stage)s?[\s_]+[0-9a-c](?![a-z0-9])|checkbook", re.IGNORECASE
 )
 MACHINE_PATHS = re.compile(r"file:///|\b[A-Za-z]:[\\/]Users[\\/]|/c/Users/", re.IGNORECASE)
 RETIRED_TERMS = re.compile(
-    r"clean_state\.json|\.update\.lock|data[/\\]rejects|"
-    r"pipeline\.py|\bnfl_lake\.pipeline\b|from \.pipeline\b|"
-    r"\bplayer_week_status\b|\breject_null_keys\b|\bmax_row_drop\b|\bmax_reject_share\b|"
-    r"win_prob_novig\b|"
-    r"\bopp_(?:def_td|fg_return_td|def_td_pat|off_safety|def_2pt)_points\b|"
-    r"\bopponent_(?:offensive_safety|defensive_td_pat|fg_return_td|defensive_2pt)_points\b|"
-    r"\bdef_fumble_recovery_tds\b|\bpfr_rec_rat\b|\bscorecard\b",
+    "|".join(rule.pattern for rule in load_vocabulary().retired_terms),
     re.IGNORECASE,
 )
 CHECKED_FILES = (
@@ -34,14 +30,16 @@ CHECKED_FILES = (
     ".githooks/*",
 )
 WHERE_THE_RULE_LIVES = {"AGENTS.md", Path(__file__).name}
+RETIRED_TERM_DEFINITIONS = {"vocabulary.yml"}
 
 
-def find_forbidden_terms(text: str) -> list[tuple[int, str]]:
+def find_forbidden_terms(text: str, *, include_retired: bool = True) -> list[tuple[int, str]]:
     """Every (line, word) that names something from a chat, a local path, or a retired domain term."""
+    patterns = (CHAT_WORDS, MACHINE_PATHS, RETIRED_TERMS) if include_retired else (CHAT_WORDS, MACHINE_PATHS)
     return [
         (line_number, match.group(0))
         for line_number, line in enumerate(text.splitlines(), start=1)
-        for pattern in (CHAT_WORDS, MACHINE_PATHS, RETIRED_TERMS)
+        for pattern in patterns
         for match in pattern.finditer(line)
     ]
 
@@ -52,7 +50,10 @@ def test_code_and_docs_name_what_things_do():
         for pattern in CHECKED_FILES
         for path in sorted(REPO_DIR.glob(pattern))
         if path.is_file() and path.name not in WHERE_THE_RULE_LIVES
-        for line_number, word in find_forbidden_terms(path.read_text(encoding="utf-8"))
+        for line_number, word in find_forbidden_terms(
+            path.read_text(encoding="utf-8"),
+            include_retired=path.name not in RETIRED_TERM_DEFINITIONS,
+        )
     ]
     assert not findings, "\n" + "\n".join(findings)
 
