@@ -134,7 +134,7 @@ uv run python -m nfl_lake build-features
 
 A rebuild by the same code from the same core layer writes identical tables, also when the core files hold their rows in another order, so its report against the build before says no change (measured on the core layer of 26 Nov 2026 and on a copy of it with the rows of every file reversed; `docs/DATA_VERIFICATION.md` Section 3.4).
 
-Once `build-features` has been run at least once, `sync` automatically rebuilds `data/features/` whenever `data/core/` changes or `data/features/` needs repair. Whether the features are behind the core tables is judged by the checksums of the core files they were built from, which `features_state.json` records: a `build-core` that rewrites the same files under a new run ID leaves them current, so `status`, `verify` and `snapshot create` do not report them behind.
+Once `build-features` has been run at least once, `sync` automatically rebuilds `data/features/` whenever `data/core/` changes or `data/features/` needs repair. Whether the features are behind the core tables is judged by the checksums of every core file as it was when they were built, which `features_state.json` records, `depth_chart_snapshot` and `depth_chart_week` included although the feature build does not read them: a `build-core` that rewrites the same files under a new run ID leaves them current, so `status`, `verify` and `snapshot create` do not report them behind; after one that changes only one of those two files they do, until the features are rebuilt, and that rebuild changes no table.
 
 ### Querying
 
