@@ -349,12 +349,12 @@ def _build_team_game_features_table(
                 CAST(count(*) FILTER (
                     WHERE pl.play_type IN ('pass', 'run') AND {play_wp} BETWEEN 0.20 AND 0.80 AND {play_qtr} <= 3
                 ) AS DOUBLE) AS neutral_scrimmage_plays,
-                avg({play_pass_oe}) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS pass_oe_avg,
+                avg({play_pass_oe} ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS pass_oe_avg,
                 CAST(count(*) FILTER (WHERE coalesce({play_dropback}, 0) = 1) AS DOUBLE) AS dropbacks,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND {play_yardline} <= 20) AS DOUBLE) AS rz20_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND {play_yardline} <= 5) AS DOUBLE) AS gl5_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND {play_yardline} <= 20 AND coalesce({play_touchdown}, 0) = 1) AS DOUBLE) AS rz20_tds,
-                avg({play_epa}) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play,
+                avg({play_epa} ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play,
                 CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND coalesce({play_was_pressure}, false)) AS DOUBLE) AS pressured_passes,
                 CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND {play_was_pressure} IS NOT NULL) AS DOUBLE) AS charted_pressure_passes
             FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
@@ -365,18 +365,19 @@ def _build_team_game_features_table(
             SELECT
                 game_id,
                 def_team,
-                sum(dk_points) FILTER (WHERE classic_position = 'QB') AS qb_dk_allowed,
-                sum(dk_points) FILTER (WHERE classic_position = 'RB') AS rb_dk_allowed,
+                sum(dk_points ORDER BY gsis_id) FILTER (WHERE classic_position = 'QB') AS qb_dk_allowed,
+                sum(dk_points ORDER BY gsis_id) FILTER (WHERE classic_position = 'RB') AS rb_dk_allowed,
                 sum(rushing_yards) FILTER (WHERE classic_position = 'RB') AS rb_rush_yds_allowed,
                 sum(targets) FILTER (WHERE classic_position = 'RB') AS rb_targets_allowed,
-                sum(dk_points) FILTER (WHERE classic_position = 'WR') AS wr_dk_allowed,
+                sum(dk_points ORDER BY gsis_id) FILTER (WHERE classic_position = 'WR') AS wr_dk_allowed,
                 sum(targets) FILTER (WHERE classic_position = 'WR') AS wr_targets_allowed,
-                sum(dk_points) FILTER (WHERE classic_position = 'TE') AS te_dk_allowed,
+                sum(dk_points ORDER BY gsis_id) FILTER (WHERE classic_position = 'TE') AS te_dk_allowed,
                 sum(targets) FILTER (WHERE classic_position = 'TE') AS te_targets_allowed
             FROM (
                 SELECT
                     pg.game_id,
                     pg.opponent AS def_team,
+                    pg.gsis_id,
                     {dk_off_expr} AS dk_points,
                     CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE) AS rushing_yards,
                     CAST(coalesce(pg.targets, 0) AS DOUBLE) AS targets,
