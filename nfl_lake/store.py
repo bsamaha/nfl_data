@@ -130,8 +130,8 @@ class CoreState(_CoreRecord):
 
 class FeaturesState(_CoreRecord):
     """What `manifest/features_state.json` holds: one feature build, the checksums of every core file as it was when
-    the build ran (`depth_chart_snapshot` and `depth_chart_week` included, which the build does not read) and of the
-    DraftKings rules, and what it published."""
+    the build ran (`depth_chart_snapshot` and `depth_chart_week` included, which the build does not read), of the
+    DraftKings rules and of the `nfl_lake` code, and what it published."""
 
     run_id: str
     built_at: str
