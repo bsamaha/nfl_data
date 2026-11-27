@@ -862,7 +862,6 @@ def _build_player_game_features_table(
                 ) AS classic_position,
                 CASE
                     WHEN ptw.team IS NULL OR pwa.roster_status IN ('ACT', 'INA') THEN true
-                    WHEN tg.season = 2016 AND pwa.roster_status IS NOT NULL THEN coalesce(pwa.report_status, '') != 'Out'
                     ELSE false
                 END AS on_active_roster,
                 pwa.report_status,
@@ -1216,15 +1215,9 @@ def _build_player_game_features_table(
             LEFT JOIN read_parquet('{sql_path(pwa_path)}') pwa
               ON pwa.season = plc.season AND pwa.week = plc.week
              AND pwa.team = plc.team AND pwa.gsis_id = plc.gsis_id
-            LEFT JOIN dc_skill dc
-              ON dc.game_id = plc.target_game_id AND dc.team = plc.team AND dc.gsis_id = plc.gsis_id
             WHERE pwa.gsis_id IS NULL
                OR coalesce(pwa.report_status, '') IN ('Out', 'Doubtful')
-               OR (
-                   pwa.roster_status IS NOT NULL
-                   AND pwa.roster_status NOT IN ('ACT', 'INA')
-                   AND NOT (plc.season = 2016 AND dc.gsis_id IS NOT NULL AND pwa.report_status IS NULL)
-               )
+               OR pwa.roster_status NOT IN ('ACT', 'INA')
         ),
         vacated_by_candidate AS (
             SELECT

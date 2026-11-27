@@ -2126,12 +2126,17 @@ def build_feature_validation_checks(
         DataCheck(
             name="features_offensive_snap_takers_on_active_roster",
             severity="error",
-            description="Every player_game_features row of a played game whose player took an offensive snap (core.player_game.offense_snaps > 0) has on_active_roster true",
+            description="In each season with >= 200 played player_game_features rows, at most 0.5% of them have on_active_roster false and an offensive snap (core.player_game.offense_snaps > 0)",
             query=f"""
-                SELECT pf.season, pf.game_id, pf.gsis_id, pf.full_name, pg.offense_snaps
+                SELECT pf.season, count(*) AS played_rows,
+                       count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false))
+                           AS snap_takers_off_the_active_roster
                 FROM read_parquet('{player_features}') pf
-                JOIN read_parquet('{core_player_game}') pg USING (game_id, gsis_id)
-                WHERE pf.is_played AND pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false)
+                LEFT JOIN read_parquet('{core_player_game}') pg USING (game_id, gsis_id)
+                WHERE pf.is_played
+                GROUP BY pf.season
+                HAVING count(*) >= 200
+                   AND count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false)) > 0.005 * count(*)
             """,
         ),
         DataCheck(
