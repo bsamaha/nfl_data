@@ -3,22 +3,23 @@
 Seasons 2015 and 2016 are complete: 17 weeks, with four teams on a bye in each of weeks 4-11. 2025 is in progress: weeks
 1-6 played, week 7 next, weeks 8 and 9 on the schedule, byes in weeks 5-9. Every week has a Thursday, an early and a
 late Sunday, a Sunday night and a Monday game. Rosters, injury reports and depth charts start in 2016, where the catalog
-starts ingesting rosters and charts. A team-week lists 16 skill players (3 QB, 4 RB, 6 WR, 3 TE) and 5 linemen on its
-roster, and its chart lists every one of the skill players: a weekly chart in 2016, snapshots in 2025. Rosters cover the
-played weeks and the week in progress, never a bye. Box scores add up and equal the play-by-play sums, every 2016 injury
-report row has its time, every played team-game has a game status on its injury report, and FTN charts every play of
-every 2025 game played.
+starts ingesting rosters and charts. A team-week lists 16 skill players (3 QB, 4 RB, 6 WR, 3 TE), 5 linemen and 11
+defenders on its roster, and its chart lists every one of the skill players: a weekly chart in 2016, snapshots in 2025.
+The defenders are on the field for every defensive snap and have no stat lines. Rosters cover the played weeks and the
+week in progress, never a bye. Box scores add up and equal the play-by-play sums, every 2016 injury report row has its
+time, every played team-game has a game status on its injury report, and FTN charts every play of every 2025 game
+played.
 
 The cases, by the constant that names them:
 - TRADE: a receiver traded on the Tuesday of 2016 week 9, who stays with his new team in 2025. His old team's chart
   still lists him that week; his new team plays the early Sunday game and his old team the late one.
-- QB_RULED_OUT: a starter ruled Out and inactive in 2016 week 9 while the chart lists him first; the backup starts. In
-  week 10 the chart lists the backup and the starter is back.
-- SURPRISE_START: a backup who starts 2016 weeks 7 and 8 with no injury report; in week 9 the starter is back while
-  the chart still lists the backup.
+- QB_RULED_OUT: a starter ruled Out and inactive in 2016 week 9 while the chart lists him first; the backup starts, and
+  two quarterbacks play. In week 10 the chart lists the backup and the starter is back.
+- SURPRISE_START: a backup who starts 2016 weeks 7 and 8 with no injury report, while the starter plays as the second
+  quarterback; in week 9 the starter starts again while the chart still lists the backup.
 - STALE_SUSPENSION: a receiver the 2016 week-12 roster lists SUS while his chart lists him and he plays.
 - FULLBACK: a fullback listed at depth 1 beside the team's first running back, in both chart eras.
-- PRESEASON_CUTS: every 2016 week-1 roster lists 70 players ACT or INA, four skill players and 45 linemen of them cut
+- PRESEASON_CUTS: every 2016 week-1 roster lists 81 players ACT or INA, four skill players and 45 linemen of them cut
   before week 2 and on no chart.
 - ON_RESERVE: a receiver on reserve from 2025 week 6, whom the snapshots keep listing.
 - NOT_IN_PLAYERS: a quarterback on every 2025 roster of his team and on no chart, the one rostered player whom
@@ -29,8 +30,10 @@ The cases, by the constant that names them:
 - 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows the same DraftKings
   points a game to wide receivers.
 
-Play EPA, expected pass rates, expected fantasy points and DraftKings points are not exact binary fractions, so a
-float sum taken in another row order can come out different in its last bit.
+Play EPA, expected pass rates, expected fantasy points and DraftKings points are not exact binary fractions, so a float
+sum of three or more of them taken in another row order can come out different in its last bit. That is why three or
+more players at each of QB, RB, WR and TE have stat lines in every team-game but QB_RULED_OUT's, which has two
+quarterbacks.
 """
 
 from __future__ import annotations
@@ -113,10 +116,28 @@ SKILL_ROLES = (
     *("TE1", "TE2", "TE3"),
 )
 LINE_POSITIONS = {"OL1": "T", "OL2": "G", "OL3": "C", "OL4": "G", "OL5": "T"}
+DEFENSE_POSITIONS = {
+    "DL1": "DE",
+    "DL2": "DT",
+    "DL3": "DT",
+    "DL4": "DE",
+    "LB1": "OLB",
+    "LB2": "ILB",
+    "LB3": "OLB",
+    "CB1": "CB",
+    "CB2": "CB",
+    "S1": "FS",
+    "S2": "SS",
+}
 CUT_SKILL_POSITIONS = {"CU1": "WR", "CU2": "WR", "CU3": "RB", "CU4": "TE"}
-ROLES_THAT_PLAY = {"QB": ("QB1",), "RB": ("RB1", "RB2"), "WR": ("WR1", "WR2", "WR3", "WR4"), "TE": ("TE1", "TE2")}
+ROLES_THAT_PLAY = {
+    "QB": ("QB1", "QB2", "QB3"),
+    "RB": ("RB1", "RB2", "RB3"),
+    "WR": ("WR1", "WR2", "WR3", "WR4"),
+    "TE": ("TE1", "TE2", "TE3"),
+}
 OFFENSE_ROLES = tuple(role for roles in ROLES_THAT_PLAY.values() for role in roles)
-BENCH_ROLES_ON_THE_INJURY_REPORT = ("TE3", "WR6", "RB3", "QB3")
+QUESTIONABLE_ROLES = ("TE3", "WR6", "RB3", "QB3")
 
 RECEIVING_LINES = {
     "WR1": (9, 6, 75),
@@ -125,16 +146,20 @@ RECEIVING_LINES = {
     "WR4": (2, 0, 0),
     "TE1": (5, 4, 40),
     "TE2": (2, 1, 9),
+    "TE3": (1, 1, 6),
     "RB1": (3, 2, 14),
     "RB2": (2, 1, 6),
     "FB1": (1, 1, 4),
 }
-RECEIVING_YARD_SWINGS = {"WR1": 9, "WR2": 4, "WR3": 2, "TE1": 3}
-DEPTH_OF_TARGET = {"WR1": 12, "WR2": 10, "WR3": 9, "WR4": 8, "TE1": 7, "TE2": 6, "RB1": 1, "RB2": 0, "FB1": 1}
+RECEIVING_YARD_SWINGS = {"WR1": 9, "WR2": 4, "WR3": 2, "TE1": 3, "TE3": 1}
+DEPTH_OF_TARGET = {"WR1": 12, "WR2": 10, "WR3": 9, "WR4": 8, "TE1": 7, "TE2": 6, "TE3": 5, "RB1": 1, "RB2": 0, "FB1": 1}
 OFFENSE_SNAP_SHARES = {
     "QB1": 1.0,
+    "QB2": 0.03,
+    "QB3": 0.02,
     "RB1": 0.62,
     "RB2": 0.36,
+    "RB3": 0.06,
     "FB1": 0.22,
     "WR1": 0.94,
     "WR2": 0.86,
@@ -142,6 +167,7 @@ OFFENSE_SNAP_SHARES = {
     "WR4": 0.24,
     "TE1": 0.84,
     "TE2": 0.42,
+    "TE3": 0.08,
 }
 SPECIAL_TEAMS_SNAPS = {"RB2": 10, "WR3": 8}
 SPECIAL_TEAMS_PLAYS = 26
@@ -189,7 +215,7 @@ def skill_roles(team: str) -> tuple[str, ...]:
 def _positions_of_roles(team: str) -> dict[str, tuple[str, str, str]]:
     """(roster position, depth chart position, position today) of every role a team's players fill."""
     positions = {role: ("RB" if role == "FB1" else role[:2], role[:2], role[:2]) for role in skill_roles(team)}
-    positions |= {role: (position,) * 3 for role, position in LINE_POSITIONS.items()}
+    positions |= {role: (position,) * 3 for role, position in (LINE_POSITIONS | DEFENSE_POSITIONS).items()}
     positions |= {role: (position,) * 3 for role, position in CUT_SKILL_POSITIONS.items()}
     for number, role in enumerate(PRESEASON_CUTS["line_roles"]):
         positions[role] = ("TGC"[number % 3],) * 3
@@ -295,9 +321,10 @@ def roles_for(season: int, week: int, team: str) -> dict[str, str]:
     if after_trade and team == TRADE["to"]:
         roles |= {"WR3": TRADE["player"], "WR4": player_id(team, "WR3")}
     if (season, week, team) == (QB_RULED_OUT["season"], QB_RULED_OUT["week"], QB_RULED_OUT["team"]):
-        roles["QB1"] = QB_RULED_OUT["backup"]
+        roles |= {"QB1": QB_RULED_OUT["backup"], "QB2": player_id(team, "QB3")}
+        del roles["QB3"]
     if (season, team) == (SURPRISE_START["season"], SURPRISE_START["team"]) and week in SURPRISE_START["weeks"]:
-        roles["QB1"] = SURPRISE_START["backup"]
+        roles |= {"QB1": SURPRISE_START["backup"], "QB2": player_id(team, "QB1")}
     if (season, team) == (ON_RESERVE["season"], ON_RESERVE["team"]) and week >= ON_RESERVE["from_week"]:
         roles |= {
             "WR1": player_id(team, "WR2"),
@@ -322,7 +349,7 @@ def skill_players(season: int, week: int, team: str) -> list[str]:
 def roster(season: int, week: int, team: str) -> dict[str, str]:
     """The team's weekly roster as upstream keeps it once the week's game is played: gsis_id -> status."""
     statuses = dict.fromkeys(skill_players(season, week, team), "ACT")
-    statuses |= dict.fromkeys((player_id(team, role) for role in LINE_POSITIONS), "ACT")
+    statuses |= dict.fromkeys((player_id(team, role) for role in LINE_POSITIONS | DEFENSE_POSITIONS), "ACT")
     if (season, week) == (PRESEASON_CUTS["season"], PRESEASON_CUTS["week"]):
         cut_roles = PRESEASON_CUTS["skill_roles"] + PRESEASON_CUTS["line_roles"]
         statuses |= dict.fromkeys((player_id(team, role) for role in cut_roles), "ACT")
@@ -355,7 +382,7 @@ def depth_order(season: int, week: int, team: str) -> dict[str, list[str]]:
     listed = skill_players(season, reference_week, team)
     order: dict[str, list[str]] = {}
     for position, playing_roles in ROLES_THAT_PLAY.items():
-        playing = [roles[role] for role in playing_roles]
+        playing = [roles[role] for role in playing_roles if role in roles]
         bench = [
             gsis_id
             for gsis_id in listed
@@ -394,6 +421,10 @@ class TeamGame:
     @property
     def opponent(self) -> str:
         return self.game.opponent_of(self.team)
+
+    @property
+    def defense_snaps(self) -> int:
+        return len(team_game(self.game, self.opponent).plays)
 
     @property
     def points(self) -> int:
@@ -447,9 +478,16 @@ def team_game(game: Game, team: str) -> TeamGame:
     touchdown_points = 7 * (passing_touchdowns + rushing_touchdowns)
     field_goals = min(5, max(0, round((implied_points(game, team) + rng.randint(-4, 4) - touchdown_points) / 3)))
     swing = rng.randint(-3, 3)
-    rushing = {"RB1": (15 + swing, 62 + 13 * swing, rushing_touchdowns), "RB2": (6, 24 + swing, 0), "QB1": (2, 6, 0)}
-    if "FB1" in roles:
-        rushing["FB1"] = (2, 5, 0)
+    rushing = {
+        "QB1": (2, 6, 0),
+        "QB2": (1, rng.randint(1, 5), 0),
+        "QB3": (1, rng.randint(1, 4), 0),
+        "RB1": (15 + swing, 62 + 13 * swing, rushing_touchdowns),
+        "RB2": (6, 24 + swing, 0),
+        "RB3": (2, rng.randint(3, 11), 0),
+        "FB1": (2, 5, 0),
+    }
+    rushing = {role: line for role, line in rushing.items() if role in roles}
 
     passes: list[tuple[str, str | None, int, bool]] = []
     for role, (targets, receptions, yards, touchdowns) in receiving.items():
@@ -638,15 +676,16 @@ def venue_of(game: Game) -> dict[str, str | None]:
     return {"stadium_id": stadium_id, "stadium": f"{game.home} Stadium", "roof": roof, "surface": surface}
 
 
-def snaps(side: TeamGame) -> list[tuple[Player, int, int]]:
-    """(player, offense snaps, special-teams snaps) of everyone who played for the team."""
+def snaps(side: TeamGame) -> list[tuple[Player, int, int, int]]:
+    """(player, offense snaps, defense snaps, special-teams snaps) of everyone who played for the team."""
     team_snaps = len(side.plays)
     played = [
-        (players()[side.roles[role]], round(share * team_snaps), SPECIAL_TEAMS_SNAPS.get(role, 0))
+        (players()[side.roles[role]], round(share * team_snaps), 0, SPECIAL_TEAMS_SNAPS.get(role, 0))
         for role, share in OFFENSE_SNAP_SHARES.items()
         if role in side.roles
     ]
-    return played + [(players()[player_id(side.team, role)], team_snaps, 0) for role in LINE_POSITIONS]
+    played += [(players()[player_id(side.team, role)], team_snaps, 0, 0) for role in LINE_POSITIONS]
+    return played + [(players()[player_id(side.team, role)], 0, side.defense_snaps, 0) for role in DEFENSE_POSITIONS]
 
 
 @dataclass(frozen=True)
@@ -982,13 +1021,13 @@ def _snap_frame(sides: list[TeamGame]) -> pl.DataFrame:
             "position": "FB" if player.depth_chart_position == "FB" else player.position,
             "offense_snaps": offense,
             "offense_pct": round(offense / len(side.plays), 2),
-            "defense_snaps": 0,
-            "defense_pct": 0.0,
+            "defense_snaps": defense,
+            "defense_pct": round(defense / side.defense_snaps, 2),
             "st_snaps": special,
             "st_pct": round(special / SPECIAL_TEAMS_PLAYS, 2),
         }
         for side in sides
-        for player, offense, special in snaps(side)
+        for player, offense, defense, special in snaps(side)
     ]
     return _frame(rows, SNAP_SCHEMA)
 
@@ -1037,7 +1076,7 @@ def _injury_frame(season: int, config: Season) -> pl.DataFrame:
             game = games_by_team_week().get((season, week, team))
             if game is None:
                 continue
-            questionable = player_id(team, BENCH_ROLES_ON_THE_INJURY_REPORT[(index + week) % 4])
+            questionable = player_id(team, QUESTIONABLE_ROLES[(index + week) % 4])
             listed = [(questionable, "Hamstring", "Questionable", "Limited Participation in Practice")]
             if (season, week, team) == (QB_RULED_OUT["season"], QB_RULED_OUT["week"], QB_RULED_OUT["team"]):
                 listed.append((QB_RULED_OUT["starter"], "Ankle", "Out", "Did Not Participate In Practice"))
@@ -1115,6 +1154,7 @@ def _snapshot_frame(season: int) -> pl.DataFrame:
                 for index, gsis_id in enumerate(order["WR"])
             ]
             listed += [("Offense", "TE", "Tight End", 10, rank, gsis_id) for rank, gsis_id in enumerate(order["TE"], 1)]
+            listed.append(("Defense", "CB", "Cornerback", 30, 1, player_id(team, "CB1")))
             for group, abbreviation, name, slot, rank, gsis_id in listed:
                 player = players()[gsis_id]
                 rows.append(
@@ -1133,26 +1173,22 @@ def _snapshot_frame(season: int) -> pl.DataFrame:
                         "pos_rank": rank,
                     }
                 )
-            for group, abbreviation, name, slot, role in (
-                ("Defense", "CB", "Cornerback", 30, "CB1"),
-                ("Special Teams", "PK", "Place Kicker", 40, "PK1"),
-            ):
-                rows.append(
-                    {
-                        "dt": taken.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "team": team,
-                        "gsis_id": player_id(team, role),
-                        "espn_id": str(900000 + 2 * team_number + (role == "PK1")),
-                        "player_name": f"{team} {role}",
-                        "pos_grp_id": group[0],
-                        "pos_grp": group,
-                        "pos_id": str(slot),
-                        "pos_name": name,
-                        "pos_abb": abbreviation,
-                        "pos_slot": slot,
-                        "pos_rank": 1,
-                    }
-                )
+            rows.append(
+                {
+                    "dt": taken.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "team": team,
+                    "gsis_id": player_id(team, "PK1"),
+                    "espn_id": str(900000 + team_number),
+                    "player_name": f"{team} PK1",
+                    "pos_grp_id": "S",
+                    "pos_grp": "Special Teams",
+                    "pos_id": "40",
+                    "pos_name": "Place Kicker",
+                    "pos_abb": "PK",
+                    "pos_slot": 40,
+                    "pos_rank": 1,
+                }
+            )
     return _frame(rows, SNAPSHOT_SCHEMA)
 
 
@@ -1195,7 +1231,7 @@ def _pfr_frame(sides: list[TeamGame], kind: str) -> pl.DataFrame:
         elif kind == "rec":
             listed = [gsis_id for gsis_id, line in side.lines.items() if line["targets"]]
         else:
-            listed = [player_id(side.team, "CB1")]
+            listed = [player_id(side.team, role) for role in DEFENSE_POSITIONS]
         rows += [key | {"pfr_player_id": f"{gsis_id.removeprefix('00-')}P"} for gsis_id in listed]
     schema = _columns("game_id pfr_player_id team opponent", TEXT) | _columns("season week", WHOLE)
     return _frame(rows, schema).with_columns(pl.lit(0.2).alias(column) for column in PFR_STAT_COLUMNS[kind].split())
