@@ -826,7 +826,7 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
         .alias("pfr_pass_times_pressured")
     )
     missing_pfr.write_parquet(pg_path)
-    assert _run_core_checks(lake)["core_player_game_pass_through_coverage"].failure_count == 1
+    assert _run_core_checks(lake)["core_player_game_feed_coverage_by_week"].failure_count == 1
 
     missing_latest_roster = valid_pg.with_columns(
         pl.when(pl.col("season") == 2026)

@@ -479,7 +479,6 @@ def build_core_validation_checks(
     clean_pbp = sql_path(clean_dir / "pbp" / "*.parquet")
     clean_player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
     clean_snaps = sql_path(clean_dir / "snap_counts" / "*.parquet")
-    clean_injuries = sql_path(clean_dir / "injuries" / "*.parquet")
     clean_ftn = sql_path(clean_dir / "ftn_charting" / "*.parquet")
     clean_ngs_pass = sql_path(clean_dir / "ngs_passing" / "ngs_passing.parquet")
     clean_ngs_rush = sql_path(clean_dir / "ngs_rushing" / "ngs_rushing.parquet")
@@ -488,12 +487,6 @@ def build_core_validation_checks(
     player_game_float_columns = _float_columns_for_parquet(player_game_columns, _PLAYER_GAME_BASELINE_FLOAT_COLUMNS)
     play_columns = _describe_parquet_columns(connection, play, union_by_name=True)
     play_float_columns = _float_columns_for_parquet(play_columns, _PLAY_BASELINE_FLOAT_COLUMNS)
-    injuries_columns = _describe_parquet_columns(connection, clean_injuries, union_by_name=True)
-    missing_injury_times_sql = (
-        f" OR (season BETWEEN {STRICT_MIN_SEASON} AND 2024 AND count(eastern) = 0)"
-        if injuries_columns is not None and "date_modified" in injuries_columns
-        else ""
-    )
     participation_seasons = sorted(
         int(match.group(1))
         for path in (clean_dir / "pbp_participation").glob("*.parquet")
@@ -502,7 +495,9 @@ def build_core_validation_checks(
     participation_seasons_sql = ", ".join(str(season) for season in participation_seasons)
     has_expected_points = any((clean_dir / "expected_fantasy_points_week").glob("*.parquet"))
     expected_points_coverage_sql = (
-        "\n                    OR count(expected_total_fantasy_points) < 0.15 * count(*)" if has_expected_points else ""
+        "\n                       OR count(pg.expected_total_fantasy_points) < 0.15 * count(*)"
+        if has_expected_points
+        else ""
     )
 
     checks = [
@@ -921,7 +916,7 @@ def build_core_validation_checks(
         DataCheck(
             name="core_injury_report_times_in_the_afternoon",
             severity="error",
-            description="In every season with injury report timestamps (2016-2024 when date_modified is published), the median injury_report_modified_utc falls between 13:00 and 18:00 US Eastern",
+            description=f"Every season from {STRICT_MIN_SEASON} to 2024 has injury report timestamps, and in every season that has them the median injury_report_modified_utc falls between 13:00 and 18:00 US Eastern",
             query=f"""
                 WITH report_time AS (
                     SELECT season, injury_report_modified_utc AT TIME ZONE 'America/New_York' AS eastern
@@ -931,7 +926,8 @@ def build_core_validation_checks(
                        round(median(hour(eastern) + minute(eastern) / 60.0), 2) AS median_eastern_hour
                 FROM report_time
                 GROUP BY season
-                HAVING (count(eastern) > 0 AND median(hour(eastern) + minute(eastern) / 60.0) NOT BETWEEN 13 AND 18){missing_injury_times_sql}
+                HAVING (count(eastern) > 0 AND median(hour(eastern) + minute(eastern) / 60.0) NOT BETWEEN 13 AND 18)
+                    OR (season BETWEEN {STRICT_MIN_SEASON} AND 2024 AND count(eastern) = 0)
             """,
         ),
         DataCheck(
@@ -1273,17 +1269,14 @@ def build_core_validation_checks(
             name="core_player_game_pass_through_coverage",
             severity="error",
             description=(
-                "Pass-through columns in player_game meet era fill-rate floors (2009+ shares, 2016+ roster/snaps, "
-                "prior-season 2016+ NGS/expected, 2018+ RYOE/PFR) and snap counts are null or non-null together"
+                "Pass-through columns in player_game meet era fill-rate floors (2009+ shares, 2016+ roster/snaps) "
+                "and snap counts are null or non-null together"
             ),
             query=f"""
                 SELECT season, count(*) AS n_rows,
                        round(100.0 * count(roster_position) / count(*), 3) AS pct_roster_position,
                        round(100.0 * count(offense_snaps) / count(*), 3) AS pct_offense_snaps,
-                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share,
-                       round(100.0 * count(ngs_rush_ryoe) / count(*), 3) AS pct_ngs_rush_ryoe,
-                       round(100.0 * count(pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass,
-                       round(100.0 * count(expected_total_fantasy_points) / count(*), 3) AS pct_expected
+                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share
                 FROM read_parquet('{player_game}')
                 WHERE season >= 2009
                 GROUP BY season
@@ -1298,33 +1291,56 @@ def build_core_validation_checks(
                            OR count(defense_snaps) < 0.99 * count(*)
                            OR count(st_snaps) < 0.99 * count(*)
                        ))
-                       OR (season >= {STRICT_MIN_SEASON}
-                           AND season < (SELECT max(season) FROM read_parquet('{player_game}')) AND (
-                           count(ngs_pass_cpoe) < 0.01 * count(*)
-                           OR count(ngs_rush_efficiency) < 0.01 * count(*)
-                           OR count(ngs_rec_avg_separation) < 0.01 * count(*){expected_points_coverage_sql}
-                       ))
-                       OR (season >= 2018
-                           AND season < (SELECT max(season) FROM read_parquet('{player_game}')) AND (
-                           count(ngs_rush_ryoe) < 0.01 * count(*)
-                           OR count(pfr_pass_times_pressured) < 0.01 * count(*)
-                           OR count(pfr_rush_yards_before_contact) < 0.05 * count(*)
-                           OR count(pfr_rec_drops) < 0.10 * count(*)
-                           OR count(pfr_def_pressures) < 0.20 * count(*)
-                       ))
                    )
                 UNION ALL
                 SELECT season, count(*) AS n_rows,
                        round(100.0 * count(roster_position) / count(*), 3) AS pct_roster_position,
                        round(100.0 * count(offense_snaps) / count(*), 3) AS pct_offense_snaps,
-                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share,
-                       round(100.0 * count(ngs_rush_ryoe) / count(*), 3) AS pct_ngs_rush_ryoe,
-                       round(100.0 * count(pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass,
-                       round(100.0 * count(expected_total_fantasy_points) / count(*), 3) AS pct_expected
+                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share
                 FROM read_parquet('{player_game}')
                 WHERE (offense_snaps IS NULL) != (defense_snaps IS NULL)
                    OR (offense_snaps IS NULL) != (st_snaps IS NULL)
                 GROUP BY season
+            """,
+        ),
+        DataCheck(
+            name="core_player_game_feed_coverage_by_week",
+            severity="error",
+            description=(
+                f"For {STRICT_MIN_SEASON}+, every week with 1,000+ player_game rows meets the NGS and expected-points "
+                "fill-rate floors, and from 2018 the RYOE and PFR ones, except the latest two played weeks of the "
+                "latest season"
+            ),
+            query=f"""
+                WITH latest_week AS (
+                    SELECT season, week
+                    FROM read_parquet('{player_game}')
+                    ORDER BY season DESC, week DESC
+                    LIMIT 1
+                )
+                SELECT pg.season, pg.week, count(*) AS n_rows,
+                       round(100.0 * count(pg.ngs_pass_cpoe) / count(*), 3) AS pct_ngs_pass,
+                       round(100.0 * count(pg.ngs_rush_ryoe) / count(*), 3) AS pct_ngs_rush_ryoe,
+                       round(100.0 * count(pg.pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass,
+                       round(100.0 * count(pg.expected_total_fantasy_points) / count(*), 3) AS pct_expected
+                FROM read_parquet('{player_game}') pg
+                CROSS JOIN latest_week
+                WHERE pg.season >= {STRICT_MIN_SEASON}
+                  AND NOT (pg.season = latest_week.season AND pg.week > latest_week.week - 2)
+                GROUP BY pg.season, pg.week
+                HAVING count(*) >= 1000
+                   AND (
+                       count(pg.ngs_pass_cpoe) < 0.01 * count(*)
+                       OR count(pg.ngs_rush_efficiency) < 0.01 * count(*)
+                       OR count(pg.ngs_rec_avg_separation) < 0.01 * count(*){expected_points_coverage_sql}
+                       OR (pg.season >= 2018 AND (
+                           count(pg.ngs_rush_ryoe) < 0.01 * count(*)
+                           OR count(pg.pfr_pass_times_pressured) < 0.01 * count(*)
+                           OR count(pg.pfr_rush_yards_before_contact) < 0.05 * count(*)
+                           OR count(pg.pfr_rec_drops) < 0.10 * count(*)
+                           OR count(pg.pfr_def_pressures) < 0.20 * count(*)
+                       ))
+                   )
             """,
         ),
         DataCheck(
@@ -1827,7 +1843,7 @@ def build_core_validation_checks(
             DataCheck(
                 name="core_play_ftn_coverage_since_2023",
                 severity="error",
-                description="From 2023 onward, charted games fill FTN play-action, hash, and QB location on >= 99% of eligible plays and read_thrown on >= 99% of passes",
+                description="From 2023 onward, games in clean/ftn_charting with 50+ eligible plays fill FTN play-action, hash, and QB location on every eligible play and read_thrown on every pass",
                 query=f"""
                     WITH charted_games AS (
                         SELECT DISTINCT nflverse_game_id AS game_id
@@ -1846,10 +1862,10 @@ def build_core_validation_checks(
                     GROUP BY p.season, p.game_id
                     HAVING eligible_plays >= 50
                        AND (
-                           with_pa < 0.99 * eligible_plays
-                           OR with_hash < 0.99 * eligible_plays
-                           OR with_qb_loc < 0.99 * eligible_plays
-                           OR with_read_thrown < 0.99 * pass_plays
+                           with_pa != eligible_plays
+                           OR with_hash != eligible_plays
+                           OR with_qb_loc != eligible_plays
+                           OR with_read_thrown != pass_plays
                        )
                 """,
             )
