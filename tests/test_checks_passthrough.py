@@ -829,6 +829,17 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
     missing_pfr.write_parquet(pg_path)
     assert _run_core_checks(lake)["core_player_game_feed_coverage_by_week"].failure_count == 1
 
+    missing_pfr_defense = valid_pg.with_columns(
+        pl.when(pl.col("season") == 2025)
+        .then(pl.lit(None, dtype=base_pg.schema["pfr_def_pressures"]))
+        .otherwise(pl.col("pfr_def_pressures"))
+        .alias("pfr_def_pressures")
+    )
+    missing_pfr_defense.write_parquet(pg_path)
+    feed_coverage = _run_core_checks(lake)["core_player_game_feed_coverage_by_week"]
+    assert feed_coverage.failure_count == 1
+    assert dict(zip(feed_coverage.columns, feed_coverage.sample_rows[0], strict=True)).get("pct_pfr_def_pressures") == 0
+
     latest_season_weeks_2_and_3_with_feeds = pl.concat(
         [_season_slice(2026, include_pfr_and_ryoe=True, week=week) for week in (2, 3)]
     )
