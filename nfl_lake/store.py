@@ -143,6 +143,7 @@ class FeaturesState(_CoreRecord):
     draftkings_sha256: Sha256Hex
     tables: dict[str, CoreTableRecord]
     code_sha256: Sha256Hex = ""
+    duckdb_version: str = ""
 
 
 class CheckResultRecord(_CoreRecord):

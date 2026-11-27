@@ -1590,6 +1590,10 @@ def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_noth
             build_feature_tables(lake, dry_run=dry_run)
         assert team_path.read_bytes() == edited_bytes
 
+    lake.save_features_state(lake.load_features_state().model_copy(update={"duckdb_version": "1.5.6"}))
+    assert build_feature_tables(lake).published
+    assert team_path.read_bytes() != edited_bytes
+
 
 def test_feature_checks_block_bad_publish_and_keep_previous_features(tmp_path: Path):
     lake = LakeStore(tmp_path / "lake")

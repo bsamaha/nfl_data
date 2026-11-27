@@ -1723,13 +1723,14 @@ def build_feature_tables(
                 published_state.core_inputs,
                 published_state.code_sha256,
                 published_state.draftkings_sha256,
-            ) == (core_inputs, code_sha256, draftkings_sha256)
+                published_state.duckdb_version,
+            ) == (core_inputs, code_sha256, draftkings_sha256, duckdb.__version__)
             changed_tables = [change for change in table_changes or [] if not change.unchanged]
             if rebuilt_from_published_inputs and changed_tables:
                 raise FeaturesBuildFailed(
                     [
-                        "the published feature tables were built from the same core files with the same code and "
-                        "DraftKings rules, so a rebuild must change nothing, but: "
+                        "the published feature tables were built from the same core files with the same code, "
+                        "DraftKings rules and DuckDB version, so a rebuild must change nothing, but: "
                         + "; ".join(" ".join(format_table_change(change).split()) for change in changed_tables)
                     ]
                 )
@@ -1756,6 +1757,7 @@ def build_feature_tables(
                     for spec in FEATURE_TABLE_SPECS
                 },
                 code_sha256=code_sha256,
+                duckdb_version=duckdb.__version__,
             )
             quality_report = _assemble_quality_report(run_id, report, table_profiles or {}, table_changes)
             _publish_staged_features(lake, staged_features_dir, features_state, quality_report)
