@@ -20,7 +20,7 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 
 ## Commands
 
-- `uv sync`, then `uv run pytest`. A test that opens a network connection fails.
+- `uv sync`, then `uv run pytest`. A test that opens a network connection fails. The tests run in several processes at once (pytest-xdist, set in `pyproject.toml`); add `-n 0` to run them in one, which `--pdb` needs.
 - `git config core.hooksPath .githooks`, once per clone; worktrees share it. Before each commit the hook runs `ruff format --check`, `ruff check` and the tests. It stops a commit made on `master`, or one made while files on disk differ from what is staged. `uv run ruff format` lays the code out.
 - `uv run python -m nfl_lake update --dry-run` shows what a run would fetch and rebuild, and writes nothing.
 - `uv run python -m nfl_lake build-core --dry-run` builds and checks the core tables from the real clean layer and prints what would change against the published ones. It is safe for a reviewer: it publishes nothing, takes the lake lock while it runs, and builds in `data/_staging/`, which it empties before and after.
@@ -31,7 +31,7 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 - The shell is PowerShell. Windows PowerShell 5.1 has no `&&`, so run commands one at a time.
 - Quoting breaks in `python -c`. Put multi-line Python or SQL in a script file, and write a commit message to a file for `git commit -F <file>`.
 - A script outside the repo imports `nfl_lake` only with `PYTHONPATH` set to the repo root, because the project is not an installed package.
-- In the Antigravity sandbox `uv run` may fail on the uv cache ("Access is denied" on `uv\.lock`). Use the same environment directly: `.venv\Scripts\python.exe -m pytest`, `-m nfl_lake`, `-m ruff`. Git writes and network access need the sandbox bypass.
+- In the Antigravity sandbox `uv run` may fail on the uv cache ("Access is denied" on `uv\.lock`). Use the same environment directly: `.venv\Scripts\python.exe -m pytest`, `-m nfl_lake`, `-m ruff`. Git writes and network access need the sandbox bypass. When `uv.lock` changes (a merge, or a new branch from `master`), run `uv sync` with the bypass: pytest in a `.venv` without pytest-xdist stops with "unrecognized arguments: -n".
 - A DuckDB 2 relation (`connection.sql(...)`) has `fetchall()` but no `fetchone()`. `connection.execute(sql).fetchone()` leaves its result unfinished, and the next relation run on that connection raises `ResourceInUseException`; take one row with `connection.execute(sql).fetchall()[0]`. `pyarrow` is not installed; read Parquet with polars or DuckDB.
 
 ## Rules

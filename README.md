@@ -25,7 +25,7 @@ uv sync
 uv run pytest
 ```
 
-`uv sync` creates `.venv` from `uv.lock`, and downloads the Python version named in `.python-version` if you do not have it. No test touches the network.
+`uv sync` creates `.venv` from `uv.lock`, and downloads the Python version named in `.python-version` if you do not have it. No test touches the network. The tests run in several processes at once (pytest-xdist); `uv run pytest -n 0` runs them in one, which `--pdb` needs.
 
 To change the code, turn the commit hook on once per clone:
 
