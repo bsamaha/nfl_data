@@ -764,6 +764,24 @@ def test_dry_run_does_not_count_a_column_that_only_changed_type_as_changed_rows(
 
 
 @pytest.mark.usefixtures("built_lake")
+def test_dry_run_reports_a_line_that_moved_or_went_empty_and_not_the_last_digits_of_one_that_did_not(lake: LakeStore):
+    _rewrite_clean(
+        lake,
+        "schedules",
+        "games.parquet",
+        pl.col("spread_line") * (1 + 1e-15),
+        pl.when(pl.col("game_id") == GAME_1).then(None).otherwise(pl.col("total_line") + 0.5).alias("total_line"),
+    )
+
+    summary = build_core_tables(lake, dry_run=True)
+
+    assert summary.changes is not None
+    game_change = next(change for change in summary.changes if change.table_name == "game")
+    assert game_change.changed_rows == 2
+    assert game_change.changed_columns == {"total_line": 2, "home_implied_total": 2, "away_implied_total": 2}
+
+
+@pytest.mark.usefixtures("built_lake")
 def test_dry_run_reports_the_other_tables_when_one_cannot_be_compared(lake: LakeStore):
     (lake.core_dir / "player.parquet").write_bytes(b"not a parquet file")
     _rewrite_clean(lake, "schedules", "games.parquet", pl.lit("Renamed Stadium").alias("stadium"))
@@ -826,6 +844,7 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
                     2,
                 ),
                 "receptions_exp": [17.4, 21.0],
+                "total_fantasy_points": [47.0, 64.0],
                 "total_fantasy_points_exp": [31.2, 40.8],
             }
         ),
@@ -836,9 +855,12 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
     expected_points = dict(zip(player_game["gsis_id"], player_game["expected_total_fantasy_points"], strict=True))
     expected_receptions = dict(zip(player_game["gsis_id"], player_game["expected_receptions"], strict=True))
+    over_expected = dict(zip(player_game["gsis_id"], player_game["total_fantasy_points_over_expected"], strict=True))
     assert (expected_points["00-LVWR"], expected_receptions["00-LVWR"]) == (31.2, 17.4)
     assert (expected_points["00-KCWR"], expected_receptions["00-KCWR"]) == (40.8, 21.0)
+    assert (over_expected["00-LVWR"], over_expected["00-KCWR"]) == (47.0 - 31.2, 64.0 - 40.8)
     assert expected_points["00-LVQB"] is None
+    assert over_expected["00-LVQB"] is None
 
 
 def test_padded_and_blank_text_from_upstream_is_trimmed_or_empty_in_core(lake: LakeStore):
@@ -1763,6 +1785,21 @@ def test_recent_missing_game_defers_core_build_and_leaves_published_core_untouch
     assert _hash_core_files(lake) == published_hashes
 
 
+@pytest.mark.usefixtures("built_lake")
+def test_build_core_fails_on_a_game_ftn_lacks_after_60_days_and_verify_judges_as_of_the_build(lake: LakeStore):
+    ftn_path = lake.clean_file_path("ftn_charting", "ftn_charting_2025.parquet")
+    pl.read_parquet(ftn_path).filter(pl.col("nflverse_game_id") != GAME_2).write_parquet(ftn_path)
+
+    assert build_core_tables(lake, as_of_date=date(2026, 4, 9)).published
+    assert verify_core_tables(lake) == (9, [])
+
+    published_hashes = _hash_core_files(lake)
+    with pytest.raises(CoreBuildFailed) as failure:
+        build_core_tables(lake, as_of_date=date(2026, 4, 10))
+    assert {outcome.name for outcome in failure.value.report.errors} == {"clean_ftn_covers_played_games"}
+    assert _hash_core_files(lake) == published_hashes
+
+
 def test_sync_rebuilds_a_damaged_core_and_says_when_a_build_is_only_deferred(lake: LakeStore, tmp_path: Path, run_cli):
     _populate_valid_clean_lake(lake)
     upstream_dir = tmp_path / "upstream"
@@ -2145,6 +2182,15 @@ def test_quality_report_separates_all_era_since_2016_and_latest_season_null_rate
         .alias("epa"),
     )
     write_clean(lake, "pbp", "play_by_play_2026.parquet", pbp_2026)
+    ftn_2025_path = lake.clean_file_path("ftn_charting", "ftn_charting_2025.parquet")
+    base_ftn_2025 = pl.read_parquet(ftn_2025_path)
+    pl.concat([base_ftn_2025, _clone_from_frame(base_ftn_2025, 2025, game_ids_2025_extra)]).write_parquet(ftn_2025_path)
+    write_clean(
+        lake,
+        "ftn_charting",
+        "ftn_charting_2026.parquet",
+        _clone_from_frame(base_ftn_2025, 2026, ["2026_01_KC_OAK"], drop_game_2=False),
+    )
 
     part_2025_path = lake.clean_file_path("pbp_participation", "pbp_participation_2025.parquet")
     part_template = pl.read_parquet(part_2025_path).head(1)
@@ -2475,7 +2521,7 @@ def test_core_participation_lists_eleven_per_side_warns(lake: LakeStore):
     assert next(c for c in report.checks if c.name == "core_participation_lists_eleven_per_side").failure_count == 1
 
 
-def test_wrong_qb_id_with_starter_name_and_qb_name_canonicalization(lake: LakeStore):
+def test_the_quarterback_who_dropped_back_first_started_and_qb_names_come_from_player(lake: LakeStore):
     _populate_valid_clean_lake(lake)
     players_path = lake.clean_file_path("players", "players.parquet")
     players = pl.read_parquet(players_path)
@@ -2510,6 +2556,16 @@ def test_wrong_qb_id_with_starter_name_and_qb_name_canonicalization(lake: LakeSt
     )
     pl.concat([spw, backup_stat]).write_parquet(spw_path)
 
+    snaps_path = lake.clean_file_path("snap_counts", "snap_counts_2025.parquet")
+    snaps = pl.read_parquet(snaps_path)
+    backup_snaps = snaps.filter(pl.col("pfr_player_id") == "LvQb00").with_columns(
+        pl.lit("LvBak0").alias("pfr_player_id"),
+        pl.lit("LvBak0").alias("player"),
+        pl.lit(5, dtype=snaps.schema["offense_snaps"]).alias("offense_snaps"),
+        pl.lit(0.08).alias("offense_pct"),
+    )
+    pl.concat([snaps, backup_snaps]).write_parquet(snaps_path)
+
     stw_path = lake.clean_file_path("stats_team_week", "stats_team_week_2025.parquet")
     pl.read_parquet(stw_path).with_columns(
         pl.when((pl.col("game_id") == GAME_1) & (pl.col("team") == "OAK"))
@@ -2535,6 +2591,10 @@ def test_wrong_qb_id_with_starter_name_and_qb_name_canonicalization(lake: LakeSt
         .then(pl.lit("00-LVBAK"))
         .otherwise(pl.col("home_qb_id"))
         .alias("home_qb_id"),
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit("LV Backup"))
+        .otherwise(pl.col("home_qb_name"))
+        .alias("home_qb_name"),
         pl.when(pl.col("game_id") == GAME_1)
         .then(pl.lit("KC OldSpelling"))
         .otherwise(pl.col("away_qb_name"))
@@ -2666,9 +2726,9 @@ def test_checks_catch_empty_columns_and_team_sack_and_fumble_mismatches(lake: La
         .otherwise(pl.col("team_def_sacks"))
         .alias("team_def_sacks"),
         pl.when((pl.col("game_id") == GAME_1) & (pl.col("team") == "KC"))
-        .then(pl.lit(1, dtype=tg.schema["offensive_fumble_recovery_tds"]))
-        .otherwise(pl.col("offensive_fumble_recovery_tds"))
-        .alias("offensive_fumble_recovery_tds"),
+        .then(pl.lit(1, dtype=tg.schema["fumble_recovery_tds"]))
+        .otherwise(pl.col("fumble_recovery_tds"))
+        .alias("fumble_recovery_tds"),
     ).write_parquet(tg_path)
 
     connection = duckdb.connect(":memory:")
@@ -2685,4 +2745,4 @@ def test_checks_catch_empty_columns_and_team_sack_and_fumble_mismatches(lake: La
     assert outcomes["core_injury_report_times_in_the_afternoon"].failure_count == 1
     assert outcomes["core_personnel_counts_steady_across_seasons"].failure_count == 1
     assert outcomes["core_team_def_sacks_matches_play"].failure_count == 1
-    assert outcomes["core_fumble_recovery_tds_split_reconciles"].failure_count == 1
+    assert outcomes["core_fumble_recovery_tds_add_up_to_upstream"].failure_count == 1

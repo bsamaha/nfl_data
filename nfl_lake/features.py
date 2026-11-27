@@ -23,7 +23,7 @@ from pathlib import Path
 
 import duckdb
 
-from .changes import TableChange, compare_table, format_table_change
+from .changes import SAME_FLOAT_TOLERANCE, TableChange, compare_table, format_table_change
 from .checks import CheckReport, build_feature_validation_checks, format_check_outcome, run_checks
 from .core import CORE_TABLE_SPECS, find_core_damage
 from .draftkings import DEFAULT_DRAFTKINGS_PATH, dst_points_sql, load_draftkings_rules, offense_points_sql
@@ -397,8 +397,8 @@ def _build_team_game_features_table(
                     CAST(coalesce(pg.targets, 0) AS DOUBLE) AS targets,
                     CASE
                         WHEN pg.roster_position IS NOT NULL THEN pg.roster_position
-                        WHEN pg.career_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                        WHEN pg.career_position IN ('QB', 'WR', 'TE') THEN pg.career_position
+                        WHEN pg.snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                        WHEN pg.snap_count_position IN ('QB', 'WR', 'TE') THEN pg.snap_count_position
                     END AS classic_position
                 FROM read_parquet('{sql_path(player_game_path)}') pg
                 WHERE pg.season >= {_LOOKBACK_MIN_SEASON}
@@ -952,8 +952,9 @@ def _build_player_game_features_table(
                 pts.team_played_seq,
                 CASE
                     WHEN pg.roster_position IN ('QB', 'RB', 'WR', 'TE') THEN pg.roster_position
-                    WHEN pg.career_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                    WHEN pg.career_position IN ('QB', 'WR', 'TE') THEN pg.career_position
+                    WHEN dc.dc_classic_position IS NOT NULL THEN dc.dc_classic_position
+                    WHEN pg.snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                    WHEN pg.snap_count_position IN ('QB', 'WR', 'TE') THEN pg.snap_count_position
                 END AS hist_classic_position,
                 row_number() OVER (PARTITION BY pg.gsis_id ORDER BY atg.kickoff_utc, pg.game_id) AS player_game_seq,
                 CAST(coalesce(pg.offense_snaps, 0) AS DOUBLE) AS offense_snaps,
@@ -991,7 +992,7 @@ def _build_player_game_features_table(
                 CAST(pg.expected_total_fantasy_points AS DOUBLE) AS expected_total_fp,
                 CAST(pg.expected_receptions AS DOUBLE) AS expected_receptions,
                 CAST(pg.expected_total_touchdown AS DOUBLE) AS expected_total_td,
-                CAST(pg.fantasy_points_ppr AS DOUBLE) - CAST(pg.expected_total_fantasy_points AS DOUBLE) AS fp_over_expected,
+                CAST(pg.total_fantasy_points_over_expected AS DOUBLE) AS fp_over_expected,
                 {pg_ngs_pass_agg} AS ngs_pass_aggressiveness,
                 {pg_ngs_rush_ryoe} AS ngs_rush_ryoe_per_att,
                 {pg_ngs_rec_sep} AS ngs_rec_avg_separation,
@@ -1009,6 +1010,7 @@ def _build_player_game_features_table(
             LEFT JOIN read_parquet('{sql_path(team_game_path)}') tg ON tg.game_id = pg.game_id AND tg.team = pg.team
             LEFT JOIN play_rz_player rzp ON rzp.game_id = pg.game_id AND rzp.gsis_id = pg.gsis_id
             LEFT JOIN play_rz_team rzt ON rzt.game_id = pg.game_id AND rzt.team = pg.team
+            LEFT JOIN dc_skill dc ON dc.game_id = pg.game_id AND dc.team = pg.team AND dc.gsis_id = pg.gsis_id
             WHERE atg.is_played AND atg.box_scores_add_up
             QUALIFY row_number() OVER (PARTITION BY pg.gsis_id, atg.kickoff_utc ORDER BY pg.game_id DESC) = 1
         ),
@@ -1593,7 +1595,7 @@ def _assemble_quality_report(
 
 
 def _compare_with_published(
-    connection: duckdb.DuckDBPyConnection, lake: LakeStore, staged_features_dir: Path
+    connection: duckdb.DuckDBPyConnection, lake: LakeStore, staged_features_dir: Path, *, float_tolerance: float
 ) -> list[TableChange] | None:
     if not lake.features_dir.exists():
         return None
@@ -1606,6 +1608,7 @@ def _compare_with_published(
                 spec.key_columns,
                 spec.list_files(lake.features_dir),
                 spec.list_files(staged_features_dir),
+                float_tolerance=float_tolerance,
             )
         except duckdb.Error as error:
             table_change = TableChange(spec.name, not_compared=str(error).partition("\n")[0])
@@ -1683,6 +1686,12 @@ def build_feature_tables(
             core_inputs = _hash_core_inputs(lake)
             draftkings_sha256 = compute_file_sha256(draftkings_path)
             code_sha256 = hash_lake_code()
+            rebuilt_from_published_inputs = published_state is not None and (
+                published_state.core_inputs,
+                published_state.code_sha256,
+                published_state.draftkings_sha256,
+                published_state.duckdb_version,
+            ) == (core_inputs, code_sha256, draftkings_sha256, duckdb.__version__)
             connection = _open_utc_duckdb()
             try:
                 row_counts: dict[str, int] = {}
@@ -1720,7 +1729,14 @@ def build_feature_tables(
                     len(report.warnings),
                 )
                 table_changes = (
-                    _compare_with_published(connection, lake, staged_features_dir) if report.passed else None
+                    _compare_with_published(
+                        connection,
+                        lake,
+                        staged_features_dir,
+                        float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
+                    )
+                    if report.passed
+                    else None
                 )
                 table_profiles = _profile_feature_tables(connection, staged_features_dir) if report.passed else None
             finally:
@@ -1730,12 +1746,6 @@ def build_feature_tables(
                 logger.warning("%s", format_check_outcome(warning))
             if not report.passed:
                 raise FeaturesBuildFailed([format_check_outcome(err) for err in report.errors], report)
-            rebuilt_from_published_inputs = published_state is not None and (
-                published_state.core_inputs,
-                published_state.code_sha256,
-                published_state.draftkings_sha256,
-                published_state.duckdb_version,
-            ) == (core_inputs, code_sha256, draftkings_sha256, duckdb.__version__)
             changed_tables = [change for change in table_changes or [] if not change.unchanged]
             if rebuilt_from_published_inputs and changed_tables:
                 raise FeaturesBuildFailed(

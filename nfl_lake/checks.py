@@ -52,6 +52,8 @@ _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP = (
 )
 # Seasons where upstream participation lists hold other than 11 players on hundreds of plays (section 2.11 of docs/DATA_VERIFICATION.md).
 _SEASONS_WITH_PARTICIPATION_COUNTS_OFF = "2016, 2018, 2019"
+# No in-season FTN pull of a game came later than 52.5 days after its kickoff (section 2.20 of docs/DATA_VERIFICATION.md).
+_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME = 60
 _SAMPLE_ROW_LIMIT = 5
 
 
@@ -150,8 +152,9 @@ def format_check_outcome(outcome: CheckOutcome) -> str:
 
 def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = None) -> list[DataCheck]:
     """Readiness checks across the datasets in `data/clean/`."""
-    cutoff_date = (as_of_date or datetime.now(UTC).date()) - timedelta(days=2)
-    cutoff_sql = cutoff_date.isoformat()
+    today = as_of_date or datetime.now(UTC).date()
+    cutoff_sql = (today - timedelta(days=2)).isoformat()
+    ftn_cutoff_sql = (today - timedelta(days=_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME)).isoformat()
     sched = sql_path(clean_dir / "schedules" / "games.parquet")
     pbp = sql_path(clean_dir / "pbp" / "*.parquet")
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
@@ -326,17 +329,35 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
                 """,
             )
         )
+        uncharted_games = f"""
+            SELECT played.game_id, played.season, played.week, CAST(played.gameday AS DATE) AS gameday
+            FROM read_parquet('{sched}') played
+            LEFT JOIN (SELECT DISTINCT nflverse_game_id AS game_id FROM read_parquet('{ftn}')) charted USING (game_id)
+            WHERE played.season >= 2022 AND played.home_score IS NOT NULL AND charted.game_id IS NULL
+        """
+        checks.append(
+            DataCheck(
+                name="clean_ftn_covers_played_games",
+                severity="error",
+                description=f"Every game since 2022 played more than {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before the core build (UTC dates) is in ftn_charting",
+                query=f"""
+                    SELECT game_id, season, week, gameday
+                    FROM ({uncharted_games})
+                    WHERE gameday < DATE '{ftn_cutoff_sql}'
+                    ORDER BY season, week, game_id
+                """,
+            )
+        )
         checks.append(
             DataCheck(
                 name="clean_ftn_in_season_lag",
                 severity="warn",
-                description="Played games since 2022 not yet charted in ftn_charting",
+                description=f"Games since 2022 played on the day of the core build or the {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before (UTC dates) that ftn_charting does not have yet",
                 query=f"""
-                    SELECT g.game_id, g.season, g.week
-                    FROM read_parquet('{sched}') g
-                    LEFT JOIN (SELECT DISTINCT nflverse_game_id AS game_id FROM read_parquet('{ftn}')) f USING (game_id)
-                    WHERE g.season >= 2022 AND g.home_score IS NOT NULL AND f.game_id IS NULL
-                    ORDER BY g.season, g.week, g.game_id
+                    SELECT game_id, season, week, gameday
+                    FROM ({uncharted_games})
+                    WHERE gameday >= DATE '{ftn_cutoff_sql}'
+                    ORDER BY season, week, game_id
                 """,
             )
         )
@@ -620,6 +641,63 @@ def build_core_validation_checks(
                     JOIN players_on_the_weekly_roster a USING (season, week, team, gsis_id)
                 )
                 WHERE rows_differing > 0.01 * rows_compared
+            """,
+        ),
+        DataCheck(
+            name="core_snap_count_position_agrees_with_the_roster",
+            severity="error",
+            description=(
+                "On rows with snap counts, snap_count_position names the roster's QB, RB, WR or TE (FB and HB as RB) on "
+                "at least 95% of those rows in each season with 100 or more, and where career_position, the position "
+                "today, names another one, it names the roster's more often than career_position's in each season with "
+                f"10 or more such rows. From {STRICT_MIN_SEASON} the roster is that week's; before, it is the player's "
+                f"first {STRICT_MIN_SEASON} roster row, for players who have one"
+            ),
+            query=f"""
+                WITH first_roster_position AS (
+                    SELECT gsis_id, roster_position
+                    FROM read_parquet('{player_week_availability}')
+                    WHERE season = {STRICT_MIN_SEASON} AND roster_status IS NOT NULL
+                    QUALIFY row_number() OVER (PARTITION BY gsis_id ORDER BY week, team, roster_position) = 1
+                ),
+                rows_with_snap_counts AS (
+                    SELECT pg.season, pg.snap_count_position, pg.career_position,
+                           CASE WHEN pg.season >= {STRICT_MIN_SEASON} THEN pg.roster_position
+                                ELSE first_roster.roster_position
+                           END AS roster_position
+                    FROM read_parquet('{player_game}') pg
+                    LEFT JOIN first_roster_position first_roster ON first_roster.gsis_id = pg.gsis_id
+                    WHERE pg.offense_snaps IS NOT NULL
+                      AND (pg.season >= {STRICT_MIN_SEASON} OR first_roster.gsis_id IS NOT NULL)
+                ),
+                skill_positions AS (
+                    SELECT season,
+                           CASE WHEN roster_position IN ('QB', 'RB', 'WR', 'TE') THEN roster_position END AS on_roster,
+                           CASE WHEN snap_count_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                                WHEN snap_count_position IN ('QB', 'WR', 'TE') THEN snap_count_position
+                           END AS in_snap_counts,
+                           CASE WHEN career_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                                WHEN career_position IN ('QB', 'WR', 'TE') THEN career_position
+                           END AS today
+                    FROM rows_with_snap_counts
+                )
+                SELECT 'snap counts against the roster' AS comparison, season, count(*) AS rows_compared,
+                       count(*) FILTER (WHERE in_snap_counts = on_roster) AS rows_naming_the_roster_position,
+                       NULL AS rows_naming_the_position_today
+                FROM skill_positions
+                WHERE on_roster IS NOT NULL
+                GROUP BY season
+                HAVING count(*) >= 100 AND count(*) FILTER (WHERE in_snap_counts = on_roster) < 0.95 * count(*)
+                UNION ALL
+                SELECT 'snap counts where the position today is not the roster''s', season, count(*),
+                       count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM on_roster),
+                       count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM today)
+                FROM skill_positions
+                WHERE today IS DISTINCT FROM on_roster
+                GROUP BY season
+                HAVING count(*) >= 10
+                   AND count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM on_roster)
+                       <= count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM today)
             """,
         ),
         DataCheck(
@@ -1434,35 +1512,35 @@ def build_core_validation_checks(
             """,
         ),
         DataCheck(
-            name="core_fumble_recovery_tds_split_reconciles",
+            name="core_fumble_recovery_tds_add_up_to_upstream",
             severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, offensive/defensive scrimmage fumble TDs stay within fumble_recovery_tds and reconcile with team_game",
+            description=f"For {STRICT_MIN_SEASON}+, every player's and every team's offensive plus defensive fumble-recovery touchdowns, plus those a kicking unit scored by recovering a fumble on its own kick, equal upstream's fumble_recovery_tds",
             query=f"""
-                SELECT game_id, gsis_id, team, offensive_fumble_recovery_tds, defensive_fumble_recovery_tds,
-                       fumble_recovery_tds
-                FROM read_parquet('{player_game}')
-                WHERE season >= {STRICT_MIN_SEASON}
-                  AND (offensive_fumble_recovery_tds < 0 OR defensive_fumble_recovery_tds < 0
-                       OR offensive_fumble_recovery_tds + defensive_fumble_recovery_tds
-                          > coalesce(fumble_recovery_tds, 0))
+                WITH kicking_unit AS (
+                    SELECT game_id, td_team AS team, td_player_id AS gsis_id, count(*) AS kicking_unit_tds
+                    FROM read_parquet('{play}', union_by_name=true)
+                    WHERE season >= {STRICT_MIN_SEASON} AND touchdown = 1 AND fumble = 1
+                      AND ((play_type IN ('punt', 'field_goal', 'extra_point') AND td_team = posteam)
+                           OR (play_type = 'kickoff' AND td_team = defteam))
+                    GROUP BY game_id, td_team, td_player_id
+                )
+                SELECT p.game_id, p.team, p.gsis_id, p.fumble_recovery_tds, p.offensive_fumble_recovery_tds,
+                       p.defensive_fumble_recovery_tds, coalesce(k.kicking_unit_tds, 0) AS kicking_unit_tds
+                FROM read_parquet('{player_game}') p
+                LEFT JOIN kicking_unit k USING (game_id, team, gsis_id)
+                WHERE p.season >= {STRICT_MIN_SEASON}
+                  AND coalesce(p.fumble_recovery_tds, 0) IS DISTINCT FROM p.offensive_fumble_recovery_tds
+                      + p.defensive_fumble_recovery_tds + coalesce(k.kicking_unit_tds, 0)
                 UNION ALL
-                SELECT t.game_id, NULL AS gsis_id, t.team,
-                       t.offensive_fumble_recovery_tds, t.defensive_fumble_recovery_tds,
-                       coalesce(p.off_fr, 0) + coalesce(p.def_fr, 0)
+                SELECT t.game_id, t.team, NULL, t.fumble_recovery_tds, t.offensive_fumble_recovery_tds,
+                       t.defensive_fumble_recovery_tds, coalesce(k.kicking_unit_tds, 0)
                 FROM read_parquet('{team_game}') t
                 LEFT JOIN (
-                    SELECT game_id, team,
-                           sum(offensive_fumble_recovery_tds) AS off_fr,
-                           sum(defensive_fumble_recovery_tds) AS def_fr
-                    FROM read_parquet('{player_game}')
-                    WHERE season >= {STRICT_MIN_SEASON}
-                    GROUP BY game_id, team
-                ) p USING (game_id, team)
+                    SELECT game_id, team, sum(kicking_unit_tds) AS kicking_unit_tds FROM kicking_unit GROUP BY game_id, team
+                ) k USING (game_id, team)
                 WHERE t.season >= {STRICT_MIN_SEASON}
-                  AND (
-                      t.offensive_fumble_recovery_tds IS DISTINCT FROM coalesce(p.off_fr, 0)
-                      OR t.defensive_fumble_recovery_tds IS DISTINCT FROM coalesce(p.def_fr, 0)
-                  )
+                  AND coalesce(t.fumble_recovery_tds, 0) IS DISTINCT FROM t.offensive_fumble_recovery_tds
+                      + t.defensive_fumble_recovery_tds + coalesce(k.kicking_unit_tds, 0)
             """,
         ),
         DataCheck(
@@ -1534,7 +1612,7 @@ def build_core_validation_checks(
         DataCheck(
             name="core_anchor_games_exact",
             severity="error",
-            description="Pinned real NFL anchor games match measured ground truth (team codes, UTC kickoffs, trades, OT, snaps, NGS, depth charts)",
+            description="Pinned real NFL anchor games match measured ground truth (team codes, UTC kickoffs, trades, OT, snaps, NGS, depth charts, starting quarterbacks)",
             query=f"""
                 WITH g AS (SELECT * FROM read_parquet('{game}')),
                      tg AS (SELECT * FROM read_parquet('{team_game}')),
@@ -1698,6 +1776,14 @@ def build_core_validation_checks(
                       OR pg.offense_snaps IS DISTINCT FROM 66
                       OR pg.targets IS DISTINCT FROM 0
                   )
+                UNION ALL
+                SELECT 'anchor_11_brees_started', g.game_id
+                FROM g
+                WHERE g.game_id = '2019_18_MIN_NO' AND g.home_qb_id IS DISTINCT FROM '00-0020531'
+                UNION ALL
+                SELECT 'anchor_12_pryor_started', g.game_id
+                FROM g
+                WHERE g.game_id = '2013_03_OAK_DEN' AND g.away_qb_id IS DISTINCT FROM '00-0028825'
             """,
         ),
     ]
@@ -1732,7 +1818,7 @@ def build_core_validation_checks(
             )
         )
 
-    # expected_fantasy_points_week comes from ffverse's independent play-by-play build, so player_game cross-checks keys, teams and receptions (section 2.14 of docs/DATA_VERIFICATION.md).
+    # expected_fantasy_points_week comes from ffverse's independent play-by-play build, so player_game cross-checks keys, teams, receptions and scoring (section 2.14 of docs/DATA_VERIFICATION.md).
     expected_points_dir = clean_dir / "expected_fantasy_points_week"
     if any(expected_points_dir.glob("*.parquet")):
         clean_expected_points = sql_path(expected_points_dir / "*.parquet")
@@ -1761,6 +1847,24 @@ def build_core_validation_checks(
                       ON pg.game_id = ep.game_id AND pg.gsis_id = ep.player_id
                     GROUP BY pg.season
                     HAVING count(*) FILTER (WHERE ep.receptions IS DISTINCT FROM pg.receptions) > 0.005 * count(*)
+                """,
+            ),
+            DataCheck(
+                name="core_expected_points_actual_agrees_with_ppr",
+                severity="error",
+                description="Per season, at least 95% of player_game rows with expected points have ffverse's actual points (expected plus over expected) within 0.1 of fantasy_points_ppr",
+                query=f"""
+                    SELECT season, count(*) AS rows_with_expected_points,
+                           count(*) FILTER (WHERE agrees_with_ppr IS NOT TRUE) AS rows_off_ppr
+                    FROM (
+                        SELECT season,
+                               abs(expected_total_fantasy_points + total_fantasy_points_over_expected
+                                   - fantasy_points_ppr) <= 0.1 AS agrees_with_ppr
+                        FROM read_parquet('{player_game}')
+                        WHERE expected_total_fantasy_points IS NOT NULL
+                    )
+                    GROUP BY season
+                    HAVING count(*) FILTER (WHERE agrees_with_ppr IS NOT TRUE) > 0.05 * count(*)
                 """,
             ),
         ]
@@ -1833,6 +1937,52 @@ def build_core_validation_checks(
                                    OR raw_average_defensive_backs NOT BETWEEN 4.5 AND 5.2
                                )
                            )
+                    """,
+                ),
+                DataCheck(
+                    name="core_starting_qb_took_the_first_snap",
+                    severity="error",
+                    description="In seasons with participation, when one quarterback on the team's roster was on the field for its first pass, run, kneel or spike other than a two-point try and dropped back in the game, he is game.home_qb_id / away_qb_id",
+                    query=f"""
+                        WITH first_snap AS (
+                            SELECT game_id, posteam AS team, any_value(season) AS season, any_value(week) AS week,
+                                   arg_min(offense_players, (order_sequence, play_id)) AS players
+                            FROM read_parquet('{play}', union_by_name=true)
+                            WHERE season IN ({participation_seasons_sql})
+                              AND play_type IN ('pass', 'run', 'qb_kneel', 'qb_spike') AND offense_players IS NOT NULL
+                              AND two_point_conv_result IS NULL
+                            GROUP BY game_id, posteam
+                        ),
+                        on_the_field AS (
+                            SELECT game_id, team, season, week, unnest(string_split(players, ';')) AS gsis_id
+                            FROM first_snap
+                        ),
+                        quarterback_on_the_field AS (
+                            SELECT f.game_id, f.team, min(r.gsis_id) AS qb_id, count(*) AS quarterbacks
+                            FROM on_the_field f
+                            JOIN read_parquet('{player_week_availability}') r
+                              ON r.season = f.season AND r.week = f.week AND r.team = f.team
+                             AND r.gsis_id = f.gsis_id AND r.roster_position = 'QB'
+                            GROUP BY f.game_id, f.team
+                        ),
+                        dropped_back AS (
+                            SELECT DISTINCT game_id, posteam AS team, coalesce(passer_player_id, rusher_player_id) AS qb_id
+                            FROM read_parquet('{play}', union_by_name=true)
+                            WHERE season IN ({participation_seasons_sql}) AND qb_dropback = 1
+                        ),
+                        starters AS (
+                            SELECT game_id, home_team AS team, home_qb_id AS qb_id FROM read_parquet('{game}')
+                            WHERE home_score IS NOT NULL
+                            UNION ALL
+                            SELECT game_id, away_team, away_qb_id FROM read_parquet('{game}')
+                            WHERE home_score IS NOT NULL
+                        )
+                        SELECT q.game_id, q.team, q.qb_id AS quarterback_on_the_field, s.qb_id AS game_qb_id
+                        FROM quarterback_on_the_field q
+                        JOIN dropped_back d ON d.game_id = q.game_id AND d.team = q.team AND d.qb_id = q.qb_id
+                        JOIN starters s ON s.game_id = q.game_id AND s.team = q.team
+                        WHERE q.quarterbacks = 1 AND s.qb_id IS DISTINCT FROM q.qb_id
+                        ORDER BY q.game_id, q.team
                     """,
                 ),
                 DataCheck(

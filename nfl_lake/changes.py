@@ -1,6 +1,14 @@
-"""What a core build changes: a staged table compared with the published one, row by row on its key.
+"""What a core or feature build changes: a staged table compared with the published one, row by row on its key.
 
-The result is for a person to read before trusting a build. It blocks nothing; the checks do that.
+The result is for a person to read before trusting a build; the checks decide whether a build publishes. The one
+exception is a feature build from the same core files, code, DraftKings rules and DuckDB version as the published
+one: `build_feature_tables` compares it with a tolerance of 0 and publishes nothing when the comparison reports a
+change.
+
+Two floating-point values are the same when they differ by at most the tolerance, `SAME_FLOAT_TOLERANCE` unless the
+caller passes another, times the larger of 1 and their size. Upstream republishes play-by-play and player stats with
+sums such as EPA a few units of the last binary digit apart; section 2.21 of docs/DATA_VERIFICATION.md has the
+measurements.
 """
 
 from __future__ import annotations
@@ -13,6 +21,19 @@ import duckdb
 
 from .sql import sql_path
 from .store import compute_file_sha256
+
+SAME_FLOAT_TOLERANCE = 1e-9
+_FLOAT_TYPES = frozenset({"DOUBLE", "FLOAT"})
+
+
+def floats_differ_sql(old_value: str, new_value: str, tolerance: float = SAME_FLOAT_TOLERANCE) -> str:
+    """A DuckDB condition that two floating-point values differ by more than `tolerance` times the larger of 1 and
+    their size. A value against NULL differs, and so does NaN or an infinity against any other value."""
+    return (
+        f"({old_value} IS DISTINCT FROM {new_value} AND NOT coalesce(isfinite({old_value}) AND isfinite({new_value})"
+        f" AND abs({old_value} - {new_value}) <= {tolerance!r} * greatest(1, abs({old_value}), abs({new_value})),"
+        " false))"
+    )
 
 
 @dataclass
@@ -62,8 +83,14 @@ def compare_table(
     key_columns: Sequence[str],
     published_files: Sequence[Path],
     staged_files: Sequence[Path],
+    *,
+    float_tolerance: float = SAME_FLOAT_TOLERANCE,
 ) -> TableChange:
-    """Compare a table file by file; a table in several files pairs them by name."""
+    """Compare a table file by file; a table in several files pairs them by name.
+
+    A floating-point value has changed when it moved by more than `float_tolerance` times the larger of 1 and its
+    size, so a tolerance of 0 counts every difference.
+    """
     change = TableChange(table_name)
     published_by_name = {path.name: path for path in published_files}
     staged_by_name = {path.name: path for path in staged_files}
@@ -108,7 +135,6 @@ def compare_table(
             change.retyped_columns,
             (f"{name} {published_types[name]} -> {staged_types[name]}" for name in retyped_columns),
         )
-        shared_list = ", ".join(f'"{column_name}"' for column_name in shared_columns)
         # A column whose type changed is read in its new type on both sides. The same value in another type has
         # another hash, and a value the new type cannot hold reads as empty, which counts as a change.
         published_values = ", ".join(
@@ -119,20 +145,35 @@ def compare_table(
         )
         published_rows = f"(SELECT {published_values} FROM read_parquet('{sql_path(published_path)}'))"
         staged_rows = f"read_parquet('{sql_path(staged_path)}')"
+        value_columns = [column_name for column_name in shared_columns if column_name not in key_columns]
+        float_columns = [column_name for column_name in value_columns if staged_types[column_name] in _FLOAT_TYPES]
+        hashed_list = ", ".join(
+            f'"{column_name}"' for column_name in shared_columns if column_name not in float_columns
+        )
+        float_list = "".join(f', "{column_name}"' for column_name in float_columns)
         row_hashes = f"""
             WITH published AS (
-                SELECT {key_list}, hash({shared_list}) AS row_hash, true AS present FROM {published_rows}
+                SELECT {key_list}, hash({hashed_list}) AS row_hash{float_list}, true AS present FROM {published_rows}
             ),
             staged AS (
-                SELECT {key_list}, hash({shared_list}) AS row_hash, true AS present FROM {staged_rows}
+                SELECT {key_list}, hash({hashed_list}) AS row_hash{float_list}, true AS present FROM {staged_rows}
             )
         """
+        row_differs = " OR ".join(
+            [
+                "published.row_hash != staged.row_hash",
+                *(
+                    floats_differ_sql(f'published."{column_name}"', f'staged."{column_name}"', float_tolerance)
+                    for column_name in float_columns
+                ),
+            ]
+        )
         rows_before, rows_after, added_rows, removed_rows, changed_rows = connection.sql(
             f"""{row_hashes}
             SELECT count(published.present), count(staged.present),
                    count(*) FILTER (WHERE published.present IS NULL),
                    count(*) FILTER (WHERE staged.present IS NULL),
-                   count(*) FILTER (WHERE published.row_hash != staged.row_hash)
+                   count(*) FILTER (WHERE published.present AND staged.present AND ({row_differs}))
             FROM published FULL OUTER JOIN staged USING ({key_list})"""
         ).fetchall()[0]
         change.rows_before += rows_before
@@ -140,17 +181,21 @@ def compare_table(
         change.added_rows += added_rows
         change.removed_rows += removed_rows
         change.changed_rows += changed_rows
-        value_columns = [column_name for column_name in shared_columns if column_name not in key_columns]
         if changed_rows and value_columns:
-            differing = ", ".join(
-                f'count(*) FILTER (WHERE old."{column_name}" IS DISTINCT FROM new."{column_name}")'
-                for column_name in value_columns
-            )
+            column_differs: list[str] = []
+            for column_name in value_columns:
+                old_value, new_value = f'old."{column_name}"', f'new."{column_name}"'
+                column_differs.append(
+                    floats_differ_sql(old_value, new_value, float_tolerance)
+                    if column_name in float_columns
+                    else f"{old_value} IS DISTINCT FROM {new_value}"
+                )
+            differing = ", ".join(f"count(*) FILTER (WHERE {condition})" for condition in column_differs)
             differing_counts = connection.sql(
                 f"""{row_hashes},
                 changed AS (
                     SELECT {key_list} FROM published JOIN staged USING ({key_list})
-                    WHERE published.row_hash != staged.row_hash
+                    WHERE {row_differs}
                 )
                 SELECT {differing}
                 FROM changed
