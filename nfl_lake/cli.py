@@ -482,7 +482,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             print(f"core: would rebuild ({rebuild_reason})")
         else:
             print("core: up to date")
-        if lake.load_features_state() is not None or find_features_damage(lake) is not None:
+        if find_features_damage(lake) is not None or lake.load_features_state() is not None:
             feat_reason = features_needs_rebuild(lake)
             if core_would_rebuild:
                 print("features: would rebuild (core tables would change)")
@@ -510,7 +510,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
         _print_core_summary(core_summary)
     else:
         print("core: up to date")
-    if lake.load_features_state() is not None or find_features_damage(lake) is not None:
+    if find_features_damage(lake) is not None or lake.load_features_state() is not None:
         feat_reason = features_needs_rebuild(lake)
         if feat_reason is not None:
             print(f"features: rebuilding ({feat_reason})")

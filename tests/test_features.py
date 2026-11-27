@@ -1476,6 +1476,21 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     assert lake.features_dir.is_dir() and not lake.features_backup_dir.exists()
     assert verify_feature_tables(lake, deep=True)[1] == []
 
+    (lake.manifest_dir / "features_state.json").write_text("{", encoding="utf-8")
+    for dry_run in (("--dry-run",), ()):
+        code, _, _ = _run_cli(
+            monkeypatch,
+            capsys,
+            lake.root_dir,
+            "sync",
+            "--catalog",
+            str(catalog_path),
+            *dry_run,
+            source_dir=upstream_dir,
+        )
+        assert code == 0
+    assert features_needs_rebuild(lake) is None
+
 
 def test_feature_checks_block_bad_publish_and_keep_previous_features(tmp_path: Path):
     lake = LakeStore(tmp_path / "lake")
