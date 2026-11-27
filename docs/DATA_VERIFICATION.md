@@ -372,9 +372,9 @@ All rules below run on `data/core/` in staging **before** publishing. Strict rul
 | **Point in time** | `core_game_depth_chart_names_the_starting_quarterback` | `error` | each `source_kind` with `100`+ played team-games | The quarterback the chart lists first is `game.home_qb_id` / `away_qb_id` in at least `75%` of played team-games (measured: weekly `89.0%`, snapshot `92.5%`; Section 2.15). |
 | **Shape & Joins** | `core_game_depth_chart_covers_played_games` | `error` | `2016+` | Every played team-game has `game_depth_chart` rows. |
 | **Anchors** | `core_anchor_games_exact` | `error` | pinned | Each pinned game in Section 5 that is in `game` matches the values the check pins for it. |
-| **DraftKings** | `dk_kicker_buckets_exact` | `error` | `2016+` | `player_game.fg_made == fg_made_0_19 + fg_made_20_29 + fg_made_30_39 + fg_made_40_49 + fg_made_50_59 + fg_made_60_` (`0` diffs across `5,792` kicking games in `2016–2026`). |
+| **Totals** | `core_fg_made_equals_its_distance_buckets` | `error` | `2016+` | `player_game.fg_made == fg_made_0_19 + fg_made_20_29 + fg_made_30_39 + fg_made_40_49 + fg_made_50_59 + fg_made_60_` (`0` diffs across `5,792` kicking games in `2016–2026`). |
 | **DraftKings** | `dk_offense_reconciles_ppr` | `error` | `2016+` | DraftKings offensive points from `nfl_lake/draftkings.py` match `fantasy_points_ppr` plus the Section 4.2 rule deltas within `1e-6` (`0` diffs across `268,283` rows in `2016–2026`). |
-| **DraftKings** | `dk_anchor_scores_exact` | `error` | pinned | Each pinned Section 5 anchor game present in `game` matches exact `fantasy_points_ppr` and DraftKings offense, kicker, and DST scores within `1e-6`. |
+| **DraftKings** | `dk_anchor_scores_exact` | `error` | pinned | Each pinned Section 5 anchor game present in `game` matches exact `fantasy_points_ppr` and DraftKings offense and DST scores within `1e-6`. |
 
 ### 3.4 Features (`data/features/`): enforced publish-time checks & point-in-time measurements
 
@@ -414,7 +414,7 @@ Section 3.5 specifies planned checks for a future **Projections** module. No cod
 - **`inactive_and_bye_zero` (`error`):** Players listed `Out`/`IR` or on a bye week receive `0.0` projected points.
 - **`team_projection_conservation` (`warn`):** Sum of projected team player touchdowns/points stays within a calibrated band of Vegas implied team totals from `spread_line` and `total_line`.
 - **`walk_forward_backtest_gate` (`error`):** Chronological out-of-sample MAE/calibration beats (or stays within threshold of) the simple baseline before promoting a new model.
-- **`lineup_legality` (`error`):** Salary `<= 50,000`, exact slot counts from [draftkings.yml](../catalog/draftkings.yml), unique players, players from `>= 2` NFL games.
+- **`lineup_legality` (`error`):** Salary `<= 50,000`, exact slot counts, unique players, players from `>= 2` NFL games. The salary cap, the slot counts and the game minimum go into [draftkings.yml](../catalog/draftkings.yml) with the lineup step that reads them.
 
 ---
 
@@ -447,14 +447,12 @@ fantasy_points_ppr =
    - **Measured on 25 Nov 2026**, `2016–2026`: the figure differs from the scoreboard in `723` of `5,848` team-games and falls in another points-allowed bracket in `455`. Taking off the try points, field-goal returns and two-point returns as well, as these docs said before the rules were read, moves `156` team-games to the wrong bracket.
    - **Two sources agree:** the touchdowns and safeties are counted from play-by-play, and they equal the opponent's own `def_tds + defensive_fumble_recovery_tds` and `def_safeties` in every team-game from 2016 (before 2016 the touchdowns differ in `3` team-games). `core_points_allowed_excluding_offense_agrees_with_opponent_stats` fails the build when they stop agreeing.
    - **Punt/kickoff safeties and botched-snap TDs (explicit exclusion, measured 26 Nov 2026):** `points_allowed_excluding_offense` excludes the `13` punt/kickoff safeties (all `play_type = 'punt'`; `4` bracket changes) under `opponent_safety_points` and the `6` botched punt/FG snap TDs (all `play_type = 'run'`, `special_teams_play = 0`, `fumble = 1`; `6` bracket changes) under `opponent_defensive_td_points`.
-6. **Kicker (`showdown` only):** Measured across `2016–2026` on `5,792` kicking rows (`fg_att > 0 OR pat_att > 0`): `0` mismatches between `fg_made` and the six distance buckets (`dk_kicker_buckets_exact`; `fg_made_0_19 + fg_made_20_29 + fg_made_30_39` = `3` pts, `fg_made_40_49` = `4` pts, `fg_made_50_59 + fg_made_60_` = `5` pts, `pat_made` = `1` pt). `36` kicking rows have `roster_position != 'K'` (`33` `P`, `2` `DB`, `1` `RB`), and `12` kicking rows (`11` distinct kickers) recorded offensive attempts/targets in the same game (`7` scoring non-zero offensive DraftKings points, e.g. Chris Boswell and Matt Prater throwing TD passes, Jason Sanders catching a TD), so `nfl_lake/draftkings.py` computes kicker points for any player with kicking stats regardless of `roster_position` and combines `offense + kicker` in Showdown.
-7. **Showdown & Best Ball (`nfl_lake/draftkings.py`):** Showdown multiplies base points (`offense + kicker` for non-DST players, `dst` for DST) by `1.5` when `is_captain` is true. Best Ball scores `offense` only across `REG` weeks `1–17` (`rounds`: `1` = `1–14`, `2` = `15`, `3` = `16`, `4` = `17`), excluding NFL Week `18` (`16` `REG` games per season since `2021`) and all postseason games (`0` double-game weeks per team in `2016–2026`).
 
 ---
 
 ## 5. Pinned Real Anchor Games (Measured Ground Truth)
 
-Twelve real NFL records, measured from the lake. `core_anchor_games_exact` pins structural values and `dk_anchor_scores_exact` pins `fantasy_points_ppr` and DraftKings offense, kicker, and DST scores on every `build-core` and `verify`; the queries in `nfl_lake/checks.py` list what each check pins.
+Twelve real NFL records, measured from the lake. `core_anchor_games_exact` pins structural values and `dk_anchor_scores_exact` pins `fantasy_points_ppr` and DraftKings offense and DST scores on every `build-core` and `verify`; the queries in `nfl_lake/checks.py` list what each check pins.
 
 | # | Edge Case Tested | Game / Player | Measured Ground Truth |
 |---|---|---|---|
@@ -467,7 +465,7 @@ Twelve real NFL records, measured from the lake. `core_anchor_games_exact` pins 
 | **6** | DK 300+ QB + 3 INT + 2pt conversion | Jameis Winston (`00-0031503`) in `2024_13_CLE_DEN` | `497` pass yds, `4` pass TD, `3` INT, `11` rush yds, `1` pass 2pt, `0` FL; `ppr = 32.98`, **`DK = 38.98`** (`+3` bonus, `+3` INT delta). |
 | **7** | DK 100+ rusher + receiving TD + fumble lost | Saquon Barkley (`00-0034844`) in `2024_09_JAX_PHI` | `27` car, `159` rush yds, `1` rush TD, `3` rec, `40` rec yds, `1` rec TD, `1` FL; `ppr = 32.90`, **`DK = 36.90`** (`+3` bonus, `+1` FL delta). |
 | **8** | DK DST + opponent pick-six points-allowed test | `2024_13_CLE_DEN` (`DEN 41, CLE 32`; DEN had 2 pick-sixes) | **DEN DST:** `3` sacks (`+3`), `3` INT (`+6`), `2` def TDs (`+12`), allowed `32` pts w/ `0` CLE def/ST TDs (`-1`) → **`DK = 20.0`**. **CLE DST:** scoreboard shows `41` pts (`-4`), but DEN defense scored `2` pick-sixes (`12` pts + `2` PATs = `14` pts); subtracting the 2 defensive TDs and keeping the 2 PATs yields `29` pts allowed (`-1`) instead of `41` (`-4`), plus `2` INT (`+4`) → **`DK = 3.0`**; `core_anchor_games_exact` pins `points_allowed_excluding_offense = 29`. |
-| **9** | DK Kicker (all 3 FG brackets + PAT) | Jake Moody (`00-0038562`, `SF`) in `2024_01_NYJ_SF` | `2` FG 0–39 (`6`), `2` FG 40–49 (`8`), `2` FG 50+ (`10`), `2` PAT (`2`), `6` total FG → **`DK = 26.0`**. |
+| **9** | Field goals in each distance group (0–39, 40–49, 50+) + PAT | Jake Moody (`00-0038562`, `SF`) in `2024_01_NYJ_SF` | `2` FG 0–39, `2` FG 40–49, `2` FG 50+, `2` PAT, `6` total FG. |
 | **10** | Played without a stat line (row comes from `snap_counts` alone) | Cade Otton (`00-0038129`, `TB`) in `2025_03_NYJ_TB` | `66` off snaps (`92%`), `0` targets, no row in `stats_player_week`; `player_game` has the row with `has_stat_line` false (`ppr = 0.00`, **`DK = 0.00`**). Weeks 1, 2, 4 and 5 have stat lines (`3`, `4`, `4`, `5` targets). |
 | **11** | Starting quarterback when another quarterback ran first (Section 2.18) | `2019_18_MIN_NO` (wild-card round) | `home_qb_id` is Drew Brees (`00-0020531`): `37` dropbacks, the first at play `223`. Taysom Hill (`00-0033357`), a quarterback on that week's roster, ran at play `202` and dropped back once. Both were on the field for the Saints' first play (`150`). |
 | **12** | Starting quarterback before 2016 whom `players` lists at another position | `2013_03_OAK_DEN` | `away_qb_id` is Terrelle Pryor (`00-0028825`, `WR` in `players`, the quarterback the schedule names): `32` dropbacks, the first on the Raiders' first play (`59`). Matt Flynn (`00-0026349`) dropped back `2` times. |

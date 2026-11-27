@@ -1926,13 +1926,6 @@ def test_a_players_positions_and_names_have_one_name_in_every_table(lake: LakeSt
         assert not upstream_names & set(table.columns)
 
 
-@pytest.mark.usefixtures("built_lake")
-def test_the_draftkings_rules_name_team_game_columns_for_points_not_allowed(lake: LakeStore):
-    rules = yaml.safe_load((Path(__file__).parents[1] / "catalog" / "draftkings.yml").read_text(encoding="utf-8"))
-    team_game_columns = set(pl.read_parquet(lake.core_dir / "team_game.parquet").columns)
-    assert set(rules["dst"]["points_allowed_excludes"]) <= team_game_columns
-
-
 def test_a_change_line_keeps_the_longest_table_name_apart_from_its_row_count():
     longest_name = max(CORE_TABLE_NAMES, key=len)
     for change in (

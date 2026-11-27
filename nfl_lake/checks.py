@@ -21,7 +21,6 @@ import duckdb
 from .draftkings import (
     DEFAULT_DRAFTKINGS_PATH,
     dst_points_sql,
-    kicker_points_sql,
     load_draftkings_rules,
     offense_points_sql,
 )
@@ -2064,10 +2063,9 @@ def build_core_validation_checks(
         )
     )
 
-    dk_rules = load_draftkings_rules()
     checks.append(
         DataCheck(
-            name="dk_kicker_buckets_exact",
+            name="core_fg_made_equals_its_distance_buckets",
             severity="error",
             description=f"For {STRICT_MIN_SEASON}+, player_game.fg_made equals the sum of its six FG distance buckets",
             query=f"""
@@ -2085,6 +2083,7 @@ def build_core_validation_checks(
         )
     )
 
+    dk_rules = load_draftkings_rules()
     dk_offense_pg_sql = offense_points_sql(dk_rules, alias="pg")
     o = dk_rules.offense
     ppr_expected_dk_sql = (
@@ -2128,7 +2127,6 @@ def build_core_validation_checks(
         )
     )
 
-    dk_kicker_pg_sql = kicker_points_sql(dk_rules, alias="pg")
     dk_dst_tg_sql = dst_points_sql(dk_rules, alias="tg")
     offense_anchor_queries = [
         f"""
@@ -2165,29 +2163,16 @@ def build_core_validation_checks(
         """
         for label, game_id, team, expected_dk in _DK_DST_ANCHORS
     ]
-    kicker_anchor_query = f"""
-        SELECT 'anchor_9_moody_dk' AS anchor, g.game_id, '00-0038562' AS entity_id,
-               CAST(NULL AS DOUBLE) AS actual_ppr,
-               {dk_kicker_pg_sql} AS actual_dk,
-               CAST(26.0 AS DOUBLE) AS expected_dk
-        FROM g
-        LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '00-0038562'
-        WHERE g.game_id = '2024_01_NYJ_SF'
-          AND (
-              pg.gsis_id IS NULL
-              OR abs(({dk_kicker_pg_sql}) - 26.0) > 1e-6
-          )
-    """
     checks.append(
         DataCheck(
             name="dk_anchor_scores_exact",
             severity="error",
-            description="Pinned Section 5 anchor games match exact PPR and DraftKings offense, kicker, and DST scores",
+            description="Pinned Section 5 anchor games match exact PPR and DraftKings offense and DST scores",
             query=f"""
                 WITH g AS (SELECT game_id FROM read_parquet('{game}')),
                      pg AS (SELECT * FROM read_parquet('{player_game}')),
                      tg AS (SELECT * FROM read_parquet('{team_game}'))
-                {" UNION ALL ".join([*offense_anchor_queries, *dst_anchor_queries, kicker_anchor_query])}
+                {" UNION ALL ".join([*offense_anchor_queries, *dst_anchor_queries])}
             """,
         )
     )

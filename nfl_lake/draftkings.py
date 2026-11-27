@@ -1,7 +1,7 @@
-"""Single-source DraftKings scoring and contest rules from `catalog/draftkings.yml`.
+"""Single-source DraftKings Classic scoring rules from `catalog/draftkings.yml`.
 
 Provides strict Pydantic validation of `catalog/draftkings.yml` together with DuckDB SQL
-expression builders for Classic offense, Classic/Showdown DST, and Showdown kicker scoring.
+expression builders for Classic offense and DST scoring.
 Edge-case behavior against the real lake is documented in `docs/DATA_VERIFICATION.md` Section 4.
 """
 
@@ -82,7 +82,6 @@ class DstScoringRules(_StrictModel):
     kick_punt_return_tds: float
     two_point_returns: float
     points_allowed_brackets: dict[str, float]
-    points_allowed_excludes: tuple[str, ...]
 
     @model_validator(mode="after")
     def _validate_points_allowed_brackets(self) -> DstScoringRules:
@@ -118,77 +117,9 @@ class DstScoringRules(_StrictModel):
         )
 
 
-class KickerScoringRules(_StrictModel):
-    fg_0_39: float
-    fg_40_49: float
-    fg_50_plus: float
-    pat_made: float
-
-
-class ClassicFormatRules(_StrictModel):
-    salary_cap: int = Field(gt=0)
-    lineup_slots: dict[str, int]
-    min_nfl_games: int = Field(ge=1)
-    flex_positions: tuple[str, ...]
-
-
-class CaptainMultiplier(_StrictModel):
-    points: float = Field(gt=0)
-    salary: float = Field(gt=0)
-
-
-class ShowdownFormatRules(_StrictModel):
-    salary_cap: int = Field(gt=0)
-    captain_multiplier: CaptainMultiplier
-    lineup_slots: dict[str, int]
-    flex_positions: tuple[str, ...]
-
-
-class BestBallDraftLimits(_StrictModel):
-    min_nfl_teams: int = Field(ge=1)
-    position_caps: dict[str, int]
-    auto_draft_position_caps: dict[str, int]
-
-
-class BestBallFormatRules(_StrictModel):
-    roster_size: int = Field(gt=0)
-    starter_slots: dict[str, int]
-    flex_positions: tuple[str, ...]
-    rounds: dict[int, tuple[int, ...]]
-    advancement: str
-    tie_breakers: tuple[str, ...]
-    draft_limits: BestBallDraftLimits
-
-    @model_validator(mode="after")
-    def _validate_rounds(self) -> BestBallFormatRules:
-        if not self.rounds:
-            raise ValueError("bestball rounds must not be empty")
-        seen_weeks: set[int] = set()
-        for round_number, weeks in self.rounds.items():
-            if round_number < 1:
-                raise ValueError(f"bestball round number must be >= 1, got {round_number}")
-            if not weeks:
-                raise ValueError(f"bestball round {round_number} must list at least one week")
-            for week in weeks:
-                if not 1 <= week <= 18:
-                    raise ValueError(f"bestball week must be between 1 and 18, got {week}")
-                if week in seen_weeks:
-                    raise ValueError(f"week {week} appears in multiple bestball rounds")
-                seen_weeks.add(week)
-        return self
-
-
-class ContestFormatsRules(_StrictModel):
-    classic: ClassicFormatRules
-    showdown: ShowdownFormatRules
-    bestball: BestBallFormatRules
-
-
 class DraftKingsRules(_StrictModel):
     offense: OffenseScoringRules
     dst: DstScoringRules
-    kicker: KickerScoringRules
-    contest_formats: ContestFormatsRules
 
 
 @lru_cache(maxsize=1)
@@ -262,37 +193,12 @@ def offense_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "")
     )
 
 
-def kicker_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> str:
-    """DuckDB SQL expression for DraftKings Showdown kicker points using `DOUBLE` arithmetic."""
-    k = _resolve_rules(rules).kicker
-    p = _col_prefix(alias)
-    fg_0_39 = f"({_sql_col(p, 'fg_made_0_19')} + {_sql_col(p, 'fg_made_20_29')} + {_sql_col(p, 'fg_made_30_39')})"
-    fg_40_49 = _sql_col(p, "fg_made_40_49")
-    fg_50_plus = f"({_sql_col(p, 'fg_made_50_59')} + {_sql_col(p, 'fg_made_60_')})"
-    return (
-        f"({_sql_double(k.fg_0_39)} * {fg_0_39}"
-        f" + {_sql_double(k.fg_40_49)} * {fg_40_49}"
-        f" + {_sql_double(k.fg_50_plus)} * {fg_50_plus}"
-        f" + {_sql_double(k.pat_made)} * {_sql_col(p, 'pat_made')})"
-    )
-
-
-def dst_points_sql(
-    rules: DraftKingsRules | None = None,
-    *,
-    alias: str = "",
-    offensive_fumble_recovery_tds_expr: str | None = None,
-) -> str:
+def dst_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> str:
     """DuckDB SQL expression for DraftKings DST points (`NULL` when `points_allowed_excluding_offense` is NULL, non-finite, or negative)."""
     d = _resolve_rules(rules).dst
     p = _col_prefix(alias)
     pa_col = f"{p}points_allowed_excluding_offense"
-    off_fr_expr = (
-        f"{p}offensive_fumble_recovery_tds"
-        if offensive_fumble_recovery_tds_expr is None
-        else offensive_fumble_recovery_tds_expr
-    )
-    dst_fr_tds = f"({_sql_col(p, 'fumble_recovery_tds')} - CAST(coalesce({off_fr_expr}, 0) AS DOUBLE))"
+    dst_fr_tds = f"({_sql_col(p, 'fumble_recovery_tds')} - {_sql_col(p, 'offensive_fumble_recovery_tds')})"
     blocked_kicks = (
         f"({_sql_col(p, 'def_punt_blocks')} + {_sql_col(p, 'def_pat_blocks')} + {_sql_col(p, 'def_fg_blocks')})"
     )
