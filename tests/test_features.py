@@ -1098,6 +1098,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 "posteam": ["KC", "KC"],
                 "receptions": [0.0, 12.0],
                 "receptions_exp": [0.0, 10.5],
+                "total_fantasy_points": [19.0, 39.5],
                 "total_fantasy_points_exp": [18.5, 21.0],
                 "total_touchdown_exp": [1.8, 0.9],
                 **_filler(

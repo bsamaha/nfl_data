@@ -167,7 +167,7 @@ def build_upstream_mirror(upstream_dir: Path, catalog_path: Path) -> None:
     full_name_by_stat_player = {
         player_id: f"{player_id[3:-2]} {player_id[-2:]}" for player_id in {row[1] for row in player_rows}
     }
-    write_upstream_file(
+    player_stats_path = write_upstream_file(
         upstream_dir,
         "stats_player",
         "stats_player_week_2025.parquet",
@@ -599,6 +599,7 @@ def build_upstream_mirror(upstream_dir: Path, catalog_path: Path) -> None:
         (GAME_1, None, "OAK", 0),
     ]
     ep_row_count = len(ep_valid_rows)
+    ppr_by_player = dict(pl.read_parquet(player_stats_path).select("player_id", "fantasy_points_ppr").iter_rows())
     write_upstream_file(
         upstream_dir,
         "latest-data",
@@ -609,6 +610,7 @@ def build_upstream_mirror(upstream_dir: Path, catalog_path: Path) -> None:
                 "player_id": [row[1] for row in ep_valid_rows],
                 "posteam": [row[2] for row in ep_valid_rows],
                 "season": [2025] * ep_row_count,
+                "total_fantasy_points": [ppr_by_player.get(row[1], 0.0) for row in ep_valid_rows],
                 "total_fantasy_points_exp": [10.0 + idx for idx in range(ep_row_count)],
                 **{
                     f"{name}_exp": [float(row[3]) if name == "receptions" else 1.0 for row in ep_valid_rows]
@@ -636,7 +638,7 @@ def mutate_upstream_mirror(upstream_dir: Path) -> None:
     ]
     extra_count = len(extra_rows)
     extra_cols = {
-        col: [0.0 if col == "receptions_exp" else 1.0] * extra_count
+        col: [0.0 if col in {"receptions_exp", "total_fantasy_points"} else 1.0] * extra_count
         for col in ep_existing.columns
         if col not in {"game_id", "player_id", "posteam", "season", "total_fantasy_points_exp", "receptions"}
     }

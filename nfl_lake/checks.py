@@ -1705,7 +1705,7 @@ def build_core_validation_checks(
             )
         )
 
-    # expected_fantasy_points_week comes from ffverse's independent play-by-play build, so player_game cross-checks keys, teams and receptions (section 2.14 of docs/DATA_VERIFICATION.md).
+    # expected_fantasy_points_week comes from ffverse's independent play-by-play build, so player_game cross-checks keys, teams, receptions and scoring (section 2.14 of docs/DATA_VERIFICATION.md).
     expected_points_dir = clean_dir / "expected_fantasy_points_week"
     if any(expected_points_dir.glob("*.parquet")):
         clean_expected_points = sql_path(expected_points_dir / "*.parquet")
@@ -1734,6 +1734,24 @@ def build_core_validation_checks(
                       ON pg.game_id = ep.game_id AND pg.gsis_id = ep.player_id
                     GROUP BY pg.season
                     HAVING count(*) FILTER (WHERE ep.receptions IS DISTINCT FROM pg.receptions) > 0.005 * count(*)
+                """,
+            ),
+            DataCheck(
+                name="core_expected_points_actual_agrees_with_ppr",
+                severity="error",
+                description="Per season, at least 95% of player_game rows with expected points have ffverse's actual points (expected plus over expected) within 0.1 of fantasy_points_ppr",
+                query=f"""
+                    SELECT season, count(*) AS rows_with_expected_points,
+                           count(*) FILTER (WHERE agrees_with_ppr IS NOT TRUE) AS rows_off_ppr
+                    FROM (
+                        SELECT season,
+                               abs(expected_total_fantasy_points + total_fantasy_points_over_expected
+                                   - fantasy_points_ppr) <= 0.1 AS agrees_with_ppr
+                        FROM read_parquet('{player_game}')
+                        WHERE expected_total_fantasy_points IS NOT NULL
+                    )
+                    GROUP BY season
+                    HAVING count(*) FILTER (WHERE agrees_with_ppr IS NOT TRUE) > 0.05 * count(*)
                 """,
             ),
         ]
