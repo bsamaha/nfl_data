@@ -1286,9 +1286,13 @@ def build_core_validation_checks(
             ),
             query=f"""
                 SELECT season, count(*) AS n_rows,
+                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share,
+                       round(100.0 * count(air_yards_share) / count(*), 3) AS pct_air_yards_share,
+                       round(100.0 * count(wopr) / count(*), 3) AS pct_wopr,
                        round(100.0 * count(roster_position) / count(*), 3) AS pct_roster_position,
                        round(100.0 * count(offense_snaps) / count(*), 3) AS pct_offense_snaps,
-                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share
+                       round(100.0 * count(defense_snaps) / count(*), 3) AS pct_defense_snaps,
+                       round(100.0 * count(st_snaps) / count(*), 3) AS pct_st_snaps
                 FROM read_parquet('{player_game}')
                 WHERE season >= 2009
                 GROUP BY season
@@ -1306,9 +1310,13 @@ def build_core_validation_checks(
                    )
                 UNION ALL
                 SELECT season, count(*) AS n_rows,
+                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share,
+                       round(100.0 * count(air_yards_share) / count(*), 3) AS pct_air_yards_share,
+                       round(100.0 * count(wopr) / count(*), 3) AS pct_wopr,
                        round(100.0 * count(roster_position) / count(*), 3) AS pct_roster_position,
                        round(100.0 * count(offense_snaps) / count(*), 3) AS pct_offense_snaps,
-                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share
+                       round(100.0 * count(defense_snaps) / count(*), 3) AS pct_defense_snaps,
+                       round(100.0 * count(st_snaps) / count(*), 3) AS pct_st_snaps
                 FROM read_parquet('{player_game}')
                 WHERE (offense_snaps IS NULL) != (defense_snaps IS NULL)
                    OR (offense_snaps IS NULL) != (st_snaps IS NULL)
