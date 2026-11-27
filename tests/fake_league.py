@@ -91,7 +91,7 @@ GAME_DAY_INACTIVE = "WR5"
 LOOKBACK_WR_POINTS_PER_GAME = 36.0
 
 PINNED_GAMES = {
-    (2016, 9): (("NYJ", "JAX", "early"), ("BUF", "TEN", "late"), ("IND", "LA", "early")),
+    (2016, 9): (("NYJ", "JAX", "early"), ("BUF", "TEN", "late")),
     (2025, 7): (("ARI", "SEA", "early"), ("ATL", "CAR", "late")),
     (2025, 8): (("DAL", "NYG", "early"),),
     (2025, 9): (("HOU", "TEN", "early"), ("IND", "PIT", "late")),
