@@ -1786,11 +1786,15 @@ def test_recent_missing_game_defers_core_build_and_leaves_published_core_untouch
 
 
 @pytest.mark.usefixtures("built_lake")
-def test_build_core_fails_on_a_game_ftn_lacks_after_60_days_and_verify_judges_as_of_the_build(lake: LakeStore):
+def test_build_core_fails_on_a_game_ftn_lacks_after_60_days_and_verify_judges_as_of_the_day_the_build_started(
+    lake: LakeStore,
+):
     ftn_path = lake.clean_file_path("ftn_charting", "ftn_charting_2025.parquet")
     pl.read_parquet(ftn_path).filter(pl.col("nflverse_game_id") != GAME_2).write_parquet(ftn_path)
 
     assert build_core_tables(lake, as_of_date=date(2026, 4, 9)).published
+    published_after_midnight = {"run_id": "core_20260409T235930Z_0000", "built_at": "2026-04-10T00:01:10Z"}
+    lake.save_core_state(lake.load_core_state().model_copy(update=published_after_midnight))
     assert verify_core_tables(lake) == (9, [])
 
     published_hashes = _hash_core_files(lake)

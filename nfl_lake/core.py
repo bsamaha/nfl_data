@@ -177,6 +177,7 @@ _OPEN_AIR_STADIUMS_ABROAD = (
 _ABANDONED_GAMES = ((2022, "2023-01-02", "BUF"), (2022, "2023-01-02", "CIN"))
 # Excluded from personnel counts in all seasons; pre-2023 upstream omits special teams (section 2.11 of docs/DATA_VERIFICATION.md).
 _SPECIAL_TEAMS_PLAY_TYPES = "'kickoff', 'punt', 'extra_point', 'field_goal'"
+_RUN_ID_STARTED_AT_FORMAT = "core_%Y%m%dT%H%M%SZ"
 
 
 def _american_odds_raw_prob_sql(column_expr: str) -> str:
@@ -1672,11 +1673,12 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
     """Build every core table into staging, run the checks, and publish only if all errors pass.
 
     A dry run builds and checks the same way and stops before publishing. It holds the lock while it runs,
-    because it builds in the lake's staging folder.
+    because it builds in the lake's staging folder. The clean-layer checks that depend on the date take `as_of_date`
+    as today, or else the UTC day the build started. The run ID records the start, and `verify` judges by that day.
     """
     build_started = time.monotonic()
     started_at = utc_now()
-    run_id = f"core_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
+    run_id = f"{started_at:{_RUN_ID_STARTED_AT_FORMAT}}_{uuid.uuid4().hex[:4]}"
     checks_as_of = as_of_date or started_at.date()
     staged_core_dir = lake.staging_dir / run_id / "core"
 
@@ -1741,7 +1743,6 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
             core_state = CoreState(
                 run_id=run_id,
                 built_at=format_utc_iso(utc_now()),
-                checks_as_of=checks_as_of.isoformat(),
                 clean_inputs=clean_inputs,
                 tables={
                     spec.name: CoreTableRecord(
@@ -1826,8 +1827,8 @@ def find_core_damage(lake: LakeStore) -> str | None:
 def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, list[str]]:
     """Verify published `data/core/` tables against `core_state.json`, the clean layer and the core checks.
 
-    The clean checks that depend on the date take the date the build took as today, which `core_state.json`
-    records, so a frozen snapshot gets the same answer whenever it is verified.
+    The clean checks that depend on the date take as today the UTC day the build started, from the run ID in
+    `core_state.json`, so the day a frozen snapshot is verified does not change their answer.
     """
     core_state = lake.load_core_state()
     if core_state is None:
@@ -1897,14 +1898,10 @@ def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, lis
                 f"file(s) have changed since, such as {changed_inputs[0]}; run build-core"
             )
             return checked_files, [stale_core]
-        checks_as_of = (
-            date.fromisoformat(core_state.checks_as_of)
-            if core_state.checks_as_of
-            else datetime.fromisoformat(core_state.built_at).date()
-        )
+        build_started_at = datetime.strptime(core_state.run_id.rpartition("_")[0], _RUN_ID_STARTED_AT_FORMAT)
         report = run_checks(
             connection,
-            build_clean_readiness_checks(lake.clean_dir, as_of_date=checks_as_of)
+            build_clean_readiness_checks(lake.clean_dir, as_of_date=build_started_at.date())
             + build_core_validation_checks(
                 lake.core_dir, lake.clean_dir, lake.set_aside_dir, table_keys=CORE_TABLE_KEYS, connection=connection
             ),
