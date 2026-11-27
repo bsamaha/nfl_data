@@ -1,12 +1,13 @@
 """A generated 32-team league, written as the upstream nflverse files that `update` reads.
 
-Seasons 2015 and 2016 are complete: 17 weeks, with four teams on a bye in each of weeks 4-11. 2025 is in progress:
-weeks 1-6 played, week 7 next, weeks 8 and 9 on the schedule, byes in weeks 5-9. Every week has a Thursday, an early
-and a late Sunday, a Sunday night and a Monday game. Rosters and depth charts start in 2016, as upstream's do. A
-team-week lists 16 skill players (3 QB, 4 RB, 6 WR, 3 TE) and 5 linemen on its roster, and its chart lists every one
-of the skill players: a weekly chart in 2016, snapshots in 2025. Rosters cover the played weeks and the week in
-progress, never a bye. Box scores add up and equal the play-by-play sums, every 2016 injury report row has its time,
-every played team-game has a game status on its injury report, and FTN charts every play of every 2025 game played.
+Seasons 2015 and 2016 are complete: 17 weeks, with four teams on a bye in each of weeks 4-11. 2025 is in progress: weeks
+1-6 played, week 7 next, weeks 8 and 9 on the schedule, byes in weeks 5-9. Every week has a Thursday, an early and a
+late Sunday, a Sunday night and a Monday game. Rosters, injury reports and depth charts start in 2016, where the catalog
+starts ingesting rosters and charts. A team-week lists 16 skill players (3 QB, 4 RB, 6 WR, 3 TE) and 5 linemen on its
+roster, and its chart lists every one of the skill players: a weekly chart in 2016, snapshots in 2025. Rosters cover the
+played weeks and the week in progress, never a bye. Box scores add up and equal the play-by-play sums, every 2016 injury
+report row has its time, every played team-game has a game status on its injury report, and FTN charts every play of
+every 2025 game played.
 
 The cases, by the constant that names them:
 - TRADE: a receiver traded on the Tuesday of 2016 week 9, who stays with his new team in 2025. His old team's chart
