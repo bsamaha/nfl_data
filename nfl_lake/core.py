@@ -28,7 +28,7 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import duckdb
@@ -1815,7 +1815,11 @@ def find_core_damage(lake: LakeStore) -> str | None:
 
 
 def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, list[str]]:
-    """Verify published `data/core/` tables against `core_state.json`, the clean layer and the core checks."""
+    """Verify published `data/core/` tables against `core_state.json`, the clean layer and the core checks.
+
+    The clean checks that depend on the date are run as of the UTC date the core was built, so a frozen snapshot
+    gets the same answer whenever it is verified.
+    """
     core_state = lake.load_core_state()
     if core_state is None:
         if any(lake.core_dir.rglob("*.parquet")):
@@ -1886,7 +1890,7 @@ def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, lis
             return checked_files, [stale_core]
         report = run_checks(
             connection,
-            build_clean_readiness_checks(lake.clean_dir)
+            build_clean_readiness_checks(lake.clean_dir, as_of_date=datetime.fromisoformat(core_state.built_at).date())
             + build_core_validation_checks(
                 lake.core_dir, lake.clean_dir, lake.set_aside_dir, table_keys=CORE_TABLE_KEYS, connection=connection
             ),

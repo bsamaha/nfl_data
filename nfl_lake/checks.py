@@ -330,24 +330,20 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
             )
         )
         uncharted_games = f"""
-            SELECT played.*
-            FROM (
-                SELECT game_id, season, week, CAST(gameday AS DATE) AS gameday, max(season) OVER () AS latest_season
-                FROM read_parquet('{sched}')
-                WHERE home_score IS NOT NULL
-            ) played
+            SELECT played.game_id, played.season, played.week, CAST(played.gameday AS DATE) AS gameday
+            FROM read_parquet('{sched}') played
             LEFT JOIN (SELECT DISTINCT nflverse_game_id AS game_id FROM read_parquet('{ftn}')) charted USING (game_id)
-            WHERE played.season >= 2022 AND charted.game_id IS NULL
+            WHERE played.season >= 2022 AND played.home_score IS NOT NULL AND charted.game_id IS NULL
         """
         checks.append(
             DataCheck(
                 name="clean_ftn_covers_played_games",
                 severity="error",
-                description=f"Every played game since 2022 from before the latest season, or played more than {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before today's UTC date, is in ftn_charting",
+                description=f"Every game since 2022 played more than {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before the core build (UTC dates) is in ftn_charting",
                 query=f"""
                     SELECT game_id, season, week, gameday
                     FROM ({uncharted_games})
-                    WHERE season < latest_season OR gameday < DATE '{ftn_cutoff_sql}'
+                    WHERE gameday < DATE '{ftn_cutoff_sql}'
                     ORDER BY season, week, game_id
                 """,
             )
@@ -356,11 +352,11 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
             DataCheck(
                 name="clean_ftn_in_season_lag",
                 severity="warn",
-                description=f"Latest-season games played today or in the {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before (UTC dates) that ftn_charting does not have yet",
+                description=f"Games since 2022 played on the day of the core build or the {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before (UTC dates) that ftn_charting does not have yet",
                 query=f"""
                     SELECT game_id, season, week, gameday
                     FROM ({uncharted_games})
-                    WHERE season = latest_season AND gameday >= DATE '{ftn_cutoff_sql}'
+                    WHERE gameday >= DATE '{ftn_cutoff_sql}'
                     ORDER BY season, week, game_id
                 """,
             )

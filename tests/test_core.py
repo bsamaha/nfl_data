@@ -1781,6 +1781,22 @@ def test_recent_missing_game_defers_core_build_and_leaves_published_core_untouch
     assert _hash_core_files(lake) == published_hashes
 
 
+@pytest.mark.usefixtures("built_lake")
+def test_build_core_fails_on_a_game_ftn_lacks_after_60_days_and_verify_judges_as_of_the_build(lake: LakeStore):
+    ftn_path = lake.clean_file_path("ftn_charting", "ftn_charting_2025.parquet")
+    pl.read_parquet(ftn_path).filter(pl.col("nflverse_game_id") != GAME_2).write_parquet(ftn_path)
+
+    assert build_core_tables(lake, as_of_date=date(2026, 4, 9)).published
+    lake.save_core_state(lake.load_core_state().model_copy(update={"built_at": "2026-04-09T12:00:00Z"}))
+    assert verify_core_tables(lake) == (9, [])
+
+    published_hashes = _hash_core_files(lake)
+    with pytest.raises(CoreBuildFailed) as failure:
+        build_core_tables(lake, as_of_date=date(2026, 4, 10))
+    assert {outcome.name for outcome in failure.value.report.errors} == {"clean_ftn_covers_played_games"}
+    assert _hash_core_files(lake) == published_hashes
+
+
 def test_sync_rebuilds_a_damaged_core_and_says_when_a_build_is_only_deferred(lake: LakeStore, tmp_path: Path, run_cli):
     _populate_valid_clean_lake(lake)
     upstream_dir = tmp_path / "upstream"
