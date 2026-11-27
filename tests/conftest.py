@@ -1,4 +1,4 @@
-"""Shared fixtures: a fake nflverse on disk, an empty lake, and a catalog builder.
+"""Shared fixtures: a fake nflverse on disk, an empty lake, a catalog builder, a command runner and a clean-file writer.
 
 The tests check what a run did: which files are on disk, what was fetched and published, which exit code came back.
 None of them matches the wording of a message, so each bad input has exactly one fault.
@@ -7,12 +7,14 @@ None of them matches the wording of a message, so each bad input has exactly one
 import os
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import polars as pl
 import pytest
 from hypothesis import settings
 
 from nfl_lake.catalog import Catalog
+from nfl_lake.cli import main
 from nfl_lake.source import LocalFolderSource
 from nfl_lake.store import LakeStore
 
@@ -98,6 +100,54 @@ def lake(tmp_path: Path) -> LakeStore:
 
 def make_catalog(**datasets: dict) -> Catalog:
     return Catalog.model_validate({"default_repo": "example/repo", "datasets": datasets})
+
+
+class CliResult(NamedTuple):
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+@pytest.fixture
+def run_cli(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    """Run one `python -m nfl_lake` command in this process against the lake at `lake_root`.
+
+    `update` and `sync` read upstream from `source_dir`; without one they would go to GitHub, which no test reaches.
+    """
+
+    def run(lake_root: Path, *args: str, source_dir: Path | None = None) -> CliResult:
+        monkeypatch.setenv("NFL_LAKE_ROOT", str(lake_root))
+        if source_dir is None:
+            monkeypatch.delenv("NFL_LAKE_SOURCE_DIR", raising=False)
+        else:
+            monkeypatch.setenv("NFL_LAKE_SOURCE_DIR", str(source_dir))
+        monkeypatch.delenv("LOG_LEVEL", raising=False)
+        capsys.readouterr()
+        exit_code = 0
+        try:
+            main(list(args))
+        except SystemExit as exit_signal:
+            exit_code = exit_signal.code if isinstance(exit_signal.code, int) else 1
+        captured = capsys.readouterr()
+        return CliResult(exit_code, captured.out, captured.err)
+
+    return run
+
+
+def words(text: str) -> list[str]:
+    return text.split()
+
+
+def filler(column_names: str, value: object, row_count: int) -> dict[str, list[object]]:
+    """Columns that the code reads and no test looks at: the same value in every row."""
+    return {column_name: [value] * row_count for column_name in words(column_names)}
+
+
+def write_clean(lake: LakeStore, dataset_name: str, filename: str, frame: pl.DataFrame) -> None:
+    """Put `frame` where `update` publishes that clean file."""
+    dest_path = lake.clean_file_path(dataset_name, filename)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    frame.write_parquet(dest_path)
 
 
 STATS_DATASET_SPEC = {

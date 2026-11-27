@@ -11,8 +11,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 import yaml
+from conftest import filler, words
 
-from nfl_lake.cli import main
 from nfl_lake.query import connect_lake, run_read_only_query
 from nfl_lake.store import (
     LakeStore,
@@ -26,37 +26,6 @@ from nfl_lake.store import (
 
 GAME_1 = "2025_01_KC_OAK"
 GAME_2 = "2025_22_LAR_BUF"
-
-
-def words(text: str) -> list[str]:
-    return text.split()
-
-
-def filler(column_names: str, value: object, row_count: int) -> dict[str, list[object]]:
-    return {column_name: [value] * row_count for column_name in words(column_names)}
-
-
-def run_cli(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    lake_root: Path,
-    source_dir: Path | None,
-    *args: str,
-) -> tuple[int, str, str]:
-    monkeypatch.setenv("NFL_LAKE_ROOT", str(lake_root))
-    if source_dir is not None:
-        monkeypatch.setenv("NFL_LAKE_SOURCE_DIR", str(source_dir))
-    else:
-        monkeypatch.delenv("NFL_LAKE_SOURCE_DIR", raising=False)
-    monkeypatch.delenv("LOG_LEVEL", raising=False)
-    capsys.readouterr()
-    exit_code = 0
-    try:
-        main(list(args))
-    except SystemExit as exit_signal:
-        exit_code = exit_signal.code if isinstance(exit_signal.code, int) else 1
-    captured = capsys.readouterr()
-    return exit_code, captured.out, captured.err
 
 
 def write_upstream_file(upstream_dir: Path, release: str, filename: str, frame: pl.DataFrame) -> Path:
@@ -691,39 +660,26 @@ def assert_snapshot_files_writable(snap_dir: Path) -> None:
             assert path.stat().st_mode & stat.S_IWRITE
 
 
-def test_snapshot_two_cycle_isolation_across_update_and_build_core(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
+def test_snapshot_two_cycle_isolation_across_update_and_build_core(tmp_path: Path, run_cli):
     lake_root = tmp_path / "lake"
     upstream_dir = tmp_path / "upstream"
     catalog_path = tmp_path / "datasets.yml"
     build_upstream_mirror(upstream_dir, catalog_path)
 
-    code, out, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
+    code, out, err = run_cli(lake_root, "snapshot", "list")
     assert code == 0 and err == ""
     assert out.strip() == "no snapshots"
 
-    code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "update", "--catalog", str(catalog_path))
+    code, _, err = run_cli(lake_root, "update", "--catalog", str(catalog_path), source_dir=upstream_dir)
     assert code == 0, err
-    code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "build-core")
+    code, _, err = run_cli(lake_root, "build-core")
     assert code == 0, err
 
-    code, out, err = run_cli(
-        monkeypatch,
-        capsys,
-        lake_root,
-        upstream_dir,
-        "snapshot",
-        "create",
-        "--name",
-        "baseline",
-        "--note",
-        "pre-mutation baseline",
-    )
+    code, out, err = run_cli(lake_root, "snapshot", "create", "--name", "baseline", "--note", "pre-mutation baseline")
     assert code == 0 and err == "", err
     assert "baseline" in out
 
-    code, auto_out, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "create")
+    code, auto_out, err = run_cli(lake_root, "snapshot", "create")
     assert code == 0 and err == "", err
     assert auto_out.strip()
 
@@ -745,35 +701,13 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(
     )
     baseline_query_outputs = []
     for output_format, sql in queries_by_format:
-        code, q_out, q_err = run_cli(
-            monkeypatch,
-            capsys,
-            lake_root,
-            upstream_dir,
-            "query",
-            sql,
-            "--snapshot",
-            "baseline",
-            "--format",
-            output_format,
-        )
+        code, q_out, q_err = run_cli(lake_root, "query", sql, "--snapshot", "baseline", "--format", output_format)
         assert code == 0 and q_err == "", q_err
         baseline_query_outputs.append(q_out)
 
     baseline_profiles = []
     for table_name in ("core.play", "clean.expected_fantasy_points_week", "set_aside.expected_fantasy_points_week"):
-        code, p_out, p_err = run_cli(
-            monkeypatch,
-            capsys,
-            lake_root,
-            upstream_dir,
-            "profile",
-            table_name,
-            "--snapshot",
-            "baseline",
-            "--format",
-            "json",
-        )
+        code, p_out, p_err = run_cli(lake_root, "profile", table_name, "--snapshot", "baseline", "--format", "json")
         assert code == 0 and p_err == "", p_err
         baseline_profiles.append(p_out)
 
@@ -786,16 +720,14 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(
         )
 
     mutate_upstream_mirror(upstream_dir)
-    code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "update", "--catalog", str(catalog_path))
+    code, _, err = run_cli(lake_root, "update", "--catalog", str(catalog_path), source_dir=upstream_dir)
     assert code == 0, err
-    code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "build-core")
+    code, _, err = run_cli(lake_root, "build-core")
     assert code == 0, err
 
     live_query_outputs = []
     for output_format, sql in queries_by_format:
-        code, q_out, q_err = run_cli(
-            monkeypatch, capsys, lake_root, upstream_dir, "query", sql, "--format", output_format
-        )
+        code, q_out, q_err = run_cli(lake_root, "query", sql, "--format", output_format)
         assert code == 0 and q_err == "", q_err
         live_query_outputs.append(q_out)
 
@@ -804,36 +736,14 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(
     assert json.loads(live_query_outputs[3]) == [{"sa_count": 2}]
 
     for index, (output_format, sql) in enumerate(queries_by_format):
-        code, q_out, q_err = run_cli(
-            monkeypatch,
-            capsys,
-            lake_root,
-            upstream_dir,
-            "query",
-            sql,
-            "--snapshot",
-            "baseline",
-            "--format",
-            output_format,
-        )
+        code, q_out, q_err = run_cli(lake_root, "query", sql, "--snapshot", "baseline", "--format", output_format)
         assert code == 0 and q_err == "", q_err
         assert q_out == baseline_query_outputs[index]
 
     for index, table_name in enumerate(
         ("core.play", "clean.expected_fantasy_points_week", "set_aside.expected_fantasy_points_week")
     ):
-        code, p_out, p_err = run_cli(
-            monkeypatch,
-            capsys,
-            lake_root,
-            upstream_dir,
-            "profile",
-            table_name,
-            "--snapshot",
-            "baseline",
-            "--format",
-            "json",
-        )
+        code, p_out, p_err = run_cli(lake_root, "profile", table_name, "--snapshot", "baseline", "--format", "json")
         assert code == 0 and p_err == "", p_err
         assert p_out == baseline_profiles[index]
 
@@ -846,13 +756,11 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(
         )
         assert after_direct == baseline_direct
 
-    code, list_out, list_err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
+    code, list_out, list_err = run_cli(lake_root, "snapshot", "list")
     assert code == 0 and list_err == ""
     assert "baseline" in list_out
 
-    code, verify_out, verify_err = run_cli(
-        monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "verify", "baseline"
-    )
+    code, verify_out, verify_err = run_cli(lake_root, "snapshot", "verify", "baseline")
     assert code == 0 and verify_err == "", verify_err
     assert "baseline" in verify_out
 
@@ -861,13 +769,11 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(
         ("verify", "--catalog", str(catalog_path), "--snapshot", "baseline", "--deep"),
         ("verify", "--catalog", str(catalog_path), "--snapshot", "baseline", "--datasets", "schedules"),
     ):
-        code, _, v_err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *verify_args)
+        code, _, v_err = run_cli(lake_root, *verify_args)
         assert code == 0, v_err
 
 
-def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_bad_manifests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
+def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_bad_manifests(tmp_path: Path, run_cli):
     lake_root = tmp_path / "lake"
     upstream_dir = tmp_path / "upstream"
     catalog_path = tmp_path / "datasets.yml"
@@ -878,7 +784,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
         ("build-core",),
         ("snapshot", "create", "--name", "target"),
     ):
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *args)
+        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
         assert code == 0, err
 
     lake = LakeStore(lake_root)
@@ -902,7 +808,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
                 ("snapshot", "verify", "target"),
                 ("verify", "--catalog", str(catalog_path), "--snapshot", "target"),
             ):
-                code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *cmd)
+                code, _, err = run_cli(lake_root, *cmd)
                 assert code == 1
                 assert "ERROR" in err and "Traceback" not in err
         finally:
@@ -915,7 +821,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
     deleted_target.unlink()
     try:
         assert not verify_snapshot(lake, "target").valid
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "verify", "target")
+        code, _, err = run_cli(lake_root, "snapshot", "verify", "target")
         assert code == 1 and "ERROR" in err and "Traceback" not in err
     finally:
         deleted_target.write_bytes(deleted_bytes)
@@ -924,17 +830,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
     extra_file.write_bytes(b"rogue")
     try:
         assert not verify_snapshot(lake, "target").valid
-        code, _, err = run_cli(
-            monkeypatch,
-            capsys,
-            lake_root,
-            upstream_dir,
-            "verify",
-            "--catalog",
-            str(catalog_path),
-            "--snapshot",
-            "target",
-        )
+        code, _, err = run_cli(lake_root, "verify", "--catalog", str(catalog_path), "--snapshot", "target")
         assert code == 1 and "ERROR" in err and "Traceback" not in err
     finally:
         extra_file.unlink()
@@ -953,7 +849,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
             ("query", "SELECT 1", "--snapshot", "target"),
             ("snapshot", "list"),
         ):
-            code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *cmd)
+            code, _, err = run_cli(lake_root, *cmd)
             assert code == 1 and "ERROR" in err and "Traceback" not in err
 
         parsed_manifest = json.loads(original_manifest)
@@ -1000,7 +896,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
             mutated["total_bytes"] = sum(item["size_bytes"] for item in mutated["files"])
             manifest_path.write_text(json.dumps(mutated), encoding="utf-8")
             assert not verify_snapshot(lake, "target").valid
-            code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "verify", "target")
+            code, _, err = run_cli(lake_root, "snapshot", "verify", "target")
             assert code == 1 and "ERROR" in err and "Traceback" not in err
 
         for replacement_path, target_rel in (
@@ -1019,9 +915,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
     assert verify_snapshot(lake, "target").valid
 
 
-def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
+def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_one(tmp_path: Path, run_cli):
     lake_root = tmp_path / "lake"
     upstream_dir = tmp_path / "upstream"
     catalog_path = tmp_path / "datasets.yml"
@@ -1033,7 +927,7 @@ def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_on
         ("snapshot", "create", "--name", "first"),
         ("snapshot", "create", "--name", "second"),
     ):
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *args)
+        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
         assert code == 0, err
 
     lake = LakeStore(lake_root)
@@ -1048,7 +942,7 @@ def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_on
     listing = list_snapshots(lake)
     assert [record.snapshot_id for record in listing.records] == ["second"]
     assert sorted(listing.unreadable) == ["bad name", "first", "missing_manifest"]
-    code, out, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
+    code, out, err = run_cli(lake_root, "snapshot", "list")
     assert code == 1 and "Traceback" not in err
     assert [line.split()[0] for line in out.strip().splitlines()[1:]] == ["second"]
     error_lines = [line for line in err.splitlines() if re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ERROR ", line)]
@@ -1060,14 +954,12 @@ def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_on
     listing = list_snapshots(lake)
     assert [record.snapshot_id for record in listing.records] == ["first", "second"]
     assert not listing.unreadable
-    code, out, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
+    code, out, err = run_cli(lake_root, "snapshot", "list")
     assert code == 0, err
     assert [line.split()[0] for line in out.strip().splitlines()[1:]] == ["first", "second"]
 
 
-def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
+def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(tmp_path: Path, run_cli):
     lake_root = tmp_path / "lake"
     upstream_dir = tmp_path / "upstream"
     catalog_path = tmp_path / "datasets.yml"
@@ -1078,7 +970,7 @@ def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(
         ("build-core",),
         ("snapshot", "create", "--name", "target"),
     ):
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *args)
+        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
         assert code == 0, err
 
     lake = LakeStore(lake_root)
@@ -1103,13 +995,11 @@ def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(
         ("snapshot", "verify", "target"),
         ("snapshot", "list"),
     ):
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *cmd)
+        code, _, err = run_cli(lake_root, *cmd)
         assert code == 1 and "ERROR" in err and "Traceback" not in err
 
 
-def test_create_snapshot_rejects_damaged_or_colliding_core_without_backup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
+def test_create_snapshot_rejects_damaged_or_colliding_core_without_backup(tmp_path: Path, run_cli):
     lake_root = tmp_path / "lake"
     upstream_dir = tmp_path / "upstream"
     catalog_path = tmp_path / "datasets.yml"
@@ -1119,7 +1009,7 @@ def test_create_snapshot_rejects_damaged_or_colliding_core_without_backup(
         ("update", "--catalog", str(catalog_path)),
         ("build-core",),
     ):
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *args)
+        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
         assert code == 0, err
 
     lake = LakeStore(lake_root)
@@ -1131,9 +1021,7 @@ def test_create_snapshot_rejects_damaged_or_colliding_core_without_backup(
     try:
         with pytest.raises(ValueError):
             create_snapshot(lake, name="missing_player")
-        code, _, err = run_cli(
-            monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "create", "--name", "missing_player"
-        )
+        code, _, err = run_cli(lake_root, "snapshot", "create", "--name", "missing_player")
         assert code == 1 and "ERROR" in err and "Traceback" not in err
         assert not (lake.snapshots_dir / "missing_player").exists()
     finally:
@@ -1165,14 +1053,12 @@ def test_create_snapshot_rejects_damaged_or_colliding_core_without_backup(
     assert verify_snapshot(lake, "intact_after_restore").valid
 
 
-def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
+def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(tmp_path: Path, run_cli):
     empty_lake = LakeStore(tmp_path / "empty_lake")
     empty_lake.root_dir.mkdir(parents=True, exist_ok=True)
     with pytest.raises(ValueError):
         create_snapshot(empty_lake, name="no_core")
-    code, _, err = run_cli(monkeypatch, capsys, empty_lake.root_dir, None, "snapshot", "create", "--name", "no_core")
+    code, _, err = run_cli(empty_lake.root_dir, "snapshot", "create", "--name", "no_core")
     assert code == 1 and "ERROR" in err and "Traceback" not in err
 
     empty_lake.core_dir.mkdir(parents=True, exist_ok=True)
@@ -1189,16 +1075,14 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
         ("build-core",),
         ("snapshot", "create", "--name", "Alpha"),
     ):
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *args)
+        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
         assert code == 0, err
 
     lake = LakeStore(lake_root)
     for duplicate_name in ("Alpha", "alpha"):
         with pytest.raises(ValueError):
             lake.create_snapshot(name=duplicate_name)
-        code, _, err = run_cli(
-            monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "create", "--name", duplicate_name
-        )
+        code, _, err = run_cli(lake_root, "snapshot", "create", "--name", duplicate_name)
         assert code == 1 and "ERROR" in err and "Traceback" not in err
 
     invalid_ids = (
@@ -1235,7 +1119,7 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
             ("query", "SELECT 1", "--snapshot", bad_id),
             ("profile", "core.game", "--snapshot", bad_id),
         ):
-            code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *cli_cmd)
+            code, _, err = run_cli(lake_root, *cli_cmd)
             assert code == 1 and "ERROR" in err and "Traceback" not in err
 
     missing_verification = lake.verify_snapshot("missing")
@@ -1249,7 +1133,7 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
         ("query", "SELECT 1", "--snapshot", "missing"),
         ("profile", "core.game", "--snapshot", "missing"),
     ):
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *cli_cmd)
+        code, _, err = run_cli(lake_root, *cli_cmd)
         assert code == 1 and "ERROR" in err and "Traceback" not in err
 
     read_only_snap = lake.snapshot_store("Alpha")
@@ -1274,7 +1158,7 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
 
 
 def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_and_formats_run_width(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, run_cli
 ):
     lake_root = tmp_path / "lake"
     upstream_dir = tmp_path / "upstream"
@@ -1285,7 +1169,7 @@ def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_an
         ("update", "--catalog", str(catalog_path)),
         ("build-core",),
     ):
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, *args)
+        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
         assert code == 0, err
 
     lake = LakeStore(lake_root)
@@ -1349,7 +1233,7 @@ def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_an
     assert not (snap_dir / "manifest" / "quality_report.json").exists()
     assert verify_snapshot(lake, "checked_snap").valid
 
-    code, out, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
+    code, out, err = run_cli(lake_root, "snapshot", "list")
     assert code == 0, err
     lines = out.strip().splitlines()
     assert len(lines) == 2

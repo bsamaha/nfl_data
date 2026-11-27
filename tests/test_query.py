@@ -14,7 +14,6 @@ import duckdb
 import polars as pl
 import pytest
 
-from nfl_lake.cli import main
 from nfl_lake.query import (
     QueryResult,
     TableProfileResult,
@@ -25,19 +24,6 @@ from nfl_lake.query import (
     run_read_only_query,
 )
 from nfl_lake.store import LakeStore, SnapshotFileEntry, SnapshotRecord, compute_file_sha256
-
-
-def _run_cli(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], lake_root: Path, *args: str):
-    monkeypatch.setenv("NFL_LAKE_ROOT", str(lake_root))
-    monkeypatch.delenv("LOG_LEVEL", raising=False)
-    capsys.readouterr()
-    exit_code = 0
-    try:
-        main(list(args))
-    except SystemExit as exit_signal:
-        exit_code = exit_signal.code if isinstance(exit_signal.code, int) else 1
-    captured = capsys.readouterr()
-    return exit_code, captured.out, captured.err
 
 
 def _write_sample_lake(root_dir: Path) -> LakeStore:
@@ -367,20 +353,16 @@ def test_formatting_handles_dates_decimals_and_non_finite_floats():
     assert not math.isnan(0.0)
 
 
-def test_cli_query_and_profile_commands_and_error_exit_codes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
+def test_cli_query_and_profile_commands_and_error_exit_codes(tmp_path: Path, run_cli):
     lake = _write_sample_lake(tmp_path / "lake")
     sql_file = tmp_path / "query.sql"
     sql_file.write_text("SELECT game_id, home_score FROM core.game ORDER BY season", encoding="utf-8")
 
-    code, out, err = _run_cli(
-        monkeypatch, capsys, lake.root_dir, "query", "SELECT count(*) AS n FROM core.play", "--format", "json"
-    )
+    code, out, err = run_cli(lake.root_dir, "query", "SELECT count(*) AS n FROM core.play", "--format", "json")
     assert code == 0 and err == ""
     assert json.loads(out) == [{"n": 2}]
 
-    code, out, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "query", "--file", str(sql_file), "--format", "csv")
+    code, out, _ = run_cli(lake.root_dir, "query", "--file", str(sql_file), "--format", "csv")
     assert code == 0
     assert list(csv.reader(io.StringIO(out))) == [
         ["game_id", "home_score"],
@@ -388,20 +370,18 @@ def test_cli_query_and_profile_commands_and_error_exit_codes(
         ["2024_01_BUF_MIA", "31"],
     ]
 
-    code, out, _ = _run_cli(
-        monkeypatch, capsys, lake.root_dir, "profile", "core.game", "home_score", "--format", "json"
-    )
+    code, out, _ = run_cli(lake.root_dir, "profile", "core.game", "home_score", "--format", "json")
     assert code == 0
     profile_payload = json.loads(out)
     assert profile_payload["table"] == "core.game"
     assert [entry["season"] for entry in profile_payload["entries"]] == [2023, 2024]
 
-    code, out, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "profile", "clean.stats", "--format", "table")
+    code, out, _ = run_cli(lake.root_dir, "profile", "clean.stats", "--format", "table")
     assert code == 0
     assert "clean.stats" in out
     assert "air_yards" in out
 
-    code, out, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "profile", "clean.stats", "yards", "--format", "csv")
+    code, out, _ = run_cli(lake.root_dir, "profile", "clean.stats", "yards", "--format", "csv")
     assert code == 0
     profile_csv = list(csv.reader(io.StringIO(out)))
     assert profile_csv[0] == [
@@ -423,29 +403,12 @@ def test_cli_query_and_profile_commands_and_error_exit_codes(
         "frozen_1",
         pl.DataFrame({"game_id": ["snap_game"], "season": [2025], "home_score": [27]}),
     )
-    code, out, _ = _run_cli(
-        monkeypatch,
-        capsys,
-        lake.root_dir,
-        "query",
-        "SELECT game_id FROM core.game",
-        "--snapshot",
-        "frozen_1",
-        "--format",
-        "json",
+    code, out, _ = run_cli(
+        lake.root_dir, "query", "SELECT game_id FROM core.game", "--snapshot", "frozen_1", "--format", "json"
     )
     assert code == 0 and json.loads(out) == [{"game_id": "snap_game"}]
-    code, out, _ = _run_cli(
-        monkeypatch,
-        capsys,
-        lake.root_dir,
-        "profile",
-        "core.game",
-        "home_score",
-        "--snapshot",
-        "frozen_1",
-        "--format",
-        "json",
+    code, out, _ = run_cli(
+        lake.root_dir, "profile", "core.game", "home_score", "--snapshot", "frozen_1", "--format", "json"
     )
     assert code == 0 and [entry["season"] for entry in json.loads(out)["entries"]] == [2025]
 
@@ -459,7 +422,7 @@ def test_cli_query_and_profile_commands_and_error_exit_codes(
         ("profile", "core.no_such_table"),
         ("profile", "core.game", "no_such_col"),
     ):
-        code, _, err = _run_cli(monkeypatch, capsys, lake.root_dir, *bad_args)
+        code, _, err = run_cli(lake.root_dir, *bad_args)
         assert code == 1
         assert "ERROR" in err and "Traceback" not in err
     assert not copy_out.exists()
@@ -470,5 +433,5 @@ def test_cli_query_and_profile_commands_and_error_exit_codes(
         ("query", "SELECT 1", "--format", "xml"),
         ("profile", "core.game", "--format", "xml"),
     ):
-        code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, *arg_error)
+        code, _, _ = run_cli(lake.root_dir, *arg_error)
         assert code == 2
