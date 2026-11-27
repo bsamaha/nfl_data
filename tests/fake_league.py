@@ -20,7 +20,8 @@ The cases, by the constant that names them:
 - PRESEASON_CUTS: every 2016 week-1 roster lists 70 players ACT or INA, four skill players and 45 linemen of them cut
   before week 2 and on no chart.
 - ON_RESERVE: a receiver on reserve from 2025 week 6, whom the snapshots keep listing.
-- NOT_IN_PLAYERS: a quarterback on every 2025 roster of his team and on no chart, whom players.parquet does not have.
+- NOT_IN_PLAYERS: a quarterback on every 2025 roster of his team and on no chart, the one rostered player whom
+  players.parquet does not have.
 - RETRACTABLE_ROOF: five stadiums whose schedule rows say open or closed once a game is played and nothing before.
   Each of the five teams has a 2025 home game still to play, and DAL's next game is one of them.
 - GAME_DAY_INACTIVE: every team's fifth receiver is inactive in every week it plays.
@@ -205,11 +206,6 @@ def players() -> dict[str, Player]:
     extra = NOT_IN_PLAYERS["player"]
     registry[extra] = Player(extra, NOT_IN_PLAYERS["team"], "QB4", "QB", "QB", "QB", len(registry))
     return registry
-
-
-def in_players_file(player: Player) -> bool:
-    cut_roles = PRESEASON_CUTS["skill_roles"] + PRESEASON_CUTS["line_roles"]
-    return player.gsis_id != NOT_IN_PLAYERS["player"] and player.role not in cut_roles
 
 
 @dataclass(frozen=True)
@@ -906,7 +902,7 @@ def _players_frame() -> pl.DataFrame:
             "draft_pick": 1 + player.number % 32,
         }
         for player in players().values()
-        if in_players_file(player)
+        if player.gsis_id != NOT_IN_PLAYERS["player"]
     ]
     return _frame(rows, PLAYERS_SCHEMA)
 
