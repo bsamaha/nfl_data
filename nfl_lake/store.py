@@ -35,7 +35,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -129,7 +129,12 @@ class CoreState(_CoreRecord):
 
 
 class FeaturesState(_CoreRecord):
-    """What `manifest/features_state.json` holds: one feature build, what it read and what it published."""
+    """What `manifest/features_state.json` holds: one feature build, what it read and what it published.
+
+    `core_run_id` is the core run that was published when the features were built. Whether they are behind the core
+    tables is judged by `core_inputs`, not by it, because a `build-core` that rewrites the same files publishes them
+    under a new run ID.
+    """
 
     run_id: str
     built_at: str
@@ -138,6 +143,7 @@ class FeaturesState(_CoreRecord):
     draftkings_sha256: Sha256Hex
     tables: dict[str, CoreTableRecord]
     code_sha256: Sha256Hex = ""
+    duckdb_version: str = ""
 
 
 class CheckResultRecord(_CoreRecord):
@@ -203,6 +209,14 @@ class SnapshotRecord(_CoreRecord):
     file_count: int = Field(ge=0)
     total_bytes: int = Field(ge=0)
     files: list[SnapshotFileEntry]
+
+
+class SnapshotListing(_CoreRecord):
+    """What `list_snapshots` found: the readable snapshots, and in `unreadable` each other folder of `snapshots/` with
+    what is wrong with it."""
+
+    records: list[SnapshotRecord]
+    unreadable: dict[str, str] = Field(default_factory=dict)
 
 
 class SnapshotVerification(_CoreRecord):
@@ -523,7 +537,7 @@ class LakeStore:
     def create_snapshot(self, name: str | None = None, note: str | None = None) -> SnapshotRecord:
         return create_snapshot(self, name=name, note=note)
 
-    def list_snapshots(self) -> list[SnapshotRecord]:
+    def list_snapshots(self) -> SnapshotListing:
         return list_snapshots(self)
 
     def verify_snapshot(self, snapshot_id: str) -> SnapshotVerification:
@@ -617,6 +631,31 @@ def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
     )
 
 
+def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> list[str]:
+    """The core files whose checksum in `core_state.json` is not the one `features_state.json` records, sorted.
+
+    Empty when the features were built from the published core tables, whatever run published them. Only the core
+    tables of which `features_state.json` records a file are compared, so a table the features were not built from
+    does not count, while a new or missing file of one they were built from does. A core file that no longer
+    matches `core_state.json` is damage of the core layer, not a change of it, so it is left to `find_core_damage`.
+    A `core_state.json` that cannot be read records no file, so every input counts as changed.
+    """
+    try:
+        core_state = lake.load_core_state()
+    except ValueError:
+        core_state = None
+    published: dict[str, str] = {}
+    if core_state is not None:
+        for table_record in core_state.tables.values():
+            if table_record.files.keys() & features_state.core_inputs.keys():
+                published.update(table_record.files)
+    return sorted(
+        rel_path
+        for rel_path in published.keys() | features_state.core_inputs.keys()
+        if published.get(rel_path) != features_state.core_inputs.get(rel_path)
+    )
+
+
 def _is_reparse_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
@@ -641,36 +680,13 @@ def _snapshot_id_collides(lake: LakeStore, snapshot_id: str) -> bool:
     return any(entry.name.lower() == lowered for entry in lake.snapshots_dir.iterdir())
 
 
-def _is_safe_snapshot_relative_path(relative_path: str, snap_dir: Path) -> bool:
-    if (
-        not relative_path
-        or relative_path == "snapshot.json"
-        or relative_path.startswith("/")
-        or relative_path.endswith("/")
-        or "//" in relative_path
-        or "\\" in relative_path
-        or ":" in relative_path
-        or "\x00" in relative_path
-    ):
-        return False
-    posix_path = PurePosixPath(relative_path)
-    if relative_path != posix_path.as_posix():
-        return False
-    parts = posix_path.parts
-    if not parts or any(part in {"", ".", ".."} for part in parts):
-        return False
-    resolved_root = snap_dir.resolve()
-    resolved_target = (snap_dir / relative_path).resolve()
-    return resolved_target.is_relative_to(resolved_root) and resolved_target != resolved_root
-
-
 def _validate_published_layer_matches_state(
     lake: LakeStore,
     layer_dir: Path,
     tables: dict[str, CoreTableRecord],
     manifest_rel_path: str,
     build_command: str,
-) -> tuple[dict[str, str], list[Path]]:
+) -> list[Path]:
     layer_name = layer_dir.name
     if _is_reparse_link(layer_dir):
         raise ValueError(f"cannot create snapshot: {layer_name}/ is a symlink or junction")
@@ -703,25 +719,8 @@ def _validate_published_layer_matches_state(
     for table_name, table_record in sorted(tables.items()):
         if not table_record.files:
             raise ValueError(f"cannot create snapshot: {layer_name}/{table_name} has no files in {manifest_rel_path}")
-        for rel_path, expected_sha256 in sorted(table_record.files.items()):
-            if (
-                not rel_path.startswith(f"{layer_name}/")
-                or rel_path.endswith("/")
-                or "//" in rel_path
-                or "\\" in rel_path
-                or rel_path != PurePosixPath(rel_path).as_posix()
-                or any(part in {"", ".", ".."} for part in PurePosixPath(rel_path).parts)
-            ):
-                raise ValueError(
-                    f"cannot create snapshot: invalid {layer_name} path {rel_path!r} in {manifest_rel_path}"
-                )
-            if rel_path in recorded_files:
-                raise ValueError(
-                    f"cannot create snapshot: duplicate {layer_name} path {rel_path!r} in {manifest_rel_path}"
-                )
-            recorded_files[rel_path] = expected_sha256
+        recorded_files.update(table_record.files)
 
-    actual_hashes: dict[str, str] = {}
     for rel_path, expected_sha256 in sorted(recorded_files.items()):
         file_path = actual_files.get(rel_path)
         if file_path is None:
@@ -732,7 +731,6 @@ def _validate_published_layer_matches_state(
             raise ValueError(f"cannot create snapshot: {rel_path} cannot be read ({type(error).__name__})") from error
         if actual_sha256 != expected_sha256:
             raise ValueError(f"cannot create snapshot: {rel_path} does not match {manifest_rel_path}")
-        actual_hashes[rel_path] = actual_sha256
 
     untracked_files = sorted(actual_files.keys() - recorded_files.keys())
     if untracked_files:
@@ -740,12 +738,10 @@ def _validate_published_layer_matches_state(
             f"cannot create snapshot: untracked {layer_name} file(s) on disk: {', '.join(untracked_files)}"
         )
 
-    return actual_hashes, [actual_files[rel_path] for rel_path in sorted(actual_files)]
+    return [actual_files[rel_path] for rel_path in sorted(actual_files)]
 
 
 def _validate_snapshot_manifest(manifest_path: Path, snapshot_id: str) -> SnapshotRecord:
-    if _is_reparse_link(manifest_path):
-        raise ValueError(f"{manifest_path} is a symlink or junction")
     if not manifest_path.is_file():
         raise ValueError(f"{manifest_path} is missing")
     try:
@@ -762,20 +758,6 @@ def snapshot_store(lake: LakeStore, snapshot_id: str) -> LakeStore:
     snap_dir = lake.snapshot_dir(snapshot_id)
     _validate_snapshot_manifest(snap_dir / "snapshot.json", snapshot_id)
     return LakeStore(snap_dir, read_only=True)
-
-
-def _validate_manifest_segment(segment: object, label: str) -> str:
-    if (
-        not isinstance(segment, str)
-        or not segment
-        or segment in {".", ".."}
-        or "/" in segment
-        or "\\" in segment
-        or ":" in segment
-        or "\x00" in segment
-    ):
-        raise ValueError(f"cannot create snapshot: invalid {label} {segment!r} in manifest/ingest_manifest.json")
-    return segment
 
 
 def _validate_ingest_layer(
@@ -832,42 +814,27 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         recover_interrupted_features_publish(lake)
         if _is_reparse_link(lake.snapshots_dir):
             raise ValueError(f"{lake.snapshots_dir} is a symlink or junction")
-        core_state_path = lake.manifest_dir / "core_state.json"
-        if _is_reparse_link(core_state_path):
-            raise ValueError("cannot create snapshot: manifest/core_state.json is a symlink or junction")
         core_state = lake.load_core_state()
         if core_state is None:
             raise ValueError("cannot create snapshot: manifest/core_state.json is missing; run build-core first")
-        actual_core_hashes, core_parquet_files = _validate_published_layer_matches_state(
+        core_parquet_files = _validate_published_layer_matches_state(
             lake, lake.core_dir, core_state.tables, "manifest/core_state.json", "build-core"
         )
 
-        features_state_path = lake.manifest_dir / "features_state.json"
-        if _is_reparse_link(features_state_path):
-            raise ValueError("cannot create snapshot: manifest/features_state.json is a symlink or junction")
         if _is_reparse_link(lake.features_dir):
             raise ValueError(f"cannot create snapshot: {lake.features_dir.name}/ is a symlink or junction")
         features_state = lake.load_features_state()
         features_parquet_files: list[Path] = []
         include_features_quality_report = False
         if features_state is not None:
-            _, features_parquet_files = _validate_published_layer_matches_state(
+            features_parquet_files = _validate_published_layer_matches_state(
                 lake, lake.features_dir, features_state.tables, "manifest/features_state.json", "build-features"
             )
-            stale_core_inputs = sorted(
-                rel_path
-                for rel_path in actual_core_hashes.keys() | features_state.core_inputs.keys()
-                if actual_core_hashes.get(rel_path) != features_state.core_inputs.get(rel_path)
-            )
+            stale_core_inputs = list_changed_core_inputs(lake, features_state)
             if stale_core_inputs:
                 raise ValueError(
                     f"cannot create snapshot: features/ is behind core/ ({', '.join(stale_core_inputs)}); "
                     "run build-features first"
-                )
-            features_quality_report_path = lake.manifest_dir / "features_quality_report.json"
-            if _is_reparse_link(features_quality_report_path):
-                raise ValueError(
-                    "cannot create snapshot: manifest/features_quality_report.json is a symlink or junction"
                 )
             features_quality_report = lake.load_features_quality_report()
             include_features_quality_report = (
@@ -880,24 +847,16 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             )
 
         ingest_manifest_path = lake.manifest_dir / "ingest_manifest.json"
-        if _is_reparse_link(ingest_manifest_path):
-            raise ValueError("cannot create snapshot: manifest/ingest_manifest.json is a symlink or junction")
         if not ingest_manifest_path.is_file():
             raise ValueError("cannot create snapshot: manifest/ingest_manifest.json is missing; run update first")
         ingest_manifest = lake.load_ingest_manifest()
         expected_clean: dict[str, str | None] = {}
         expected_set_aside: dict[str, str | None] = {}
         for entry in ingest_manifest.values():
-            dataset = _validate_manifest_segment(entry["dataset"], "dataset")
-            filename = _validate_manifest_segment(entry["filename"], "filename")
-            clean_rel = f"{lake.clean_dir.name}/{dataset}/{filename}"
-            if clean_rel in expected_clean:
-                raise ValueError(
-                    f"cannot create snapshot: duplicate clean path {clean_rel!r} in manifest/ingest_manifest.json"
-                )
+            clean_rel = f"{lake.clean_dir.name}/{entry['dataset']}/{entry['filename']}"
             expected_clean[clean_rel] = entry["clean_sha256"]
             if entry["set_aside_rows"] or entry.get("set_aside_sha256"):
-                set_aside_rel = f"{lake.set_aside_dir.name}/{dataset}/{filename}"
+                set_aside_rel = f"{lake.set_aside_dir.name}/{entry['dataset']}/{entry['filename']}"
                 expected_set_aside[set_aside_rel] = entry.get("set_aside_sha256") or None
 
         actual_clean_hashes, clean_files = _validate_ingest_layer(lake.clean_dir, expected_clean, lake)
@@ -939,10 +898,6 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             if manifest_name == "quality_report.json" and not include_quality_report:
                 continue
             manifest_path = lake.manifest_dir / manifest_name
-            if _is_reparse_link(manifest_path):
-                raise ValueError(
-                    f"cannot create snapshot: {lake.relative_posix_path(manifest_path)} is a symlink or junction"
-                )
             if manifest_path.is_file():
                 source_files.append(manifest_path)
 
@@ -985,25 +940,43 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 os.fsync(file_handle.fileno())
             lake.snapshots_dir.mkdir(parents=True, exist_ok=True)
             replace_with_retry(staged_dir, lake.snapshots_dir / snapshot_id)
-            return record
         finally:
             shutil.rmtree(lake.staging_dir, ignore_errors=True)
+    if not include_quality_report:
+        logger.warning(
+            "snapshot %s holds no quality report: manifest/quality_report.json is not the one core run %s wrote",
+            snapshot_id,
+            core_state.run_id,
+        )
+    if features_state is not None and not include_features_quality_report:
+        logger.warning(
+            "snapshot %s holds no features quality report: manifest/features_quality_report.json is not the one "
+            "features run %s wrote",
+            snapshot_id,
+            features_state.run_id,
+        )
+    return record
 
 
-def list_snapshots(lake: LakeStore) -> list[SnapshotRecord]:
-    """Return all snapshots in `snapshots/` sorted by `(created_at, snapshot_id)`."""
+def list_snapshots(lake: LakeStore) -> SnapshotListing:
+    """The snapshots in `snapshots/` sorted by `(created_at, snapshot_id)`, and each folder there that cannot be read
+    as one, with the reason. Raises only when `snapshots/` is a symlink or junction."""
     if _is_reparse_link(lake.snapshots_dir):
         raise ValueError(f"{lake.snapshots_dir} is a symlink or junction")
     if not lake.snapshots_dir.is_dir():
-        return []
+        return SnapshotListing(records=[])
     records: list[SnapshotRecord] = []
+    unreadable: dict[str, str] = {}
     for child in sorted(lake.snapshots_dir.iterdir()):
         if not child.is_dir() or _is_reparse_link(child):
             continue
-        validate_snapshot_id(child.name)
-        records.append(_validate_snapshot_manifest(child / "snapshot.json", child.name))
+        try:
+            validate_snapshot_id(child.name)
+            records.append(_validate_snapshot_manifest(child / "snapshot.json", child.name))
+        except ValueError as error:
+            unreadable[child.name] = str(error)
     records.sort(key=lambda item: (item.created_at, item.snapshot_id))
-    return records
+    return SnapshotListing(records=records, unreadable=unreadable)
 
 
 def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
@@ -1018,7 +991,7 @@ def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
             errors=[f"snapshot {snapshot_id!r} does not exist"],
         )
     manifest_path = snap_dir / "snapshot.json"
-    if _is_reparse_link(manifest_path) or not manifest_path.is_file():
+    if not manifest_path.is_file():
         return SnapshotVerification(
             snapshot_id=snapshot_id,
             valid=False,
@@ -1054,20 +1027,7 @@ def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
         elif path.is_file() and rel_posix != "snapshot.json":
             actual_files[rel_posix] = path
 
-    checked_file_count = 0
-    seen_paths: set[str] = set()
-    seen_normcase: set[str] = set()
     for entry in record.files:
-        normcase_path = os.path.normcase(entry.relative_path)
-        if entry.relative_path in seen_paths or normcase_path in seen_normcase:
-            errors.append(f"{entry.relative_path}: duplicate file entry in snapshot.json")
-            continue
-        seen_paths.add(entry.relative_path)
-        seen_normcase.add(normcase_path)
-        if not _is_safe_snapshot_relative_path(entry.relative_path, snap_dir):
-            errors.append(f"{entry.relative_path!r}: unsafe path in snapshot.json")
-            continue
-        checked_file_count += 1
         file_path = actual_files.get(entry.relative_path)
         if file_path is None:
             if entry.relative_path not in reparse_links:
@@ -1087,13 +1047,13 @@ def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
         if actual_sha256 != entry.sha256:
             errors.append(f"{entry.relative_path}: checksum does not match recorded sha256")
 
-    for rel_posix in sorted(actual_files.keys() - seen_paths):
+    for rel_posix in sorted(actual_files.keys() - {entry.relative_path for entry in record.files}):
         errors.append(f"{rel_posix}: unexpected file in snapshot")
 
     return SnapshotVerification(
         snapshot_id=snapshot_id,
         valid=not errors,
-        checked_file_count=checked_file_count,
+        checked_file_count=len(record.files),
         errors=errors,
         record=record,
     )

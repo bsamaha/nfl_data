@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import stat
 from datetime import UTC, datetime
 from pathlib import Path
@@ -727,7 +728,7 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(
     assert auto_out.strip()
 
     lake = LakeStore(lake_root)
-    snapshots = lake.list_snapshots()
+    snapshots = lake.list_snapshots().records
     assert len(snapshots) == 2
     baseline_record = next(item for item in snapshots if item.snapshot_id == "baseline")
     assert baseline_record.note == "pre-mutation baseline"
@@ -943,8 +944,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
     try:
         manifest_path.write_text("{corrupt json", encoding="utf-8")
         assert not verify_snapshot(lake, "target").valid
-        with pytest.raises(ValueError):
-            list_snapshots(lake)
+        assert list(list_snapshots(lake).unreadable) == ["target"]
         with pytest.raises(ValueError):
             snapshot_store(lake, "target")
         for cmd in (
@@ -1019,7 +1019,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
     assert verify_snapshot(lake, "target").valid
 
 
-def test_list_snapshots_rejects_mismatched_snapshot_id_and_invalid_directory_names(
+def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     lake_root = tmp_path / "lake"
@@ -1039,38 +1039,30 @@ def test_list_snapshots_rejects_mismatched_snapshot_id_and_invalid_directory_nam
     lake = LakeStore(lake_root)
     first_manifest = lake.snapshot_dir("first") / "snapshot.json"
     original_manifest = first_manifest.read_text(encoding="utf-8")
-    try:
-        payload = json.loads(original_manifest)
-        payload["snapshot_id"] = "second"
-        first_manifest.write_text(json.dumps(payload), encoding="utf-8")
-        with pytest.raises(ValueError):
-            list_snapshots(lake)
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
-        assert code == 1 and "ERROR" in err and "Traceback" not in err
-    finally:
-        first_manifest.write_text(original_manifest, encoding="utf-8")
+    payload = json.loads(original_manifest)
+    payload["snapshot_id"] = "second"
+    first_manifest.write_text(json.dumps(payload), encoding="utf-8")
+    (lake.snapshots_dir / "bad name").mkdir()
+    (lake.snapshots_dir / "missing_manifest").mkdir()
 
-    invalid_dir = lake.snapshots_dir / "bad name"
-    invalid_dir.mkdir()
-    try:
-        with pytest.raises(ValueError):
-            list_snapshots(lake)
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
-        assert code == 1 and "ERROR" in err and "Traceback" not in err
-    finally:
-        invalid_dir.rmdir()
+    listing = list_snapshots(lake)
+    assert [record.snapshot_id for record in listing.records] == ["second"]
+    assert sorted(listing.unreadable) == ["bad name", "first", "missing_manifest"]
+    code, out, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
+    assert code == 1 and "Traceback" not in err
+    assert [line.split()[0] for line in out.strip().splitlines()[1:]] == ["second"]
+    error_lines = [line for line in err.splitlines() if re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ERROR ", line)]
+    assert len(error_lines) == 3
 
-    missing_manifest_dir = lake.snapshots_dir / "missing_manifest"
-    missing_manifest_dir.mkdir()
-    try:
-        with pytest.raises(ValueError):
-            list_snapshots(lake)
-        code, _, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
-        assert code == 1 and "ERROR" in err and "Traceback" not in err
-    finally:
-        missing_manifest_dir.rmdir()
-
-    assert [record.snapshot_id for record in list_snapshots(lake)] == ["first", "second"]
+    first_manifest.write_text(original_manifest, encoding="utf-8")
+    (lake.snapshots_dir / "bad name").rmdir()
+    (lake.snapshots_dir / "missing_manifest").rmdir()
+    listing = list_snapshots(lake)
+    assert [record.snapshot_id for record in listing.records] == ["first", "second"]
+    assert not listing.unreadable
+    code, out, err = run_cli(monkeypatch, capsys, lake_root, upstream_dir, "snapshot", "list")
+    assert code == 0, err
+    assert [line.split()[0] for line in out.strip().splitlines()[1:]] == ["first", "second"]
 
 
 def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(
@@ -1104,8 +1096,7 @@ def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(
         lake.snapshot_store("target")
     with pytest.raises(ValueError):
         connect_lake(lake_root, snapshot="target")
-    with pytest.raises(ValueError):
-        list_snapshots(lake)
+    assert list(list_snapshots(lake).unreadable) == ["target"]
     for cmd in (
         ("query", "SELECT 1", "--snapshot", "target"),
         ("profile", "core.game", "--snapshot", "target"),
@@ -1279,7 +1270,7 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
     assert quality_report is not None
     with pytest.raises(PermissionError):
         read_only_snap.save_quality_report(quality_report)
-    assert isinstance(SnapshotRecord.model_validate(lake.list_snapshots()[0].model_dump()), SnapshotRecord)
+    assert isinstance(SnapshotRecord.model_validate(lake.list_snapshots().records[0].model_dump()), SnapshotRecord)
 
 
 def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_and_formats_run_width(
