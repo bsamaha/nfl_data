@@ -497,17 +497,21 @@ def _cmd_sync(args: argparse.Namespace) -> None:
     if update_summary is not None:
         _print_update_summary(update_summary, lake, failed=bool(update_errors))
     rebuild_reason = core_needs_rebuild(lake)
+    core_deferred: CoreBuildDeferred | None = None
     if rebuild_reason is not None or (update_summary is not None and update_summary.published_file_ids):
         print(f"core: rebuilding ({rebuild_reason or 'clean files changed'})")
         try:
             core_summary = build_core_tables(lake)
         except CoreBuildDeferred as deferred:
-            _exit_deferred(lake, deferred, update_errors)
+            if find_core_damage(lake) is not None:
+                _exit_deferred(lake, deferred, update_errors)
+            core_deferred = deferred
         except CoreBuildFailed as core_error:
             _exit_with_errors(
                 update_errors + core_error.errors + ["nothing was published; the core layer is unchanged"]
             )
-        _print_core_summary(core_summary)
+        else:
+            _print_core_summary(core_summary)
     else:
         print("core: up to date")
     if find_features_damage(lake) is not None or lake.load_features_state() is not None:
@@ -523,6 +527,8 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             _print_features_summary(features_summary)
         else:
             print("features: up to date")
+    if core_deferred is not None:
+        _exit_deferred(lake, core_deferred, update_errors)
     if update_errors:
         _exit_with_errors(update_errors)
 

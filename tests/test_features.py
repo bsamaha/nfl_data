@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import duckdb
 import polars as pl
@@ -1489,6 +1490,24 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
             source_dir=upstream_dir,
         )
         assert code == 0
+    assert features_needs_rebuild(lake) is None
+
+    games_path = upstream_dir / "schedules" / "games.parquet"
+    games = pl.read_parquet(games_path)
+    played_today_missing_from_feeds = games.filter(pl.col("game_id") == "2025_19_BUF_KC").with_columns(
+        pl.lit("2025_20_BUF_KC").alias("game_id"),
+        pl.lit(20).alias("week"),
+        pl.lit("DIV").alias("game_type"),
+        pl.lit(datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date().isoformat()).alias("gameday"),
+        pl.lit(24).alias("home_score"),
+        pl.lit(20).alias("away_score"),
+    )
+    pl.concat([games, played_today_missing_from_feeds], how="vertical_relaxed").write_parquet(games_path)
+    (lake.features_dir / "team_game_features.parquet").write_bytes(b"damaged")
+    code, _, _ = _run_cli(
+        monkeypatch, capsys, lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir
+    )
+    assert code == 3
     assert features_needs_rebuild(lake) is None
 
 
