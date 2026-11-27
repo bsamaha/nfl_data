@@ -2051,6 +2051,18 @@ _PLAYER_FEATURE_FALLBACK_FLOATS = (
     "draftkings_offense_points_l8",
     "target_draftkings_offense_points",
 )
+_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
+    {
+        "def_draftkings_dst_points_per_game_l3",
+        "def_draftkings_dst_points_per_game_season",
+        "def_fumble_recoveries_per_game_l8",
+        "def_sacks_per_game_l3",
+        "def_takeaways_per_game_l3",
+        "def_takeaways_per_game_season",
+        "def_td_and_safety_events_per_game_l16",
+        "def_te_draftkings_points_allowed_per_game_season",
+    }
+)
 
 
 def build_feature_validation_checks(
@@ -2081,6 +2093,11 @@ def build_feature_validation_checks(
     pf_cols = _describe_parquet_columns(connection, player_features)
     tf_floats = _float_columns_for_parquet(tf_cols, _TEAM_FEATURE_FALLBACK_FLOATS)
     pf_floats = _float_columns_for_parquet(pf_cols, _PLAYER_FEATURE_FALLBACK_FLOATS)
+    tf_per_game = [
+        col
+        for col in (tf_cols or {})
+        if "_per_game_" in col and col not in _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN
+    ] or ["off_plays_per_game_l8"]
 
     forbidden_found = sorted(
         f"{table_name}.{col}"
@@ -2204,6 +2221,37 @@ def build_feature_validation_checks(
                 GROUP BY season
                 HAVING count(*) >= 200
                    AND count(*) FILTER (WHERE offense_pct_l8 IS NULL OR draftkings_offense_points_l8 IS NULL) > 0.10 * count(*)
+            """,
+        ),
+        DataCheck(
+            name="features_per_game_league_means_near_their_median",
+            severity="error",
+            description=(
+                "On every (season, week) with 20+ team_game_features rows, the league mean of each rolling *_per_game_* "
+                "column lies within a factor of 4/3 of that column's median weekly league mean"
+            ),
+            query=f"""
+                WITH weekly_league_means AS (
+                    SELECT season, week, {", ".join(f'avg("{col}") AS "{col}"' for col in tf_per_game)}
+                    FROM read_parquet('{team_features}')
+                    GROUP BY season, week
+                    HAVING count(*) >= 20
+                ),
+                league_means AS (
+                    UNPIVOT weekly_league_means ON COLUMNS(* EXCLUDE (season, week))
+                    INTO NAME column_name VALUE league_mean
+                ),
+                medians AS (
+                    SELECT column_name, median(league_mean) AS median_league_mean
+                    FROM league_means
+                    GROUP BY column_name
+                )
+                SELECT lm.season, lm.week, lm.column_name, round(lm.league_mean, 3) AS league_mean,
+                       round(m.median_league_mean, 3) AS median_league_mean
+                FROM league_means lm
+                JOIN medians m USING (column_name)
+                WHERE lm.league_mean NOT BETWEEN 0.75 * m.median_league_mean AND m.median_league_mean / 0.75
+                ORDER BY lm.season, lm.week, lm.column_name
             """,
         ),
         DataCheck(
