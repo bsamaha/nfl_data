@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -28,6 +29,7 @@ from nfl_lake.core import (
     CORE_TABLE_SPECS,
     CoreBuildDeferred,
     CoreBuildFailed,
+    CoreBuildSummary,
     build_core_tables,
     core_needs_rebuild,
     core_was_built_by_this_code,
@@ -555,6 +557,26 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         )
 
 
+@dataclass(frozen=True)
+class BaselineBuild:
+    lake_root: Path
+    summary: CoreBuildSummary
+
+
+@pytest.fixture(scope="module")
+def baseline_build(tmp_path_factory: pytest.TempPathFactory) -> BaselineBuild:
+    """The valid clean lake and the core published from it, built once for the module; built_lake copies it."""
+    lake = LakeStore(tmp_path_factory.mktemp("baseline") / "lake")
+    _populate_valid_clean_lake(lake)
+    return BaselineBuild(lake.root_dir, build_core_tables(lake))
+
+
+@pytest.fixture
+def built_lake(lake: LakeStore, baseline_build: BaselineBuild) -> None:
+    """Copy the baseline build into `lake`, for a test that starts from the valid clean lake with its core published."""
+    shutil.copytree(baseline_build.lake_root, lake.root_dir)
+
+
 def _rewrite_clean(lake: LakeStore, dataset_name: str, filename: str, *changes: pl.Expr) -> None:
     """Change a clean file in place, as a later update would."""
     clean_path = lake.clean_file_path(dataset_name, filename)
@@ -582,10 +604,9 @@ def _hash_core_files(lake: LakeStore) -> dict[Path, str]:
     return {path: compute_file_sha256(path) for path in sorted(lake.core_dir.rglob("*.parquet"))}
 
 
-def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-
-    summary = build_core_tables(lake)
+@pytest.mark.usefixtures("built_lake")
+def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore, baseline_build: BaselineBuild):
+    summary = baseline_build.summary
 
     assert summary.report.passed
     assert not summary.report.warnings
@@ -731,9 +752,8 @@ def test_dry_run_reports_a_column_that_one_season_of_play_gains(lake: LakeStore)
     assert report is not None and "play" in report.table_profiles
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_dry_run_does_not_count_a_column_that_only_changed_type_as_changed_rows(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     _rewrite_clean(lake, "schedules", "games.parquet", pl.col("spread_line").cast(pl.Float32))
 
     summary = build_core_tables(lake, dry_run=True)
@@ -743,9 +763,8 @@ def test_dry_run_does_not_count_a_column_that_only_changed_type_as_changed_rows(
     assert game_change.retyped_columns and game_change.changed_rows == 0
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_dry_run_reports_the_other_tables_when_one_cannot_be_compared(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     (lake.core_dir / "player.parquet").write_bytes(b"not a parquet file")
     _rewrite_clean(lake, "schedules", "games.parquet", pl.lit("Renamed Stadium").alias("stadium"))
 
@@ -1092,9 +1111,8 @@ def test_build_core_blocks_a_player_without_a_stat_line_listed_under_the_other_t
     assert {outcome.name for outcome in exc_info.value.report.errors} == {"core_full_time_offense_one_snap_count"}
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_build_core_blocks_publish_when_a_check_fails(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     published = _hash_core_files(lake)
 
     _rewrite_clean(
@@ -1171,9 +1189,8 @@ def test_clean_file_that_core_cannot_read_fails_the_build_without_publishing(lak
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move a folder that holds an open file")
+@pytest.mark.usefixtures("built_lake")
 def test_core_file_open_in_another_program_fails_the_build_and_leaves_core_as_it_was(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     published = _hash_core_files(lake)
     _rewrite_clean(lake, "schedules", "games.parquet", pl.lit("Renamed Stadium").alias("stadium"))
 
@@ -1202,10 +1219,8 @@ def _delete_a_table(lake: LakeStore) -> None:
     [(_change_a_value_no_check_reads, False), (_drop_rows, True), (_delete_a_table, True)],
     ids=["changed value: only --deep", "lost rows", "missing file"],
 )
+@pytest.mark.usefixtures("built_lake")
 def test_verify_core_reports_a_damaged_core_file(lake: LakeStore, damage, default_verify_notices):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
-
     damage(lake)
 
     _, default_errors = verify_core_tables(lake)
@@ -1214,10 +1229,8 @@ def test_verify_core_reports_a_damaged_core_file(lake: LakeStore, damage, defaul
     assert deep_errors
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_verify_core_detects_untracked_play_parquet(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
-
     untracked_path = lake.core_dir / "play" / "play_1998.parquet"
     pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet").clear().write_parquet(untracked_path)
 
@@ -1225,9 +1238,8 @@ def test_verify_core_detects_untracked_play_parquet(lake: LakeStore):
     assert errors
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_verify_core_reports_core_built_from_an_earlier_clean_layer(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     _rewrite_clean(lake, "schedules", "games.parquet", pl.lit("Renamed Stadium").alias("stadium"))
 
     _, errors = verify_core_tables(lake)
@@ -1237,9 +1249,8 @@ def test_verify_core_reports_core_built_from_an_earlier_clean_layer(lake: LakeSt
     assert verify_core_tables(lake) == (9, [])
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_verify_core_reports_core_files_that_have_no_record(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     (lake.manifest_dir / "core_state.json").unlink()
 
     _, errors = verify_core_tables(lake)
@@ -1268,9 +1279,8 @@ def test_cli_build_core_exits_0_when_healthy_and_1_when_blocked(lake: LakeStore,
     assert run_cli(lake.root_dir, "build-core").exit_code == 1
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_a_core_built_by_other_code_is_told_apart(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     assert core_was_built_by_this_code(lake.load_core_state())
 
     lake.save_core_state(lake.load_core_state().model_copy(update={"code_sha256": "0" * 64}))
@@ -1453,9 +1463,8 @@ def test_snap_pct_above_one_clamped_and_zero_snap_rows_dropped(lake: LakeStore):
     assert no_snap_row.select("offense_pct", "defense_pct", "st_pct").rows() == [(None, None, None)]
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_a_publish_killed_before_its_record_was_saved_is_undone(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     recorded_files = _hash_core_files(lake)
     shutil.copytree(lake.core_dir, lake.core_backup_dir)
     _change_a_value_no_check_reads(lake)
@@ -1466,9 +1475,8 @@ def test_a_publish_killed_before_its_record_was_saved_is_undone(lake: LakeStore)
     assert not lake.core_backup_dir.exists()
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_a_publish_killed_at_another_point_keeps_the_recorded_tables(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     recorded_files = _hash_core_files(lake)
 
     os.replace(lake.core_dir, lake.core_backup_dir)
@@ -1482,19 +1490,16 @@ def test_a_publish_killed_at_another_point_keeps_the_recorded_tables(lake: LakeS
     assert _hash_core_files(lake) == recorded_files and not lake.core_backup_dir.exists()
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_verify_core_reports_a_file_in_core_that_is_no_table(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     pl.read_parquet(lake.core_dir / "game.parquet").head(1).write_parquet(lake.core_dir / "stray.parquet")
 
     _, errors = verify_core_tables(lake, deep=False)
     assert errors
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_vegas_implied_totals_and_vig_free_probabilities(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
-
     games = pl.read_parquet(lake.core_dir / "game.parquet")
     game1 = games.filter(pl.col("game_id") == GAME_1).row(0, named=True)
     raw_home = 100.0 / 240.0
@@ -1733,9 +1738,8 @@ def test_play_gates_was_pressure_and_ftn_read_thrown_and_cleans_injury_labels(la
     assert lv_status["practice_primary_injury"] == "Not injury related - resting player"
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_recent_missing_game_defers_core_build_and_leaves_published_core_untouched(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake, as_of_date=date(2026, 2, 10))
     published_hashes = _hash_core_files(lake)
 
     sched_path = lake.clean_file_path("schedules", "games.parquet")
@@ -1866,9 +1870,8 @@ def test_a_published_build_records_its_quality_report_and_a_dry_run_records_none
     assert run_cli(lake.root_dir, "status").exit_code == 0
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_a_players_positions_and_names_have_one_name_in_every_table(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     player = pl.read_parquet(lake.core_dir / "player.parquet").filter(pl.col("gsis_id") == "00-LVQB")
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(
         (pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVQB")
@@ -1886,9 +1889,8 @@ def test_a_players_positions_and_names_have_one_name_in_every_table(lake: LakeSt
         assert not upstream_names & set(table.columns)
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_the_draftkings_rules_name_team_game_columns_for_points_not_allowed(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
     rules = yaml.safe_load((Path(__file__).parents[1] / "catalog" / "draftkings.yml").read_text(encoding="utf-8"))
     team_game_columns = set(pl.read_parquet(lake.core_dir / "team_game.parquet").columns)
     assert set(rules["dst"]["points_allowed_excludes"]) <= team_game_columns
@@ -1915,10 +1917,8 @@ def test_missing_profiled_column_blocks_core_build(lake: LakeStore):
     assert not lake.core_dir.exists()
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_build_core_logs_elapsed_progress_for_checks_tables_and_diffs(lake: LakeStore, run_cli):
-    _populate_valid_clean_lake(lake)
-
-    assert run_cli(lake.root_dir, "build-core").exit_code == 0
     dry_run = run_cli(lake.root_dir, "build-core", "--dry-run")
     assert dry_run.exit_code == 0
     progress_lines = dry_run.stderr.splitlines()
@@ -1932,14 +1932,13 @@ def test_build_core_logs_elapsed_progress_for_checks_tables_and_diffs(lake: Lake
     assert len(timed_lines) >= len(CORE_TABLE_SPECS) + 4
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_status_names_changed_clean_inputs_and_core_recovery_returns_note(lake: LakeStore, tmp_path: Path, run_cli):
-    _populate_valid_clean_lake(lake)
     catalog_path = tmp_path / "datasets.yml"
     catalog_path.write_text(
         (Path(__file__).parents[1] / "catalog" / "datasets.yml").read_text(encoding="utf-8"), encoding="utf-8"
     )
 
-    build_core_tables(lake)
     core_files = [path for path in lake.core_dir.rglob("*.parquet")]
     shutil.copytree(lake.core_dir, lake.core_backup_dir)
     leftover_note = recover_interrupted_core_publish(lake)
@@ -1959,12 +1958,10 @@ def test_status_names_changed_clean_inputs_and_core_recovery_returns_note(lake: 
     assert "clean/injuries/injuries_2025.parquet" in status.stdout
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_sync_publishes_core_after_partial_update_failure_and_logs_recovery_notes(
     lake: LakeStore, tmp_path: Path, run_cli
 ):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
-
     upstream_dir = tmp_path / "upstream"
     full_catalog = yaml.safe_load((Path(__file__).parents[1] / "catalog" / "datasets.yml").read_text(encoding="utf-8"))
     datasets = {
@@ -2415,10 +2412,8 @@ def test_quality_report_handles_pre_2016_lake_without_recent_rows(lake: LakeStor
         assert empty_profile.null_rates_latest_season == {}
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_legacy_quality_report_loads_without_era_fields(lake: LakeStore, run_cli):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
-
     report_path = lake.manifest_dir / "quality_report.json"
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     for profile in payload["table_profiles"].values():
@@ -2634,10 +2629,8 @@ def test_team_def_sacks_and_cut_roster_exclusion_and_play_personnel_int32(lake: 
     assert {col: plays_without_part.schema[col] for col in count_cols} == dict.fromkeys(count_cols, pl.Int32)
 
 
+@pytest.mark.usefixtures("built_lake")
 def test_checks_catch_empty_columns_and_team_sack_and_fumble_mismatches(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    build_core_tables(lake)
-
     pg_path = lake.core_dir / "player_game.parquet"
     pg = pl.read_parquet(pg_path)
     pg.with_columns(
