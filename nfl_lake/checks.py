@@ -1307,9 +1307,9 @@ def build_core_validation_checks(
             name="core_player_game_feed_coverage_by_week",
             severity="error",
             description=(
-                f"For {STRICT_MIN_SEASON}+, every week with 1,000+ player_game rows meets the NGS and expected-points "
-                "fill-rate floors, and from 2018 the RYOE and PFR ones, except the latest two played weeks of the "
-                "latest season"
+                f"For {STRICT_MIN_SEASON}+, every regular-season week and every season's postseason (one period) "
+                "with 500+ player_game rows meets the NGS and expected-points fill-rate floors, and from 2018 the RYOE "
+                "and PFR ones, leaving out the rows of the latest two played weeks of the latest season"
             ),
             query=f"""
                 WITH latest_week AS (
@@ -1318,7 +1318,9 @@ def build_core_validation_checks(
                     ORDER BY season DESC, week DESC
                     LIMIT 1
                 )
-                SELECT pg.season, pg.week, count(*) AS n_rows,
+                SELECT pg.season,
+                       CASE WHEN pg.game_type = 'REG' THEN 'week ' || pg.week ELSE 'postseason' END AS period,
+                       count(*) AS n_rows,
                        round(100.0 * count(pg.ngs_pass_cpoe) / count(*), 3) AS pct_ngs_pass,
                        round(100.0 * count(pg.ngs_rush_ryoe) / count(*), 3) AS pct_ngs_rush_ryoe,
                        round(100.0 * count(pg.pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass,
@@ -1327,8 +1329,8 @@ def build_core_validation_checks(
                 CROSS JOIN latest_week
                 WHERE pg.season >= {STRICT_MIN_SEASON}
                   AND NOT (pg.season = latest_week.season AND pg.week > latest_week.week - 2)
-                GROUP BY pg.season, pg.week
-                HAVING count(*) >= 1000
+                GROUP BY pg.season, period
+                HAVING count(*) >= 500
                    AND (
                        count(pg.ngs_pass_cpoe) < 0.01 * count(*)
                        OR count(pg.ngs_rush_efficiency) < 0.01 * count(*)
