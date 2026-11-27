@@ -44,6 +44,7 @@ import random
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -213,13 +214,23 @@ def skill_roles(team: str) -> tuple[str, ...]:
     return tuple("FB1" if role == "RB4" and team == FULLBACK["team"] else role for role in SKILL_ROLES)
 
 
-def _positions_of_roles(team: str) -> dict[str, tuple[str, str, str]]:
-    """(roster position, depth chart position, position today) of every role a team's players fill."""
-    positions = {role: ("RB" if role == "FB1" else role[:2], role[:2], role[:2]) for role in skill_roles(team)}
-    positions |= {role: (position,) * 3 for role, position in (LINE_POSITIONS | DEFENSE_POSITIONS).items()}
-    positions |= {role: (position,) * 3 for role, position in CUT_SKILL_POSITIONS.items()}
+class RolePositions(NamedTuple):
+    position: str
+    depth_chart_position: str
+    position_today: str
+
+
+def _positions_of_roles(team: str) -> dict[str, RolePositions]:
+    positions = {
+        role: RolePositions("RB" if role == "FB1" else role[:2], role[:2], role[:2]) for role in skill_roles(team)
+    }
+    positions |= {
+        role: RolePositions(position, position, position)
+        for role, position in (LINE_POSITIONS | DEFENSE_POSITIONS | CUT_SKILL_POSITIONS).items()
+    }
     for number, role in enumerate(PRESEASON_CUTS["line_roles"]):
-        positions[role] = ("TGC"[number % 3],) * 3
+        line_position = "TGC"[number % 3]
+        positions[role] = RolePositions(line_position, line_position, line_position)
     return positions
 
 
@@ -302,7 +313,6 @@ def games_by_team_week() -> dict[tuple[int, int, str], Game]:
 
 
 def previous_game_week(season: int, week: int, team: str) -> int | None:
-    """The last week before `week` in which `team` had a game that season."""
     weeks = [earlier for earlier in range(week - 1, 0, -1) if (season, earlier, team) in games_by_team_week()]
     return weeks[0] if weeks else None
 
@@ -348,7 +358,10 @@ def skill_players(season: int, week: int, team: str) -> list[str]:
 
 
 def roster(season: int, week: int, team: str) -> dict[str, str]:
-    """The team's weekly roster as upstream keeps it once the week's game is played: gsis_id -> status."""
+    """The team's weekly roster once the week's game is played: gsis_id -> status.
+
+    Its game-day inactives are INA, as upstream marks them from 2019; upstream's 2016-2018 rosters mark nobody INA.
+    """
     statuses = dict.fromkeys(skill_players(season, week, team), "ACT")
     statuses |= dict.fromkeys((player_id(team, role) for role in LINE_POSITIONS | DEFENSE_POSITIONS), "ACT")
     if (season, week) == (PRESEASON_CUTS["season"], PRESEASON_CUTS["week"]):
@@ -400,10 +413,14 @@ def implied_points(game: Game, team: str) -> float:
     return (total + spread) / 2 if team == game.home else (total - spread) / 2
 
 
-def betting_line(game: Game) -> tuple[float, float]:
-    """(home spread, total): the home team is favoured by its strength edge plus 1.5, so never by 0."""
+class BettingLine(NamedTuple):
+    home_spread: float
+    total: float
+
+
+def betting_line(game: Game) -> BettingLine:
     strength = {team: index % 7 - 3 for index, team in enumerate(TEAMS)}
-    return float(strength[game.home] - strength[game.away]) + 1.5, 45.5
+    return BettingLine(float(strength[game.home] - strength[game.away]) + 1.5, 45.5)
 
 
 @dataclass(frozen=True)
@@ -436,19 +453,23 @@ def _split(total: int, parts: int) -> list[int]:
     return [total // parts + (index < total % parts) for index in range(parts)]
 
 
-def _gains(plays: int, yards: int, touchdown_gains: list[int]) -> list[tuple[int, bool]]:
-    """(yards, scored) of each play: the scoring plays gain `touchdown_gains`, the others share what is left."""
+class PlayGain(NamedTuple):
+    yards: int
+    scored: bool
+
+
+def _gains(plays: int, yards: int, touchdown_gains: list[int]) -> list[PlayGain]:
     if plays == 0:
         return []
     others = _split(yards - sum(touchdown_gains), plays - len(touchdown_gains))
-    return [(gain, False) for gain in others] + [(gain, True) for gain in touchdown_gains]
+    return [PlayGain(gain, False) for gain in others] + [PlayGain(gain, True) for gain in touchdown_gains]
 
 
-def _catches(receptions: int, yards: int, touchdowns: int) -> list[tuple[int, bool]]:
+def _catches(receptions: int, yards: int, touchdowns: int) -> list[PlayGain]:
     return _gains(receptions, yards, [min(6 + 5 * index, yards // max(receptions, 1)) for index in range(touchdowns)])
 
 
-def _carries(carries: int, yards: int, touchdowns: int) -> list[tuple[int, bool]]:
+def _carries(carries: int, yards: int, touchdowns: int) -> list[PlayGain]:
     return _gains(carries, yards, [1 + index % 3 for index in range(touchdowns)])
 
 

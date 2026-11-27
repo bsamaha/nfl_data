@@ -565,7 +565,6 @@ class BaselineBuild:
 
 @pytest.fixture(scope="module")
 def baseline_build(tmp_path_factory: pytest.TempPathFactory) -> BaselineBuild:
-    """The valid clean lake and the core published from it, built once for the module; built_lake copies it."""
     lake = LakeStore(tmp_path_factory.mktemp("baseline") / "lake")
     _populate_valid_clean_lake(lake)
     return BaselineBuild(lake.root_dir, build_core_tables(lake))
@@ -573,7 +572,6 @@ def baseline_build(tmp_path_factory: pytest.TempPathFactory) -> BaselineBuild:
 
 @pytest.fixture
 def built_lake(lake: LakeStore, baseline_build: BaselineBuild) -> None:
-    """Copy the baseline build into `lake`, for a test that starts from the valid clean lake with its core published."""
     shutil.copytree(baseline_build.lake_root, lake.root_dir)
 
 

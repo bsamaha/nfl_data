@@ -32,7 +32,6 @@ class LeagueBuild:
 
 @pytest.fixture(scope="module")
 def league_build(tmp_path_factory: pytest.TempPathFactory) -> LeagueBuild:
-    """The league ingested by `update` with the repo's catalog, then its core and its features built."""
     root = tmp_path_factory.mktemp("league")
     fake_league.league_files().write_upstream(root / "upstream")
     catalog_spec = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))
