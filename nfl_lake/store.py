@@ -210,6 +210,14 @@ class SnapshotRecord(_CoreRecord):
     files: list[SnapshotFileEntry]
 
 
+class SnapshotListing(_CoreRecord):
+    """What `list_snapshots` found: the readable snapshots, and in `unreadable` each other folder of `snapshots/` with
+    what is wrong with it."""
+
+    records: list[SnapshotRecord]
+    unreadable: dict[str, str] = Field(default_factory=dict)
+
+
 class SnapshotVerification(_CoreRecord):
     snapshot_id: str
     valid: bool
@@ -528,7 +536,7 @@ class LakeStore:
     def create_snapshot(self, name: str | None = None, note: str | None = None) -> SnapshotRecord:
         return create_snapshot(self, name=name, note=note)
 
-    def list_snapshots(self) -> list[SnapshotRecord]:
+    def list_snapshots(self) -> SnapshotListing:
         return list_snapshots(self)
 
     def verify_snapshot(self, snapshot_id: str) -> SnapshotVerification:
@@ -928,25 +936,43 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 os.fsync(file_handle.fileno())
             lake.snapshots_dir.mkdir(parents=True, exist_ok=True)
             replace_with_retry(staged_dir, lake.snapshots_dir / snapshot_id)
-            return record
         finally:
             shutil.rmtree(lake.staging_dir, ignore_errors=True)
+    if not include_quality_report:
+        logger.warning(
+            "snapshot %s holds no quality report: manifest/quality_report.json is not the one core run %s wrote",
+            snapshot_id,
+            core_state.run_id,
+        )
+    if features_state is not None and not include_features_quality_report:
+        logger.warning(
+            "snapshot %s holds no features quality report: manifest/features_quality_report.json is not the one "
+            "features run %s wrote",
+            snapshot_id,
+            features_state.run_id,
+        )
+    return record
 
 
-def list_snapshots(lake: LakeStore) -> list[SnapshotRecord]:
-    """Return all snapshots in `snapshots/` sorted by `(created_at, snapshot_id)`."""
+def list_snapshots(lake: LakeStore) -> SnapshotListing:
+    """The snapshots in `snapshots/` sorted by `(created_at, snapshot_id)`, and each folder there that cannot be read
+    as one, with the reason. Raises only when `snapshots/` is a symlink or junction."""
     if _is_reparse_link(lake.snapshots_dir):
         raise ValueError(f"{lake.snapshots_dir} is a symlink or junction")
     if not lake.snapshots_dir.is_dir():
-        return []
+        return SnapshotListing(records=[])
     records: list[SnapshotRecord] = []
+    unreadable: dict[str, str] = {}
     for child in sorted(lake.snapshots_dir.iterdir()):
         if not child.is_dir() or _is_reparse_link(child):
             continue
-        validate_snapshot_id(child.name)
-        records.append(_validate_snapshot_manifest(child / "snapshot.json", child.name))
+        try:
+            validate_snapshot_id(child.name)
+            records.append(_validate_snapshot_manifest(child / "snapshot.json", child.name))
+        except ValueError as error:
+            unreadable[child.name] = str(error)
     records.sort(key=lambda item: (item.created_at, item.snapshot_id))
-    return records
+    return SnapshotListing(records=records, unreadable=unreadable)
 
 
 def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:

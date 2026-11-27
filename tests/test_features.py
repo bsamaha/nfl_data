@@ -1454,7 +1454,7 @@ def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
     lake.save_core_state(lake.load_core_state().model_copy(update={"code_sha256": "a" * 64}))
     code, _, _ = _run_cli(monkeypatch, capsys, lake.root_dir, "snapshot", "create", "--name", "feat_snap_1")
     assert code == 0
-    feat_snap = next(record for record in list_snapshots(lake) if record.snapshot_id == "feat_snap_1")
+    feat_snap = next(record for record in list_snapshots(lake).records if record.snapshot_id == "feat_snap_1")
     assert feat_snap.code_sha256 == "a" * 64
     assert feat_snap.features_code_sha256 == features_state.code_sha256
     code, _, _ = _run_cli(

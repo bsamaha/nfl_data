@@ -637,18 +637,23 @@ def _cmd_snapshot_create(args: argparse.Namespace) -> None:
 
 def _cmd_snapshot_list(_args: argparse.Namespace) -> None:
     lake = _open_lake()
-    records = lake.list_snapshots()
-    if not records:
+    listing = lake.list_snapshots()
+    records = listing.records
+    if records:
+        id_width = max(len("snapshot_id"), *(len(record.snapshot_id) for record in records)) + 2
+        run_width = max(len("core_run_id"), *(len(record.core_run_id or "") for record in records)) + 2
+        print(f"{'snapshot_id':<{id_width}}{'created_at':<22}{'files':>6}  {'core_run_id':<{run_width}}note")
+        for record in records:
+            core_run = record.core_run_id or ""
+            note_text = record.note or ""
+            print(
+                f"{record.snapshot_id:<{id_width}}{record.created_at:<22}{record.file_count:>6}  {core_run:<{run_width}}{note_text}"
+            )
+    elif not listing.unreadable:
         print("no snapshots")
-        return
-    id_width = max(len("snapshot_id"), *(len(record.snapshot_id) for record in records)) + 2
-    run_width = max(len("core_run_id"), *(len(record.core_run_id or "") for record in records)) + 2
-    print(f"{'snapshot_id':<{id_width}}{'created_at':<22}{'files':>6}  {'core_run_id':<{run_width}}note")
-    for record in records:
-        core_run = record.core_run_id or ""
-        note_text = record.note or ""
-        print(
-            f"{record.snapshot_id:<{id_width}}{record.created_at:<22}{record.file_count:>6}  {core_run:<{run_width}}{note_text}"
+    if listing.unreadable:
+        _exit_with_errors(
+            [f"snapshots/{name} is not listed: {problem}" for name, problem in sorted(listing.unreadable.items())]
         )
 
 
