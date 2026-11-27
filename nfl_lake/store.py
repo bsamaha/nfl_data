@@ -129,7 +129,12 @@ class CoreState(_CoreRecord):
 
 
 class FeaturesState(_CoreRecord):
-    """What `manifest/features_state.json` holds: one feature build, what it read and what it published."""
+    """What `manifest/features_state.json` holds: one feature build, what it read and what it published.
+
+    `core_run_id` is the core run that was published when the features were built. Whether they are behind the core
+    tables is judged by `core_inputs`, not by it, because a `build-core` that rewrites the same files publishes them
+    under a new run ID.
+    """
 
     run_id: str
     built_at: str
