@@ -1809,6 +1809,51 @@ def build_core_validation_checks(
                     """,
                 ),
                 DataCheck(
+                    name="core_starting_qb_took_the_first_snap",
+                    severity="error",
+                    description="In seasons with participation, when one quarterback on the team's roster was on the field for its first pass, run, kneel or spike and dropped back in the game, he is game.home_qb_id / away_qb_id",
+                    query=f"""
+                        WITH first_snap AS (
+                            SELECT game_id, posteam AS team, any_value(season) AS season, any_value(week) AS week,
+                                   arg_min(offense_players, (order_sequence, play_id)) AS players
+                            FROM read_parquet('{play}', union_by_name=true)
+                            WHERE season IN ({participation_seasons_sql})
+                              AND play_type IN ('pass', 'run', 'qb_kneel', 'qb_spike') AND offense_players IS NOT NULL
+                            GROUP BY game_id, posteam
+                        ),
+                        on_the_field AS (
+                            SELECT game_id, team, season, week, unnest(string_split(players, ';')) AS gsis_id
+                            FROM first_snap
+                        ),
+                        quarterback_on_the_field AS (
+                            SELECT f.game_id, f.team, min(r.gsis_id) AS qb_id, count(*) AS quarterbacks
+                            FROM on_the_field f
+                            JOIN read_parquet('{player_week_availability}') r
+                              ON r.season = f.season AND r.week = f.week AND r.team = f.team
+                             AND r.gsis_id = f.gsis_id AND r.roster_position = 'QB'
+                            GROUP BY f.game_id, f.team
+                        ),
+                        dropped_back AS (
+                            SELECT DISTINCT game_id, posteam AS team, coalesce(passer_player_id, rusher_player_id) AS qb_id
+                            FROM read_parquet('{play}', union_by_name=true)
+                            WHERE season IN ({participation_seasons_sql}) AND qb_dropback = 1
+                        ),
+                        starters AS (
+                            SELECT game_id, home_team AS team, home_qb_id AS qb_id FROM read_parquet('{game}')
+                            WHERE home_score IS NOT NULL
+                            UNION ALL
+                            SELECT game_id, away_team, away_qb_id FROM read_parquet('{game}')
+                            WHERE home_score IS NOT NULL
+                        )
+                        SELECT q.game_id, q.team, q.qb_id AS quarterback_on_the_field, s.qb_id AS game_qb_id
+                        FROM quarterback_on_the_field q
+                        JOIN dropped_back d ON d.game_id = q.game_id AND d.team = q.team AND d.qb_id = q.qb_id
+                        JOIN starters s ON s.game_id = q.game_id AND s.team = q.team
+                        WHERE q.quarterbacks = 1 AND s.qb_id IS DISTINCT FROM q.qb_id
+                        ORDER BY q.game_id, q.team
+                    """,
+                ),
+                DataCheck(
                     name="core_play_participation_coverage",
                     severity="error",
                     description="In seasons where pbp_participation is published, at least 98% of pass and run plays carry participation fields and derived counts",

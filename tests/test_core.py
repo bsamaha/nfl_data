@@ -2487,7 +2487,7 @@ def test_core_participation_lists_eleven_per_side_warns(lake: LakeStore):
     assert next(c for c in report.checks if c.name == "core_participation_lists_eleven_per_side").failure_count == 1
 
 
-def test_wrong_qb_id_with_starter_name_and_qb_name_canonicalization(lake: LakeStore):
+def test_the_quarterback_who_dropped_back_first_started_and_qb_names_come_from_player(lake: LakeStore):
     _populate_valid_clean_lake(lake)
     players_path = lake.clean_file_path("players", "players.parquet")
     players = pl.read_parquet(players_path)
@@ -2522,6 +2522,16 @@ def test_wrong_qb_id_with_starter_name_and_qb_name_canonicalization(lake: LakeSt
     )
     pl.concat([spw, backup_stat]).write_parquet(spw_path)
 
+    snaps_path = lake.clean_file_path("snap_counts", "snap_counts_2025.parquet")
+    snaps = pl.read_parquet(snaps_path)
+    backup_snaps = snaps.filter(pl.col("pfr_player_id") == "LvQb00").with_columns(
+        pl.lit("LvBak0").alias("pfr_player_id"),
+        pl.lit("LvBak0").alias("player"),
+        pl.lit(5, dtype=snaps.schema["offense_snaps"]).alias("offense_snaps"),
+        pl.lit(0.08).alias("offense_pct"),
+    )
+    pl.concat([snaps, backup_snaps]).write_parquet(snaps_path)
+
     stw_path = lake.clean_file_path("stats_team_week", "stats_team_week_2025.parquet")
     pl.read_parquet(stw_path).with_columns(
         pl.when((pl.col("game_id") == GAME_1) & (pl.col("team") == "OAK"))
@@ -2547,6 +2557,10 @@ def test_wrong_qb_id_with_starter_name_and_qb_name_canonicalization(lake: LakeSt
         .then(pl.lit("00-LVBAK"))
         .otherwise(pl.col("home_qb_id"))
         .alias("home_qb_id"),
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit("LV Backup"))
+        .otherwise(pl.col("home_qb_name"))
+        .alias("home_qb_name"),
         pl.when(pl.col("game_id") == GAME_1)
         .then(pl.lit("KC OldSpelling"))
         .otherwise(pl.col("away_qb_name"))
