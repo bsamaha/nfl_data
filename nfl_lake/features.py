@@ -114,6 +114,22 @@ def _col_or_null(columns: Mapping[str, str], alias: str, column_name: str, sql_t
     return f"CAST(NULL AS {sql_type})"
 
 
+def _depth_chart_listing_is_candidate_sql(
+    pwa_path: Path, *, listing: str, own_roster: str, season: str, week: str
+) -> str:
+    return f"""(
+                {own_roster}.roster_status IS NULL
+                OR {own_roster}.roster_status IN ('ACT', 'INA')
+                OR ({season} = 2016 AND coalesce({own_roster}.report_status, '') != 'Out')
+            )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM read_parquet('{sql_path(pwa_path)}') other
+                WHERE other.season = {season} AND other.week = {week} AND other.gsis_id = {listing}.gsis_id
+                  AND other.team != {listing}.team AND other.roster_status IN ('ACT', 'INA')
+            )"""
+
+
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     relation = connection.sql(query)
@@ -209,6 +225,10 @@ def _build_team_game_features_table(
     play_was_pressure = _col_or_null(play_cols, "pl", "was_pressure", "BOOLEAN")
     play_touchdown = _col_or_null(play_cols, "pl", "touchdown", "INTEGER")
 
+    qb_listing_is_candidate = _depth_chart_listing_is_candidate_sql(
+        pwa_path, listing="gdc", own_roster="pwa", season="gdc.season", week="gdc.week"
+    )
+
     query = f"""
         WITH scheduled_teams AS (
             SELECT
@@ -286,6 +306,7 @@ def _build_team_game_features_table(
               ON pwa.season = gdc.season AND pwa.week = gdc.week
              AND pwa.team = gdc.team AND pwa.gsis_id = gdc.gsis_id
             WHERE gdc.formation = 'Offense' AND gdc.depth_position = 'QB' AND gdc.gsis_id IS NOT NULL
+              AND {qb_listing_is_candidate}
             GROUP BY gdc.game_id, gdc.team, gdc.gsis_id, pwa.roster_status, pwa.report_status
         ),
         expected_qb_by_game AS (
@@ -748,6 +769,10 @@ def _build_player_game_features_table(
     pl_rusher = _col_or_null(play_cols, "pl", "rusher_player_id", "VARCHAR")
     pl_receiver = _col_or_null(play_cols, "pl", "receiver_player_id", "VARCHAR")
 
+    listing_is_candidate = _depth_chart_listing_is_candidate_sql(
+        pwa_path, listing="dc", own_roster="pwa", season="tg.season", week="tg.week"
+    )
+
     query = f"""
         WITH all_team_games AS (
             SELECT
@@ -832,17 +857,7 @@ def _build_player_game_features_table(
             LEFT JOIN read_parquet('{sql_path(pwa_path)}') pwa
               ON pwa.season = tg.season AND pwa.week = tg.week
              AND pwa.team = tg.team AND pwa.gsis_id = dc.gsis_id
-            WHERE (
-                pwa.roster_status IS NULL
-                OR pwa.roster_status IN ('ACT', 'INA')
-                OR (tg.season = 2016 AND coalesce(pwa.report_status, '') != 'Out')
-            )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM read_parquet('{sql_path(pwa_path)}') other
-                WHERE other.season = tg.season AND other.week = tg.week AND other.gsis_id = dc.gsis_id
-                  AND other.team != tg.team AND other.roster_status IN ('ACT', 'INA')
-            )
+            WHERE {listing_is_candidate}
         ),
         candidates_raw AS (
             SELECT

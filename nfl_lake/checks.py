@@ -2318,4 +2318,23 @@ def build_feature_validation_checks(
                    AND count(*) FILTER (WHERE expected_starting_qb_id = actual_qb_id) > 0.60 * count(*)
             """,
         ),
+        DataCheck(
+            name="features_expected_starting_qb_agrees_across_tables",
+            severity="error",
+            description="The player_game_features rows of a team-game with is_expected_starting_qb true are exactly the one row of its team_game_features expected_starting_qb_id, and none when that is empty",
+            query=f"""
+                WITH flagged AS (
+                    SELECT game_id, team, list(gsis_id ORDER BY gsis_id) AS flagged_gsis_ids
+                    FROM read_parquet('{player_features}')
+                    WHERE is_expected_starting_qb
+                    GROUP BY game_id, team
+                )
+                SELECT game_id, team, tf.expected_starting_qb_id, f.flagged_gsis_ids
+                FROM read_parquet('{team_features}') tf
+                FULL OUTER JOIN flagged f USING (game_id, team)
+                WHERE f.flagged_gsis_ids IS DISTINCT FROM
+                      CASE WHEN tf.expected_starting_qb_id IS NOT NULL THEN [tf.expected_starting_qb_id] END
+                ORDER BY game_id, team
+            """,
+        ),
     ]
