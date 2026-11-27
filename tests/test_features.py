@@ -1,4 +1,5 @@
-"""Classic feature tables: time-travel zero-leakage, row-order invariance, checks, CLI, and snapshots."""
+"""Classic feature tables, on the league that fake_league.py generates and, for the cases the league does not hold, on
+a small lake written here: point-in-time rows, row-order invariance, candidates, checks, the CLI and snapshots."""
 
 from __future__ import annotations
 
@@ -1082,214 +1083,192 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
     assert summary.published
 
 
-def _truncate_core_at_cutoff(
-    src_lake: LakeStore,
-    dst_lake: LakeStore,
-    cutoff_utc: datetime,
-    target_season: int,
-    target_week: int,
+def read_features(lake: LakeStore, table_name: str) -> pl.DataFrame:
+    return pl.read_parquet(lake.features_dir / f"{table_name}.parquet")
+
+
+def _targets_a_game(season: int, week: int, team: str) -> int:
+    roles = fake_league.roles_for(season, week, team)
+    return sum(targets for role, (targets, *_) in fake_league.RECEIVING_LINES.items() if role in roles)
+
+
+def _write_core_as_it_stood_before(
+    league_lake: LakeStore, lake: LakeStore, kickoff_utc: datetime, season: int, week: int
 ) -> None:
-    dst_core = dst_lake.core_dir
-    dst_core.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src_lake.core_dir / "player.parquet", dst_core / "player.parquet")
+    source_dir, dest_dir = league_lake.core_dir, lake.core_dir
+    (dest_dir / "play").mkdir(parents=True)
+    for table_name in ("player", "depth_chart_snapshot", "depth_chart_week"):
+        shutil.copyfile(source_dir / f"{table_name}.parquet", dest_dir / f"{table_name}.parquet")
 
-    games = pl.read_parquet(src_lake.core_dir / "game.parquet").filter(
-        (pl.col("season") < target_season) | ((pl.col("season") == target_season) & (pl.col("week") <= target_week))
-    )
-    at_or_after = pl.col("kickoff_utc") >= cutoff_utc
+    listed = (pl.col("season") < season) | ((pl.col("season") == season) & (pl.col("week") <= week))
+    not_yet_played = pl.col("kickoff_utc") >= kickoff_utc
+    games = pl.read_parquet(source_dir / "game.parquet").filter(listed)
     games = games.with_columns(
-        pl.when(at_or_after).then(pl.lit(None, dtype=pl.Int64)).otherwise(pl.col("home_score")).alias("home_score"),
-        pl.when(at_or_after).then(pl.lit(None, dtype=pl.Int64)).otherwise(pl.col("away_score")).alias("away_score"),
-        pl.when(at_or_after).then(pl.lit(None, dtype=pl.Int64)).otherwise(pl.col("result")).alias("result"),
-        pl.when(at_or_after).then(pl.lit(None, dtype=pl.Int64)).otherwise(pl.col("total")).alias("total"),
-        pl.when(at_or_after).then(pl.lit(None, dtype=pl.Int64)).otherwise(pl.col("overtime")).alias("overtime"),
-        pl.when(at_or_after)
-        .then(pl.lit(None, dtype=pl.Boolean))
-        .otherwise(pl.col("box_scores_add_up"))
-        .alias("box_scores_add_up"),
-        pl.when(at_or_after).then(pl.lit(None, dtype=pl.Int64)).otherwise(pl.col("temp")).alias("temp"),
-        pl.when(at_or_after).then(pl.lit(None, dtype=pl.Int64)).otherwise(pl.col("wind")).alias("wind"),
-        pl.when(at_or_after).then(pl.lit("00-PREGAME-DUMMY")).otherwise(pl.col("home_qb_id")).alias("home_qb_id"),
-        pl.when(at_or_after).then(pl.lit("00-PREGAME-DUMMY")).otherwise(pl.col("away_qb_id")).alias("away_qb_id"),
+        *(
+            pl.when(not_yet_played)
+            .then(pl.lit(None, dtype=games.schema[column_name]))
+            .otherwise(pl.col(column_name))
+            .alias(column_name)
+            for column_name in words("home_score away_score result total overtime box_scores_add_up temp wind")
+        ),
+        *(
+            pl.when(not_yet_played).then(pl.lit("00-PREGAME-DUMMY")).otherwise(pl.col(column_name)).alias(column_name)
+            for column_name in ("home_qb_id", "away_qb_id")
+        ),
     )
-    games.write_parquet(dst_core / "game.parquet")
-    kept_played_ids = set(games.filter(pl.col("home_score").is_not_null())["game_id"].to_list())
+    games.write_parquet(dest_dir / "game.parquet")
 
-    pl.read_parquet(src_lake.core_dir / "team_game.parquet").filter(
-        pl.col("game_id").is_in(kept_played_ids)
-    ).write_parquet(dst_core / "team_game.parquet")
-
-    pl.read_parquet(src_lake.core_dir / "player_game.parquet").filter(
-        pl.col("game_id").is_in(kept_played_ids)
-    ).write_parquet(dst_core / "player_game.parquet")
-
-    dst_play_dir = dst_core / "play"
-    dst_play_dir.mkdir(parents=True, exist_ok=True)
-    for play_file in sorted((src_lake.core_dir / "play").glob("*.parquet")):
-        pl.read_parquet(play_file).filter(pl.col("game_id").is_in(kept_played_ids)).write_parquet(
-            dst_play_dir / play_file.name
+    played_game_ids = games.filter(pl.col("home_score").is_not_null())["game_id"].to_list()
+    for table_name in ("team_game", "player_game"):
+        pl.read_parquet(source_dir / f"{table_name}.parquet").filter(
+            pl.col("game_id").is_in(played_game_ids)
+        ).write_parquet(dest_dir / f"{table_name}.parquet")
+    for play_path in sorted((source_dir / "play").glob("*.parquet")):
+        pl.read_parquet(play_path).filter(pl.col("game_id").is_in(played_game_ids)).write_parquet(
+            dest_dir / "play" / play_path.name
         )
 
-    pwa = pl.read_parquet(src_lake.core_dir / "player_week_availability.parquet").filter(
-        (pl.col("season") < target_season) | ((pl.col("season") == target_season) & (pl.col("week") <= target_week))
-    )
-    is_target_week = (pl.col("season") == target_season) & (pl.col("week") == target_week)
-    pwa = pwa.with_columns(
-        pl.when(is_target_week & (pl.col("roster_status") == "INA"))
+    games_to_come = games.filter(not_yet_played)
+    teams_to_play = sorted({*games_to_come["home_team"], *games_to_come["away_team"]})
+    before_their_game = (pl.col("season") == season) & (pl.col("week") == week) & pl.col("team").is_in(teams_to_play)
+    pl.read_parquet(source_dir / "player_week_availability.parquet").filter(listed).with_columns(
+        pl.when(before_their_game & (pl.col("roster_status") == "INA"))
         .then(pl.lit("ACT"))
         .otherwise(pl.col("roster_status"))
         .alias("roster_status")
-    )
-    pwa.write_parquet(dst_core / "player_week_availability.parquet")
-
-    kept_scheduled_ids = set(games["game_id"].to_list())
-    gdc = pl.read_parquet(src_lake.core_dir / "game_depth_chart.parquet").filter(
-        pl.col("game_id").is_in(kept_scheduled_ids)
-        & (pl.col("snapshot_utc").is_null() | (pl.col("snapshot_utc") < cutoff_utc))
-    )
-    gdc.write_parquet(dst_core / "game_depth_chart.parquet")
-
-    shutil.copyfile(src_lake.core_dir / "depth_chart_snapshot.parquet", dst_core / "depth_chart_snapshot.parquet")
-    shutil.copyfile(src_lake.core_dir / "depth_chart_week.parquet", dst_core / "depth_chart_week.parquet")
+    ).write_parquet(dest_dir / "player_week_availability.parquet")
+    pl.read_parquet(source_dir / "game_depth_chart.parquet").filter(
+        pl.col("game_id").is_in(games["game_id"].to_list())
+        & (pl.col("snapshot_utc").is_null() | (pl.col("snapshot_utc") < kickoff_utc))
+    ).write_parquet(dest_dir / "game_depth_chart.parquet")
 
 
-def test_time_travel_zero_leakage_across_weekly_and_snapshot_eras(tmp_path: Path):
-    full_lake = LakeStore(tmp_path / "full_lake")
-    _populate_multiweek_lake(full_lake)
-    full_summary = build_feature_tables(full_lake)
-    assert full_summary.published
-
-    full_tf = pl.read_parquet(full_lake.features_dir / "team_game_features.parquet")
-    full_pf = pl.read_parquet(full_lake.features_dir / "player_game_features.parquet")
-
-    tf_feature_cols = [c for c in full_tf.columns if not c.startswith("target_") and c != "is_played"]
-    pf_feature_cols = [
-        c for c in full_pf.columns if not c.startswith("target_") and c not in ("is_played", "in_player_game")
+def test_time_travel_zero_leakage_across_weekly_and_snapshot_eras(league_build: LeagueBuild, tmp_path: Path):
+    ruled_out, on_reserve = fake_league.QB_RULED_OUT, fake_league.ON_RESERVE
+    cuts = [
+        (ruled_out["season"], ruled_out["week"], ruled_out["team"]),
+        (on_reserve["season"], on_reserve["from_week"], on_reserve["team"]),
     ]
+    for season, week, team in cuts:
+        kickoff_utc = fake_league.games_by_team_week()[(season, week, team)].kickoff_utc
+        lake_before = LakeStore(tmp_path / f"before_{season}_{week}")
+        _write_core_as_it_stood_before(league_build.lake, lake_before, kickoff_utc, season, week)
+        assert build_feature_tables(lake_before).published
 
-    cutoffs = [
-        ("wk2_weekly", datetime(2025, 9, 14, 17, 0, tzinfo=UTC), 2025, 2),
-        ("wk3_snapshot", datetime(2025, 9, 21, 17, 0, tzinfo=UTC), 2025, 3),
-    ]
-    for label, cutoff_utc, season, week in cutoffs:
-        trunc_lake = LakeStore(tmp_path / f"trunc_{label}")
-        _truncate_core_at_cutoff(full_lake, trunc_lake, cutoff_utc, season, week)
-        trunc_summary = build_feature_tables(trunc_lake)
-        assert trunc_summary.published
-
-        trunc_tf = pl.read_parquet(trunc_lake.features_dir / "team_game_features.parquet")
-        trunc_pf = pl.read_parquet(trunc_lake.features_dir / "player_game_features.parquet")
-
-        expected_tf = full_tf.filter((pl.col("season") == season) & (pl.col("week") == week)).sort("game_id", "team")
-        actual_tf = trunc_tf.filter((pl.col("season") == season) & (pl.col("week") == week)).sort("game_id", "team")
-        assert actual_tf.height > 0
-        assert actual_tf["is_played"].to_list() == [False] * actual_tf.height
-        assert actual_tf.select(tf_feature_cols).equals(expected_tf.select(tf_feature_cols), null_equal=True)
-
-        expected_pf = full_pf.filter((pl.col("season") == season) & (pl.col("week") == week)).sort("game_id", "gsis_id")
-        actual_pf = trunc_pf.filter((pl.col("season") == season) & (pl.col("week") == week)).sort("game_id", "gsis_id")
-        assert actual_pf.height > 0
-        assert actual_pf["is_played"].to_list() == [False] * actual_pf.height
-        assert actual_pf.select(pf_feature_cols).equals(expected_pf.select(pf_feature_cols), null_equal=True)
+        at_that_kickoff = pl.col("kickoff_utc") == kickoff_utc
+        for table_name, key_columns in FEATURE_TABLE_KEYS.items():
+            expected = read_features(league_build.lake, table_name).filter(at_that_kickoff).sort(list(key_columns))
+            actual = read_features(lake_before, table_name).filter(at_that_kickoff).sort(list(key_columns))
+            known_before_kickoff = [
+                column_name
+                for column_name in actual.columns
+                if not column_name.startswith("target_") and column_name not in ("is_played", "in_player_game")
+            ]
+            assert actual.height == expected.height > 0
+            assert actual["is_played"].to_list() == [False] * actual.height
+            assert [name for name in known_before_kickoff if not actual[name].equals(expected[name])] == []
 
 
-def test_row_order_invariance(tmp_path: Path):
-    base_lake = LakeStore(tmp_path / "base_lake")
-    _populate_multiweek_lake(base_lake)
-    build_feature_tables(base_lake)
+def test_row_order_invariance(league_build: LeagueBuild, tmp_path: Path):
+    reversed_lake = LakeStore(tmp_path / "reversed_lake")
+    for core_path in sorted(league_build.lake.core_dir.rglob("*.parquet")):
+        reversed_path = reversed_lake.core_dir / core_path.relative_to(league_build.lake.core_dir)
+        reversed_path.parent.mkdir(parents=True, exist_ok=True)
+        pl.read_parquet(core_path).reverse().write_parquet(reversed_path)
 
-    shuffled_lake = LakeStore(tmp_path / "shuffled_lake")
-    shuffled_lake.core_dir.mkdir(parents=True, exist_ok=True)
-    for parquet_file in sorted(base_lake.core_dir.rglob("*.parquet")):
-        rel = parquet_file.relative_to(base_lake.core_dir)
-        dest = shuffled_lake.core_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        pl.read_parquet(parquet_file).reverse().write_parquet(dest)
-
-    build_feature_tables(shuffled_lake)
-    for name in FEATURE_TABLE_NAMES:
-        base_df = pl.read_parquet(base_lake.features_dir / f"{name}.parquet")
-        shuf_df = pl.read_parquet(shuffled_lake.features_dir / f"{name}.parquet")
-        assert shuf_df.equals(base_df, null_equal=True)
+    assert build_feature_tables(reversed_lake).published
+    for table_name in FEATURE_TABLE_NAMES:
+        built = read_features(league_build.lake, table_name)
+        from_reversed = read_features(reversed_lake, table_name)
+        assert (from_reversed.columns, from_reversed.height) == (built.columns, built.height)
+        assert [name for name in built.columns if not from_reversed[name].equals(built[name])] == []
 
 
-def test_vacated_opportunity_expected_qb_ina_and_unplayed_slate_semantics(tmp_path: Path):
-    lake = LakeStore(tmp_path / "lake")
-    _populate_multiweek_lake(lake)
-    build_feature_tables(lake)
+def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league_build: LeagueBuild):
+    case = fake_league.QB_RULED_OUT
+    game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
+    teams = read_features(league_build.lake, "team_game_features").filter(pl.col("game_id") == game.game_id)
+    team_row = teams.filter(pl.col("team") == case["team"]).row(0, named=True)
+    opponent_row = teams.filter(pl.col("team") == game.opponent_of(case["team"])).row(0, named=True)
+    assert (team_row["expected_starting_qb_id"], team_row["is_expected_qb_change"]) == (case["backup"], True)
+    assert opponent_row["opp_is_expected_qb_change"] is True
 
-    tf = pl.read_parquet(lake.features_dir / "team_game_features.parquet")
-    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
-
-    kc_wk2_tf = tf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC")).row(0, named=True)
-    assert kc_wk2_tf["expected_starting_qb_id"] == "00-KCQB2"
-    assert kc_wk2_tf["is_expected_qb_change"] is True
-
-    buf_wk2_tf = tf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "BUF")).row(0, named=True)
-    assert buf_wk2_tf["opp_is_expected_qb_change"] is True
-
-    kc_rb2_wk2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-KCRB2")).row(
-        0, named=True
+    quarterbacks = read_features(league_build.lake, "player_game_features").filter(
+        (pl.col("game_id") == game.game_id) & (pl.col("team") == case["team"]) & (pl.col("classic_position") == "QB")
     )
-    assert kc_rb2_wk2["team_vacated_carry_share_l4"] > 0.8
-    assert kc_rb2_wk2["team_vacated_target_share_l4"] > 0.1
-    assert kc_rb2_wk2["same_position_vacated_snap_share_l4"] == pytest.approx(1.0)
-    assert kc_rb2_wk2["higher_ranked_teammate_out_or_doubtful"] is True
+    starter = quarterbacks.filter(pl.col("gsis_id") == case["starter"]).row(0, named=True)
+    backup = quarterbacks.filter(pl.col("gsis_id") == case["backup"]).row(0, named=True)
+    assert (starter["in_player_game"], starter["target_draftkings_offense_points"]) == (False, 0.0)
+    assert starter["same_position_vacated_snap_share_l4"] == 0.0
+    assert backup["is_expected_starting_qb"] is True
+    assert backup["higher_ranked_teammate_out_or_doubtful"] is True
+    assert backup["same_position_vacated_snap_share_l4"] == pytest.approx(fake_league.OFFENSE_SNAP_SHARES["QB1"])
 
-    kc_rb1_wk2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-KCRB1")).row(
-        0, named=True
+
+def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_build: LeagueBuild):
+    case = fake_league.ON_RESERVE
+    game = fake_league.games_by_team_week()[(case["season"], case["from_week"], case["team"])]
+    team_targets = _targets_a_game(case["season"], case["from_week"] - 1, case["team"])
+    his_target_share = fake_league.RECEIVING_LINES["WR1"][0] / team_targets
+    receivers = read_features(league_build.lake, "player_game_features").filter(
+        (pl.col("game_id") == game.game_id) & (pl.col("team") == case["team"]) & (pl.col("classic_position") == "WR")
     )
-    assert kc_rb1_wk2["team_vacated_carry_share_l4"] == pytest.approx(2 / 24)
-    assert kc_rb1_wk2["same_position_vacated_snap_share_l4"] == pytest.approx(0.0)
-    assert kc_rb1_wk2["target_draftkings_offense_points"] == pytest.approx(0.0)
-    assert kc_rb1_wk2["target_played_offense_snap"] is False
-
-    kc_wr2_wk2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-KCWR2")).row(
-        0, named=True
+    assert receivers.height > 0 and case["player"] not in receivers["gsis_id"].to_list()
+    assert receivers["team_vacated_target_share_l4"].to_list() == pytest.approx([his_target_share] * receivers.height)
+    assert receivers["same_position_vacated_snap_share_l4"].to_list() == pytest.approx(
+        [fake_league.OFFENSE_SNAP_SHARES["WR1"]] * receivers.height, abs=0.01
     )
-    assert kc_wr2_wk2["on_active_roster"] is True
-    assert kc_wr2_wk2["in_player_game"] is False
-    assert kc_wr2_wk2["target_draftkings_offense_points"] == pytest.approx(0.0)
 
-    buf_wr1_wk2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-BUFWR1")).row(
-        0, named=True
+
+def test_a_game_day_inactive_is_on_the_active_roster_and_scores_nothing(league_build: LeagueBuild):
+    inactive_ids = [fake_league.player_id(team, fake_league.GAME_DAY_INACTIVE) for team in fake_league.TEAMS]
+    played_team_games_with_rosters = sum(
+        2 for game in fake_league.schedule() if game.played and game.season >= fake_league.FIRST_SEASON_WITH["rosters"]
     )
-    assert buf_wr1_wk2["is_resting_veteran"] is True
-
-    kc_wr1_wk3 = pf.filter((pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCWR1")).row(
-        0, named=True
+    inactive_rows = read_features(league_build.lake, "player_game_features").filter(
+        pl.col("gsis_id").is_in(inactive_ids) & pl.col("is_played")
     )
-    assert kc_wr1_wk3["depth_source_kind"] == "snapshot"
-    assert kc_wr1_wk3["prior_played_games_l8"] == 2
-    assert kc_wr1_wk3["receiving_target_share_l8"] == pytest.approx(17 / 30)
+    assert inactive_rows.height == played_team_games_with_rosters
+    assert inactive_rows["on_active_roster"].all()
+    assert not inactive_rows["in_player_game"].any()
+    assert inactive_rows["target_draftkings_offense_points"].to_list() == [0.0] * inactive_rows.height
 
-    unplayed_pf = pf.filter(pl.col("game_id").is_in(["2025_04_KC_MIA", "2025_19_BUF_KC"]))
-    assert unplayed_pf.height == 28
-    assert set(unplayed_pf["game_type"].to_list()) == {"REG", "WC"}
-    for col in unplayed_pf.columns:
-        if col.startswith("target_") or col == "in_player_game":
-            assert unplayed_pf[col].null_count() == unplayed_pf.height
-    kc_wr1_wk4 = unplayed_pf.filter((pl.col("game_id") == "2025_04_KC_MIA") & (pl.col("gsis_id") == "00-KCWR1")).row(
-        0, named=True
+
+def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(league_build: LeagueBuild):
+    season, config = max(fake_league.SEASONS.items())
+    next_week = config.played_weeks + 1
+    for table_name in FEATURE_TABLE_NAMES:
+        unplayed = read_features(league_build.lake, table_name).filter(~pl.col("is_played"))
+        outcome_columns = [name for name in unplayed.columns if name.startswith("target_") or name == "in_player_game"]
+        assert unplayed.select(pl.col(outcome_columns).is_null().all()).row(0) == (True,) * len(outcome_columns)
+        next_week_teams = set(unplayed.filter((pl.col("season") == season) & (pl.col("week") == next_week))["team"])
+        assert next_week_teams == set(fake_league.TEAMS) - fake_league.teams_on_bye(season, next_week)
+
+    receiver = (
+        read_features(league_build.lake, "player_game_features")
+        .filter(
+            (pl.col("gsis_id") == fake_league.player_id("KC", "WR1"))
+            & (pl.col("season") == season)
+            & (pl.col("week") == next_week)
+        )
+        .row(0, named=True)
     )
-    assert kc_wr1_wk4["draftkings_offense_points_l3"] is not None
-    assert kc_wr1_wk4["draftkings_offense_points_season"] is not None
+    team_targets = _targets_a_game(season, config.played_weeks, "KC")
+    assert receiver["prior_played_games_l8"] == 8
+    assert receiver["receiving_target_share_l8"] == pytest.approx(fake_league.RECEIVING_LINES["WR1"][0] / team_targets)
+    assert receiver["draftkings_offense_points_l3"] is not None
+    assert receiver["draftkings_offense_points_season"] is not None
 
 
-def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(tmp_path: Path):
-    lake = LakeStore(tmp_path / "lake")
-    _populate_multiweek_lake(lake)
-    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
-    traded_to_nyj = (pl.col("week") == 2) & (pl.col("gsis_id") == "00-BUFWR2")
-    pl.read_parquet(rosters_path).with_columns(
-        pl.when(traded_to_nyj).then(pl.lit("NYJ")).otherwise(pl.col("team")).alias("team")
-    ).write_parquet(rosters_path)
-    assert build_core_tables(lake).published
-    assert build_feature_tables(lake).published
-
-    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
-    week2_rows = pf.filter((pl.col("gsis_id") == "00-BUFWR2") & (pl.col("week") == 2))
-    assert week2_rows.select("game_id", "team").rows() == [("2025_02_MIA_NYJ", "NYJ")]
+def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(league_build: LeagueBuild):
+    trade = fake_league.TRADE
+    new_team_game = fake_league.games_by_team_week()[(trade["season"], trade["week"], trade["to"])]
+    trade_week = read_features(league_build.lake, "player_game_features").filter(
+        (pl.col("gsis_id") == trade["player"])
+        & (pl.col("season") == trade["season"])
+        & (pl.col("week") == trade["week"])
+    )
+    assert trade_week.select("game_id", "team").rows() == [(new_team_game.game_id, trade["to"])]
 
 
 def test_the_2015_lookback_counts_a_receiver_who_is_a_tight_end_today_as_a_receiver(league_build: LeagueBuild):
@@ -1301,6 +1280,27 @@ def test_the_2015_lookback_counts_a_receiver_who_is_a_tight_end_today_as_a_recei
     assert week_1.height == len(fake_league.TEAMS)
     assert receiver_points_allowed.n_unique() == 1
     assert receiver_points_allowed.min() > 0
+
+
+def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(tmp_path: Path):
+    lake = LakeStore(tmp_path / "lake")
+    _populate_multiweek_lake(lake)
+    build_feature_tables(lake)
+    pf = read_features(lake, "player_game_features")
+    kc_rb2_wk2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-KCRB2")).row(
+        0, named=True
+    )
+    assert kc_rb2_wk2["team_vacated_carry_share_l4"] > 0.8
+
+    buf_wr1_wk2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-BUFWR1")).row(
+        0, named=True
+    )
+    assert buf_wr1_wk2["is_resting_veteran"] is True
+
+    playoff_game = pf.filter(pl.col("game_id") == "2025_19_BUF_KC")
+    assert playoff_game.height > 0
+    assert set(playoff_game["game_type"].to_list()) == {"WC"}
+    assert playoff_game["target_draftkings_offense_points"].null_count() == playoff_game.height
 
 
 def test_quarterback_traded_before_his_old_team_redraws_its_chart_is_not_its_expected_starter(lake: LakeStore):
