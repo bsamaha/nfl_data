@@ -1568,6 +1568,29 @@ def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_wai
     assert team_features_path.read_bytes() == b"damaged"
 
 
+def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_nothing(tmp_path: Path):
+    lake = LakeStore(tmp_path / "lake")
+    _populate_multiweek_lake(lake)
+    build_feature_tables(lake)
+    team_path = lake.features_dir / "team_game_features.parquet"
+    pl.read_parquet(team_path).with_columns(pl.col("total_line") + 1.0).write_parquet(team_path)
+    edited_bytes = team_path.read_bytes()
+    features_state = lake.load_features_state()
+    team_record = features_state.tables["team_game_features"]
+    edited_files = {rel_path: compute_file_sha256(team_path) for rel_path in team_record.files}
+    edited_tables = {
+        **features_state.tables,
+        "team_game_features": team_record.model_copy(update={"files": edited_files}),
+    }
+    lake.save_features_state(features_state.model_copy(update={"tables": edited_tables}))
+    assert features_needs_rebuild(lake) is None
+
+    for dry_run in (True, False):
+        with pytest.raises(FeaturesBuildFailed):
+            build_feature_tables(lake, dry_run=dry_run)
+        assert team_path.read_bytes() == edited_bytes
+
+
 def test_feature_checks_block_bad_publish_and_keep_previous_features(tmp_path: Path):
     lake = LakeStore(tmp_path / "lake")
     _populate_multiweek_lake(lake)
