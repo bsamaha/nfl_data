@@ -2107,6 +2107,17 @@ def build_feature_validation_checks(
             """,
         ),
         DataCheck(
+            name="features_offensive_snap_takers_on_active_roster",
+            severity="error",
+            description="Every player_game_features row of a played game whose player took an offensive snap (core.player_game.offense_snaps > 0) has on_active_roster true",
+            query=f"""
+                SELECT pf.season, pf.game_id, pf.gsis_id, pf.full_name, pg.offense_snaps
+                FROM read_parquet('{player_features}') pf
+                JOIN read_parquet('{core_player_game}') pg USING (game_id, gsis_id)
+                WHERE pf.is_played AND pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false)
+            """,
+        ),
+        DataCheck(
             name="features_no_post_kickoff_columns_exposed",
             severity="error",
             description="No post-kickoff game column or today-snapshot player/roster status column is exposed in feature tables",
