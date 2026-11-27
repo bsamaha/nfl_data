@@ -101,21 +101,6 @@ def _quote_name(column_name: str) -> str:
     return '"' + column_name.replace('"', '""') + '"'
 
 
-def _describe_columns(
-    connection: duckdb.DuckDBPyConnection, parquet_path: Path, *, union_by_name: bool = False
-) -> dict[str, str]:
-    options = ", union_by_name=true" if union_by_name else ""
-    rows = connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{sql_path(parquet_path)}'{options})").fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
-
-
-def _col_or_null(columns: Mapping[str, str], alias: str, column_name: str, sql_type: str = "DOUBLE") -> str:
-    prefix = f"{alias}." if alias else ""
-    if column_name in columns:
-        return f"CAST({prefix}{_quote_name(column_name)} AS {sql_type})"
-    return f"CAST(NULL AS {sql_type})"
-
-
 def _depth_chart_listing_is_candidate_sql(pwa_path: Path, *, listing: str, season: str, week: str) -> str:
     return f"""(
                 pwa.roster_status IS NULL
@@ -199,24 +184,8 @@ def _build_team_game_features_table(
     pwa_path = core_dir / "player_week_availability.parquet"
     gdc_path = core_dir / "game_depth_chart.parquet"
 
-    tg_cols = _describe_columns(connection, team_game_path)
-    play_cols = _describe_columns(connection, play_glob, union_by_name=True)
-
     dk_dst_expr = dst_points_sql(rules, alias="tg")
     dk_off_expr = offense_points_sql(rules, alias="pg")
-
-    tg_pass_epa = _col_or_null(tg_cols, "tg", "passing_epa")
-    tg_rush_epa = _col_or_null(tg_cols, "tg", "rushing_epa")
-    tg_fumbles_lost = _col_or_null(tg_cols, "tg", "fumbles_lost_total")
-
-    play_yardline = _col_or_null(play_cols, "pl", "yardline_100")
-    play_wp = _col_or_null(play_cols, "pl", "wp")
-    play_qtr = _col_or_null(play_cols, "pl", "qtr", "INTEGER")
-    play_pass_oe = _col_or_null(play_cols, "pl", "pass_oe")
-    play_epa = _col_or_null(play_cols, "pl", "epa")
-    play_dropback = _col_or_null(play_cols, "pl", "qb_dropback")
-    play_was_pressure = _col_or_null(play_cols, "pl", "was_pressure", "BOOLEAN")
-    play_touchdown = _col_or_null(play_cols, "pl", "touchdown", "INTEGER")
 
     qb_listing_is_candidate = _depth_chart_listing_is_candidate_sql(
         pwa_path, listing="gdc", season="gdc.season", week="gdc.week"
@@ -330,7 +299,7 @@ def _build_team_game_features_table(
                 CAST(coalesce(pg.attempts, 0) AS DOUBLE) AS attempts,
                 CAST(coalesce(pg.sacks_suffered, 0) AS DOUBLE) AS sacks_suffered,
                 CAST(coalesce(pg.passing_interceptions, 0) AS DOUBLE) AS interceptions,
-                {_col_or_null(_describe_columns(connection, player_game_path), "pg", "passing_epa")} AS passing_epa,
+                pg.passing_epa AS passing_epa,
                 (st.played_actual_qb_id = pg.gsis_id) AS was_starter
             FROM read_parquet('{sql_path(player_game_path)}') pg
             JOIN scheduled_teams st ON st.game_id = pg.game_id AND st.team = pg.team
@@ -358,19 +327,19 @@ def _build_team_game_features_table(
                 pl.posteam AS team,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS DOUBLE) AS scrimmage_plays,
                 CAST(count(*) FILTER (
-                    WHERE pl.play_type = 'pass' AND {play_wp} BETWEEN 0.20 AND 0.80 AND {play_qtr} <= 3
+                    WHERE pl.play_type = 'pass' AND pl.wp BETWEEN 0.20 AND 0.80 AND CAST(pl.qtr AS INTEGER) <= 3
                 ) AS DOUBLE) AS neutral_pass_plays,
                 CAST(count(*) FILTER (
-                    WHERE pl.play_type IN ('pass', 'run') AND {play_wp} BETWEEN 0.20 AND 0.80 AND {play_qtr} <= 3
+                    WHERE pl.play_type IN ('pass', 'run') AND pl.wp BETWEEN 0.20 AND 0.80 AND CAST(pl.qtr AS INTEGER) <= 3
                 ) AS DOUBLE) AS neutral_scrimmage_plays,
-                avg({play_pass_oe} ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS pass_oe_avg,
-                CAST(count(*) FILTER (WHERE coalesce({play_dropback}, 0) = 1) AS DOUBLE) AS dropbacks,
-                CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND {play_yardline} <= 20) AS DOUBLE) AS rz20_plays,
-                CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND {play_yardline} <= 5) AS DOUBLE) AS gl5_plays,
-                CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND {play_yardline} <= 20 AND coalesce({play_touchdown}, 0) = 1) AS DOUBLE) AS rz20_tds,
-                avg({play_epa} ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play,
-                CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND coalesce({play_was_pressure}, false)) AS DOUBLE) AS pressured_passes,
-                CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND {play_was_pressure} IS NOT NULL) AS DOUBLE) AS charted_pressure_passes
+                avg(pl.pass_oe ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS pass_oe_avg,
+                CAST(count(*) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS DOUBLE) AS dropbacks,
+                CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20) AS DOUBLE) AS rz20_plays,
+                CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 5) AS DOUBLE) AS gl5_plays,
+                CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20 AND coalesce(CAST(pl.touchdown AS INTEGER), 0) = 1) AS DOUBLE) AS rz20_tds,
+                avg(pl.epa ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play,
+                CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND coalesce(pl.was_pressure, false)) AS DOUBLE) AS pressured_passes,
+                CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND pl.was_pressure IS NOT NULL) AS DOUBLE) AS charted_pressure_passes
             FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
             WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL
             GROUP BY pl.game_id, pl.posteam
@@ -422,14 +391,14 @@ def _build_team_game_features_table(
                 coalesce(po.rz20_plays, 0.0) AS off_rz20_plays,
                 coalesce(po.gl5_plays, 0.0) AS off_gl5_plays,
                 po.epa_per_play AS off_epa_per_play,
-                {tg_pass_epa} AS off_pass_epa_sum,
-                {tg_rush_epa} AS off_rush_epa_sum,
+                tg.passing_epa AS off_pass_epa_sum,
+                tg.rushing_epa AS off_rush_epa_sum,
                 CAST(tg.points_scored AS DOUBLE) AS off_points,
                 CAST(coalesce(tg.sacks_suffered, 0) AS DOUBLE) AS off_sacks_suffered,
                 po.pressured_passes AS off_pressured_passes,
                 po.charted_pressure_passes AS off_charted_pressure_passes,
                 CAST(coalesce(tg.passing_interceptions, 0) AS DOUBLE) AS off_interceptions,
-                CAST(coalesce(tg.passing_interceptions, 0) AS DOUBLE) + coalesce({tg_fumbles_lost}, 0.0) AS off_turnovers,
+                CAST(coalesce(tg.passing_interceptions, 0) AS DOUBLE) + coalesce(CAST(tg.fumbles_lost_total AS DOUBLE), 0.0) AS off_turnovers,
                 {dk_dst_expr} AS def_dk_dst_points,
                 CAST(tg.points_allowed_excluding_offense AS DOUBLE) AS def_pa_excl_off,
                 CAST(coalesce(tg.team_def_sacks, 0) AS DOUBLE) AS def_sacks,
@@ -447,8 +416,8 @@ def _build_team_game_features_table(
                     AS DOUBLE
                 ) AS def_td_and_safety_events,
                 opp_po.epa_per_play AS def_epa_per_play_allowed,
-                {_col_or_null(tg_cols, "opp_tg", "passing_epa")} AS def_pass_epa_allowed_sum,
-                {_col_or_null(tg_cols, "opp_tg", "rushing_epa")} AS def_rush_epa_allowed_sum,
+                opp_tg.passing_epa AS def_pass_epa_allowed_sum,
+                opp_tg.rushing_epa AS def_rush_epa_allowed_sum,
                 CAST(coalesce(opp_tg.carries, 0) AS DOUBLE) AS opp_carries_faced,
                 opp_po.rz20_tds AS def_rz20_tds_allowed,
                 opp_po.rz20_plays AS def_rz20_plays_faced,
@@ -730,39 +699,10 @@ def _build_player_game_features_table(
     gdc_path = core_dir / "game_depth_chart.parquet"
     team_features_path = staged_features_dir / "team_game_features.parquet"
 
-    player_cols = _describe_columns(connection, player_path)
-    pg_cols = _describe_columns(connection, player_game_path)
-    play_cols = _describe_columns(connection, play_glob, union_by_name=True)
-
     dk_off_expr = offense_points_sql(rules, alias="pg")
     pass_bonus_threshold = rules.offense.passing_300_yards_bonus.threshold
     rush_bonus_threshold = rules.offense.rushing_100_yards_bonus.threshold
     rec_bonus_threshold = rules.offense.receiving_100_yards_bonus.threshold
-
-    p_draft_round = _col_or_null(player_cols, "p", "draft_round", "INTEGER")
-    p_draft_pick = _col_or_null(player_cols, "p", "draft_pick", "INTEGER")
-    p_rookie_season = _col_or_null(player_cols, "p", "rookie_season", "INTEGER")
-
-    pg_pass_air = _col_or_null(pg_cols, "pg", "passing_air_yards")
-    pg_pass_epa = _col_or_null(pg_cols, "pg", "passing_epa")
-    pg_pass_cpoe = _col_or_null(pg_cols, "pg", "passing_cpoe")
-    pg_rush_epa = _col_or_null(pg_cols, "pg", "rushing_epa")
-    pg_rec_epa = _col_or_null(pg_cols, "pg", "receiving_epa")
-    pg_ngs_pass_agg = _col_or_null(pg_cols, "pg", "ngs_pass_aggressiveness")
-    pg_ngs_rush_ryoe = _col_or_null(pg_cols, "pg", "ngs_rush_ryoe_per_att")
-    pg_ngs_rec_sep = _col_or_null(pg_cols, "pg", "ngs_rec_avg_separation")
-    pg_ngs_rec_yace = _col_or_null(pg_cols, "pg", "ngs_rec_avg_yac_above_expectation")
-    pg_pfr_press_pct = _col_or_null(pg_cols, "pg", "pfr_pass_times_pressured_pct")
-    pg_pfr_rush_yac = _col_or_null(pg_cols, "pg", "pfr_rush_yards_after_contact_avg")
-    pg_pfr_rec_drop = _col_or_null(pg_cols, "pg", "pfr_rec_drop_pct")
-
-    pl_yardline = _col_or_null(play_cols, "pl", "yardline_100")
-    pl_pass_att = _col_or_null(play_cols, "pl", "pass_attempt", "INTEGER")
-    pl_rush_att = _col_or_null(play_cols, "pl", "rush_attempt", "INTEGER")
-    pl_sack = _col_or_null(play_cols, "pl", "sack", "INTEGER")
-    pl_passer = _col_or_null(play_cols, "pl", "passer_player_id", "VARCHAR")
-    pl_rusher = _col_or_null(play_cols, "pl", "rusher_player_id", "VARCHAR")
-    pl_receiver = _col_or_null(play_cols, "pl", "receiver_player_id", "VARCHAR")
 
     listing_is_candidate = _depth_chart_listing_is_candidate_sql(
         pwa_path, listing="dc", season="tg.season", week="tg.week"
@@ -900,33 +840,33 @@ def _build_player_game_features_table(
                    sum(rz20_targets) AS rz20_targets,
                    sum(rz10_targets) AS rz10_targets
             FROM (
-                SELECT pl.game_id, {pl_passer} AS gsis_id,
-                       CAST(count(*) FILTER (WHERE {pl_yardline} <= 20) AS DOUBLE) AS rz20_pass_att,
-                       CAST(count(*) FILTER (WHERE {pl_yardline} <= 10) AS DOUBLE) AS rz10_pass_att,
+                SELECT pl.game_id, pl.passer_player_id AS gsis_id,
+                       CAST(count(*) FILTER (WHERE pl.yardline_100 <= 20) AS DOUBLE) AS rz20_pass_att,
+                       CAST(count(*) FILTER (WHERE pl.yardline_100 <= 10) AS DOUBLE) AS rz10_pass_att,
                        0.0 AS rz20_carries, 0.0 AS rz5_carries, 0.0 AS rz20_targets, 0.0 AS rz10_targets
                 FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
                 WHERE pl.season >= {_LOOKBACK_MIN_SEASON}
-                  AND coalesce({pl_pass_att}, 0) = 1 AND coalesce({pl_sack}, 0) = 0 AND {pl_passer} IS NOT NULL
-                GROUP BY pl.game_id, {pl_passer}
+                  AND coalesce(CAST(pl.pass_attempt AS INTEGER), 0) = 1 AND coalesce(CAST(pl.sack AS INTEGER), 0) = 0 AND pl.passer_player_id IS NOT NULL
+                GROUP BY pl.game_id, pl.passer_player_id
                 UNION ALL
-                SELECT pl.game_id, {pl_rusher} AS gsis_id,
+                SELECT pl.game_id, pl.rusher_player_id AS gsis_id,
                        0.0, 0.0,
-                       CAST(count(*) FILTER (WHERE {pl_yardline} <= 20) AS DOUBLE),
-                       CAST(count(*) FILTER (WHERE {pl_yardline} <= 5) AS DOUBLE),
+                       CAST(count(*) FILTER (WHERE pl.yardline_100 <= 20) AS DOUBLE),
+                       CAST(count(*) FILTER (WHERE pl.yardline_100 <= 5) AS DOUBLE),
                        0.0, 0.0
                 FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
                 WHERE pl.season >= {_LOOKBACK_MIN_SEASON}
-                  AND coalesce({pl_rush_att}, 0) = 1 AND {pl_rusher} IS NOT NULL
-                GROUP BY pl.game_id, {pl_rusher}
+                  AND coalesce(CAST(pl.rush_attempt AS INTEGER), 0) = 1 AND pl.rusher_player_id IS NOT NULL
+                GROUP BY pl.game_id, pl.rusher_player_id
                 UNION ALL
-                SELECT pl.game_id, {pl_receiver} AS gsis_id,
+                SELECT pl.game_id, pl.receiver_player_id AS gsis_id,
                        0.0, 0.0, 0.0, 0.0,
-                       CAST(count(*) FILTER (WHERE {pl_yardline} <= 20) AS DOUBLE),
-                       CAST(count(*) FILTER (WHERE {pl_yardline} <= 10) AS DOUBLE)
+                       CAST(count(*) FILTER (WHERE pl.yardline_100 <= 20) AS DOUBLE),
+                       CAST(count(*) FILTER (WHERE pl.yardline_100 <= 10) AS DOUBLE)
                 FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
                 WHERE pl.season >= {_LOOKBACK_MIN_SEASON}
-                  AND coalesce({pl_pass_att}, 0) = 1 AND coalesce({pl_sack}, 0) = 0 AND {pl_receiver} IS NOT NULL
-                GROUP BY pl.game_id, {pl_receiver}
+                  AND coalesce(CAST(pl.pass_attempt AS INTEGER), 0) = 1 AND coalesce(CAST(pl.sack AS INTEGER), 0) = 0 AND pl.receiver_player_id IS NOT NULL
+                GROUP BY pl.game_id, pl.receiver_player_id
             )
             GROUP BY game_id, gsis_id
         ),
@@ -935,8 +875,8 @@ def _build_player_game_features_table(
                 pl.game_id,
                 pl.posteam AS team,
                 CAST(count(*) FILTER (
-                    WHERE {pl_yardline} <= 20
-                      AND ((coalesce({pl_pass_att}, 0) = 1 AND coalesce({pl_sack}, 0) = 0) OR coalesce({pl_rush_att}, 0) = 1)
+                    WHERE pl.yardline_100 <= 20
+                      AND ((coalesce(CAST(pl.pass_attempt AS INTEGER), 0) = 1 AND coalesce(CAST(pl.sack AS INTEGER), 0) = 0) OR coalesce(CAST(pl.rush_attempt AS INTEGER), 0) = 1)
                 ) AS DOUBLE) AS team_rz20_opps
             FROM read_parquet('{sql_path(play_glob)}', union_by_name=true) pl
             WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL
@@ -965,14 +905,14 @@ def _build_player_game_features_table(
                 CAST(coalesce(pg.passing_yards, 0) AS DOUBLE) AS passing_yards,
                 CAST(coalesce(pg.passing_tds, 0) AS DOUBLE) AS passing_tds,
                 CAST(coalesce(pg.passing_interceptions, 0) AS DOUBLE) AS passing_interceptions,
-                coalesce({pg_pass_air}, 0.0) AS passing_air_yards,
-                {pg_pass_epa} AS passing_epa,
-                {pg_pass_cpoe} AS passing_cpoe,
+                coalesce(CAST(pg.passing_air_yards AS DOUBLE), 0.0) AS passing_air_yards,
+                pg.passing_epa AS passing_epa,
+                pg.passing_cpoe AS passing_cpoe,
                 CAST(coalesce(pg.carries, 0) AS DOUBLE) AS carries,
                 CAST(coalesce(pg.carries, 0) AS DOUBLE) / NULLIF(CAST(tg.carries AS DOUBLE), 0.0) AS team_carry_share,
                 CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE) AS rushing_yards,
                 CAST(coalesce(pg.rushing_tds, 0) AS DOUBLE) AS rushing_tds,
-                {pg_rush_epa} AS rushing_epa,
+                pg.rushing_epa AS rushing_epa,
                 CAST(coalesce(pg.targets, 0) AS DOUBLE) AS targets,
                 CAST(pg.target_share AS DOUBLE) AS target_share,
                 CAST(coalesce(pg.receptions, 0) AS DOUBLE) AS receptions,
@@ -980,7 +920,7 @@ def _build_player_game_features_table(
                 CAST(pg.air_yards_share AS DOUBLE) AS air_yards_share,
                 CAST(pg.wopr AS DOUBLE) AS wopr,
                 CAST(coalesce(pg.receiving_tds, 0) AS DOUBLE) AS receiving_tds,
-                {pg_rec_epa} AS receiving_epa,
+                pg.receiving_epa AS receiving_epa,
                 coalesce(rzp.rz20_pass_att, 0.0) AS rz20_pass_att,
                 coalesce(rzp.rz10_pass_att, 0.0) AS rz10_pass_att,
                 coalesce(rzp.rz20_carries, 0.0) AS rz20_carries,
@@ -993,13 +933,13 @@ def _build_player_game_features_table(
                 CAST(pg.expected_receptions AS DOUBLE) AS expected_receptions,
                 CAST(pg.expected_total_touchdown AS DOUBLE) AS expected_total_td,
                 CAST(pg.total_fantasy_points_over_expected AS DOUBLE) AS fp_over_expected,
-                {pg_ngs_pass_agg} AS ngs_pass_aggressiveness,
-                {pg_ngs_rush_ryoe} AS ngs_rush_ryoe_per_att,
-                {pg_ngs_rec_sep} AS ngs_rec_avg_separation,
-                {pg_ngs_rec_yace} AS ngs_rec_yac_above_expectation,
-                {pg_pfr_press_pct} AS pfr_pass_pressured_pct,
-                {pg_pfr_rush_yac} AS pfr_rush_yac_per_att,
-                {pg_pfr_rec_drop} AS pfr_rec_drop_pct,
+                pg.ngs_pass_aggressiveness AS ngs_pass_aggressiveness,
+                pg.ngs_rush_ryoe_per_att AS ngs_rush_ryoe_per_att,
+                pg.ngs_rec_avg_separation AS ngs_rec_avg_separation,
+                pg.ngs_rec_avg_yac_above_expectation AS ngs_rec_yac_above_expectation,
+                pg.pfr_pass_times_pressured_pct AS pfr_pass_pressured_pct,
+                pg.pfr_rush_yards_after_contact_avg AS pfr_rush_yac_per_att,
+                pg.pfr_rec_drop_pct AS pfr_rec_drop_pct,
                 {dk_off_expr} AS dk_offense_points,
                 CASE WHEN coalesce(pg.passing_yards, 0) >= {pass_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_300_pass,
                 CASE WHEN coalesce(pg.rushing_yards, 0) >= {rush_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_100_rush,
@@ -1264,9 +1204,9 @@ def _build_player_game_features_table(
             c.classic_position,
             CASE WHEN p.birth_date IS NOT NULL AND c.gameday IS NOT NULL
                  THEN round(date_diff('day', p.birth_date, c.gameday) / 365.25, 2) END AS age_years,
-            CASE WHEN {p_rookie_season} IS NOT NULL THEN greatest(c.season - {p_rookie_season}, 0) END AS seasons_since_rookie,
-            {p_draft_round} AS draft_round,
-            {p_draft_pick} AS draft_pick,
+            CASE WHEN p.rookie_season IS NOT NULL THEN greatest(c.season - p.rookie_season, 0) END AS seasons_since_rookie,
+            p.draft_round AS draft_round,
+            p.draft_pick AS draft_pick,
             c.on_active_roster,
             c.report_status,
             c.practice_status,
