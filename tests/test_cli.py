@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -285,13 +284,27 @@ def test_missing_source_folder_is_an_error_and_a_relative_one_works(cli, upstrea
     assert command_succeeded(result), result.output
 
 
+REPO_DIR = Path(__file__).resolve().parents[1]
+DIE_HOLDING_THE_LOCK = """\
+import os
+import signal
+import sys
+from pathlib import Path
+
+from nfl_lake.store import LakeStore
+
+with LakeStore(Path(sys.argv[1])).acquire_lock():
+    os.kill(os.getpid(), signal.SIGTERM)
+"""
+
+
+def kill_a_process_holding_the_lock(lake: LakeStore) -> int:
+    subprocess.run([sys.executable, "-c", DIE_HOLDING_THE_LOCK, str(lake.root_dir)], cwd=REPO_DIR, check=False)
+    return json.loads(lake.lock_path.read_text())["pid"]
+
+
 def test_lock_of_an_exited_process_is_cleared_and_a_running_one_is_kept(lake: LakeStore):
-    exited = subprocess.Popen([sys.executable, "-c", "pass"])
-    exited.wait()
-    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lake.lock_path.write_text(
-        json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
-    )
+    kill_a_process_holding_the_lock(lake)
 
     with lake.acquire_lock():
         with pytest.raises(LakeLocked), LakeStore(lake.root_dir).acquire_lock():
@@ -349,16 +362,7 @@ def test_partial_failure_reports_run_id_and_notes_on_update_and_sync(make_cli, u
     upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["2024_01_BUF_MIA"]}))
     upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
 
-    def write_exited_lock() -> int:
-        exited = subprocess.Popen([sys.executable, "-c", "pass"])
-        exited.wait()
-        lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lake.lock_path.write_text(
-            json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
-        )
-        return exited.pid
-
-    update_pid = write_exited_lock()
+    update_pid = kill_a_process_holding_the_lock(lake)
     update_result = cli("update")
     assert command_refused(update_result)
     assert "[WARNING]" in update_result.stderr
@@ -372,7 +376,7 @@ def test_partial_failure_reports_run_id_and_notes_on_update_and_sync(make_cli, u
     assert any("note:" in line and str(update_pid) in line for line in status_result.stdout.splitlines())
 
     upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["2024_01_BUF_MIA", "2024_01_KC_BAL"]}))
-    sync_pid = write_exited_lock()
+    sync_pid = kill_a_process_holding_the_lock(lake)
     sync_result = cli("sync")
     assert command_refused(sync_result)
     assert "[WARNING]" in sync_result.stderr
@@ -440,10 +444,9 @@ def test_python_module_entrypoint_runs_cli(tmp_path, lake, upstream):
     env["NFL_LAKE_ROOT"] = str(lake.root_dir)
     env["NFL_LAKE_SOURCE_DIR"] = str(upstream.root_dir)
 
-    repo_root = Path(__file__).resolve().parents[1]
     proc = subprocess.run(
         [sys.executable, "-m", "nfl_lake", "update", "--catalog", str(catalog_path)],
-        cwd=repo_root,
+        cwd=REPO_DIR,
         env=env,
         capture_output=True,
         text=True,
