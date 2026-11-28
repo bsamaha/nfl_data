@@ -201,6 +201,8 @@ Three soft checks of `build-core` report when the play order, the participation 
 
 Pass-through columns in `data/clean/` and `data/core/` keep upstream nflverse names (such as `team_game.def_tds` and `def_safeties`) so queries stay compatible with nflverse dictionaries. Columns and files created by `nfl_lake` use full, domain-neutral names rather than provider jargon or abbreviations (`catalog/draftkings.yml` and `nfl_lake/draftkings.py` are where contest-specific DraftKings rules and scoring live). A pass-through column is renamed in one case: where upstream uses its name for something else in another file, or several names for one thing. So a player's position today is `career_position` and his position on that week's roster is `roster_position` in every core table (upstream calls both `position`), and his name written out is `full_name` and its short form (`P.Mahomes`) `short_name` (upstream: `display_name`, `player_display_name`, `player_name`, and `player_name` again for the short form).
 
+`docs/SOURCE_INVENTORY.md` (Feature tables) lists every column of `team_game_features` and `player_game_features`, with the windows it is published over and what it holds, and the few short forms the feature names keep, such as `off_`, `def_` and `opp_`, the window suffixes `_l3`, `_l8` and `_season`, and `epa`.
+
 | Context | Canonical names |
 |---|---|
 | Ingest catalog (`catalog/datasets.yml`) | `default_repo`, `file_pattern`, `raw_history` (`none` \| `all`), `set_aside_null_keys`, `max_row_drop_share`, `max_set_aside_share` |

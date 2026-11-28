@@ -1259,16 +1259,32 @@ def test_row_order_invariance(league_build: LeagueBuild, tmp_path: Path):
         assert [name for name in built.columns if not from_reversed[name].equals(built[name])] == []
 
 
+SOURCE_INVENTORY = Path(__file__).parents[1] / "docs" / "SOURCE_INVENTORY.md"
 ABBREVIATIONS_A_READER_HAS_TO_GUESS = frozenset(
     words("rz20 rz10 rz5 pct exp fp yd yds yac att std dk ryoe wopr cpoe div rec avg opps gl5")
 )
 
 
-def test_published_feature_column_names_spell_out_their_words(league_build: LeagueBuild):
+def documented_columns(table_name: str) -> set[str]:
+    lines = SOURCE_INVENTORY.read_text(encoding="utf-8").splitlines()
+    columns = set()
+    for line in lines[lines.index(f"### Columns of `{table_name}`") + 1 :]:
+        if line.startswith("#"):
+            break
+        if line.startswith("| `"):
+            stem, windows = (cell.strip().strip("`") for cell in line.split("|")[1:3])
+            columns.update([stem] if windows == "-" else [f"{stem}_{window}" for window in windows.split()])
+    return columns
+
+
+def test_published_feature_columns_are_the_documented_ones(league_build: LeagueBuild):
+    published = {table_name: read_features(league_build.lake, table_name).columns for table_name in FEATURE_TABLE_NAMES}
+    for table_name, column_names in published.items():
+        assert set(column_names) == documented_columns(table_name)
     abbreviated = [
         f"{table_name}.{column_name}"
-        for table_name in FEATURE_TABLE_NAMES
-        for column_name in read_features(league_build.lake, table_name).columns
+        for table_name, column_names in published.items()
+        for column_name in column_names
         if ABBREVIATIONS_A_READER_HAS_TO_GUESS.intersection(column_name.split("_"))
     ]
     assert abbreviated == ["player_game_features.passing_cpoe_l8"]
