@@ -36,8 +36,9 @@ The cases, by the constant that names them:
   run and a kneel and a spike by its quarterback inside the 20, each for no gain.
 - SCRAMBLE: in the same game, also in its play-by-play only, a scramble by that quarterback outside the 20, for no
   gain.
-- FUMBLES_LOST: in the same game the team also loses a fumble on a sack, a run and a reception, and a punt it muffs,
-  in its team stats only: no player line or play holds them.
+- FUMBLES_LOST: in the same game the team also loses a fumble on a sack, a run and a reception, and a punt it muffs.
+  Its team stats count all four and no player line does. Only the reception's fumble is on its play, written as
+  upstream writes one: the play's epa counts the fumble, while its qb_epa, the passer's credit, stops at the catch.
 - SPECIAL_TEAMS_ONLY: in the same game a receiver who never plays offense plays special teams only, with a stat line
   that holds no offensive stat, as upstream writes one for a special-teams tackle.
 - NEUTRAL_SITE: a team's 2025 week-3 game is played in London: the schedule lists it at a neutral site, under
@@ -217,6 +218,7 @@ EPA_BY_PLAY = {
     "sack": (-1.6, 0.0),
     "run": (-0.25, 0.07),
 }
+EPA_OF_A_FUMBLE_LOST_AFTER_THE_CATCH = -3.8
 
 
 @dataclass(frozen=True)
@@ -596,6 +598,8 @@ def team_game(game: Game, team: str) -> TeamGame:
         _play(game, team, roles["QB1"], kind, gsis_id, gain, scored, index, len(ordered), rng)
         for index, (kind, gsis_id, gain, scored) in enumerate(ordered)
     )
+    if _is_the_game_of(FUMBLES_LOST, game, team):
+        plays = _with_catches_fumbled_away(plays, FUMBLES_LOST["receiving"])
     on_special_teams_only = (
         {"special teams only": SPECIAL_TEAMS_ONLY["player"]} if _is_the_game_of(SPECIAL_TEAMS_ONLY, game, team) else {}
     )
@@ -660,6 +664,17 @@ def _play(
         "defensive_two_point_conv": 0.0,
         "tackle_with_assist": 0.0,
     }
+
+
+def _with_catches_fumbled_away(plays: tuple[dict[str, object], ...], fumbles: int) -> tuple[dict[str, object], ...]:
+    catches = [index for index, play in enumerate(plays) if play["passing_yards"] and not play["touchdown"]]
+    fumbled = set(catches[:fumbles])
+    return tuple(
+        play | {"fumble": 1.0, "epa": round(play["epa"] + EPA_OF_A_FUMBLE_LOST_AFTER_THE_CATCH, 3)}
+        if index in fumbled
+        else play
+        for index, play in enumerate(plays)
+    )
 
 
 def plays_only_in_play_by_play(game: Game, team: str) -> tuple[dict[str, object], ...]:
@@ -818,7 +833,7 @@ def _lines(
         "sacks_suffered": 1,
         "sack_yards_lost": -6,
         "passing_air_yards": float(team_air_yards),
-        "passing_epa": sum(play["epa"] for play in dropbacks),
+        "passing_epa": sum(play["qb_epa"] for play in dropbacks),
         "passing_cpoe": round(rng.uniform(-5, 7), 2),
     }
     for line in lines.values():
@@ -1224,7 +1239,7 @@ def _team_stats_frame(sides: list[TeamGame]) -> pl.DataFrame:
                 "pat_att": side.touchdowns,
                 "def_interceptions": opponent.interceptions,
                 "def_sacks": 1,
-                "passing_epa": sum(play["epa"] for play in side.plays if play["play_type"] == "pass"),
+                "passing_epa": sum(play["qb_epa"] for play in side.plays if play["play_type"] == "pass"),
                 "rushing_epa": sum(play["epa"] for play in side.plays if play["play_type"] == "run"),
                 **_fumbles_lost(side),
             }
