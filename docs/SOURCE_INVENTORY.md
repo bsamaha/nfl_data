@@ -379,7 +379,7 @@ Terms the meanings use:
 | `team_vacated_target_share` | l4 | The absent teammates' shares of the team's targets: each one's average over the team's last 4 played games, a game he did not play counting 0, added up |
 | `team_vacated_air_yards_share` | l4 | The same with their shares of the team's air yards |
 | `team_vacated_carry_share` | l4 | The same with their shares of the team's carries |
-| `same_position_vacated_snap_share` | l4 | The same with their shares of the team's offensive snaps, counting only the absent teammates at his `classic_position`, each classed in those games by his `roster_position` where it is one of the four, else by his slot on the game's offensive depth chart, else by his `snap_count_position` |
+| `same_position_vacated_snap_share` | l4 | The same with their shares of the team's offensive snaps, counting only the absent teammates at his `classic_position`, over the same sum for every player at that position in those games, him included: the share of the position's snaps that the absent teammates took, from 0 to 1. Each player is classed in those games by his `roster_position` where it is one of the four, else by his slot on the game's offensive depth chart, else by his `snap_count_position` |
 | `prior_played_games` | l3 l8 season | The games his windows hold: up to 3, up to 8, and his games of the season |
 | `prior_candidate_active_rate` | l8 | Of his last 8 played games as a candidate in this table, the share in which he took an offensive snap or had a stat line |
 | `offense_snaps` | l1 l3 l8 season | Offensive snaps a game |

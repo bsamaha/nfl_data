@@ -1001,6 +1001,16 @@ def _build_player_game_features_table(
                OR coalesce(pwa.report_status, '') IN ('Out', 'Doubtful')
                OR pwa.roster_status NOT IN ('ACT', 'INA')
         ),
+        position_snap_totals AS (
+            SELECT
+                target_game_id AS game_id,
+                team,
+                contributor_position,
+                sum(contributor_offense_snap_share_l4 ORDER BY gsis_id) AS position_offense_snap_share_l4
+            FROM prior_l4_contributors
+            WHERE contributor_position IS NOT NULL
+            GROUP BY target_game_id, team, contributor_position
+        ),
         vacated_by_candidate AS (
             SELECT
                 c.game_id,
@@ -1013,9 +1023,12 @@ def _build_player_game_features_table(
                     AS team_vacated_carry_share_l4,
                 coalesce(sum(ac.contributor_offense_snap_share_l4 ORDER BY ac.absent_gsis_id) FILTER (
                     WHERE ac.absent_gsis_id != c.gsis_id AND ac.contributor_position = c.classic_position
-                ), 0.0) AS same_position_vacated_snap_share_l4
+                ) / NULLIF(max(position_snaps.position_offense_snap_share_l4), 0), 0.0) AS same_position_vacated_snap_share_l4
             FROM candidates c
             LEFT JOIN absent_l4_contributors ac ON ac.game_id = c.game_id AND ac.team = c.team
+            LEFT JOIN position_snap_totals position_snaps
+              ON position_snaps.game_id = c.game_id AND position_snaps.team = c.team
+             AND position_snaps.contributor_position = c.classic_position
             GROUP BY c.game_id, c.gsis_id
         )
         SELECT
@@ -1768,8 +1781,8 @@ def build_feature_validation_checks(
             name="features_no_nonfinite_floats_and_valid_ranges",
             severity="error",
             description=(
-                "Zero NaN/Inf across all float feature columns, bounded rate/probability features lie in [0, 1], and "
-                "the rates over expected, each a rate minus its expected rate, in [-1, 1]"
+                "Zero NaN/Inf across all float feature columns, bounded rate, share and probability features lie in "
+                "[0, 1], and the rates over expected, each a rate minus its expected rate, in [-1, 1]"
             ),
             query=f"""
                 SELECT 'team_nonfinite' AS check_kind, game_id, team AS entity_id
@@ -1797,6 +1810,7 @@ def build_feature_validation_checks(
                    OR (completion_rate_over_expected_l8 IS NOT NULL AND completion_rate_over_expected_l8 NOT BETWEEN -1.0 AND 1.0)
                    OR (catch_rate_l8 IS NOT NULL AND catch_rate_l8 NOT BETWEEN 0.0 AND 1.000001)
                    OR (team_carry_share_l8 IS NOT NULL AND team_carry_share_l8 NOT BETWEEN 0.0 AND 1.000001)
+                   OR (same_position_vacated_snap_share_l4 IS NOT NULL AND same_position_vacated_snap_share_l4 NOT BETWEEN 0.0 AND 1.000001)
             """,
         ),
         DataCheck(

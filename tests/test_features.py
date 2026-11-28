@@ -1117,6 +1117,11 @@ def read_features(lake: LakeStore, table_name: str) -> pl.DataFrame:
     return pl.read_parquet(lake.features_dir / f"{table_name}.parquet")
 
 
+def _share_of_the_snaps_at_his_position(role: str, position: str) -> float:
+    shares = fake_league.OFFENSE_SNAP_SHARES
+    return shares[role] / sum(shares[playing_role] for playing_role in fake_league.ROLES_THAT_PLAY[position])
+
+
 def _targets_a_game(season: int, week: int, team: str) -> int:
     roles = fake_league.roles_for(season, week, team)
     return sum(targets for role, (targets, *_) in fake_league.RECEIVING_LINES.items() if role in roles)
@@ -1354,7 +1359,9 @@ def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league
     assert starter["same_position_vacated_snap_share_l4"] == 0.0
     assert backup["is_expected_starting_qb"] is True
     assert backup["higher_ranked_teammate_out_or_doubtful"] is True
-    assert backup["same_position_vacated_snap_share_l4"] == pytest.approx(fake_league.OFFENSE_SNAP_SHARES["QB1"])
+    assert backup["same_position_vacated_snap_share_l4"] == pytest.approx(
+        _share_of_the_snaps_at_his_position("QB1", "QB"), abs=0.01
+    )
 
 
 def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_build: LeagueBuild):
@@ -1368,7 +1375,7 @@ def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_bu
     assert receivers.height > 0 and case["player"] not in receivers["gsis_id"].to_list()
     assert receivers["team_vacated_target_share_l4"].to_list() == pytest.approx([his_target_share] * receivers.height)
     assert receivers["same_position_vacated_snap_share_l4"].to_list() == pytest.approx(
-        [fake_league.OFFENSE_SNAP_SHARES["WR1"]] * receivers.height, abs=0.01
+        [_share_of_the_snaps_at_his_position("WR1", "WR")] * receivers.height, abs=0.01
     )
 
 
@@ -1395,7 +1402,7 @@ def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and
     assert teammates["team_vacated_target_share_l4"].to_list() == pytest.approx([his_target_share] * teammates.height)
     receivers = teammates.filter(pl.col("classic_position") == "WR")
     assert receivers["same_position_vacated_snap_share_l4"].to_list() == pytest.approx(
-        [fake_league.OFFENSE_SNAP_SHARES[role]] * receivers.height, abs=0.01
+        [_share_of_the_snaps_at_his_position(role, "WR")] * receivers.height, abs=0.01
     )
 
 
@@ -1674,8 +1681,8 @@ def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_p
 ):
     """KC's first back, Out in week 2, is a defensive back on the week-1 roster, while upstream labels him a running
     back today. In week 1 he played as a receiver: KC's offensive chart lists him there, or, when only its defensive
-    chart lists him, the snap counts do. So his week-1 snaps are vacated for KC's receivers in week 2, not for its
-    backs."""
+    chart lists him, the snap counts do. So his week-1 snaps, half of those KC's receivers played, are vacated for KC's
+    receivers in week 2, not for its backs."""
     in_week_1 = (pl.col("week") == 1) & (pl.col("gsis_id") == "00-KCRB1")
     rosters_path = multiweek_lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
     pl.read_parquet(rosters_path).with_columns(
@@ -1704,7 +1711,7 @@ def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_p
         pl.col("game_id") == "2025_02_BUF_KC"
     )
     vacated = dict(zip(week_2["gsis_id"], week_2["same_position_vacated_snap_share_l4"], strict=True))
-    assert (vacated["00-KCWR1"], vacated["00-KCRB2"]) == pytest.approx((1.0, 0.0))
+    assert (vacated["00-KCWR1"], vacated["00-KCRB2"]) == pytest.approx((0.5, 0.0))
 
 
 def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(multiweek_lake: LakeStore):
