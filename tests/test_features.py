@@ -1419,6 +1419,16 @@ def test_a_weekly_roster_pulled_before_the_cut_to_53_gives_candidates_from_the_d
     assert cut_rows.height == 0
 
 
+def test_a_candidate_whom_no_core_table_names_has_an_empty_full_name(league_build: LeagueBuild):
+    """full_name is the player's name in core.player, else on the game's depth chart, and empty when neither names
+    him (docs/SOURCE_INVENTORY.md): the build once wrote his gsis_id there."""
+    rows = read_features(league_build.lake, "player_game_features")
+    his_rows = rows.filter(pl.col("gsis_id") == fake_league.NOT_IN_PLAYERS["player"])
+    assert his_rows.height > 0
+    assert his_rows["full_name"].to_list() == [None] * his_rows.height
+    assert rows.filter(pl.col("full_name") == pl.col("gsis_id")).height == 0
+
+
 def test_a_game_day_inactive_is_on_the_active_roster_and_scores_nothing(league_build: LeagueBuild):
     inactive_ids = [fake_league.player_id(team, fake_league.GAME_DAY_INACTIVE) for team in fake_league.TEAMS]
     played_team_games_with_rosters = sum(

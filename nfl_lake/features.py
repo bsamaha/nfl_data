@@ -1017,7 +1017,7 @@ def _build_player_game_features_table(
         SELECT
             c.game_id,
             c.gsis_id,
-            coalesce(p.full_name, c.depth_chart_full_name, c.gsis_id) AS full_name,
+            coalesce(p.full_name, c.depth_chart_full_name) AS full_name,
             c.season,
             c.week,
             c.game_type,

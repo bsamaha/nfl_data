@@ -354,7 +354,7 @@ Terms the meanings use:
 |---|---|---|
 | `game_id` | - | The game |
 | `gsis_id` | - | The player |
-| `full_name` | - | His name in `core.player`, else on the game's depth chart, else his `gsis_id` |
+| `full_name` | - | His name in `core.player`, else on the game's depth chart; empty when neither names him |
 | `season` | - | The game's season |
 | `week` | - | The game's week |
 | `game_type` | - | The game's type, as in `team_game_features` |
