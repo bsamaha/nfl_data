@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -32,6 +33,7 @@ from nfl_lake.catalog import load_catalog
 from nfl_lake.core import build_core_tables
 from nfl_lake.features import (
     FEATURE_TABLE_NAMES,
+    FEATURE_TABLE_SPECS,
     FeaturesBuildFailed,
     build_feature_tables,
     features_needs_rebuild,
@@ -1174,33 +1176,62 @@ def _write_core_as_it_stood_before(
     ).write_parquet(dest_dir / "game_depth_chart.parquet")
 
 
-def test_time_travel_zero_leakage_across_weekly_and_snapshot_eras(league_build: LeagueBuild, tmp_path: Path):
-    ruled_out, on_reserve = fake_league.QB_RULED_OUT, fake_league.ON_RESERVE
-    cuts = [
-        (ruled_out["season"], ruled_out["week"], ruled_out["team"]),
-        (on_reserve["season"], on_reserve["from_week"], on_reserve["team"]),
-    ]
-    for season, week, team in cuts:
-        kickoff_utc = fake_league.games_by_team_week()[(season, week, team)].kickoff_utc
-        lake_before = LakeStore(tmp_path / f"before_{season}_{week}")
-        _write_core_as_it_stood_before(league_build.lake, lake_before, kickoff_utc, season, week)
-        assert build_feature_tables(lake_before).published
+def _points_of_each_teams_next_game(core_dir: Path) -> pl.DataFrame:
+    games = pl.read_parquet(core_dir / "game.parquet")
+    team_games = pl.concat(
+        games.select(
+            "game_id", "kickoff_utc", pl.col(f"{side}_team").alias("team"), pl.col(f"{side}_score").alias("points")
+        )
+        for side in ("home", "away")
+    )
+    next_game_points = pl.col("points").shift(-1).over("team").fill_null(0)
+    return team_games.sort("kickoff_utc", "game_id").select(
+        "game_id", "team", next_game_points.alias("next_game_points")
+    )
 
-        at_that_kickoff = pl.col("kickoff_utc") == kickoff_utc
-        for table_name, key_columns in (
-            ("team_game_features", ["game_id", "team"]),
-            ("player_game_features", ["game_id", "gsis_id"]),
-        ):
-            expected = read_features(league_build.lake, table_name).filter(at_that_kickoff).sort(key_columns)
-            actual = read_features(lake_before, table_name).filter(at_that_kickoff).sort(key_columns)
-            known_before_kickoff = [
-                column_name
-                for column_name in actual.columns
-                if not column_name.startswith("target_") and column_name not in ("is_played", "in_player_game")
-            ]
-            assert actual.height == expected.height > 0
-            assert actual["is_played"].to_list() == [False] * actual.height
-            assert [name for name in known_before_kickoff if not actual[name].equals(expected[name])] == []
+
+def test_a_build_with_a_later_score_and_a_stadium_without_a_roof_type_fails_exactly_those_two_checks(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    """README's 'Known before kickoff': a feature may use the games of earlier weeks and its own game's listings, not
+    the score of the team's next game, 0 until it is played; and every stadium has one roof type. Each table builder
+    passed in breaks one of the two rules, and the build fails the check of each and no other."""
+    lake = LakeStore(tmp_path / "lake")
+    shutil.copytree(league_build.lake.core_dir, lake.core_dir)
+    lake.save_core_state(league_build.lake.load_core_state())
+    team_spec, player_spec = FEATURE_TABLE_SPECS
+
+    def build_team_rows_with_a_stadium_without_a_roof_type(connection, core_dir: Path, staged_dir: Path) -> int:
+        row_count = team_spec.build(connection, core_dir, staged_dir)
+        team_path = staged_dir / "team_game_features.parquet"
+        team_rows = pl.read_parquet(team_path)
+        detroit_home_games = team_rows.filter((pl.col("team") == "DET") & pl.col("is_designated_home"))["game_id"]
+        team_rows.with_columns(
+            pl.when(pl.col("game_id").is_in(detroit_home_games.implode()))
+            .then(None)
+            .otherwise(pl.col("roof_type"))
+            .alias("roof_type")
+        ).write_parquet(team_path)
+        return row_count
+
+    def build_player_rows_with_the_next_games_points(connection, core_dir: Path, staged_dir: Path) -> int:
+        row_count = player_spec.build(connection, core_dir, staged_dir)
+        player_path = staged_dir / "player_game_features.parquet"
+        pl.read_parquet(player_path).join(
+            _points_of_each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left"
+        ).write_parquet(player_path)
+        return row_count
+
+    misbehaving_specs = (
+        replace(team_spec, build=build_team_rows_with_a_stadium_without_a_roof_type),
+        replace(player_spec, build=build_player_rows_with_the_next_games_points),
+    )
+    with pytest.raises(FeaturesBuildFailed) as failure:
+        build_feature_tables(lake, table_specs=misbehaving_specs)
+    assert {outcome.name for outcome in failure.value.report.errors} == {
+        "features_known_before_kickoff",
+        "features_one_roof_type_per_venue",
+    }
 
 
 class LeagueAsItStood(NamedTuple):
