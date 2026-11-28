@@ -1120,6 +1120,12 @@ def _targets_a_game(season: int, week: int, team: str) -> int:
     return sum(targets for role, (targets, *_) in fake_league.RECEIVING_LINES.items() if role in roles)
 
 
+VACATED_SHARE_COLUMNS = words(
+    "team_vacated_target_share_l4 team_vacated_air_yards_share_l4 team_vacated_carry_share_l4 "
+    "same_position_vacated_snap_share_l4"
+)
+
+
 def _write_core_as_it_stood_before(
     league_lake: LakeStore, lake: LakeStore, kickoff_utc: datetime, season: int, week: int
 ) -> None:
@@ -1132,13 +1138,22 @@ def _write_core_as_it_stood_before(
     on_the_schedule = listed | ((pl.col("season") == season) & (pl.col("game_type") == "REG"))
     not_yet_played = pl.col("kickoff_utc") >= kickoff_utc
     games = pl.read_parquet(source_dir / "game.parquet").filter(on_the_schedule)
+    betting_lines = words(
+        "spread_line total_line home_implied_total away_implied_total home_moneyline away_moneyline "
+        "home_vig_free_win_probability away_vig_free_win_probability home_spread_odds away_spread_odds over_odds under_odds"
+    )
+    unknown_at_the_cut = (
+        (not_yet_played, words("home_score away_score result total overtime box_scores_add_up temp wind")),
+        (~listed, betting_lines),
+    )
     games = games.with_columns(
         *(
-            pl.when(not_yet_played)
+            pl.when(unknown)
             .then(pl.lit(None, dtype=games.schema[column_name]))
             .otherwise(pl.col(column_name))
             .alias(column_name)
-            for column_name in words("home_score away_score result total overtime box_scores_add_up temp wind")
+            for unknown, column_names in unknown_at_the_cut
+            for column_name in column_names
         ),
         *(
             pl.when(not_yet_played).then(pl.lit("00-PREGAME-DUMMY")).otherwise(pl.col(column_name)).alias(column_name)
@@ -1276,16 +1291,18 @@ def test_build_features_publishes_before_a_season_starts_and_after_its_first_gam
 def test_games_added_to_the_core_leave_the_rows_of_the_games_before_them_identical(
     league_build: LeagueBuild, latest_season_start: list[LeagueAsItStood]
 ):
-    before_the_season = latest_season_start[0]
-    earlier_games = pl.col("kickoff_utc") < before_the_season.kickoff_utc
-    for table_name, key_columns in (
-        ("team_game_features", ["game_id", "team"]),
-        ("player_game_features", ["game_id", "gsis_id"]),
-    ):
-        with_the_season = read_features(league_build.lake, table_name).filter(earlier_games).sort(key_columns)
-        before_it = read_features(before_the_season.lake, table_name).filter(earlier_games).sort(key_columns)
-        assert before_it.height == with_the_season.height > 0
-        assert [name for name in with_the_season.columns if not before_it[name].equals(with_the_season[name])] == []
+    for fewer_games in latest_season_start:
+        earlier_games = pl.col("kickoff_utc") < fewer_games.kickoff_utc
+        for table_name, key_columns in (
+            ("team_game_features", ["game_id", "team"]),
+            ("player_game_features", ["game_id", "gsis_id"]),
+        ):
+            with_more_games = read_features(league_build.lake, table_name).filter(earlier_games).sort(key_columns)
+            before_them = read_features(fewer_games.lake, table_name).filter(earlier_games).sort(key_columns)
+            assert before_them.height == with_more_games.height > 0
+            assert [
+                name for name in with_more_games.columns if not before_them[name].equals(with_more_games[name])
+            ] == []
 
 
 def test_row_order_invariance(league_build: LeagueBuild, tmp_path: Path):
@@ -1349,7 +1366,7 @@ def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league
     starter = quarterbacks.filter(pl.col("gsis_id") == case["starter"]).row(0, named=True)
     backup = quarterbacks.filter(pl.col("gsis_id") == case["backup"]).row(0, named=True)
     assert (starter["in_player_game"], starter["target_draftkings_offense_points"]) == (False, 0.0)
-    assert starter["same_position_vacated_snap_share_l4"] == 0.0
+    assert [starter[name] for name in VACATED_SHARE_COLUMNS] == [0.0] * len(VACATED_SHARE_COLUMNS)
     assert backup["is_expected_starting_qb"] is True
     assert backup["higher_ranked_teammate_out_or_doubtful"] is True
     assert backup["same_position_vacated_snap_share_l4"] == pytest.approx(fake_league.OFFENSE_SNAP_SHARES["QB1"])
@@ -1385,6 +1402,7 @@ def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and
     his_points = fake_league.team_game(game, case["team"]).lines[case["player"]]["fantasy_points_ppr"]
     assert (his_row["on_active_roster"], his_row["in_player_game"]) == (False, True)
     assert his_row["target_draftkings_offense_points"] == pytest.approx(his_points)
+    assert [his_row[name] for name in VACATED_SHARE_COLUMNS] == [0.0] * len(VACATED_SHARE_COLUMNS)
 
     teammates = team_rows.filter(pl.col("gsis_id") != case["player"])
     his_target_share = fake_league.RECEIVING_LINES[role][0] / _targets_a_game(
@@ -1407,8 +1425,8 @@ def test_a_game_day_inactive_is_on_the_active_roster_and_scores_nothing(league_b
     )
     assert inactive_rows.height == played_team_games_with_rosters
     assert inactive_rows["on_active_roster"].all()
-    assert not inactive_rows["in_player_game"].any()
-    assert inactive_rows["target_draftkings_offense_points"].to_list() == [0.0] * inactive_rows.height
+    outcomes = inactive_rows.select(pl.col("in_player_game"), pl.col("^target_.*$")).cast(pl.Float64)
+    assert [name for name in outcomes.columns if outcomes[name].ne_missing(0.0).any()] == []
 
 
 def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(league_build: LeagueBuild):
@@ -1817,6 +1835,7 @@ def test_an_interrupted_feature_publish_is_put_back(ingested_lake: IngestedLake,
     assert checksums_of_files_under(lake.features_dir) == published
     assert not lake.features_backup_dir.exists()
     assert lake.load_features_state().run_id == features_run_id
+    assert any(lake.features_backup_dir.name in note for note in lake.load_run_records()[-1]["notes"])
 
 
 def test_sync_rebuilds_features_whose_record_is_damaged(ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]):
