@@ -1118,6 +1118,12 @@ def _targets_a_game(season: int, week: int, team: str) -> int:
     return sum(targets for role, (targets, *_) in fake_league.RECEIVING_LINES.items() if role in roles)
 
 
+VACATED_SHARE_COLUMNS = words(
+    "team_vacated_target_share_l4 team_vacated_air_yards_share_l4 team_vacated_carry_share_l4 "
+    "same_position_vacated_snap_share_l4"
+)
+
+
 def _write_core_as_it_stood_before(
     league_lake: LakeStore, lake: LakeStore, kickoff_utc: datetime, season: int, week: int
 ) -> None:
@@ -1271,7 +1277,7 @@ def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league
     starter = quarterbacks.filter(pl.col("gsis_id") == case["starter"]).row(0, named=True)
     backup = quarterbacks.filter(pl.col("gsis_id") == case["backup"]).row(0, named=True)
     assert (starter["in_player_game"], starter["target_draftkings_offense_points"]) == (False, 0.0)
-    assert starter["same_position_vacated_snap_share_l4"] == 0.0
+    assert [starter[name] for name in VACATED_SHARE_COLUMNS] == [0.0] * len(VACATED_SHARE_COLUMNS)
     assert backup["is_expected_starting_qb"] is True
     assert backup["higher_ranked_teammate_out_or_doubtful"] is True
     assert backup["same_position_vacated_snap_share_l4"] == pytest.approx(fake_league.OFFENSE_SNAP_SHARES["QB1"])
@@ -1307,6 +1313,7 @@ def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and
     his_points = fake_league.team_game(game, case["team"]).lines[case["player"]]["fantasy_points_ppr"]
     assert (his_row["on_active_roster"], his_row["in_player_game"]) == (False, True)
     assert his_row["target_draftkings_offense_points"] == pytest.approx(his_points)
+    assert [his_row[name] for name in VACATED_SHARE_COLUMNS] == [0.0] * len(VACATED_SHARE_COLUMNS)
 
     teammates = team_rows.filter(pl.col("gsis_id") != case["player"])
     his_target_share = fake_league.RECEIVING_LINES[role][0] / _targets_a_game(
