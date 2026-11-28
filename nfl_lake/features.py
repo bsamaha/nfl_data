@@ -100,6 +100,14 @@ def _depth_chart_listing_is_candidate_sql(*, listing: str, season: str, week: st
             )"""
 
 
+_LISTED_STARTERS_AT_POSITION = {"QB": 1, "RB": 1, "WR": 3, "TE": 1}
+
+
+def _listed_starters_at_position_sql(position: str) -> str:
+    cases = " ".join(f"WHEN '{name}' THEN {starters}" for name, starters in _LISTED_STARTERS_AT_POSITION.items())
+    return f"CASE {position} {cases} END"
+
+
 _TEAM_GAMES_SQL = "\n            UNION ALL".join(
     f"""
             SELECT
@@ -205,7 +213,9 @@ def _window_columns(stats: tuple[_WindowedStat, ...], *, rolling: str, season: s
 _TEAM_WINDOWED_STATS = (
     _WindowedStat("off_plays_per_game", "off_plays", ("l3", "l8", "season")),
     _WindowedStat("off_neutral_pass_rate", "neutral_pass_plays", ("l3", "l8", "season"), per="neutral_scrimmage_plays"),
-    _WindowedStat("off_pass_rate_over_expected", "pass_oe_avg", ("l3", "l8", "season")),
+    _WindowedStat(
+        "off_pass_rate_over_expected", "pass_over_expected", ("l3", "l8", "season"), per="pass_expected_plays"
+    ),
     _WindowedStat("off_dropbacks_per_game", "off_dropbacks", ("l3", "l8", "season")),
     _WindowedStat("off_carries_per_game", "off_carries", ("l3", "l8", "season")),
     _WindowedStat("off_redzone_plays_per_game", "off_redzone_plays", ("l3", "l8", "season")),
@@ -261,7 +271,7 @@ _PLAYER_WINDOWED_STATS = (
     _WindowedStat("passing_interceptions", "passing_interceptions", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("passing_air_yards", "passing_air_yards", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("passing_epa_per_dropback", "passing_epa", ("l8",), per="dropbacks"),
-    _WindowedStat("passing_cpoe", "passing_cpoe * pass_attempts", ("l8",), per="pass_attempts"),
+    _WindowedStat("completion_rate_over_expected", "passing_cpoe / 100 * pass_attempts", ("l8",), per="pass_attempts"),
     _WindowedStat("carries", "carries", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("team_carry_share", "coalesce(team_carry_share, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("rushing_yards", "rushing_yards", ("l1", "l3", "l8", "season", "ewma")),
@@ -415,6 +425,12 @@ def _build_team_game_features_table(
             FROM dc_qbs
             GROUP BY game_id, team
         ),
+        team_week_injury_reports AS (
+            SELECT season, week, team,
+                   bool_or(report_status IN ('Out', 'Doubtful', 'Questionable')) AS has_game_statuses
+            FROM core.player_week_availability
+            GROUP BY season, week, team
+        ),
         qb_played_history AS (
             SELECT
                 pg.gsis_id,
@@ -456,7 +472,12 @@ def _build_team_game_features_table(
                 CAST(count(*) FILTER (
                     WHERE pl.play_type IN ('pass', 'run') AND pl.wp BETWEEN 0.20 AND 0.80 AND CAST(pl.qtr AS INTEGER) <= 3
                 ) AS DOUBLE) AS neutral_scrimmage_plays,
-                avg(pl.pass_oe ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS pass_oe_avg,
+                sum(pl."pass" - pl.xpass ORDER BY pl.play_id) FILTER (
+                    WHERE pl.play_type IN ('pass', 'run') AND coalesce(pl.two_point_attempt, 0) = 0
+                ) AS pass_over_expected,
+                CAST(count(pl.xpass) FILTER (
+                    WHERE pl.play_type IN ('pass', 'run') AND coalesce(pl.two_point_attempt, 0) = 0
+                ) AS DOUBLE) AS pass_expected_plays,
                 CAST(count(*) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS DOUBLE) AS dropbacks,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20) AS DOUBLE) AS redzone_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 5) AS DOUBLE) AS goalline_plays,
@@ -502,7 +523,8 @@ def _build_team_game_features_table(
                 coalesce(offense_plays.scrimmage_plays, CAST(coalesce(tg.attempts, 0) + coalesce(tg.sacks_suffered, 0) + coalesce(tg.carries, 0) AS DOUBLE)) AS off_plays,
                 offense_plays.neutral_pass_plays,
                 offense_plays.neutral_scrimmage_plays,
-                offense_plays.pass_oe_avg,
+                offense_plays.pass_over_expected,
+                offense_plays.pass_expected_plays,
                 CAST(coalesce(tg.attempts, 0) + coalesce(tg.sacks_suffered, 0) AS DOUBLE) AS off_dropbacks,
                 CAST(coalesce(tg.attempts, 0) AS DOUBLE) AS off_attempts,
                 CAST(coalesce(tg.carries, 0) AS DOUBLE) AS off_carries,
@@ -596,6 +618,7 @@ def _build_team_game_features_table(
                 sched.team_implied_total,
                 sched.opponent_implied_total,
                 sched.team_vig_free_win_probability,
+                coalesce(team_injury_report.has_game_statuses, false) AS injury_report_has_game_statuses,
                 eqb.expected_starting_qb_id,
                 CASE
                     WHEN eqb.expected_starting_qb_id IS NOT NULL AND tc.last_played_qb_id IS NOT NULL
@@ -611,6 +634,9 @@ def _build_team_game_features_table(
                 {_window_columns(_TEAM_WINDOWED_STATS, rolling="tc", season="ts")}
             FROM team_games sched
             LEFT JOIN expected_qb_by_game eqb ON eqb.game_id = sched.game_id AND eqb.team = sched.team
+            LEFT JOIN team_week_injury_reports team_injury_report
+              ON team_injury_report.season = sched.season AND team_injury_report.week = sched.week
+             AND team_injury_report.team = sched.team
             ASOF LEFT JOIN team_rolling_cross tc
               ON tc.team = sched.team AND tc.kickoff_utc < sched.kickoff_utc
             ASOF LEFT JOIN team_rolling_season ts
@@ -904,7 +930,6 @@ def _build_player_game_features_table(
             SELECT
                 c.*,
                 CAST(row_number() OVER position_order AS INTEGER) AS position_order_rank,
-                coalesce(c.slot_depth_rank = 1, false) AS is_listed_starter,
                 CAST(count(*) FILTER (
                     WHERE coalesce(c.report_status, '') IN ('Out', 'Doubtful')
                 ) OVER (position_order ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) > 0 AS BOOLEAN)
@@ -997,6 +1022,16 @@ def _build_player_game_features_table(
                OR coalesce(pwa.report_status, '') IN ('Out', 'Doubtful')
                OR pwa.roster_status NOT IN ('ACT', 'INA')
         ),
+        position_snap_totals AS (
+            SELECT
+                target_game_id AS game_id,
+                team,
+                contributor_position,
+                sum(contributor_offense_snap_share_l4 ORDER BY gsis_id) AS position_offense_snap_share_l4
+            FROM prior_l4_contributors
+            WHERE contributor_position IS NOT NULL
+            GROUP BY target_game_id, team, contributor_position
+        ),
         vacated_by_candidate AS (
             SELECT
                 c.game_id,
@@ -1009,9 +1044,12 @@ def _build_player_game_features_table(
                     AS team_vacated_carry_share_l4,
                 coalesce(sum(ac.contributor_offense_snap_share_l4 ORDER BY ac.absent_gsis_id) FILTER (
                     WHERE ac.absent_gsis_id != c.gsis_id AND ac.contributor_position = c.classic_position
-                ), 0.0) AS same_position_vacated_snap_share_l4
+                ) / NULLIF(max(position_snaps.position_offense_snap_share_l4), 0), 0.0) AS same_position_vacated_snap_share_l4
             FROM candidates c
             LEFT JOIN absent_l4_contributors ac ON ac.game_id = c.game_id AND ac.team = c.team
+            LEFT JOIN position_snap_totals position_snaps
+              ON position_snaps.game_id = c.game_id AND position_snaps.team = c.team
+             AND position_snaps.contributor_position = c.classic_position
             GROUP BY c.game_id, c.gsis_id
         )
         SELECT
@@ -1034,10 +1072,12 @@ def _build_player_game_features_table(
             c.report_status,
             c.practice_status,
             c.is_resting_veteran,
+            tf.injury_report_has_game_statuses,
             c.depth_source_kind,
-            c.slot_depth_rank,
             c.position_order_rank,
-            c.is_listed_starter,
+            c.slot_depth_rank IS NOT NULL
+                AND c.position_order_rank <= {_listed_starters_at_position_sql("c.classic_position")}
+                AS is_listed_starter,
             coalesce(tf.expected_starting_qb_id = c.gsis_id, false) AS is_expected_starting_qb,
             c.higher_ranked_teammate_out_or_doubtful,
             CASE
@@ -1082,11 +1122,11 @@ def _build_player_game_features_table(
                 WHEN 'TE' THEN opp_tf.def_te_draftkings_points_allowed_per_game_l8
             END AS opp_def_same_position_draftkings_points_allowed_per_game_l8,
             CASE c.classic_position
-                WHEN 'QB' THEN opp_tf.def_pass_epa_allowed_per_dropback_l8
-                WHEN 'RB' THEN opp_tf.def_rb_rushing_yards_allowed_per_game_l8
+                WHEN 'RB' THEN opp_tf.def_rb_targets_allowed_per_game_l8
                 WHEN 'WR' THEN opp_tf.def_wr_targets_allowed_per_game_l8
                 WHEN 'TE' THEN opp_tf.def_te_targets_allowed_per_game_l8
-            END AS opp_def_positional_volume_or_epa_allowed_l8,
+            END AS opp_def_same_position_targets_allowed_per_game_l8,
+            opp_tf.def_rb_rushing_yards_allowed_per_game_l8 AS opp_def_rb_rushing_yards_allowed_per_game_l8,
             CASE WHEN c.is_played THEN (pg.gsis_id IS NOT NULL) END AS in_player_game,
             CASE WHEN c.is_played THEN (coalesce(pg.offense_snaps, 0) > 0) END AS target_played_offense_snap,
             CASE WHEN c.is_played THEN CAST(coalesce(pg.offense_snaps, 0) AS DOUBLE) END AS target_offense_snaps,
@@ -1221,6 +1261,11 @@ _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
 )
 _LEAGUE_MEAN_BAND_FLOOR = 0.75
 _SEASON_WINDOW_GAMES_HELD_TO_THE_BAND = 3
+_LEAST_SHARE_OF_LISTED_STARTERS_AMONG_THE_SNAP_LEADERS = {"QB": 0.80, "RB": 0.60, "WR": 0.75, "TE": 0.65}
+_WORDS_OF_A_FRACTION = ("rate", "share", "probability")
+_WORDS_OF_A_RATE_LESS_ITS_EXPECTED_RATE = "rate_over_expected"
+_WORDS_OF_A_SHARE_OF_AIR_YARDS = "air_yards_share"
+_ROUNDING_ALLOWED_PAST_A_RANGE = 1e-9
 
 
 class _SourceCount(NamedTuple):
@@ -1245,12 +1290,44 @@ def _parquet_column_types(connection: duckdb.DuckDBPyConnection, parquet_path: s
     return {str(row[0]): str(row[1]) for row in rows}
 
 
-def _any_nonfinite_sql(columns: list[str]) -> str:
-    return " OR ".join(f'("{col}" IS NOT NULL AND NOT isfinite("{col}"))' for col in columns)
-
-
 def _is_outcome_column(column: str) -> bool:
     return column.startswith("target_") or column in _OUTCOME_COLUMNS
+
+
+def _name_has_words(column: str, words: str) -> bool:
+    return f"_{words}_" in f"_{column}_"
+
+
+def _range_its_name_gives(column: str) -> tuple[float, float] | None:
+    if _is_outcome_column(column) or _name_has_words(column, _WORDS_OF_A_SHARE_OF_AIR_YARDS):
+        return None
+    if _name_has_words(column, _WORDS_OF_A_RATE_LESS_ITS_EXPECTED_RATE):
+        return (-1.0, 1.0)
+    if any(_name_has_words(column, word) for word in _WORDS_OF_A_FRACTION):
+        return (0.0, 1.0)
+    return None
+
+
+def _float_columns_and_their_ranges_sql(table_name: str, table_path: str, column_types: dict[str, str]) -> str:
+    columns = [column for column, column_type in column_types.items() if column_type in ("FLOAT", "DOUBLE")]
+    names = [quote_name(column) for column in columns]
+    ranges = [_range_its_name_gives(column) for column in columns]
+    return f"""
+        SELECT '{table_name}' AS table_name,
+               unnest([{", ".join(f"'{column}'" for column in columns)}]) AS column_name,
+               unnest([{", ".join("NULL" if allowed is None else str(allowed[0]) for allowed in ranges)}]::DOUBLE[])
+                   AS lowest_allowed,
+               unnest([{", ".join("NULL" if allowed is None else str(allowed[1]) for allowed in ranges)}]::DOUBLE[])
+                   AS highest_allowed,
+               unnest(values_not_finite) AS values_not_finite,
+               unnest(lowest_values) AS lowest_value,
+               unnest(highest_values) AS highest_value
+        FROM (
+            SELECT [{", ".join(f"count_if(NOT isfinite({name}))" for name in names)}] AS values_not_finite,
+                   [{", ".join(f"min({name})" for name in names)}] AS lowest_values,
+                   [{", ".join(f"max({name})" for name in names)}] AS highest_values
+            FROM read_parquet('{table_path}')
+        )"""
 
 
 def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection, features_dir: Path) -> str:
@@ -1683,8 +1760,14 @@ def build_feature_validation_checks(
 
     tf_cols = _parquet_column_types(connection, team_features)
     pf_cols = _parquet_column_types(connection, player_features)
-    tf_floats = [col for col, col_type in tf_cols.items() if col_type in ("FLOAT", "DOUBLE")]
-    pf_floats = [col for col, col_type in pf_cols.items() if col_type in ("FLOAT", "DOUBLE")]
+    float_columns_and_their_ranges = " UNION ALL ".join(
+        _float_columns_and_their_ranges_sql(table_name, table_path, column_types)
+        for table_name, table_path, column_types in (
+            ("team_game_features", team_features, tf_cols),
+            ("player_game_features", player_features, pf_cols),
+        )
+    )
+    fraction_words = ", ".join(_WORDS_OF_A_FRACTION[:-1]) + f" or {_WORDS_OF_A_FRACTION[-1]}"
     tf_per_game = [col for col in tf_cols if "_per_game_" in col]
     unsteady_per_game_sql = ", ".join(f"'{col}'" for col in sorted(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN))
     per_game_league_mean_ratios = f"""
@@ -1744,6 +1827,11 @@ def build_feature_validation_checks(
         if forbidden_found
         else "SELECT CAST(NULL AS VARCHAR) AS forbidden_column WHERE false"
     )
+    lineup = _LISTED_STARTERS_AT_POSITION
+    least_shares = _LEAST_SHARE_OF_LISTED_STARTERS_AMONG_THE_SNAP_LEADERS
+    lineup_sql = ", ".join(f"('{position}', {lineup[position]}, {least_shares[position]})" for position in lineup)
+    lineup_words = ", ".join(f"{starters} {position}" for position, starters in lineup.items())
+    least_share_words = ", ".join(f"{least_shares[position]:.0%} of {position}" for position in lineup)
 
     checks = [
         DataCheck(
@@ -1771,6 +1859,25 @@ def build_feature_validation_checks(
                 GROUP BY pf.season
                 HAVING count(*) >= 200
                    AND count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false)) > 0.005 * count(*)
+            """,
+        ),
+        DataCheck(
+            name="features_injury_reports_list_game_statuses",
+            severity="error",
+            description=(
+                "In every season with 200 or more played team_game_features rows, injury_report_has_game_statuses is "
+                "true on at least 90% of them: the team's injury report of that week gives a player Out, Doubtful or "
+                "Questionable, as it would not if a season's injury file lost its game statuses"
+            ),
+            query=f"""
+                SELECT season, count(*) AS played_team_rows,
+                       count(*) FILTER (WHERE injury_report_has_game_statuses) AS rows_with_game_statuses
+                FROM read_parquet('{team_features}')
+                WHERE is_played
+                GROUP BY season
+                HAVING count(*) >= 200
+                   AND count(*) FILTER (WHERE injury_report_has_game_statuses) < 0.90 * count(*)
+                ORDER BY season
             """,
         ),
         DataCheck(
@@ -1848,31 +1955,24 @@ def build_feature_validation_checks(
         DataCheck(
             name="features_no_nonfinite_floats_and_valid_ranges",
             severity="error",
-            description="Zero NaN/Inf across all float feature columns, and bounded rate/probability features lie in [0, 1]",
+            description=(
+                "No float column of either table holds NaN or an infinity, and every float column but the outcomes "
+                f"(target_*) whose name has the word {fraction_words} lies from 0 to 1, and one with "
+                f"{_WORDS_OF_A_RATE_LESS_ITS_EXPECTED_RATE}, a rate less the rate expected, from -1 to 1, within "
+                f"{_ROUNDING_ALLOWED_PAST_A_RANGE:g}: the columns and their names are read from each table, so a "
+                "column added later is held to the scale its name gives. The shares of air yards (names with "
+                f"{_WORDS_OF_A_SHARE_OF_AIR_YARDS}) are left out, as upstream's player_game.air_yards_share runs from "
+                "-3 to 4 where a team's air yards are near zero or negative (docs/DATA_VERIFICATION.md 2.12). Rows are "
+                "the columns that fail, with their count of values not finite and their lowest and highest value (NaN "
+                "above every other)"
+            ),
             query=f"""
-                SELECT 'team_nonfinite' AS check_kind, game_id, team AS entity_id
-                FROM read_parquet('{team_features}')
-                WHERE {_any_nonfinite_sql(tf_floats)}
-                UNION ALL
-                SELECT 'player_nonfinite', game_id, gsis_id
-                FROM read_parquet('{player_features}')
-                WHERE {_any_nonfinite_sql(pf_floats)}
-                UNION ALL
-                SELECT 'team_bounds', game_id, team
-                FROM read_parquet('{team_features}')
-                WHERE (team_vig_free_win_probability IS NOT NULL AND team_vig_free_win_probability NOT BETWEEN 0.0 AND 1.0)
-                   OR (off_neutral_pass_rate_l8 IS NOT NULL AND off_neutral_pass_rate_l8 NOT BETWEEN 0.0 AND 1.0)
-                   OR (off_sack_rate_suffered_l8 IS NOT NULL AND off_sack_rate_suffered_l8 NOT BETWEEN 0.0 AND 1.0)
-                   OR (def_sack_rate_forced_l8 IS NOT NULL AND def_sack_rate_forced_l8 NOT BETWEEN 0.0 AND 1.0)
-                UNION ALL
-                SELECT 'player_bounds', game_id, gsis_id
-                FROM read_parquet('{player_features}')
-                WHERE (prior_candidate_active_rate_l8 IS NOT NULL AND prior_candidate_active_rate_l8 NOT BETWEEN 0.0 AND 1.0)
-                   OR (offense_snap_share_l8 IS NOT NULL AND offense_snap_share_l8 NOT BETWEEN 0.0 AND 1.000001)
-                   OR (offense_snap_share_ewma IS NOT NULL AND offense_snap_share_ewma NOT BETWEEN 0.0 AND 1.000001)
-                   OR (completion_rate_l8 IS NOT NULL AND completion_rate_l8 NOT BETWEEN 0.0 AND 1.0)
-                   OR (catch_rate_l8 IS NOT NULL AND catch_rate_l8 NOT BETWEEN 0.0 AND 1.000001)
-                   OR (team_carry_share_l8 IS NOT NULL AND team_carry_share_l8 NOT BETWEEN 0.0 AND 1.000001)
+                SELECT *
+                FROM ({float_columns_and_their_ranges})
+                WHERE values_not_finite > 0
+                   OR lowest_value < lowest_allowed - {_ROUNDING_ALLOWED_PAST_A_RANGE}
+                   OR highest_value > highest_allowed + {_ROUNDING_ALLOWED_PAST_A_RANGE}
+                ORDER BY table_name, column_name
             """,
         ),
         DataCheck(
@@ -1940,6 +2040,62 @@ def build_feature_validation_checks(
                 + ". Rows are the rows that fail, with their counts that disagree"
             ),
             query=_source_counts_disagreeing_with_their_averages_sql(player_features),
+        ),
+        DataCheck(
+            name="features_listed_starters_lead_their_position_in_snaps",
+            severity="error",
+            description=(
+                "For each depth_source_kind with 100 or more played team-games whose chart lists a candidate, "
+                f"is_listed_starter is true in each such team-game on at most {lineup_words}, on average on at least "
+                f"0.98 times as many, and at least {least_share_words} listed starters were snap leaders at their "
+                "position: fewer of their team's candidates there took more offense snaps in that game than starters "
+                "are listed there"
+            ),
+            query=f"""
+                WITH lineup AS (
+                    SELECT *
+                    FROM (VALUES {lineup_sql}) AS lineup(classic_position, starters_listed, least_share_among_snap_leaders)
+                ),
+                charted_team_games AS (
+                    SELECT game_id, team, min(depth_source_kind) AS depth_source_kind
+                    FROM read_parquet('{player_features}')
+                    WHERE is_played AND depth_source_kind IS NOT NULL
+                    GROUP BY game_id, team
+                ),
+                candidates_by_snaps AS (
+                    SELECT game_id, team, classic_position, is_listed_starter,
+                           rank() OVER (
+                               PARTITION BY game_id, team, classic_position ORDER BY target_offense_snaps DESC
+                           ) AS snap_rank
+                    FROM read_parquet('{player_features}')
+                    WHERE is_played
+                ),
+                team_game_starters AS (
+                    SELECT tg.depth_source_kind, lineup.classic_position, lineup.starters_listed,
+                           lineup.least_share_among_snap_leaders, tg.game_id, tg.team,
+                           count(*) FILTER (WHERE c.is_listed_starter) AS listed_starters,
+                           count(*) FILTER (WHERE c.is_listed_starter AND c.snap_rank <= lineup.starters_listed)
+                               AS listed_starters_among_snap_leaders
+                    FROM charted_team_games tg
+                    CROSS JOIN lineup
+                    LEFT JOIN candidates_by_snaps c
+                      ON c.game_id = tg.game_id AND c.team = tg.team AND c.classic_position = lineup.classic_position
+                    GROUP BY ALL
+                )
+                SELECT depth_source_kind, classic_position, count(*) AS played_team_games,
+                       round(avg(listed_starters), 4) AS listed_starters_per_team_game,
+                       max(listed_starters) AS most_listed_starters_in_a_team_game,
+                       round(sum(listed_starters_among_snap_leaders) / NULLIF(sum(listed_starters), 0), 4)
+                           AS share_among_snap_leaders
+                FROM team_game_starters
+                GROUP BY depth_source_kind, classic_position, starters_listed, least_share_among_snap_leaders
+                HAVING count(*) >= 100
+                   AND (max(listed_starters) > starters_listed
+                        OR avg(listed_starters) < 0.98 * starters_listed
+                        OR sum(listed_starters_among_snap_leaders)
+                           < least_share_among_snap_leaders * sum(listed_starters))
+                ORDER BY depth_source_kind, classic_position
+            """,
         ),
         DataCheck(
             name="features_per_game_league_means_near_their_median",
@@ -2106,7 +2262,7 @@ FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
         key_columns=("game_id", "gsis_id"),
         build=_build_player_game_features_table,
         null_rate_columns=(
-            "slot_depth_rank",
+            "depth_source_kind",
             "offense_snap_share_l8",
             "receiving_target_share_l8",
             "expected_total_fantasy_points_l8",

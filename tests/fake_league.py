@@ -642,8 +642,10 @@ def _play(
         "td_player_id": gsis_id if scored else None,
         "epa": epa,
         "qb_epa": epa,
+        "pass": float(is_pass),
         "xpass": xpass,
         "pass_oe": 100 * (float(is_pass) - xpass),
+        "two_point_attempt": 0.0,
         "fumble": 0.0,
         "safety": 0.0,
         "defensive_two_point_conv": 0.0,
@@ -798,6 +800,7 @@ PLAY_SCHEMA = (
     | _columns("qb_dropback pass_attempt rush_attempt sack interception touchdown pass_touchdown rush_touchdown", REAL)
     | _columns("passer_player_id receiver_player_id rusher_player_id td_team td_player_id", TEXT)
     | _columns("passing_yards rushing_yards lateral_rushing_yards epa qb_epa xpass pass_oe", REAL)
+    | _columns("pass two_point_attempt", REAL)
     | _columns("total_home_score total_away_score posteam_score posteam_score_post", REAL)
     | _columns("weather stadium game_stadium stadium_id roof surface", TEXT)
     | _columns("temp wind", WHOLE)

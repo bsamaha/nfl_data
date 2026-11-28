@@ -726,7 +726,9 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             (pl.col("play_type") == "run").cast(pl.Int32).alias("rush_attempt"),
             (pl.col("pass_touchdown") + pl.col("rush_touchdown")).alias("touchdown"),
             pl.lit(0.15).alias("epa"),
-            pl.lit(1.5).alias("pass_oe"),
+            pl.col("qb_dropback").alias("pass"),
+            pl.lit(0.6).alias("xpass"),
+            pl.lit(0.0).alias("two_point_attempt"),
             pl.lit("Sunny Temp: 68° F, Wind: NW 7 mph").alias("weather"),
             pl.col("home_team").alias("stadium"),
             pl.col("home_team").alias("game_stadium"),
@@ -1115,6 +1117,11 @@ def read_features(lake: LakeStore, table_name: str) -> pl.DataFrame:
     return pl.read_parquet(lake.features_dir / f"{table_name}.parquet")
 
 
+def _share_of_the_snaps_at_his_position(role: str, position: str) -> float:
+    shares = fake_league.OFFENSE_SNAP_SHARES
+    return shares[role] / sum(shares[playing_role] for playing_role in fake_league.ROLES_THAT_PLAY[position])
+
+
 def _targets_a_game(season: int, week: int, team: str) -> int:
     roles = fake_league.roles_for(season, week, team)
     return sum(targets for role, (targets, *_) in fake_league.RECEIVING_LINES.items() if role in roles)
@@ -1348,7 +1355,7 @@ def test_published_feature_columns_are_the_documented_ones(league_build: LeagueB
         for column_name in column_names
         if ABBREVIATIONS_A_READER_HAS_TO_GUESS.intersection(column_name.split("_"))
     ]
-    assert abbreviated == ["player_game_features.passing_cpoe_l8"]
+    assert abbreviated == []
 
 
 def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league_build: LeagueBuild):
@@ -1369,7 +1376,9 @@ def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league
     assert [starter[name] for name in VACATED_SHARE_COLUMNS] == [0.0] * len(VACATED_SHARE_COLUMNS)
     assert backup["is_expected_starting_qb"] is True
     assert backup["higher_ranked_teammate_out_or_doubtful"] is True
-    assert backup["same_position_vacated_snap_share_l4"] == pytest.approx(fake_league.OFFENSE_SNAP_SHARES["QB1"])
+    assert backup["same_position_vacated_snap_share_l4"] == pytest.approx(
+        _share_of_the_snaps_at_his_position("QB1", "QB"), abs=0.01
+    )
 
 
 def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_build: LeagueBuild):
@@ -1383,7 +1392,7 @@ def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_bu
     assert receivers.height > 0 and case["player"] not in receivers["gsis_id"].to_list()
     assert receivers["team_vacated_target_share_l4"].to_list() == pytest.approx([his_target_share] * receivers.height)
     assert receivers["same_position_vacated_snap_share_l4"].to_list() == pytest.approx(
-        [fake_league.OFFENSE_SNAP_SHARES["WR1"]] * receivers.height, abs=0.01
+        [_share_of_the_snaps_at_his_position("WR1", "WR")] * receivers.height, abs=0.01
     )
 
 
@@ -1411,7 +1420,7 @@ def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and
     assert teammates["team_vacated_target_share_l4"].to_list() == pytest.approx([his_target_share] * teammates.height)
     receivers = teammates.filter(pl.col("classic_position") == "WR")
     assert receivers["same_position_vacated_snap_share_l4"].to_list() == pytest.approx(
-        [fake_league.OFFENSE_SNAP_SHARES[role]] * receivers.height, abs=0.01
+        [_share_of_the_snaps_at_his_position(role, "WR")] * receivers.height, abs=0.01
     )
 
 
@@ -1455,6 +1464,15 @@ def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(
     assert receiver["draftkings_offense_points_season"] is not None
 
 
+def test_the_injury_report_flag_is_false_on_the_games_whose_report_is_not_out(league_build: LeagueBuild):
+    """README: injury_report_has_game_statuses is false on a next game until its report gives game statuses. Every
+    played team-game of the league has a game status on its report, and the week in progress has no report yet."""
+    for table_name in FEATURE_TABLE_NAMES:
+        rows = read_features(league_build.lake, table_name)
+        flags = rows.group_by("is_played").agg(pl.col("injury_report_has_game_statuses").unique()).sort("is_played")
+        assert flags.rows() == [(False, [False]), (True, [True])]
+
+
 def _roof_type_of_the_stadium(game: fake_league.Game) -> str:
     if game.home in fake_league.RETRACTABLE_ROOF:
         return "retractable"
@@ -1479,6 +1497,27 @@ def test_roof_type_is_the_stadiums_whether_or_not_the_game_was_played(league_bui
         )
 
 
+def test_both_chart_eras_list_one_quarterback_running_back_and_tight_end_and_three_receivers_as_starters(
+    league_build: LeagueBuild,
+):
+    """A weekly chart lists the first two receivers at depth 1 and the third at depth 2, and a snapshot the first
+    three at depth 1 in their slots; FULLBACK's chart lists him at depth 1 beside the first running back in both."""
+    rows = read_features(league_build.lake, "player_game_features")
+    starters = rows.group_by("game_id", "team").agg(
+        pl.col("depth_source_kind").drop_nulls().first(),
+        *(
+            pl.col("is_listed_starter").filter(pl.col("classic_position") == position).sum().alias(position)
+            for position in ("QB", "RB", "WR", "TE")
+        ),
+    )
+    assert sorted(set(starters.drop("game_id", "team").iter_rows())) == [
+        ("snapshot", 1, 1, 3, 1),
+        ("weekly", 1, 1, 3, 1),
+    ]
+    fullback = rows.filter(pl.col("gsis_id") == fake_league.FULLBACK["player"])
+    assert fullback.height > 0 and not fullback["is_listed_starter"].any()
+
+
 def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(league_build: LeagueBuild):
     trade = fake_league.TRADE
     new_team_game = fake_league.games_by_team_week()[(trade["season"], trade["week"], trade["to"])]
@@ -1499,6 +1538,39 @@ def test_the_2015_lookback_counts_receivers_by_the_position_they_played_that_sea
     assert week_1["def_wr_draftkings_points_allowed_per_game_l8"].to_list() == pytest.approx(
         [fake_league.LOOKBACK_WR_POINTS_PER_GAME] * len(fake_league.TEAMS)
     )
+
+
+def test_each_opponent_column_of_a_player_row_holds_one_unit(league_build: LeagueBuild):
+    """One column gave a quarterback his opponent's EPA allowed per dropback, a running back its rushing yards allowed a
+    game and a receiver or tight end its targets allowed a game. Now the targets allowed at the player's position have
+    a column, empty for a quarterback, and the running backs' rushing yards allowed one of their own."""
+    opponent_rows = read_features(league_build.lake, "team_game_features").select(
+        "game_id",
+        pl.col("team").alias("opponent"),
+        pl.col("def_rb_targets_allowed_per_game_l8").alias("RB"),
+        pl.col("def_wr_targets_allowed_per_game_l8").alias("WR"),
+        pl.col("def_te_targets_allowed_per_game_l8").alias("TE"),
+        pl.col("def_rb_rushing_yards_allowed_per_game_l8").alias("rushing_yards_allowed"),
+    )
+    player_rows = read_features(league_build.lake, "player_game_features")
+    rows = player_rows.join(opponent_rows, on=["game_id", "opponent"])
+    position = pl.col("classic_position")
+    targets_allowed_at_the_position = (
+        pl.when(position == "RB")
+        .then(pl.col("RB"))
+        .when(position == "WR")
+        .then(pl.col("WR"))
+        .when(position == "TE")
+        .then(pl.col("TE"))
+    )
+    mismatched = rows.filter(
+        ~pl.col("opp_def_same_position_targets_allowed_per_game_l8").eq_missing(targets_allowed_at_the_position)
+        | ~pl.col("opp_def_rb_rushing_yards_allowed_per_game_l8").eq_missing(pl.col("rushing_yards_allowed"))
+    )
+    assert (rows.height, mismatched.select("game_id", "gsis_id").rows()) == (player_rows.height, [])
+    targets_filled = rows.group_by(position).agg(pl.col("opp_def_same_position_targets_allowed_per_game_l8").count())
+    filled = dict(targets_filled.rows())
+    assert filled["QB"] == 0 and min(filled["RB"], filled["WR"], filled["TE"]) > 0
 
 
 def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiweek_build: LakeStore):
@@ -1573,9 +1645,9 @@ def test_fullback_listed_beside_the_halfback_ranks_behind_him(multiweek_lake: La
     kc_rbs = pf.filter(
         (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC") & (pl.col("classic_position") == "RB")
     ).sort("position_order_rank")
-    assert kc_rbs.select("gsis_id", "slot_depth_rank", "higher_ranked_teammate_out_or_doubtful").rows() == [
-        ("00-KCRB2", 1, False),
-        ("00-KCRB1", 1, False),
+    assert kc_rbs.select("gsis_id", "is_listed_starter", "higher_ranked_teammate_out_or_doubtful").rows() == [
+        ("00-KCRB2", True, False),
+        ("00-KCRB1", False, False),
     ]
 
 
@@ -1615,7 +1687,7 @@ def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_b
     kc_wrs = pf.filter(
         (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC") & (pl.col("classic_position") == "WR")
     ).sort("position_order_rank")
-    assert kc_wrs.select("gsis_id", "slot_depth_rank").rows() == [("00-KCWR2", 1), ("00-KCWR1", 1)]
+    assert kc_wrs["gsis_id"].to_list() == ["00-KCWR2", "00-KCWR1"]
 
 
 @pytest.mark.parametrize(
@@ -1627,8 +1699,8 @@ def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_p
 ):
     """KC's first back, Out in week 2, is a defensive back on the week-1 roster, while upstream labels him a running
     back today. In week 1 he played as a receiver: KC's offensive chart lists him there, or, when only its defensive
-    chart lists him, the snap counts do. So his week-1 snaps are vacated for KC's receivers in week 2, not for its
-    backs."""
+    chart lists him, the snap counts do. So his week-1 snaps, half of those KC's receivers played, are vacated for KC's
+    receivers in week 2, not for its backs."""
     in_week_1 = (pl.col("week") == 1) & (pl.col("gsis_id") == "00-KCRB1")
     rosters_path = multiweek_lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
     pl.read_parquet(rosters_path).with_columns(
@@ -1657,7 +1729,7 @@ def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_p
         pl.col("game_id") == "2025_02_BUF_KC"
     )
     vacated = dict(zip(week_2["gsis_id"], week_2["same_position_vacated_snap_share_l4"], strict=True))
-    assert (vacated["00-KCWR1"], vacated["00-KCRB2"]) == pytest.approx((1.0, 0.0))
+    assert (vacated["00-KCWR1"], vacated["00-KCRB2"]) == pytest.approx((0.5, 0.0))
 
 
 def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(multiweek_lake: LakeStore):
