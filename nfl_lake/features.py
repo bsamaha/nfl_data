@@ -1204,6 +1204,7 @@ _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS = frozenset({"report_status", "pract
 _BETTING_LINE_COLUMNS = frozenset(
     {"favored_by", "total_line", "team_implied_total", "opponent_implied_total", "team_vig_free_win_probability"}
 )
+_COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART = frozenset({"depth_source_kind", "slot_depth_rank"})
 _FEWEST_NEXT_GAMES_JUDGED = 18
 _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
     {
@@ -1239,6 +1240,7 @@ def _is_outcome_column(column: str) -> bool:
 
 
 def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection, features_dir: Path) -> str:
+    chart_columns = ", ".join(f"'{column}'" for column in sorted(_COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART))
     filled_by_group = []
     for spec in FEATURE_TABLE_SPECS:
         table_path = sql_path(features_dir / f"{spec.name}.parquet")
@@ -1307,8 +1309,10 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
         SELECT table_name, column_name, reference_rows, round(reference_fill, 3) AS reference_fill,
                next_game_rows, round(next_game_fill, 3) AS next_game_fill
         FROM compared
-        WHERE ((reference_fill >= 0.5 AND next_game_fill < reference_fill - 0.10)
-               OR (reference_fill >= 0.05 AND reference_fill < 0.5 AND next_game_fill < 0.5 * reference_fill))
+        WHERE next_game_fill < CASE
+                  WHEN reference_fill >= 0.5 AND column_name NOT IN ({chart_columns}) THEN reference_fill - 0.10
+                  WHEN reference_fill >= 0.05 THEN 0.5 * reference_fill
+              END
           AND (SELECT count(*) FROM next_games) >= {_FEWEST_NEXT_GAMES_JUDGED}
         ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name"""
 
@@ -1715,8 +1719,13 @@ def build_feature_validation_checks(
                 "week by week and apart for teams that had and had not played a game earlier that season, each part "
                 "weighed by its share of the next games' rows: where those rows fill a column on a share of half or "
                 "more, the next games' rows fill it on a share at most 0.10 lower, and where they fill it on 5% to "
-                "half, on at least half their share. So a column that the games to come lack, as one from a source "
-                "with no file for the season in progress does, fails. The outcomes (target_*, is_played and "
+                "half, on at least half their share. The columns filled only for the candidates the game's depth "
+                "chart lists ("
+                + ", ".join(sorted(_COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART))
+                + ") are held to half their share however high it is, as their share falls with no source missing when "
+                "the rosters take on players the charts do not list (docs/DATA_VERIFICATION.md 3.4). So a column "
+                "that the games to come lack, as one from a source with no file for the season in progress does, "
+                "fails. The outcomes (target_*, is_played and "
                 "in_player_game) are left out, and so are report_status and practice_status, which fill as the "
                 "week's injury reports come out, and the betting lines ("
                 + ", ".join(sorted(_BETTING_LINE_COLUMNS))
