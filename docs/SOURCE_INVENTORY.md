@@ -289,7 +289,7 @@ Terms the meanings use:
 | `opponent_implied_total` | - | The opponent's points the lines imply |
 | `team_vig_free_win_probability` | - | The team's chance to win from the two moneylines, with the bookmaker's margin taken out |
 | `expected_starting_qb_id` | - | The quarterback expected to start, chosen before kickoff: the highest-ranked quarterback on the game's offensive depth chart who is a candidate in `player_game_features`, with those ruled `Out` or `Doubtful`, and in 2016 those with another roster status, put last; empty when the chart lists no such quarterback |
-| `is_expected_qb_change` | - | `expected_starting_qb_id` is not the quarterback who started the team's previous game (in week 1, its last game of the season before); empty when either is unknown |
+| `is_expected_qb_change` | - | `expected_starting_qb_id` is not the quarterback who started the team's previous game, which for its first game of a season is its last game of the season before: a playoff game for a playoff team, else a last regular-season game in which a team out of the playoffs may rest its starter. So it is true on about 39% of first games against 9% of later games, as the starter does change; empty when either is unknown |
 | `expected_qb_prior_starts` | l16 | Starts in the expected quarterback's last 16 games as a quarterback, his games in `player_game` with a `roster_position` of `QB` or a pass thrown; 0 without an expected quarterback |
 | `expected_qb_pass_epa_per_dropback` | l8 | His passing EPA over his dropbacks, in his last 8 games as a quarterback |
 | `expected_qb_sack_rate` | l8 | His sack rate (`player_game`), in those games |
