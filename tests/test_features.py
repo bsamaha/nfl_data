@@ -1859,3 +1859,31 @@ def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_noth
     )
     assert build_feature_tables(multiweek_lake).published
     assert team_path.read_bytes() != edited_bytes
+
+
+def test_a_change_to_only_the_core_tables_the_features_do_not_read_leaves_them_current(multiweek_lake: LakeStore):
+    published = {
+        name: compute_file_sha256(multiweek_lake.features_dir / f"{name}.parquet") for name in FEATURE_TABLE_NAMES
+    }
+
+    core_state = multiweek_lake.load_core_state()
+    emptied_tables = {}
+    for table_name in ("depth_chart_snapshot", "depth_chart_week"):
+        table_record = core_state.tables[table_name]
+        assert table_record.rows > 0
+        for rel_path in table_record.files:
+            pl.read_parquet(multiweek_lake.root_dir / rel_path).clear().write_parquet(
+                multiweek_lake.root_dir / rel_path
+            )
+        emptied_files = {
+            rel_path: compute_file_sha256(multiweek_lake.root_dir / rel_path) for rel_path in table_record.files
+        }
+        emptied_tables[table_name] = table_record.model_copy(update={"rows": 0, "files": emptied_files})
+    multiweek_lake.save_core_state(core_state.model_copy(update={"tables": {**core_state.tables, **emptied_tables}}))
+
+    assert features_needs_rebuild(multiweek_lake) is None
+    assert build_feature_tables(multiweek_lake).published
+    rebuilt = {
+        name: compute_file_sha256(multiweek_lake.features_dir / f"{name}.parquet") for name in FEATURE_TABLE_NAMES
+    }
+    assert rebuilt == published
