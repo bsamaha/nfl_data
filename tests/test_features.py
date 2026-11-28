@@ -1759,6 +1759,7 @@ def test_a_change_to_only_the_core_tables_the_features_do_not_read_leaves_them_c
     lake = LakeStore(tmp_path / "lake")
     _populate_multiweek_lake(lake)
     assert build_feature_tables(lake).published
+    published = {name: compute_file_sha256(lake.features_dir / f"{name}.parquet") for name in FEATURE_TABLE_NAMES}
 
     core_state = lake.load_core_state()
     emptied_tables = {}
@@ -1772,6 +1773,9 @@ def test_a_change_to_only_the_core_tables_the_features_do_not_read_leaves_them_c
     lake.save_core_state(core_state.model_copy(update={"tables": {**core_state.tables, **emptied_tables}}))
 
     assert features_needs_rebuild(lake) is None
+    assert build_feature_tables(lake).published
+    rebuilt = {name: compute_file_sha256(lake.features_dir / f"{name}.parquet") for name in FEATURE_TABLE_NAMES}
+    assert rebuilt == published
 
 
 def test_feature_checks_block_bad_publish_and_keep_previous_features(tmp_path: Path):
