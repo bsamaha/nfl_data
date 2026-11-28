@@ -422,12 +422,18 @@ Terms the meanings use:
 | `expected_receptions` | l8 | ffopportunity's expected receptions a game |
 | `expected_total_touchdowns` | l8 | ffopportunity's expected touchdowns a game |
 | `fantasy_points_over_expected` | l8 | ffopportunity's fantasy points minus its expected points, a game (`player_game.total_fantasy_points_over_expected`) |
+| `prior_games_with_ngs_passing` | l8 | Of his last 8 games, how many have Next Gen Stats' passing aggressiveness: the games `ngs_passing_aggressiveness_l8` averages |
 | `ngs_passing_aggressiveness` | l8 | Next Gen Stats' share of his passes thrown into tight coverage, a game |
+| `prior_games_with_ngs_rushing` | l8 | Of his last 8 games, how many have Next Gen Stats' rushing yards over expected, which start in 2018: the games `ngs_rushing_yards_over_expected_per_carry_l8` averages |
 | `ngs_rushing_yards_over_expected_per_carry` | l8 | Next Gen Stats' rushing yards over expected per carry, a game |
+| `prior_games_with_ngs_receiving` | l8 | Of his last 8 games, how many have Next Gen Stats' receiving separation: the games `ngs_receiving_separation_yards_l8` averages |
 | `ngs_receiving_separation_yards` | l8 | Next Gen Stats' average yards between him and the nearest defender at the catch or incompletion, a game |
-| `ngs_yards_after_catch_over_expected` | l8 | Next Gen Stats' average yards after the catch over expected, a game |
+| `ngs_yards_after_catch_over_expected` | l8 | Next Gen Stats' average yards after the catch over expected, a game. It can rest on fewer games than `prior_games_with_ngs_receiving_l8` counts, as a few Next Gen Stats receiving games have a separation but no yards after the catch over expected |
+| `prior_games_with_pfr_passing` | l8 | Of his last 8 games, how many have Pro Football Reference's pressure rate, which starts in 2018: the games `pfr_passing_pressure_rate_l8` averages |
 | `pfr_passing_pressure_rate` | l8 | Pro Football Reference's times pressured per dropback, a game |
+| `prior_games_with_pfr_rushing` | l8 | Of his last 8 games, how many have Pro Football Reference's yards after contact per carry, which start in 2018: the games `pfr_rushing_yards_after_contact_per_carry_l8` averages |
 | `pfr_rushing_yards_after_contact_per_carry` | l8 | Pro Football Reference's yards after contact per carry, a game |
+| `prior_games_with_pfr_receiving` | l8 | Of his last 8 games, how many have Pro Football Reference's drop rate, which starts in 2018: the games `pfr_receiving_drop_rate_l8` averages |
 | `pfr_receiving_drop_rate` | l8 | Pro Football Reference's drops per target, a game |
 | `draftkings_offense_points` | l1 l3 l8 season ewma | DraftKings Classic offense points a game |
 | `draftkings_offense_points_standard_deviation` | l8 | The sample standard deviation of his DraftKings points over his last 8 games |

@@ -12,6 +12,7 @@ The defenders are on the field for every defensive snap and have no stat lines. 
 week in progress, never a bye. Box scores add up and equal the play-by-play sums, every 2016 injury report row has its
 time, every played team-game has a game status on its injury report, and FTN charts every play of every 2025 game
 played.
+Next Gen Stats leave the rushing yards over expected empty before 2018, as upstream's do.
 
 The cases, by the constant that names them:
 - TRADE: a receiver traded on the Tuesday of 2016 week 9, who stays with his new team in 2025. His old team's chart
@@ -95,7 +96,14 @@ SEASONS = {
     ),
     2025: Season(date(2025, 9, 4), weeks=9, played_weeks=6, bye_weeks=range(5, 10), first_team_on_bye=0),
 }
-FIRST_SEASON_WITH = {"rosters": 2016, "next_gen_stats": 2016, "expected_points": 2016, "pfr": 2018, "ftn": 2022}
+FIRST_SEASON_WITH = {
+    "rosters": 2016,
+    "next_gen_stats": 2016,
+    "rushing_yards_over_expected": 2018,
+    "expected_points": 2016,
+    "pfr": 2018,
+    "ftn": 2022,
+}
 
 TRADE = {"season": 2016, "week": 9, "player": "00-BUFWR2", "from": "BUF", "to": "NYJ"}
 QB_RULED_OUT = {"season": 2016, "week": 9, "team": "PIT", "starter": "00-PITQB1", "backup": "00-PITQB2"}
@@ -891,6 +899,9 @@ NEXT_GEN_STAT_COLUMNS = {
     "avg_expected_yac avg_yac_above_expectation",
 }
 NEXT_GEN_STAT_ROLES = {"passing": "QB1", "rushing": "RB1", "receiving": "WR1"}
+RUSHING_YARDS_OVER_EXPECTED_COLUMNS = (
+    "expected_rush_yards rush_yards_over_expected rush_yards_over_expected_per_att rush_pct_over_expected"
+)
 
 
 def _frame(rows: list[dict[str, object]], schema: dict[str, pl.DataType]) -> pl.DataFrame:
@@ -1359,4 +1370,11 @@ def _next_gen_stats_frame(sides: list[TeamGame], kind: str) -> pl.DataFrame:
         | _columns("season week", WHOLE)
         | _columns(" ".join(columns), REAL)
     )
-    return _frame(rows, schema).with_columns(pl.col(pl.Float64).fill_null(2.7))
+    frame = _frame(rows, schema).with_columns(pl.col(pl.Float64).fill_null(2.7))
+    if kind != "rushing":
+        return frame
+    from_its_first_season = pl.col("season") >= FIRST_SEASON_WITH["rushing_yards_over_expected"]
+    return frame.with_columns(
+        pl.when(from_its_first_season).then(pl.col(column)).alias(column)
+        for column in RUSHING_YARDS_OVER_EXPECTED_COLUMNS.split()
+    )

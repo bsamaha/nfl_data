@@ -292,12 +292,22 @@ _PLAYER_WINDOWED_STATS = (
     _WindowedStat("expected_receptions", "expected_receptions", ("l8",)),
     _WindowedStat("expected_total_touchdowns", "expected_total_touchdowns", ("l8",)),
     _WindowedStat("fantasy_points_over_expected", "fantasy_points_over_expected", ("l8",)),
+    _WindowedStat("prior_games_with_ngs_passing", "ngs_passing_aggressiveness", ("l8",), aggregate="count"),
     _WindowedStat("ngs_passing_aggressiveness", "ngs_passing_aggressiveness", ("l8",)),
+    _WindowedStat(
+        "prior_games_with_ngs_rushing", "ngs_rushing_yards_over_expected_per_carry", ("l8",), aggregate="count"
+    ),
     _WindowedStat("ngs_rushing_yards_over_expected_per_carry", "ngs_rushing_yards_over_expected_per_carry", ("l8",)),
+    _WindowedStat("prior_games_with_ngs_receiving", "ngs_receiving_separation_yards", ("l8",), aggregate="count"),
     _WindowedStat("ngs_receiving_separation_yards", "ngs_receiving_separation_yards", ("l8",)),
     _WindowedStat("ngs_yards_after_catch_over_expected", "ngs_yards_after_catch_over_expected", ("l8",)),
+    _WindowedStat("prior_games_with_pfr_passing", "pfr_passing_pressure_rate", ("l8",), aggregate="count"),
     _WindowedStat("pfr_passing_pressure_rate", "pfr_passing_pressure_rate", ("l8",)),
+    _WindowedStat(
+        "prior_games_with_pfr_rushing", "pfr_rushing_yards_after_contact_per_carry", ("l8",), aggregate="count"
+    ),
     _WindowedStat("pfr_rushing_yards_after_contact_per_carry", "pfr_rushing_yards_after_contact_per_carry", ("l8",)),
+    _WindowedStat("prior_games_with_pfr_receiving", "pfr_receiving_drop_rate", ("l8",), aggregate="count"),
     _WindowedStat("pfr_receiving_drop_rate", "pfr_receiving_drop_rate", ("l8",)),
     _WindowedStat("draftkings_offense_points", "draftkings_offense_points", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat(
@@ -1213,6 +1223,23 @@ _LEAGUE_MEAN_BAND_FLOOR = 0.75
 _SEASON_WINDOW_GAMES_HELD_TO_THE_BAND = 3
 
 
+class _SourceCount(NamedTuple):
+    count: str
+    average: str
+    first_season: int | None = None
+
+
+_SOURCE_COUNTS = (
+    _SourceCount("prior_games_with_expected_fantasy_points_l8", "expected_total_fantasy_points_l8"),
+    _SourceCount("prior_games_with_ngs_passing_l8", "ngs_passing_aggressiveness_l8"),
+    _SourceCount("prior_games_with_ngs_rushing_l8", "ngs_rushing_yards_over_expected_per_carry_l8", 2018),
+    _SourceCount("prior_games_with_ngs_receiving_l8", "ngs_receiving_separation_yards_l8"),
+    _SourceCount("prior_games_with_pfr_passing_l8", "pfr_passing_pressure_rate_l8", 2018),
+    _SourceCount("prior_games_with_pfr_rushing_l8", "pfr_rushing_yards_after_contact_per_carry_l8", 2018),
+    _SourceCount("prior_games_with_pfr_receiving_l8", "pfr_receiving_drop_rate_l8", 2018),
+)
+
+
 def _parquet_column_types(connection: duckdb.DuckDBPyConnection, parquet_path: str) -> dict[str, str]:
     rows = connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{parquet_path}')").fetchall()
     return {str(row[0]): str(row[1]) for row in rows}
@@ -1364,6 +1391,25 @@ def _windows_holding_the_same_games_differ_sql(
         SELECT * FROM ({" UNION ALL ".join(parts)})
         WHERE len(columns_that_differ) > 0
         ORDER BY table_name DESC, rule, game_id, team_or_gsis_id"""
+
+
+def _source_counts_disagreeing_with_their_averages_sql(player_features: str) -> str:
+    def disagrees(source: _SourceCount) -> str:
+        rule = f"({source.average} IS NULL) IS DISTINCT FROM ({source.count} = 0)"
+        rule += f" OR {source.count} > prior_played_games_l8"
+        if source.first_season is not None:
+            rule += f" OR (season < {source.first_season} AND {source.count} > 0)"
+        return f"CASE WHEN {rule} THEN '{source.count}' END"
+
+    return f"""
+        SELECT * FROM (
+            SELECT game_id, gsis_id, season, prior_played_games_l8,
+                   list_filter([{", ".join(disagrees(source) for source in _SOURCE_COUNTS)}],
+                               lambda column_name: column_name IS NOT NULL) AS counts_that_disagree
+            FROM read_parquet('{player_features}')
+        )
+        WHERE len(counts_that_disagree) > 0
+        ORDER BY game_id, gsis_id"""
 
 
 class FeaturesRebuiltBeforeKickoff(NamedTuple):
@@ -1876,6 +1922,24 @@ def build_feature_validation_checks(
             query=_windows_holding_the_same_games_differ_sql(
                 team_features, list(tf_cols), player_features, list(pf_cols)
             ),
+        ),
+        DataCheck(
+            name="features_source_counts_match_their_averages",
+            severity="error",
+            description=(
+                "Each count of a player's last 8 games that have a source's value agrees with the average of that "
+                "value over the same games: it is 0 exactly when the average is empty, and at most the games his "
+                "windows hold (prior_played_games_l8). The count of a source whose values start in a later season "
+                "than the tables, as Pro Football Reference's and Next Gen Stats' rushing yards over expected do, is "
+                "0 on the rows of the seasons before. The counts, with their averages: "
+                + "; ".join(
+                    f"{source.count} with {source.average}"
+                    + ("" if source.first_season is None else f", 0 before {source.first_season}")
+                    for source in _SOURCE_COUNTS
+                )
+                + ". Rows are the rows that fail, with their counts that disagree"
+            ),
+            query=_source_counts_disagreeing_with_their_averages_sql(player_features),
         ),
         DataCheck(
             name="features_per_game_league_means_near_their_median",
