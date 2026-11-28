@@ -1135,6 +1135,20 @@ _GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF = (
     "home_qb_name",
     "away_qb_name",
 )
+_GAME_BETTING_LINE_COLUMNS = (
+    "spread_line",
+    "total_line",
+    "home_implied_total",
+    "away_implied_total",
+    "home_moneyline",
+    "away_moneyline",
+    "home_vig_free_win_probability",
+    "away_vig_free_win_probability",
+    "home_spread_odds",
+    "away_spread_odds",
+    "over_odds",
+    "under_odds",
+)
 # A week whose depth charts still list a player who had joined another team (docs/DATA_VERIFICATION.md 3.4).
 _WEEKS_REBUILT_BEFORE_KICKOFF = ((2016, 9),)
 _PLAYER_COLUMNS_KEPT_FOR_A_CAREER = frozenset(
@@ -1334,9 +1348,12 @@ def _labels_rotated_sql(source_sql: str, columns: Sequence[str]) -> str:
 
 def _game_columns_emptied_before(rebuilt: FeaturesRebuiltBeforeKickoff) -> dict[str, str]:
     from_that_kickoff = f"kickoff_utc >= {rebuilt.first_kickoff_sql}"
-    return dict.fromkeys(_GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF, from_that_kickoff) | {
-        "roof": f"{from_that_kickoff} AND roof IN ('open', 'closed')"
-    }
+    after_that_week = f"(season > {rebuilt.season} OR (season = {rebuilt.season} AND week > {rebuilt.week}))"
+    return (
+        dict.fromkeys(_GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF, from_that_kickoff)
+        | {"roof": f"{from_that_kickoff} AND roof IN ('open', 'closed')"}
+        | dict.fromkeys(_GAME_BETTING_LINE_COLUMNS, after_that_week)
+    )
 
 
 def _write_core_as_it_stood_before(
@@ -1344,8 +1361,9 @@ def _write_core_as_it_stood_before(
 ) -> None:
     """Copy the core tables the feature build reads into `dest_dir` as they stood before `rebuilt.first_kickoff`
     (docs/DATA_VERIFICATION.md 3.4): the schedule lists a game not yet played with no score, weather or referee and a
-    retractable roof empty, and a week's rosters list its game-day inactives `ACT` until the inactive list is
-    announced. Each table is written in the order of its key, as the core writes it.
+    retractable roof empty, and its betting lines only from about a week before it, while a feature may read the lines
+    of its own game only. A week's rosters list its game-day inactives `ACT` until the inactive list is announced.
+    Each table is written in the order of its key, as the core writes it.
     """
     season, week, kickoff = rebuilt.season, rebuilt.week, rebuilt.first_kickoff_sql
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
@@ -1906,7 +1924,8 @@ def build_feature_validation_checks(
                 description=(
                     f"Rebuilt from the core as it stood before the first kickoff of {weeks} (games not yet "
                     "scheduled then left out; from then on no score, weather, referee, quarterbacks who played, "
-                    "retractable roof state, stat lines or plays; no later rosters, injury reports or depth charts; "
+                    "retractable roof state, stat lines or plays; no later rosters, injury reports or depth charts, "
+                    "and no betting lines of a later week's games; "
                     "that week's game-day inactives ACT; and each player label that holds the value of today moved "
                     "to another of its values), both tables equal this build exactly, on every column of the rows of "
                     "games before that week and on every column but the outcomes of that week's rows; and every "
