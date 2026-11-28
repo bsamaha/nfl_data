@@ -365,6 +365,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
             pl.lit(0).alias("defensive_two_point_conv"),
             *[pl.lit(0).alias(name) for name in ("posteam_score", "posteam_score_post")],
             pl.lit(None, dtype=pl.String).alias("fumble_recovery_1_player_id"),
+            pl.lit(None, dtype=pl.String).alias("fumbled_1_team"),
             pl.lit(None, dtype=pl.String).alias("td_team"),
             pl.lit(None, dtype=pl.String).alias("td_player_id"),
             pl.lit(None, dtype=pl.String).alias("interception_player_id"),
@@ -1013,18 +1014,16 @@ def test_a_pfr_id_that_only_a_retired_namesake_holds_puts_no_snaps_on_him(lake: 
     assert player_game.filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
 
 
-def test_snaps_refused_for_a_namesake_reach_the_player_of_that_name_with_a_stat_line(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-    # As with Chris Smith in 2024: players gives a Detroit lineman's PFR id to a tackle who played in 2002, so that
-    # match is refused, and the lineman's own stat line in the game has the same name and no snaps.
-    _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2002)
-    stats_path = lake.clean_file_path("stats_player_week", "stats_player_week_2025.parquet")
+def _give_the_lineman_an_empty_stat_line_and_his_name_in_snap_counts(
+    lake: LakeStore, season: int, game_id: str
+) -> None:
+    stats_path = lake.clean_file_path("stats_player_week", f"stats_player_week_{season}.parquet")
     stats = pl.read_parquet(stats_path)
     counted = words(
         """completions attempts passing_yards passing_tds passing_interceptions carries rushing_yards rushing_tds
         receptions targets receiving_yards receiving_tds"""
     )
-    lineman_line = stats.filter(pl.col("player_id") == "00-KCRB").with_columns(
+    lineman_line = stats.filter((pl.col("player_id") == "00-KCRB") & (pl.col("game_id") == game_id)).with_columns(
         pl.lit("00-KCOL1").alias("player_id"),
         pl.lit("KC OL 1").alias("player_display_name"),
         pl.lit("OL").alias("position"),
@@ -1035,12 +1034,20 @@ def test_snaps_refused_for_a_namesake_reach_the_player_of_that_name_with_a_stat_
     _rewrite_clean(
         lake,
         "snap_counts",
-        "snap_counts_2025.parquet",
+        f"snap_counts_{season}.parquet",
         pl.when(pl.col("pfr_player_id") == "KCOl01")
         .then(pl.lit("KC OL 1"))
         .otherwise(pl.col("player"))
         .alias("player"),
     )
+
+
+def test_snaps_refused_for_a_namesake_reach_the_player_of_that_name_with_a_stat_line(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # As with Chris Smith in 2024: players gives a Detroit lineman's PFR id to a tackle who played in 2002, so that
+    # match is refused, and the lineman's own stat line in the game has the same name and no snaps.
+    _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2002)
+    _give_the_lineman_an_empty_stat_line_and_his_name_in_snap_counts(lake, 2025, GAME_1)
 
     build_core_tables(lake)
 
@@ -1048,6 +1055,75 @@ def test_snaps_refused_for_a_namesake_reach_the_player_of_that_name_with_a_stat_
     lineman = player_game.filter(pl.col("gsis_id") == "00-KCOL1")
     assert lineman.select("has_stat_line", "offense_snaps").rows() == [(True, 60)]
     assert player_game.filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
+
+
+def _play_the_game_again_a_week_later(lake: LakeStore, game_id: str, later_game_id: str) -> None:
+    later_week = int(later_game_id.split("_")[1])
+    for path in sorted(lake.clean_dir.rglob("*.parquet")):
+        frame = pl.read_parquet(path)
+        id_column = next((name for name in ("game_id", "nflverse_game_id") if name in frame.columns), None)
+        if id_column is None:
+            continue
+        later_game = [pl.lit(later_game_id).alias(id_column)]
+        if "week" in frame.columns:
+            later_game.append(pl.lit(later_week, dtype=frame.schema["week"]).alias("week"))
+        later_game += [
+            (pl.col(name).str.to_date() + pl.duration(days=7)).cast(pl.String).alias(name)
+            for name in ("gameday", "game_date")
+            if name in frame.columns
+        ]
+        pl.concat([frame, frame.filter(pl.col(id_column) == game_id).with_columns(later_game)]).write_parquet(path)
+
+
+def test_snaps_under_a_namesakes_pfr_id_before_2016_reach_the_player_of_that_name_in_each_game(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    _move_the_valid_clean_lake_to_2015(lake)
+    _play_the_game_again_a_week_later(lake, "2015_01_KC_OAK", "2015_02_KC_OAK")
+    # As with Tony Washington in 2015: players gives a Jacksonville receiver's PFR id to a rookie linebacker of the
+    # same name, no weekly roster lists either of them, and the receiver has a stat line in only some of his games.
+    _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2015)
+    _give_the_lineman_an_empty_stat_line_and_his_name_in_snap_counts(lake, 2015, "2015_01_KC_OAK")
+
+    build_core_tables(lake)
+
+    player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    lineman = player_game.filter(pl.col("gsis_id") == "00-KCOL1").sort("game_id")
+    assert lineman.select("game_id", "has_stat_line", "offense_snaps").rows() == [
+        ("2015_01_KC_OAK", True, 60),
+        ("2015_02_KC_OAK", False, 60),
+    ]
+    assert player_game.filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
+
+
+def test_a_later_game_leaves_the_player_game_rows_of_an_earlier_game_unchanged(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    _move_the_valid_clean_lake_to_2015(lake)
+    # As with Chris Williams in 2014: players gives the lineman no PFR id, no weekly roster lists him, and his only
+    # stat line of the season comes in a game after his first snaps.
+    _rewrite_clean(
+        lake,
+        "players",
+        "players.parquet",
+        pl.when(pl.col("gsis_id") == "00-KCOL1")
+        .then(pl.lit(None, dtype=pl.String))
+        .otherwise(pl.col("pfr_id"))
+        .alias("pfr_id"),
+    )
+    build_core_tables(lake)
+    first_game_rows = (
+        pl.read_parquet(lake.core_dir / "player_game.parquet")
+        .filter(pl.col("game_id") == "2015_01_KC_OAK")
+        .sort("gsis_id")
+    )
+
+    _play_the_game_again_a_week_later(lake, "2015_01_KC_OAK", "2015_02_KC_OAK")
+    _give_the_lineman_an_empty_stat_line_and_his_name_in_snap_counts(lake, 2015, "2015_02_KC_OAK")
+    build_core_tables(lake)
+
+    player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    assert player_game.filter(pl.col("game_id") == "2015_01_KC_OAK").sort("gsis_id").equals(first_game_rows)
+    lineman = player_game.filter(pl.col("gsis_id") == "00-KCOL1")
+    assert lineman.select("game_id", "has_stat_line", "offense_snaps").rows() == [("2015_02_KC_OAK", True, 60)]
 
 
 def test_injury_report_times_through_2020_are_read_as_pacific_clock_time(lake: LakeStore):
@@ -1612,6 +1688,75 @@ def test_fumble_recovery_td_split_and_points_allowed_excluding_offense(lake: Lak
     assert lv_team["points_allowed_excluding_offense"] == 27
 
 
+def test_build_core_publishes_a_touchdown_returned_after_the_kicking_teams_fumble(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    _rewrite_clean(
+        lake,
+        "schedules",
+        "games.parquet",
+        pl.when(pl.col("game_id") == GAME_1).then(pl.lit(27)).otherwise(pl.col("away_score")).alias("away_score"),
+    )
+    _rewrite_clean(
+        lake,
+        "stats_team_week",
+        "stats_team_week_2025.parquet",
+        pl.when((pl.col("game_id") == GAME_1) & (pl.col("team") == "KC"))
+        .then(pl.lit(1))
+        .otherwise(pl.col("fumble_recovery_tds"))
+        .alias("fumble_recovery_tds"),
+    )
+    _rewrite_clean(
+        lake,
+        "stats_player_week",
+        "stats_player_week_2025.parquet",
+        pl.when((pl.col("game_id") == GAME_1) & (pl.col("player_id") == "00-KCRB"))
+        .then(pl.lit(1))
+        .otherwise(pl.col("fumble_recovery_tds"))
+        .alias("fumble_recovery_tds"),
+    )
+    pbp_path = lake.clean_file_path("pbp", "play_by_play_2025.parquet")
+    plays = pl.read_parquet(pbp_path)
+    blocked_punt_returned_after_the_punters_fumble = plays.head(1).with_columns(
+        pl.lit(5.0).alias("play_id"),
+        pl.lit(5.0).alias("order_sequence"),
+        pl.lit("LV").alias("posteam"),
+        pl.lit("KC").alias("defteam"),
+        pl.lit("punt").alias("play_type"),
+        pl.lit(0.0).alias("qb_dropback"),
+        pl.lit(None, dtype=pl.String).alias("passer_player_id"),
+        pl.lit(0.0).alias("passing_yards"),
+        pl.lit(0, dtype=plays.schema["pass_touchdown"]).alias("pass_touchdown"),
+        pl.lit(1, dtype=plays.schema["touchdown"]).alias("touchdown"),
+        pl.lit(1, dtype=plays.schema["fumble"]).alias("fumble"),
+        pl.lit("LV").alias("fumbled_1_team"),
+        pl.lit("00-KCRB").alias("fumble_recovery_1_player_id"),
+        pl.lit("KC").alias("td_team"),
+        pl.lit("00-KCRB").alias("td_player_id"),
+        pl.lit(14.0).alias("total_home_score"),
+        pl.lit(27.0).alias("total_away_score"),
+    )
+    pl.concat([plays, blocked_punt_returned_after_the_punters_fumble]).write_parquet(pbp_path)
+
+    build_core_tables(lake)
+
+    kc_team = (
+        pl.read_parquet(lake.core_dir / "team_game.parquet")
+        .filter((pl.col("game_id") == GAME_1) & (pl.col("team") == "KC"))
+        .row(0, named=True)
+    )
+    kc_returner = (
+        pl.read_parquet(lake.core_dir / "player_game.parquet")
+        .filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-KCRB"))
+        .row(0, named=True)
+    )
+    for row in (kc_team, kc_returner):
+        assert (
+            row["fumble_recovery_tds"],
+            row["offensive_fumble_recovery_tds"],
+            row["defensive_fumble_recovery_tds"],
+        ) == (1, 0, 0)
+
+
 def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: LakeStore):
     _populate_valid_clean_lake(lake)
 
@@ -1784,11 +1929,15 @@ def test_recent_missing_game_defers_core_build_and_leaves_published_core_untouch
 
 
 @pytest.mark.usefixtures("built_lake")
-def test_build_core_fails_on_a_game_ftn_lacks_after_60_days_and_verify_judges_as_of_the_build(lake: LakeStore):
+def test_build_core_fails_on_a_game_ftn_lacks_after_60_days_and_verify_judges_as_of_the_day_the_build_started(
+    lake: LakeStore,
+):
     ftn_path = lake.clean_file_path("ftn_charting", "ftn_charting_2025.parquet")
     pl.read_parquet(ftn_path).filter(pl.col("nflverse_game_id") != GAME_2).write_parquet(ftn_path)
 
     assert build_core_tables(lake, as_of_date=date(2026, 4, 9)).published
+    published_after_midnight = {"run_id": "core_20260409T235930Z_0000", "built_at": "2026-04-10T00:01:10Z"}
+    lake.save_core_state(lake.load_core_state().model_copy(update=published_after_midnight))
     assert verify_core_tables(lake) == (9, [])
 
     published_hashes = _hash_core_files(lake)
@@ -2369,9 +2518,8 @@ def test_quality_report_separates_all_era_since_2016_and_latest_season_null_rate
     assert player_profile.null_rates_latest_season == {}
 
 
-def test_quality_report_handles_pre_2016_lake_without_recent_rows(lake: LakeStore):
-    _populate_valid_clean_lake(lake)
-
+def _move_the_valid_clean_lake_to_2015(lake: LakeStore) -> None:
+    """The valid clean lake's two games, played in 2015 as `2015_01_KC_OAK` and `2015_22_LAR_BUF`."""
     sched_path = lake.clean_file_path("schedules", "games.parquet")
     pl.read_parquet(sched_path).with_columns(
         pl.when(pl.col("game_id") == GAME_1)
@@ -2428,6 +2576,11 @@ def test_quality_report_handles_pre_2016_lake_without_recent_rows(lake: LakeStor
     for ngs_name in ("ngs_passing", "ngs_rushing", "ngs_receiving"):
         ngs_path = lake.clean_file_path(ngs_name, f"{ngs_name}.parquet")
         pl.read_parquet(ngs_path).clear().write_parquet(ngs_path)
+
+
+def test_quality_report_handles_pre_2016_lake_without_recent_rows(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    _move_the_valid_clean_lake_to_2015(lake)
 
     build_core_tables(lake)
     report = lake.load_quality_report()

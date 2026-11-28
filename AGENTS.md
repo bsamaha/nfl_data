@@ -13,6 +13,7 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 - All folders share one git history, so a commit made in one is visible at once in the others. Your folder's files do not change when `master` does.
 - `master` is checked out in the main checkout, so `git switch master` fails in a worktree. Do not work around that by moving to another folder.
 - Start each task on a new branch from the latest `master`: `git switch -c gemini/<task> master` (or `claude/<task>`). To continue a task after `master` moved, run `git merge master` first.
+- Code older than the code that wrote a state file (`core_state.json`, `features_state.json`, a snapshot's `snapshot.json`) reads it as damaged, or the tables it records as built by other code, and its `sync` then rebuilds the core and feature tables with the older rules. Merge `master` before you run `nfl_lake` against the real lake.
 - When asked to review recent commits, review `master` (`git log master`) or the branch the user names, not your own folder's branch.
 - The commit hook refuses commits on `master`. Merging into `master`, pushing and deleting a branch each need the user's go-ahead.
 - Commit your own work before you stop or hand off. The body says what changed and why, then a `Checked:` line names what you ran. End with a `Co-Authored-By:` trailer that names you and your model, so a reader can tell which agent wrote what.

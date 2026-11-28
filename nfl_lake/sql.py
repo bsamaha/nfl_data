@@ -148,8 +148,11 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
 
     Each row keeps its `pfr_id`, which PFR advanced stats also key on. Because upstream `players.pfr_id` reuses a few
     ids across namesakes and opponent rosters can collide, resolution prefers that week's own-team roster, gates
-    `player.pfr_id` on career span, third-team roster listings, and OL/defense mismatches, then falls back
-    to unique same-team name matches in game stats or that week's roster (section 2.8 of docs/DATA_VERIFICATION.md).
+    `player.pfr_id` on career span, third-team roster listings, OL/defense mismatches and, for a player on no roster
+    that week, a namesake with the team's stat lines that season up to that game where he has none for either team,
+    then falls back to unique same-team name matches in game stats or that week's roster, and last to the player that
+    the PFR id's rows of the team's earlier games that season name. No step reads a later game, so a later game never
+    changes which player a row goes to (section 2.8 of docs/DATA_VERIFICATION.md).
 
     Each row also keeps the `position` snap_counts lists the player at in that game.
     """
@@ -183,6 +186,11 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
             GROUP BY season, week, team, pfr_id
             HAVING count(DISTINCT gsis_id) = 1
         ),
+        stat_line AS (
+            SELECT DISTINCT season, week, {normalize_franchise_code_sql("team")} AS team, player_id, player_display_name
+            FROM read_parquet('{player_stats}')
+            WHERE player_id IS NOT NULL
+        ),
         named AS (
         SELECT listing.*,
                coalesce(
@@ -208,6 +216,18 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
                                      listing.season >= {STRICT_MIN_SEASON}
                                      AND listing.position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
                                      AND p.career_position IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
+                                 )
+                                 AND (
+                                     EXISTS (
+                                         SELECT 1 FROM stat_line t
+                                         WHERE t.season = listing.season AND t.week <= listing.week
+                                           AND t.player_id = p.gsis_id AND t.team IN (listing.team, listing.opponent)
+                                     )
+                                     OR NOT EXISTS (
+                                         SELECT 1 FROM stat_line t
+                                         WHERE t.season = listing.season AND t.week <= listing.week
+                                           AND t.team = listing.team AND t.player_display_name = listing.snap_name
+                                     )
                                  )
                              )
                          )
@@ -252,9 +272,35 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
               )
             QUALIFY count(*) OVER (PARTITION BY a.game_id, a.pfr_id) = 1
                 AND count(*) OVER (PARTITION BY a.game_id, r.gsis_id) = 1
+        ),
+        after_roster AS (
+            SELECT after_stat.* EXCLUDE (player_id, resolved_player_id),
+                   coalesce(after_stat.resolved_player_id, rescued_roster.player_id) AS player_id
+            FROM after_stat
+            LEFT JOIN rescued_roster USING (game_id, pfr_id)
+        ),
+        player_of_pfr_id_in_earlier_games AS (
+            SELECT a.game_id, a.pfr_id, a.season, a.week, min(earlier.player_id) AS player_id
+            FROM after_roster a
+            JOIN after_roster earlier
+              ON earlier.season = a.season AND earlier.week < a.week
+             AND earlier.team = a.team AND earlier.pfr_id = a.pfr_id
+            WHERE a.player_id IS NULL AND earlier.player_id IS NOT NULL
+            GROUP BY a.game_id, a.pfr_id, a.season, a.week
+            HAVING count(DISTINCT earlier.player_id) = 1
+        ),
+        rescued_by_pfr_id AS (
+            SELECT known.game_id, known.pfr_id, known.player_id
+            FROM player_of_pfr_id_in_earlier_games known
+            WHERE NOT EXISTS (
+                  SELECT 1 FROM after_roster other WHERE other.game_id = known.game_id AND other.player_id = known.player_id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM roster r WHERE r.season = known.season AND r.week = known.week AND r.gsis_id = known.player_id
+              )
         )
-        SELECT after_stat.* EXCLUDE (snap_name, player_id, resolved_player_id),
-               coalesce(after_stat.resolved_player_id, rescued_roster.player_id) AS player_id
-        FROM after_stat
-        LEFT JOIN rescued_roster USING (game_id, pfr_id)
+        SELECT after_roster.* EXCLUDE (snap_name, player_id),
+               coalesce(after_roster.player_id, rescued_by_pfr_id.player_id) AS player_id
+        FROM after_roster
+        LEFT JOIN rescued_by_pfr_id USING (game_id, pfr_id)
     """

@@ -386,6 +386,7 @@ def build_upstream_mirror(upstream_dir: Path, catalog_path: Path) -> None:
             pl.lit(0).alias("defensive_two_point_conv"),
             *[pl.lit(0).alias(name) for name in ("posteam_score", "posteam_score_post")],
             pl.lit(None, dtype=pl.String).alias("fumble_recovery_1_player_id"),
+            pl.lit(None, dtype=pl.String).alias("fumbled_1_team"),
             pl.lit(None, dtype=pl.String).alias("td_team"),
             pl.lit(None, dtype=pl.String).alias("td_player_id"),
             pl.lit(None, dtype=pl.String).alias("interception_player_id"),
