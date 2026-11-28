@@ -1427,6 +1427,38 @@ def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and
     )
 
 
+def test_a_weekly_roster_pulled_before_the_cut_to_53_gives_candidates_from_the_depth_chart_only(
+    league_build: LeagueBuild,
+):
+    """README: a weekly roster listing 64 or more players ACT or INA is a preseason roster, as most of upstream's
+    2016 week-1 rosters are, and its team-week's candidates are the players on the game's depth chart, so the skill
+    players cut before week 2 have no rows."""
+    case = fake_league.PRESEASON_CUTS
+    week_rows = read_features(league_build.lake, "player_game_features").filter(
+        (pl.col("season") == case["season"]) & (pl.col("week") == case["week"])
+    )
+    charted = {
+        (team, gsis_id)
+        for team in fake_league.TEAMS
+        for gsis_id in fake_league.skill_players(case["season"], case["week"], team)
+    }
+    assert set(week_rows.select("team", "gsis_id").iter_rows()) == charted
+
+    cut_players = [fake_league.player_id(team, role) for team in fake_league.TEAMS for role in case["skill_roles"]]
+    cut_rows = read_features(league_build.lake, "player_game_features").filter(pl.col("gsis_id").is_in(cut_players))
+    assert cut_rows.height == 0
+
+
+def test_a_candidate_whom_no_core_table_names_has_an_empty_full_name(league_build: LeagueBuild):
+    """full_name is the player's name in core.player, else on the game's depth chart, and empty when neither names
+    him (docs/SOURCE_INVENTORY.md): the build once wrote his gsis_id there."""
+    rows = read_features(league_build.lake, "player_game_features")
+    his_rows = rows.filter(pl.col("gsis_id") == fake_league.NOT_IN_PLAYERS["player"])
+    assert his_rows.height > 0
+    assert his_rows["full_name"].to_list() == [None] * his_rows.height
+    assert rows.filter(pl.col("full_name") == pl.col("gsis_id")).height == 0
+
+
 def test_a_game_day_inactive_is_on_the_active_roster_and_scores_nothing(league_build: LeagueBuild):
     inactive_ids = [fake_league.player_id(team, fake_league.GAME_DAY_INACTIVE) for team in fake_league.TEAMS]
     played_team_games_with_rosters = sum(
@@ -1476,6 +1508,46 @@ def test_the_injury_report_flag_is_false_on_the_games_whose_report_is_not_out(le
         assert flags.rows() == [(False, [False]), (True, [True])]
 
 
+def _team_games_of_the_week_from(season: int, week: int, kickoff_utc: datetime) -> set[tuple[str, str]]:
+    return {
+        (game.game_id, team)
+        for game in fake_league.schedule()
+        if (game.season, game.week) == (season, week) and game.kickoff_utc >= kickoff_utc
+        for team in (game.home, game.away)
+    }
+
+
+def test_games_not_yet_played_have_rows_once_both_teams_rosters_for_their_week_are_out(
+    league_build: LeagueBuild, latest_season_start: list[LeagueAsItStood]
+):
+    """README 'Games not yet played': a game not yet played has rows once both teams' weekly rosters for its week are
+    published, and the league lists rosters for the played weeks and the week in progress and never for a bye, so
+    the games not yet played that have rows are those of the week in progress: none of a team on its bye
+    (the league before week 7) or of the two teams that played the season's opener (the league cut after it). The
+    receiver on reserve from week 6, whom the snapshots keep listing, has no row from then on."""
+    season, config = max(fake_league.SEASONS.items())
+    week_in_progress = config.played_weeks + 1
+    first_kickoff = min(
+        game.kickoff_utc for game in fake_league.schedule() if (game.season, game.week) == (season, week_in_progress)
+    )
+    states = [(league_build.lake, week_in_progress, first_kickoff)]
+    states += [(build.lake, 1, build.kickoff_utc) for build in latest_season_start]
+    for state_lake, week, kickoff_utc in states:
+        for table_name in FEATURE_TABLE_NAMES:
+            unplayed = read_features(state_lake, table_name).filter(~pl.col("is_played"))
+            assert set(unplayed.select("game_id", "team").iter_rows()) == _team_games_of_the_week_from(
+                season, week, kickoff_utc
+            )
+
+    case = fake_league.ON_RESERVE
+    his_rows = read_features(league_build.lake, "player_game_features").filter(
+        (pl.col("gsis_id") == case["player"])
+        & (pl.col("season") == case["season"])
+        & (pl.col("week") >= case["from_week"])
+    )
+    assert his_rows.height == 0
+
+
 def _roof_type_of_the_stadium(game: fake_league.Game) -> str:
     if game.home in fake_league.RETRACTABLE_ROOF:
         return "retractable"
@@ -1486,7 +1558,9 @@ def test_roof_type_is_the_stadiums_whether_or_not_the_game_was_played(league_bui
     """The schedule says whether a retractable roof was open or closed only once the game is played
     (docs/DATA_VERIFICATION.md 2.13)."""
     roof_types = {
-        (game.game_id, _roof_type_of_the_stadium(game)) for game in fake_league.schedule() if game.season >= 2016
+        (game.game_id, _roof_type_of_the_stadium(game))
+        for game in fake_league.schedule()
+        if game.season >= 2016 and game.week <= fake_league.SEASONS[game.season].roster_weeks
     }
     team_rows = read_features(league_build.lake, "team_game_features")
     player_rows = read_features(league_build.lake, "player_game_features")
@@ -1528,7 +1602,7 @@ def test_a_game_at_a_neutral_site_is_a_home_game_for_neither_team(league_build: 
     neutral_game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
     team_rows = read_features(league_build.lake, "team_game_features")
     at_home = team_rows.filter(pl.col("is_designated_home") & ~pl.col("is_neutral_site"))
-    other_games = {game.game_id for game in fake_league.schedule() if game.season >= 2016} - {neutral_game.game_id}
+    other_games = set(team_rows["game_id"]) - {neutral_game.game_id}
     assert sorted(at_home["game_id"]) == sorted(other_games)
     is_that_game = pl.col("game_id") == neutral_game.game_id
     for features in (team_rows, read_features(league_build.lake, "player_game_features")):

@@ -1,8 +1,10 @@
 """Build the pre-kickoff Classic feature and target tables into `data/features/`, gated by publish-time checks.
 
 Tables built from `data/core/` (`2015` lookback buffer + `2016+` published rows) and `catalog/draftkings.yml`:
-- `team_game_features.parquet`    key: game_id, team (2 rows per 2016+ game; Classic DST + team/matchup context)
-- `player_game_features.parquet`  key: game_id, gsis_id (pre-kickoff 53-man + depth-chart QB/RB/WR/TE candidates)
+- `team_game_features.parquet`    key: game_id, team (2 rows per played 2016+ game and per game not yet played whose
+  two teams' weekly rosters for its week are published; Classic DST + team/matchup context)
+- `player_game_features.parquet`  key: game_id, gsis_id (pre-kickoff 53-man + depth-chart QB/RB/WR/TE candidates of
+  the games whose two teams' weekly rosters for their week are published)
 
 Every table is built into `_staging/<run_id>/features/` first. Only if every `error` check passes is that folder
 published, by two renames (`features/` to `_features_backup/`, then the staged folder to `features/`), and recorded in
@@ -160,6 +162,18 @@ _DROPBACKS_BY_PASSER_SQL = f"""
             WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.passer_id IS NOT NULL
               AND coalesce(pl.qb_dropback, 0) = 1 AND coalesce(pl.two_point_attempt, 0) = 0
             GROUP BY pl.game_id, pl.passer_id"""
+_GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL = """
+            SELECT team_game.game_id
+            FROM team_games team_game
+            JOIN (
+                SELECT DISTINCT season, week, team
+                FROM core.player_week_availability
+                WHERE roster_status IS NOT NULL
+            ) roster_team_week USING (season, week, team)
+            GROUP BY team_game.game_id
+            HAVING count(*) = 2"""
+# Upstream pulled most 2016 week-1 weekly rosters before the cut to 53 (docs/DATA_VERIFICATION.md 3.4).
+_PRESEASON_ACTIVE_ROSTER_SIZE = 64
 
 
 def _recent_games_weighted_average_sql(value: str) -> str:
@@ -408,6 +422,7 @@ def _build_team_game_features_table(
 
     query = f"""
         WITH team_games AS ({_TEAM_GAMES_SQL}),
+        rostered_games AS ({_GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL}),
         dc_qbs AS (
             SELECT
                 gdc.game_id,
@@ -667,6 +682,7 @@ def _build_team_game_features_table(
             ASOF LEFT JOIN qb_rolling qb_history
               ON qb_history.gsis_id = eqb.expected_starting_qb_id AND qb_history.kickoff_utc < sched.kickoff_utc
             WHERE sched.season >= {STRICT_MIN_SEASON}
+              AND (sched.is_played OR sched.game_id IN (SELECT game_id FROM rostered_games))
         )
         SELECT
             oc.*,
@@ -715,6 +731,12 @@ def _build_player_game_features_table(
 
     query = f"""
         WITH team_games AS ({_TEAM_GAMES_SQL}),
+        rostered_games AS ({_GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL}),
+        rostered_team_games AS (
+            SELECT *
+            FROM team_games
+            WHERE season >= {STRICT_MIN_SEASON} AND game_id IN (SELECT game_id FROM rostered_games)
+        ),
         played_team_seq AS (
             SELECT
                 game_id,
@@ -749,20 +771,24 @@ def _build_player_game_features_table(
                 ORDER BY gdc.depth_rank, gdc.pos_slot, gdc.depth_position
             ) = 1
         ),
-        pwa_team_weeks AS (
-            SELECT DISTINCT season, week, team
+        weekly_roster_sizes AS (
+            SELECT season, week, team, count(*) FILTER (WHERE roster_status IN ('ACT', 'INA')) AS active_roster_size
             FROM core.player_week_availability
+            GROUP BY season, week, team
         ),
         candidate_keys AS (
             SELECT tg.game_id, tg.team, pwa.gsis_id
-            FROM (SELECT game_id, season, week, team FROM team_games WHERE season >= {STRICT_MIN_SEASON}) tg
+            FROM rostered_team_games tg
+            JOIN weekly_roster_sizes roster_size
+              ON roster_size.season = tg.season AND roster_size.week = tg.week AND roster_size.team = tg.team
             JOIN core.player_week_availability pwa
               ON pwa.season = tg.season AND pwa.week = tg.week AND pwa.team = tg.team
-            WHERE pwa.roster_position IN ('QB', 'RB', 'WR', 'TE')
+            WHERE roster_size.active_roster_size < {_PRESEASON_ACTIVE_ROSTER_SIZE}
+              AND pwa.roster_position IN ('QB', 'RB', 'WR', 'TE')
               AND pwa.roster_status IN ('ACT', 'INA')
             UNION
             SELECT tg.game_id, tg.team, dc.gsis_id
-            FROM (SELECT game_id, season, week, team FROM team_games WHERE season >= {STRICT_MIN_SEASON}) tg
+            FROM rostered_team_games tg
             JOIN dc_skill dc
               ON dc.game_id = tg.game_id AND dc.team = tg.team
             LEFT JOIN core.player_week_availability pwa
@@ -786,10 +812,7 @@ def _build_player_game_features_table(
                     CASE WHEN pwa.roster_position IN ('QB', 'RB', 'WR', 'TE') THEN pwa.roster_position END,
                     dc.depth_chart_classic_position
                 ) AS classic_position,
-                CASE
-                    WHEN ptw.team IS NULL OR pwa.roster_status IN ('ACT', 'INA') THEN true
-                    ELSE false
-                END AS on_active_roster,
+                coalesce(pwa.roster_status IN ('ACT', 'INA'), false) AS on_active_roster,
                 pwa.report_status,
                 pwa.practice_status,
                 coalesce(pwa.practice_primary_injury = 'Not injury related - resting player', false) AS is_resting_veteran,
@@ -799,8 +822,6 @@ def _build_player_game_features_table(
                 dc.depth_chart_full_name
             FROM candidate_keys ck
             JOIN team_games tg ON tg.game_id = ck.game_id AND tg.team = ck.team
-            LEFT JOIN pwa_team_weeks ptw
-              ON ptw.season = tg.season AND ptw.week = tg.week AND ptw.team = tg.team
             LEFT JOIN core.player_week_availability pwa
               ON pwa.season = tg.season AND pwa.week = tg.week
              AND pwa.team = tg.team AND pwa.gsis_id = ck.gsis_id
@@ -1000,7 +1021,7 @@ def _build_player_game_features_table(
                 tg.week,
                 tg.kickoff_utc,
                 team_seq.team_played_seq AS last_team_seq
-            FROM (SELECT * FROM team_games WHERE season >= {STRICT_MIN_SEASON}) tg
+            FROM rostered_team_games tg
             ASOF LEFT JOIN played_team_seq team_seq
               ON team_seq.team = tg.team AND team_seq.kickoff_utc < tg.kickoff_utc
         ),
@@ -1034,8 +1055,6 @@ def _build_player_game_features_table(
                 plc.contributor_carry_share_l4,
                 plc.contributor_offense_snap_share_l4
             FROM prior_l4_contributors plc
-            JOIN pwa_team_weeks ptw
-              ON ptw.season = plc.season AND ptw.week = plc.week AND ptw.team = plc.team
             LEFT JOIN core.player_week_availability pwa
               ON pwa.season = plc.season AND pwa.week = plc.week
              AND pwa.team = plc.team AND pwa.gsis_id = plc.gsis_id
@@ -1076,7 +1095,7 @@ def _build_player_game_features_table(
         SELECT
             c.game_id,
             c.gsis_id,
-            coalesce(p.full_name, c.depth_chart_full_name, c.gsis_id) AS full_name,
+            coalesce(p.full_name, c.depth_chart_full_name) AS full_name,
             c.season,
             c.week,
             c.game_type,
@@ -1206,6 +1225,13 @@ def _build_player_game_features_table(
 
 
 _FORBIDDEN_FEATURE_COLUMNS = frozenset({"career_position", "latest_team", "years_of_experience"})
+_UNPLAYED_TEAM_GAMES_SQL = "\n                    UNION ALL".join(
+    f"""
+                    SELECT game_id, season, week, kickoff_utc, {side}_team AS team
+                    FROM core.game
+                    WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NULL"""
+    for side in ("home", "away")
+)
 _GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF = (
     "home_score",
     "away_score",
@@ -1255,6 +1281,10 @@ _PLAYER_COLUMNS_KEPT_FOR_A_CAREER = frozenset(
 _PLAYER_GAME_LABELS_OF_TODAY = ("career_position", "position_group", "headshot_url")
 _OUTCOME_COLUMNS = frozenset({"is_played", "in_player_game"})
 _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS = frozenset({"report_status", "practice_status"})
+_BETTING_LINE_COLUMNS = frozenset(
+    {"favored_by", "total_line", "team_implied_total", "opponent_implied_total", "team_vig_free_win_probability"}
+)
+_FEWEST_NEXT_GAMES_JUDGED = 18
 _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
     {
         "def_draftkings_dst_points_per_game_l3",
@@ -1358,7 +1388,8 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
         columns = [
             column
             for column in _parquet_column_types(connection, table_path)
-            if not _is_outcome_column(column) and column not in _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS
+            if not _is_outcome_column(column)
+            and column not in _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS | _BETTING_LINE_COLUMNS
         ]
         filled_by_group.append(
             f"""
@@ -1419,8 +1450,9 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
         SELECT table_name, column_name, reference_rows, round(reference_fill, 3) AS reference_fill,
                next_game_rows, round(next_game_fill, 3) AS next_game_fill
         FROM compared
-        WHERE (reference_fill >= 0.5 AND next_game_fill < reference_fill - 0.10)
-           OR (reference_fill >= 0.05 AND reference_fill < 0.5 AND next_game_fill < 0.5 * reference_fill)
+        WHERE ((reference_fill >= 0.5 AND next_game_fill < reference_fill - 0.10)
+               OR (reference_fill >= 0.05 AND reference_fill < 0.5 AND next_game_fill < 0.5 * reference_fill))
+          AND (SELECT count(*) FROM next_games) >= {_FEWEST_NEXT_GAMES_JUDGED}
         ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name"""
 
 
@@ -1869,7 +1901,10 @@ def build_feature_validation_checks(
         DataCheck(
             name="features_offensive_snap_takers_on_active_roster",
             severity="error",
-            description="In each season with >= 200 played player_game_features rows, at most 0.5% of them have on_active_roster false and an offensive snap (core.player_game.offense_snaps > 0)",
+            description=(
+                "In each season with >= 600 played player_game_features rows, more than a week's, at most 0.5% of "
+                "them have on_active_roster false and an offensive snap (core.player_game.offense_snaps > 0)"
+            ),
             query=f"""
                 SELECT pf.season, count(*) AS played_rows,
                        count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false))
@@ -1878,7 +1913,7 @@ def build_feature_validation_checks(
                 LEFT JOIN core.player_game pg USING (game_id, gsis_id)
                 WHERE pf.is_played
                 GROUP BY pf.season
-                HAVING count(*) >= 200
+                HAVING count(*) >= 600
                    AND count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false)) > 0.005 * count(*)
             """,
         ),
@@ -1942,9 +1977,132 @@ def build_feature_validation_checks(
                 "half, on at least half their share. So a column that the games to come lack, as one from a source "
                 "with no file for the season in progress does, fails. The outcomes (target_*, is_played and "
                 "in_player_game) are left out, and so are report_status and practice_status, which fill as the "
-                "week's injury reports come out. Rows are the columns that fail, with both shares"
+                "week's injury reports come out, and the betting lines ("
+                + ", ".join(sorted(_BETTING_LINE_COLUMNS))
+                + "), which the schedule can take off a game after listing them. The next games are judged only "
+                f"when {_FEWEST_NEXT_GAMES_JUDGED} or more teams have one: once a week's Sunday early games are over, "
+                "and in the postseason, fewer nearly always do, and one game's own empty values, such as a new "
+                "starting quarterback's rates, move a column's share past the margin (docs/DATA_VERIFICATION.md 3.4). "
+                "Rows are the columns that fail, with both shares"
             ),
             query=_columns_filled_less_on_next_games_sql(connection, features_dir),
+        ),
+        DataCheck(
+            name="features_unplayed_rows_are_each_teams_next_game",
+            severity="warn",
+            description=(
+                "Every row of either table with is_played false is of its team's next game, the team's earliest "
+                "2016+ core.game game with no final score, as a game not yet played has rows only once both teams' "
+                "weekly rosters for its week are published. Rows are the team-games of other games, with their row "
+                "counts in each table, as when a week's rosters come out while a team still has a game of the week "
+                "before to play, or when a postponed game stays in the schedule"
+            ),
+            query=f"""
+                WITH unplayed_team_games AS ({_UNPLAYED_TEAM_GAMES_SQL}),
+                next_games AS (
+                    SELECT team, game_id
+                    FROM unplayed_team_games
+                    QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1
+                ),
+                unplayed_rows AS (
+                    SELECT 'team_game_features' AS table_name, game_id, team, count(*) AS row_count
+                    FROM read_parquet('{team_features}')
+                    WHERE NOT is_played
+                    GROUP BY ALL
+                    UNION ALL
+                    SELECT 'player_game_features', game_id, team, count(*)
+                    FROM read_parquet('{player_features}')
+                    WHERE NOT is_played
+                    GROUP BY ALL
+                )
+                SELECT unplayed_rows.*, next_games.game_id AS next_game_id
+                FROM unplayed_rows
+                LEFT JOIN next_games USING (team)
+                WHERE next_games.game_id IS DISTINCT FROM unplayed_rows.game_id
+                ORDER BY unplayed_rows.game_id, unplayed_rows.team, unplayed_rows.table_name DESC
+            """,
+        ),
+        DataCheck(
+            name="features_each_game_of_the_earliest_unplayed_week_has_rows",
+            severity="warn",
+            description=(
+                "Each 2016+ core.game game with no final score in the week of the earliest such game has both teams' "
+                "rows in team_game_features and in player_game_features. Rows are the team-games that lack them, as "
+                "before that week's rosters are published: from the week before's last game until upstream adds the "
+                "rosters, and between a season's schedule and its week-1 rosters"
+            ),
+            query=f"""
+                WITH unplayed_team_games AS ({_UNPLAYED_TEAM_GAMES_SQL}),
+                team_games_of_the_week AS (
+                    SELECT game_id, season, week, team
+                    FROM unplayed_team_games
+                    JOIN (
+                        SELECT season, week FROM unplayed_team_games ORDER BY kickoff_utc, game_id LIMIT 1
+                    ) earliest_week USING (season, week)
+                ),
+                team_rows AS (
+                    SELECT game_id, team, count(*) AS team_rows FROM read_parquet('{team_features}') GROUP BY ALL
+                ),
+                player_rows AS (
+                    SELECT game_id, team, count(*) AS player_rows FROM read_parquet('{player_features}') GROUP BY ALL
+                )
+                SELECT season, week, game_id, team, coalesce(team_rows, 0) AS team_rows,
+                       coalesce(player_rows, 0) AS player_rows
+                FROM team_games_of_the_week
+                LEFT JOIN team_rows USING (game_id, team)
+                LEFT JOIN player_rows USING (game_id, team)
+                WHERE team_rows IS NULL OR player_rows IS NULL
+                ORDER BY game_id, team
+            """,
+        ),
+        DataCheck(
+            name="features_candidates_per_team_game_in_range",
+            severity="error",
+            description=(
+                "Every played team-game of team_game_features, and each team's next game (its earliest row with "
+                "is_played false), has 0.6 to 1.5 times the median number of player_game_features rows of those "
+                "team-games, and every (season, week) with 20 or more of them averages 14 to 18 rows a team-game, "
+                "about the 16 skill players a team carries, so candidates taken from a roster pulled before the cut "
+                "to 53, as upstream's 2016 week-1 rosters were, fail (docs/DATA_VERIFICATION.md 3.4). Rows are the "
+                "team-games outside that range and the weeks outside that average, with their counts"
+            ),
+            query=f"""
+                WITH team_games AS (
+                    SELECT game_id, team, season, week, kickoff_utc, is_played
+                    FROM read_parquet('{team_features}')
+                ),
+                next_games AS (
+                    SELECT game_id, team, season, week
+                    FROM team_games
+                    WHERE NOT is_played
+                    QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1
+                ),
+                checked_team_games AS (
+                    SELECT game_id, team, season, week FROM team_games WHERE is_played
+                    UNION ALL
+                    SELECT game_id, team, season, week FROM next_games
+                ),
+                candidate_counts AS (
+                    SELECT team_game.season, team_game.week, team_game.game_id, team_game.team,
+                           count(player_row.gsis_id) AS candidates
+                    FROM checked_team_games team_game
+                    LEFT JOIN read_parquet('{player_features}') player_row
+                      ON player_row.game_id = team_game.game_id AND player_row.team = team_game.team
+                    GROUP BY ALL
+                ),
+                median_count AS (SELECT median(candidates) AS median_candidates FROM candidate_counts)
+                SELECT 'team-game' AS scope, season, week, game_id, team, 1 AS team_games,
+                       CAST(candidates AS DOUBLE) AS candidates_per_team_game, median_candidates
+                FROM candidate_counts, median_count
+                WHERE candidates NOT BETWEEN 0.6 * median_candidates AND 1.5 * median_candidates
+                UNION ALL
+                SELECT 'week average', season, week, NULL, NULL, count(*), round(avg(candidates), 3),
+                       any_value(median_candidates)
+                FROM candidate_counts, median_count
+                GROUP BY season, week
+                HAVING count(*) >= 20 AND avg(candidates) NOT BETWEEN 14 AND 18
+                ORDER BY scope, season, week, game_id, team
+            """,
         ),
         DataCheck(
             name="features_candidate_recall_of_dk_points",
