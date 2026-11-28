@@ -243,6 +243,8 @@ A window counts back from the game over the games that kicked off before it:
 
 A row whose meaning is one count over another, such as "Completions over pass attempts", adds up both over the window's games and divides, counting the second only in the games where the first is known. Every other windowed value is averaged over the window's games that have one.
 
+A name with the word `rate`, `share` or `probability` holds a fraction from 0 to 1, and one with `rate_over_expected` the difference of two, from -1 to 1, but for the shares built on air yards (names with `air_yards_share`), which can leave 0 to 1 as `player_game.air_yards_share` does. `features_no_nonfinite_floats_and_valid_ranges` reads the names from the built tables and fails a build in which a float column breaks this rule, the outcomes aside.
+
 The names spell out their words, apart from these short forms:
 
 - `off_`, `def_`: the team's offense and defense. `opp_`: the opponent's, so `opp_off_` is its offense. In `player_game_features`, `team_off_` is the offense of the player's team and `opp_def_` the defense he faces.

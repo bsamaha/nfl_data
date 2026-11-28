@@ -1232,6 +1232,10 @@ _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
 _LEAGUE_MEAN_BAND_FLOOR = 0.75
 _SEASON_WINDOW_GAMES_HELD_TO_THE_BAND = 3
 _LEAST_SHARE_OF_LISTED_STARTERS_AMONG_THE_SNAP_LEADERS = {"QB": 0.80, "RB": 0.60, "WR": 0.75, "TE": 0.65}
+_WORDS_OF_A_FRACTION = ("rate", "share", "probability")
+_WORDS_OF_A_RATE_LESS_ITS_EXPECTED_RATE = "rate_over_expected"
+_WORDS_OF_A_SHARE_OF_AIR_YARDS = "air_yards_share"
+_ROUNDING_ALLOWED_PAST_A_RANGE = 1e-9
 
 
 def _parquet_column_types(connection: duckdb.DuckDBPyConnection, parquet_path: str) -> dict[str, str]:
@@ -1239,12 +1243,44 @@ def _parquet_column_types(connection: duckdb.DuckDBPyConnection, parquet_path: s
     return {str(row[0]): str(row[1]) for row in rows}
 
 
-def _any_nonfinite_sql(columns: list[str]) -> str:
-    return " OR ".join(f'("{col}" IS NOT NULL AND NOT isfinite("{col}"))' for col in columns)
-
-
 def _is_outcome_column(column: str) -> bool:
     return column.startswith("target_") or column in _OUTCOME_COLUMNS
+
+
+def _name_has_words(column: str, words: str) -> bool:
+    return f"_{words}_" in f"_{column}_"
+
+
+def _range_its_name_gives(column: str) -> tuple[float, float] | None:
+    if _is_outcome_column(column) or _name_has_words(column, _WORDS_OF_A_SHARE_OF_AIR_YARDS):
+        return None
+    if _name_has_words(column, _WORDS_OF_A_RATE_LESS_ITS_EXPECTED_RATE):
+        return (-1.0, 1.0)
+    if any(_name_has_words(column, word) for word in _WORDS_OF_A_FRACTION):
+        return (0.0, 1.0)
+    return None
+
+
+def _float_columns_and_their_ranges_sql(table_name: str, table_path: str, column_types: dict[str, str]) -> str:
+    columns = [column for column, column_type in column_types.items() if column_type in ("FLOAT", "DOUBLE")]
+    names = [quote_name(column) for column in columns]
+    ranges = [_range_its_name_gives(column) for column in columns]
+    return f"""
+        SELECT '{table_name}' AS table_name,
+               unnest([{", ".join(f"'{column}'" for column in columns)}]) AS column_name,
+               unnest([{", ".join("NULL" if allowed is None else str(allowed[0]) for allowed in ranges)}]::DOUBLE[])
+                   AS lowest_allowed,
+               unnest([{", ".join("NULL" if allowed is None else str(allowed[1]) for allowed in ranges)}]::DOUBLE[])
+                   AS highest_allowed,
+               unnest(values_not_finite) AS values_not_finite,
+               unnest(lowest_values) AS lowest_value,
+               unnest(highest_values) AS highest_value
+        FROM (
+            SELECT [{", ".join(f"count_if(NOT isfinite({name}))" for name in names)}] AS values_not_finite,
+                   [{", ".join(f"min({name})" for name in names)}] AS lowest_values,
+                   [{", ".join(f"max({name})" for name in names)}] AS highest_values
+            FROM read_parquet('{table_path}')
+        )"""
 
 
 def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection, features_dir: Path) -> str:
@@ -1591,8 +1627,14 @@ def build_feature_validation_checks(
 
     tf_cols = _parquet_column_types(connection, team_features)
     pf_cols = _parquet_column_types(connection, player_features)
-    tf_floats = [col for col, col_type in tf_cols.items() if col_type in ("FLOAT", "DOUBLE")]
-    pf_floats = [col for col, col_type in pf_cols.items() if col_type in ("FLOAT", "DOUBLE")]
+    float_columns_and_their_ranges = " UNION ALL ".join(
+        _float_columns_and_their_ranges_sql(table_name, table_path, column_types)
+        for table_name, table_path, column_types in (
+            ("team_game_features", team_features, tf_cols),
+            ("player_game_features", player_features, pf_cols),
+        )
+    )
+    fraction_words = ", ".join(_WORDS_OF_A_FRACTION[:-1]) + f" or {_WORDS_OF_A_FRACTION[-1]}"
     tf_per_game = [col for col in tf_cols if "_per_game_" in col]
     unsteady_per_game_sql = ", ".join(f"'{col}'" for col in sorted(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN))
     per_game_league_mean_ratios = f"""
@@ -1781,36 +1823,23 @@ def build_feature_validation_checks(
             name="features_no_nonfinite_floats_and_valid_ranges",
             severity="error",
             description=(
-                "Zero NaN/Inf across all float feature columns, bounded rate, share and probability features lie in "
-                "[0, 1], and the rates over expected, each a rate minus its expected rate, in [-1, 1]"
+                "No float column of either table holds NaN or an infinity, and every float column but the outcomes "
+                f"(target_*) whose name has the word {fraction_words} lies from 0 to 1, and one with "
+                f"{_WORDS_OF_A_RATE_LESS_ITS_EXPECTED_RATE}, a rate less the rate expected, from -1 to 1, within "
+                f"{_ROUNDING_ALLOWED_PAST_A_RANGE:g}: the columns and their names are read from each table, so a "
+                "column added later is held to the scale its name gives. The shares of air yards (names with "
+                f"{_WORDS_OF_A_SHARE_OF_AIR_YARDS}) are left out, as upstream's player_game.air_yards_share runs from "
+                "-3 to 4 where a team's air yards are near zero or negative (docs/DATA_VERIFICATION.md 2.12). Rows are "
+                "the columns that fail, with their count of values not finite and their lowest and highest value (NaN "
+                "above every other)"
             ),
             query=f"""
-                SELECT 'team_nonfinite' AS check_kind, game_id, team AS entity_id
-                FROM read_parquet('{team_features}')
-                WHERE {_any_nonfinite_sql(tf_floats)}
-                UNION ALL
-                SELECT 'player_nonfinite', game_id, gsis_id
-                FROM read_parquet('{player_features}')
-                WHERE {_any_nonfinite_sql(pf_floats)}
-                UNION ALL
-                SELECT 'team_bounds', game_id, team
-                FROM read_parquet('{team_features}')
-                WHERE (team_vig_free_win_probability IS NOT NULL AND team_vig_free_win_probability NOT BETWEEN 0.0 AND 1.0)
-                   OR (off_neutral_pass_rate_l8 IS NOT NULL AND off_neutral_pass_rate_l8 NOT BETWEEN 0.0 AND 1.0)
-                   OR (off_sack_rate_suffered_l8 IS NOT NULL AND off_sack_rate_suffered_l8 NOT BETWEEN 0.0 AND 1.0)
-                   OR (def_sack_rate_forced_l8 IS NOT NULL AND def_sack_rate_forced_l8 NOT BETWEEN 0.0 AND 1.0)
-                   OR (off_pass_rate_over_expected_l8 IS NOT NULL AND off_pass_rate_over_expected_l8 NOT BETWEEN -1.0 AND 1.0)
-                UNION ALL
-                SELECT 'player_bounds', game_id, gsis_id
-                FROM read_parquet('{player_features}')
-                WHERE (prior_candidate_active_rate_l8 IS NOT NULL AND prior_candidate_active_rate_l8 NOT BETWEEN 0.0 AND 1.0)
-                   OR (offense_snap_share_l8 IS NOT NULL AND offense_snap_share_l8 NOT BETWEEN 0.0 AND 1.000001)
-                   OR (offense_snap_share_ewma IS NOT NULL AND offense_snap_share_ewma NOT BETWEEN 0.0 AND 1.000001)
-                   OR (completion_rate_l8 IS NOT NULL AND completion_rate_l8 NOT BETWEEN 0.0 AND 1.0)
-                   OR (completion_rate_over_expected_l8 IS NOT NULL AND completion_rate_over_expected_l8 NOT BETWEEN -1.0 AND 1.0)
-                   OR (catch_rate_l8 IS NOT NULL AND catch_rate_l8 NOT BETWEEN 0.0 AND 1.000001)
-                   OR (team_carry_share_l8 IS NOT NULL AND team_carry_share_l8 NOT BETWEEN 0.0 AND 1.000001)
-                   OR (same_position_vacated_snap_share_l4 IS NOT NULL AND same_position_vacated_snap_share_l4 NOT BETWEEN 0.0 AND 1.000001)
+                SELECT *
+                FROM ({float_columns_and_their_ranges})
+                WHERE values_not_finite > 0
+                   OR lowest_value < lowest_allowed - {_ROUNDING_ALLOWED_PAST_A_RANGE}
+                   OR highest_value > highest_allowed + {_ROUNDING_ALLOWED_PAST_A_RANGE}
+                ORDER BY table_name, column_name
             """,
         ),
         DataCheck(
