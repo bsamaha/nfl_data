@@ -16,12 +16,14 @@ import logging
 import shutil
 import time
 import uuid
+from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
 import duckdb
 
-from .changes import SAME_FLOAT_TOLERANCE, format_table_change
+from .changes import SAME_FLOAT_TOLERANCE, floats_differ_sql, format_table_change
 from .checks import DataCheck, format_check_outcome, run_checks
 from .core import (
     CORE_TABLE_SPECS,
@@ -46,7 +48,14 @@ from .draftkings import (
     load_draftkings_rules,
     offense_points_sql,
 )
-from .sql import STRICT_MIN_SEASON, open_utc_duckdb, skill_position_sql, sql_path, write_cleaned_text_parquet
+from .sql import (
+    STRICT_MIN_SEASON,
+    open_utc_duckdb,
+    quote_name,
+    skill_position_sql,
+    sql_path,
+    write_cleaned_text_parquet,
+)
 from .store import (
     FeaturesState,
     LakeStore,
@@ -106,9 +115,9 @@ _TEAM_GAMES_SQL = "\n            UNION ALL".join(
                 {is_home} AS is_designated_home,
                 g.location,
                 (coalesce(g.div_game, 0) = 1) AS is_division_game,
-                g.roof,
-                CASE WHEN g.roof IN ('dome', 'closed') THEN true
-                     WHEN g.roof IS NOT NULL THEN false END AS is_indoors,
+                -- Upstream leaves a retractable roof empty until the game (docs/DATA_VERIFICATION.md 2.13).
+                CASE WHEN g.roof IN ('dome', 'outdoors') THEN g.roof
+                     WHEN g.roof IN ('open', 'closed') OR g.roof IS NULL THEN 'retractable' END AS roof_type,
                 g.surface,
                 CAST(g.{own}_rest AS INTEGER) AS team_rest_days,
                 CAST(g.{other}_rest AS INTEGER) AS opponent_rest_days,
@@ -206,7 +215,6 @@ _TEAM_WINDOWED_STATS = (
     _WindowedStat("off_rush_epa_per_carry", "off_rush_epa_sum", ("l8",), per="off_carries"),
     _WindowedStat("off_points_per_game", "off_points", ("l3", "l8", "season")),
     _WindowedStat("off_sack_rate_suffered", "off_sacks_suffered", ("l3", "l8", "season"), per="off_dropbacks"),
-    _WindowedStat("off_pressure_rate_allowed", "off_pressured_passes", ("l8",), per="off_charted_pressure_passes"),
     _WindowedStat("off_interception_rate_thrown", "off_interceptions", ("l8",), per="off_attempts"),
     _WindowedStat("off_turnovers_per_game", "off_turnovers", ("l8",)),
     _WindowedStat("def_draftkings_dst_points_per_game", "def_draftkings_dst_points", ("l3", "l8", "season")),
@@ -215,7 +223,6 @@ _TEAM_WINDOWED_STATS = (
     ),
     _WindowedStat("def_sacks_per_game", "def_sacks", ("l3", "l8", "season")),
     _WindowedStat("def_sack_rate_forced", "def_sacks", ("l8", "season"), per="opp_dropbacks_faced"),
-    _WindowedStat("def_pressure_rate_forced", "def_pressures_forced", ("l8",), per="def_charted_pressure_passes"),
     _WindowedStat("def_interceptions_per_game", "def_interceptions", ("l8",)),
     _WindowedStat("def_fumble_recoveries_per_game", "def_fumble_recoveries", ("l8",)),
     _WindowedStat("def_takeaways_per_game", "def_takeaways", ("l3", "l8", "season")),
@@ -435,9 +442,7 @@ def _build_team_game_features_table(
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20) AS DOUBLE) AS redzone_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 5) AS DOUBLE) AS goalline_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20 AND coalesce(CAST(pl.touchdown AS INTEGER), 0) = 1) AS DOUBLE) AS redzone_tds,
-                avg(pl.epa ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play,
-                CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND coalesce(pl.was_pressure, false)) AS DOUBLE) AS pressured_passes,
-                CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND pl.was_pressure IS NOT NULL) AS DOUBLE) AS charted_pressure_passes
+                avg(pl.epa ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play
             FROM core.play pl
             WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL
             GROUP BY pl.game_id, pl.posteam
@@ -489,16 +494,12 @@ def _build_team_game_features_table(
                 tg.rushing_epa AS off_rush_epa_sum,
                 CAST(tg.points_scored AS DOUBLE) AS off_points,
                 CAST(coalesce(tg.sacks_suffered, 0) AS DOUBLE) AS off_sacks_suffered,
-                offense_plays.pressured_passes AS off_pressured_passes,
-                offense_plays.charted_pressure_passes AS off_charted_pressure_passes,
                 CAST(coalesce(tg.passing_interceptions, 0) AS DOUBLE) AS off_interceptions,
                 CAST(coalesce(tg.passing_interceptions, 0) AS DOUBLE) + coalesce(CAST(tg.fumbles_lost_total AS DOUBLE), 0.0) AS off_turnovers,
                 {draftkings_dst_points_expr} AS def_draftkings_dst_points,
                 CAST(tg.points_allowed_excluding_offense AS DOUBLE) AS def_points_allowed_excluding_offense,
                 CAST(coalesce(tg.team_def_sacks, 0) AS DOUBLE) AS def_sacks,
                 CAST(coalesce(opp_tg.attempts, 0) + coalesce(opp_tg.sacks_suffered, 0) AS DOUBLE) AS opp_dropbacks_faced,
-                opponent_offense_plays.pressured_passes AS def_pressures_forced,
-                opponent_offense_plays.charted_pressure_passes AS def_charted_pressure_passes,
                 CAST(coalesce(tg.def_interceptions, 0) AS DOUBLE) AS def_interceptions,
                 CAST(coalesce(tg.fumble_recovery_opp, 0) AS DOUBLE) AS def_fumble_recoveries,
                 CAST(coalesce(tg.def_interceptions, 0) + coalesce(tg.fumble_recovery_opp, 0) AS DOUBLE) AS def_takeaways,
@@ -564,8 +565,7 @@ def _build_team_game_features_table(
                 sched.is_designated_home,
                 sched.location,
                 sched.is_division_game,
-                sched.roof,
-                sched.is_indoors,
+                sched.roof_type,
                 sched.surface,
                 sched.team_rest_days,
                 sched.opponent_rest_days,
@@ -604,7 +604,6 @@ def _build_team_game_features_table(
             oc.*,
             opp.off_dropbacks_per_game_l8 AS opp_off_dropbacks_per_game_l8,
             opp.off_sack_rate_suffered_l8 AS opp_off_sack_rate_suffered_l8,
-            opp.off_pressure_rate_allowed_l8 AS opp_off_pressure_rate_allowed_l8,
             opp.off_interception_rate_thrown_l8 AS opp_off_interception_rate_thrown_l8,
             opp.off_turnovers_per_game_l8 AS opp_off_turnovers_per_game_l8,
             opp.is_expected_qb_change AS opp_is_expected_qb_change,
@@ -1039,7 +1038,7 @@ def _build_player_game_features_table(
             tf.is_designated_home,
             tf.location,
             tf.is_division_game,
-            tf.is_indoors,
+            tf.roof_type,
             tf.surface,
             tf.team_rest_days,
             tf.rest_days_advantage,
@@ -1126,26 +1125,56 @@ def _build_player_game_features_table(
     return _write_feature_parquet(connection, query, staged_features_dir / "player_game_features.parquet")
 
 
-_FORBIDDEN_FEATURE_COLUMNS = frozenset(
+_FORBIDDEN_FEATURE_COLUMNS = frozenset({"career_position", "latest_team", "years_of_experience"})
+_GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF = (
+    "home_score",
+    "away_score",
+    "result",
+    "total",
+    "overtime",
+    "box_scores_add_up",
+    "temp",
+    "wind",
+    "referee",
+    "home_qb_id",
+    "away_qb_id",
+    "home_qb_name",
+    "away_qb_name",
+)
+# A week whose depth charts still list a player who had joined another team (docs/DATA_VERIFICATION.md 3.4).
+_WEEKS_REBUILT_BEFORE_KICKOFF = ((2016, 9),)
+_PLAYER_COLUMNS_KEPT_FOR_A_CAREER = frozenset(
     {
-        "home_score",
-        "away_score",
-        "points_scored",
-        "points_allowed",
-        "result",
-        "total",
-        "overtime",
-        "box_scores_add_up",
-        "temp",
-        "wind",
-        "home_qb_id",
-        "away_qb_id",
-        "roster_status",
-        "career_position",
-        "latest_team",
-        "years_of_experience",
+        "gsis_id",
+        "full_name",
+        "common_first_name",
+        "first_name",
+        "last_name",
+        "short_name",
+        "football_name",
+        "suffix",
+        "esb_id",
+        "nfl_id",
+        "pfr_id",
+        "pff_id",
+        "otc_id",
+        "espn_id",
+        "smart_id",
+        "sleeper_id",
+        "yahoo_id",
+        "birth_date",
+        "college_name",
+        "college_conference",
+        "rookie_season",
+        "draft_year",
+        "draft_round",
+        "draft_pick",
+        "draft_team",
     }
 )
+_PLAYER_GAME_LABELS_OF_TODAY = ("career_position", "position_group", "headshot_url")
+_OUTCOME_COLUMNS = frozenset({"is_played", "in_player_game"})
+_COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS = frozenset({"report_status", "practice_status"})
 _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
     {
         "def_draftkings_dst_points_per_game_l3",
@@ -1175,10 +1204,345 @@ def _any_nonfinite_sql(columns: list[str]) -> str:
     return " OR ".join(f'("{col}" IS NOT NULL AND NOT isfinite("{col}"))' for col in columns)
 
 
+def _is_outcome_column(column: str) -> bool:
+    return column.startswith("target_") or column in _OUTCOME_COLUMNS
+
+
+def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection, features_dir: Path) -> str:
+    filled_by_group = []
+    for spec in FEATURE_TABLE_SPECS:
+        table_path = sql_path(features_dir / f"{spec.name}.parquet")
+        columns = [
+            column
+            for column in _parquet_column_types(connection, table_path)
+            if not _is_outcome_column(column) and column not in _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS
+        ]
+        filled_by_group.append(
+            f"""
+            SELECT '{spec.name}' AS table_name, week, played_earlier_this_season, is_next_game, row_count,
+                   unnest([{", ".join(f"'{column}'" for column in columns)}]) AS column_name,
+                   unnest(filled_counts) AS filled_rows
+            FROM (
+                SELECT team_game.week, team_game.played_earlier_this_season, team_game.is_next_game,
+                       count(*) AS row_count,
+                       [{", ".join(f"count(feature_row.{quote_name(column)})" for column in columns)}] AS filled_counts
+                FROM read_parquet('{table_path}') feature_row
+                JOIN team_games_compared team_game USING (game_id, team)
+                GROUP BY ALL
+            )"""
+        )
+    return f"""
+        WITH team_games AS (
+            SELECT game_id, team, season, week, kickoff_utc, is_played,
+                   count(*) FILTER (WHERE is_played) OVER (
+                       PARTITION BY season, team ORDER BY kickoff_utc, game_id
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                   ) > 0 AS played_earlier_this_season
+            FROM read_parquet('{sql_path(features_dir / "team_game_features.parquet")}')
+        ),
+        next_games AS (
+            SELECT game_id, team, season, week
+            FROM team_games
+            WHERE NOT is_played
+            QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1
+        ),
+        team_games_compared AS (
+            SELECT team_games.game_id, team_games.team, team_games.week, team_games.played_earlier_this_season,
+                   next_games.game_id IS NOT NULL AS is_next_game
+            FROM team_games
+            LEFT JOIN next_games USING (game_id, team)
+            WHERE next_games.game_id IS NOT NULL
+               OR (team_games.is_played
+                   AND team_games.week IN (SELECT week FROM next_games)
+                   AND team_games.season < (SELECT min(season) FROM next_games))
+        ),
+        filled_by_group AS ({" UNION ALL ".join(filled_by_group)}),
+        groups_compared AS (
+            SELECT table_name, column_name, reference.row_count AS reference_rows,
+                   reference.filled_rows / reference.row_count AS reference_fill,
+                   next_game.row_count AS next_game_rows, next_game.filled_rows AS next_game_filled_rows
+            FROM filled_by_group next_game
+            JOIN filled_by_group reference USING (table_name, column_name, week, played_earlier_this_season)
+            WHERE next_game.is_next_game AND NOT reference.is_next_game
+        ),
+        compared AS (
+            SELECT table_name, column_name, sum(reference_rows) AS reference_rows,
+                   sum(next_game_rows * reference_fill) / sum(next_game_rows) AS reference_fill,
+                   sum(next_game_rows) AS next_game_rows,
+                   sum(next_game_filled_rows) / sum(next_game_rows) AS next_game_fill
+            FROM groups_compared
+            GROUP BY table_name, column_name
+        )
+        SELECT table_name, column_name, reference_rows, round(reference_fill, 3) AS reference_fill,
+               next_game_rows, round(next_game_fill, 3) AS next_game_fill
+        FROM compared
+        WHERE (reference_fill >= 0.5 AND next_game_fill < reference_fill - 0.10)
+           OR (reference_fill >= 0.05 AND reference_fill < 0.5 AND next_game_fill < 0.5 * reference_fill)
+        ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name"""
+
+
+class FeaturesRebuiltBeforeKickoff(NamedTuple):
+    """Feature tables built from the core as it stood before the first kickoff of a week."""
+
+    season: int
+    week: int
+    first_kickoff: datetime
+    features_dir: Path
+
+    @property
+    def week_label(self) -> str:
+        return f"{self.season} week {self.week}"
+
+    @property
+    def first_kickoff_sql(self) -> str:
+        return f"TIMESTAMPTZ '{self.first_kickoff.isoformat()}'"
+
+
+def _weeks_to_rebuild_before_kickoff(
+    connection: duckdb.DuckDBPyConnection, core_dir: Path
+) -> dict[tuple[int, int], datetime]:
+    weeks = connection.sql(
+        f"""
+        SELECT CAST(season AS INTEGER), CAST(week AS INTEGER), min(kickoff_utc)
+        FROM read_parquet('{sql_path(core_dir / "game.parquet")}')
+        WHERE season >= {STRICT_MIN_SEASON}
+        GROUP BY season, week
+        HAVING bool_and(home_score IS NOT NULL)
+        """
+    ).fetchall()
+    first_kickoffs = {(season, week): first_kickoff for season, week, first_kickoff in weeks}
+    chosen = {week: first_kickoffs[week] for week in _WEEKS_REBUILT_BEFORE_KICKOFF if week in first_kickoffs}
+    if first_kickoffs:
+        latest = max(first_kickoffs, key=lambda week: first_kickoffs[week])
+        chosen[latest] = first_kickoffs[latest]
+    return dict(sorted(chosen.items()))
+
+
+def _labels_rotated_sql(source_sql: str, columns: Sequence[str]) -> str:
+    rotations = "".join(
+        f""",
+        rotation_{index} AS (
+            SELECT label, coalesce(lead(label) OVER (ORDER BY label), min(label) OVER ()) AS next_label
+            FROM (SELECT DISTINCT {quote_name(column)} AS label FROM source WHERE {quote_name(column)} IS NOT NULL)
+        )"""
+        for index, column in enumerate(columns)
+    )
+    rotated = ", ".join(f"rotation_{index}.next_label AS {quote_name(column)}" for index, column in enumerate(columns))
+    joins = "".join(
+        f"\n        LEFT JOIN rotation_{index} ON rotation_{index}.label = source.{quote_name(column)}"
+        for index, column in enumerate(columns)
+    )
+    return f"""
+        WITH source AS ({source_sql}){rotations}
+        SELECT source.* REPLACE ({rotated})
+        FROM source{joins}"""
+
+
+def _write_core_as_it_stood_before(
+    connection: duckdb.DuckDBPyConnection, core_dir: Path, dest_dir: Path, rebuilt: FeaturesRebuiltBeforeKickoff
+) -> None:
+    """Copy the core tables the feature build reads into `dest_dir` as they stood before `rebuilt.first_kickoff`
+    (docs/DATA_VERIFICATION.md 3.4): the schedule lists a game not yet played with no score, weather or referee and a
+    retractable roof empty, and a week's rosters list its game-day inactives `ACT` until the inactive list is
+    announced. Each table is written in the order of its key, as the core writes it.
+    """
+    season, week, kickoff = rebuilt.season, rebuilt.week, rebuilt.first_kickoff_sql
+    games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
+    games_before = f"(SELECT game_id FROM {games} WHERE kickoff_utc < {kickoff})"
+    through_that_week = f"(season < {season} OR (season = {season} AND week <= {week}))"
+    hidden_after_kickoff = ", ".join(
+        f"CASE WHEN kickoff_utc >= {kickoff} THEN NULL ELSE {quote_name(column)} END AS {quote_name(column)}"
+        for column in _GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF
+    )
+
+    def table(name: str) -> str:
+        return f"read_parquet('{sql_path(core_dir / f'{name}.parquet')}')"
+
+    def columns_of(name: str) -> list[str]:
+        return list(_parquet_column_types(connection, sql_path(core_dir / f"{name}.parquet")))
+
+    rows_as_they_stood = {
+        "game": f"""
+            SELECT * REPLACE (
+                {hidden_after_kickoff},
+                CASE WHEN kickoff_utc >= {kickoff} AND roof IN ('open', 'closed') THEN NULL ELSE roof END AS roof
+            )
+            FROM {games}
+            WHERE season < {season} OR (season = {season} AND (game_type = 'REG' OR week <= {week}))""",
+        "team_game": f"SELECT * FROM {table('team_game')} WHERE game_id IN {games_before}",
+        "player": _labels_rotated_sql(
+            f"SELECT * FROM {table('player')}",
+            [column for column in columns_of("player") if column not in _PLAYER_COLUMNS_KEPT_FOR_A_CAREER],
+        ),
+        "player_game": _labels_rotated_sql(
+            f"SELECT * FROM {table('player_game')} WHERE game_id IN {games_before}",
+            [column for column in _PLAYER_GAME_LABELS_OF_TODAY if column in columns_of("player_game")],
+        ),
+        "player_week_availability": f"""
+            SELECT * REPLACE (
+                CASE WHEN season = {season} AND week = {week} AND roster_status = 'INA' THEN 'ACT' ELSE roster_status END
+                    AS roster_status
+            )
+            FROM {table("player_week_availability")}
+            WHERE {through_that_week}""",
+        "game_depth_chart": f"SELECT * FROM {table('game_depth_chart')} WHERE {through_that_week}",
+    }
+    for spec in CORE_TABLE_SPECS:
+        if spec.name not in _CORE_TABLES_READ:
+            continue
+        key_order = ", ".join(quote_name(column) for column in spec.key_columns)
+        if not spec.partitioned:
+            dest_path = dest_dir / f"{spec.name}.parquet"
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            connection.execute(
+                f"COPY (SELECT * FROM ({rows_as_they_stood[spec.name]}) ORDER BY {key_order}) "
+                f"TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+            continue
+        seasons_by_file = {
+            Path(file_name).name: (first_season, last_season)
+            for file_name, first_season, last_season in connection.sql(
+                f"""
+                SELECT filename, min(season), max(season)
+                FROM read_parquet('{sql_path(spec.parquet_glob(core_dir))}', filename = true, union_by_name = true)
+                GROUP BY filename
+                """
+            ).fetchall()
+        }
+        for source_path in spec.list_files(core_dir):
+            dest_path = dest_dir / spec.name / source_path.name
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            file_seasons = seasons_by_file.get(source_path.name)
+            if file_seasons is None or file_seasons[1] < season:
+                shutil.copyfile(source_path, dest_path)
+            elif file_seasons[0] <= season:
+                connection.execute(
+                    f"""COPY (
+                        SELECT * FROM read_parquet('{sql_path(source_path)}')
+                        WHERE game_id IN {games_before}
+                        ORDER BY {key_order}
+                    ) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)"""
+                )
+
+
+def _rebuild_before_kickoffs(
+    connection: duckdb.DuckDBPyConnection,
+    core_dir: Path,
+    run_dir: Path,
+    table_specs: Sequence[TableSpec],
+) -> list[FeaturesRebuiltBeforeKickoff]:
+    rebuilds: list[FeaturesRebuiltBeforeKickoff] = []
+    for (season, week), first_kickoff in _weeks_to_rebuild_before_kickoff(connection, core_dir).items():
+        folder_name = f"{season}_week_{week}"
+        rebuilt = FeaturesRebuiltBeforeKickoff(season, week, first_kickoff, run_dir / f"features_as_of_{folder_name}")
+        core_copy_dir = run_dir / f"core_as_of_{folder_name}"
+        rebuild_started = time.monotonic()
+        rebuild_connection = open_utc_duckdb()
+        try:
+            _write_core_as_it_stood_before(rebuild_connection, core_dir, core_copy_dir, rebuilt)
+            for spec in table_specs:
+                spec.build(rebuild_connection, core_copy_dir, rebuilt.features_dir)
+        except duckdb.Error as error:
+            reason = str(error).partition("\n")[0]
+            raise FeaturesBuildFailed(
+                [f"features rebuilt from core as it stood before {rebuilt.week_label} could not be built: {reason}"]
+            ) from error
+        finally:
+            rebuild_connection.close()
+            shutil.rmtree(core_copy_dir, ignore_errors=True)
+        logger.info(
+            "rebuilt the feature tables from core as it stood before the first kickoff of %s in %.1fs",
+            rebuilt.week_label,
+            time.monotonic() - rebuild_started,
+        )
+        rebuilds.append(rebuilt)
+    return rebuilds
+
+
+def _differences_from_rebuilds_sql(
+    connection: duckdb.DuckDBPyConnection,
+    features_dir: Path,
+    core_dir: Path,
+    rebuilds: Sequence[FeaturesRebuiltBeforeKickoff],
+) -> str:
+    parts: list[str] = []
+    for rebuilt in rebuilds:
+        for spec in FEATURE_TABLE_SPECS:
+            built = f"read_parquet('{sql_path(features_dir / f'{spec.name}.parquet')}')"
+            rebuilt_table = f"read_parquet('{sql_path(rebuilt.features_dir / f'{spec.name}.parquet')}')"
+            column_types = _parquet_column_types(connection, sql_path(features_dir / f"{spec.name}.parquet"))
+            key_list = ", ".join(quote_name(column) for column in spec.key_columns)
+            row_key = " || ' ' || ".join(f"CAST({quote_name(column)} AS VARCHAR)" for column in spec.key_columns)
+            for games, rows, outcomes_compared in (
+                ("of that week", f"season = {rebuilt.season} AND week = {rebuilt.week}", False),
+                ("before that week", f"kickoff_utc < {rebuilt.first_kickoff_sql}", True),
+            ):
+                cells = []
+                for column, column_type in column_types.items():
+                    if column in spec.key_columns or (_is_outcome_column(column) and not outcomes_compared):
+                        continue
+                    built_value, rebuilt_value = f"built.{quote_name(column)}", f"rebuilt.{quote_name(column)}"
+                    differs = (
+                        floats_differ_sql(built_value, rebuilt_value, 0.0)
+                        if column_type in ("FLOAT", "DOUBLE")
+                        else f"{built_value} IS DISTINCT FROM {rebuilt_value}"
+                    )
+                    cells.append(
+                        f"CASE WHEN {differs} THEN {{'column_name': '{column}', "
+                        f"'built_value': CAST({built_value} AS VARCHAR), "
+                        f"'rebuilt_value': CAST({rebuilt_value} AS VARCHAR)}} END"
+                    )
+                which = f"'{rebuilt.week_label}' AS rebuilt_before, '{spec.name}' AS table_name, '{games}' AS games"
+                parts.append(
+                    f"""
+                    SELECT {which}, cell.column_name, count(*) AS differing_rows, min(row_key) AS first_row,
+                           arg_min(cell.built_value, row_key) AS built_value,
+                           arg_min(cell.rebuilt_value, row_key) AS rebuilt_value
+                    FROM (
+                        SELECT {row_key} AS row_key,
+                               unnest(list_filter([{", ".join(cells)}], lambda cell: cell IS NOT NULL)) AS cell
+                        FROM (SELECT * FROM {built} WHERE {rows}) built
+                        JOIN (SELECT * FROM {rebuilt_table} WHERE {rows}) rebuilt USING ({key_list})
+                    )
+                    GROUP BY cell.column_name"""
+                )
+                for column_name, only_in, other in (
+                    ("(rows only in this build)", built, rebuilt_table),
+                    ("(rows only in the rebuild)", rebuilt_table, built),
+                ):
+                    parts.append(
+                        f"""
+                        SELECT {which}, '{column_name}', count(*), min({row_key}), NULL, NULL
+                        FROM (SELECT * FROM {only_in} WHERE {rows})
+                        ANTI JOIN (SELECT {key_list} FROM {other} WHERE {rows}) USING ({key_list})
+                        HAVING count(*) > 0"""
+                    )
+    games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
+    for column in _parquet_column_types(connection, sql_path(core_dir / "game.parquet")):
+        if column not in _GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF:
+            parts.append(
+                f"""
+                SELECT NULL, 'core.game', 'not yet played', '{column}', count(*), min(game_id), NULL, NULL
+                FROM {games}
+                WHERE home_score IS NULL
+                HAVING count(*) > 0 AND count({quote_name(column)}) = 0"""
+            )
+    return f"""
+        SELECT * FROM ({" UNION ALL ".join(parts)})
+        ORDER BY games != 'of that week', differing_rows DESC, rebuilt_before, table_name, column_name"""
+
+
 def build_feature_validation_checks(
-    features_dir: Path, core_dir: Path, connection: duckdb.DuckDBPyConnection
+    features_dir: Path,
+    core_dir: Path,
+    connection: duckdb.DuckDBPyConnection,
+    rebuilt_before_kickoff: Sequence[FeaturesRebuiltBeforeKickoff] = (),
 ) -> list[DataCheck]:
-    """Publish-time validation and anti-leakage checks on staged or published `data/features/` tables."""
+    """Publish-time validation and anti-leakage checks on staged or published `data/features/` tables.
+
+    `features_known_before_kickoff` compares the tables with `rebuilt_before_kickoff`, so it runs only when a build
+    passes those rebuilds.
+    """
     _register_core_views(connection, core_dir)
     team_features = sql_path(features_dir / "team_game_features.parquet")
     player_features = sql_path(features_dir / "player_game_features.parquet")
@@ -1250,7 +1614,7 @@ def build_feature_validation_checks(
         else "SELECT CAST(NULL AS VARCHAR) AS forbidden_column WHERE false"
     )
 
-    return [
+    checks = [
         DataCheck(
             name="features_one_game_per_player_week",
             severity="error",
@@ -1281,8 +1645,47 @@ def build_feature_validation_checks(
         DataCheck(
             name="features_no_post_kickoff_columns_exposed",
             severity="error",
-            description="No post-kickoff game column or today-snapshot player/roster status column is exposed in feature tables",
+            description=(
+                "No feature column has the name of a player label that upstream holds as of today: "
+                + ", ".join(sorted(_FORBIDDEN_FEATURE_COLUMNS))
+            ),
             query=forbidden_sql,
+        ),
+        DataCheck(
+            name="features_one_roof_type_per_venue",
+            severity="error",
+            description=(
+                "Every venue (core.game.stadium_id, or the stadium where it has none) has one roof_type, never empty, "
+                "on all its team_game_features rows, played or not, as the schedule says whether a retractable roof "
+                "was open or closed only once its game is played (docs/DATA_VERIFICATION.md 2.13)"
+            ),
+            query=f"""
+                SELECT coalesce(g.stadium_id, g.stadium) AS venue, count(*) AS team_rows,
+                       list(DISTINCT coalesce(tf.roof_type, 'empty') ORDER BY coalesce(tf.roof_type, 'empty'))
+                           AS roof_types
+                FROM read_parquet('{team_features}') tf
+                JOIN core.game g USING (game_id)
+                GROUP BY venue
+                HAVING count(DISTINCT tf.roof_type) != 1 OR count(tf.roof_type) < count(*)
+                ORDER BY venue
+            """,
+        ),
+        DataCheck(
+            name="features_next_games_filled_like_past_games",
+            severity="error",
+            description=(
+                "Every column is filled on the rows of each team's next game not yet played (its earliest "
+                "team_game_features row with is_played false, and the player_game_features rows of that game and "
+                "team) nearly as often as on the played rows of the same week numbers in the seasons before, compared "
+                "week by week and apart for teams that had and had not played a game earlier that season, each part "
+                "weighed by its share of the next games' rows: where those rows fill a column on a share of half or "
+                "more, the next games' rows fill it on a share at most 0.10 lower, and where they fill it on 5% to "
+                "half, on at least half their share. So a column that the games to come lack, as one from a source "
+                "with no file for the season in progress does, fails. The outcomes (target_*, is_played and "
+                "in_player_game) are left out, and so are report_status and practice_status, which fill as the "
+                "week's injury reports come out. Rows are the columns that fail, with both shares"
+            ),
+            query=_columns_filled_less_on_next_games_sql(connection, features_dir),
         ),
         DataCheck(
             name="features_candidate_recall_of_dk_points",
@@ -1496,6 +1899,26 @@ def build_feature_validation_checks(
             """,
         ),
     ]
+    if rebuilt_before_kickoff:
+        weeks = ", ".join(rebuilt.week_label for rebuilt in rebuilt_before_kickoff)
+        checks.append(
+            DataCheck(
+                name="features_known_before_kickoff",
+                severity="error",
+                description=(
+                    f"Rebuilt from the core as it stood before the first kickoff of {weeks} (games not yet "
+                    "scheduled then left out; from then on no score, weather, referee, quarterbacks who played, "
+                    "retractable roof state, stat lines or plays; no later rosters, injury reports or depth charts; "
+                    "that week's game-day inactives ACT; and each player label that holds the value of today moved "
+                    "to another of its values), both tables equal this build exactly, on every column of the rows of "
+                    "games before that week and on every column but the outcomes of that week's rows; and every "
+                    "core.game column that is empty on all games not yet played is one the rebuilds hide. Rows are "
+                    "the columns that differ, the rows in one build only, and such core.game columns"
+                ),
+                query=_differences_from_rebuilds_sql(connection, features_dir, core_dir, rebuilt_before_kickoff),
+            )
+        )
+    return checks
 
 
 FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
@@ -1527,8 +1950,13 @@ FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
 FEATURE_TABLE_NAMES = tuple(spec.name for spec in FEATURE_TABLE_SPECS)
 
 
-def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> BuildSummary:
-    """Build every Classic feature table into staging, run checks, and publish only if all errors pass."""
+def build_feature_tables(
+    lake: LakeStore, *, dry_run: bool = False, table_specs: Sequence[TableSpec] = FEATURE_TABLE_SPECS
+) -> BuildSummary:
+    """Build every Classic feature table into staging, run checks, and publish only if all errors pass.
+
+    `table_specs` build the tables, in the build and in each rebuild before a kickoff.
+    """
     build_started = time.monotonic()
     started_at = utc_now()
     run_id = f"feat_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
@@ -1560,9 +1988,14 @@ def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> BuildSumm
             connection = open_utc_duckdb()
             try:
                 row_counts = build_tables(
-                    connection, FEATURE_TABLE_SPECS, lake.core_dir, staged_features_dir, FeaturesBuildFailed
+                    connection, table_specs, lake.core_dir, staged_features_dir, FeaturesBuildFailed
                 )
-                feature_checks = build_feature_validation_checks(staged_features_dir, lake.core_dir, connection)
+                rebuilt_before_kickoff = _rebuild_before_kickoffs(
+                    connection, lake.core_dir, staged_features_dir.parent, table_specs
+                )
+                feature_checks = build_feature_validation_checks(
+                    staged_features_dir, lake.core_dir, connection, rebuilt_before_kickoff
+                )
                 logger.info("running %d feature check(s)", len(feature_checks))
                 checks_started = time.monotonic()
                 report = run_checks(connection, feature_checks)
@@ -1575,7 +2008,7 @@ def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> BuildSumm
                 table_changes = (
                     compare_with_published(
                         connection,
-                        FEATURE_TABLE_SPECS,
+                        table_specs,
                         lake.features_dir,
                         staged_features_dir,
                         float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
@@ -1584,7 +2017,7 @@ def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> BuildSumm
                     else None
                 )
                 table_profiles = (
-                    profile_tables(connection, FEATURE_TABLE_SPECS, staged_features_dir, FeaturesBuildFailed)
+                    profile_tables(connection, table_specs, staged_features_dir, FeaturesBuildFailed)
                     if report.passed
                     else None
                 )
@@ -1614,7 +2047,7 @@ def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> BuildSumm
                 core_run_id=core_run_id,
                 core_inputs=core_inputs,
                 draftkings_sha256=draftkings_sha256,
-                tables=record_tables(lake, FEATURE_TABLE_SPECS, staged_features_dir, lake.features_dir, row_counts),
+                tables=record_tables(lake, table_specs, staged_features_dir, lake.features_dir, row_counts),
                 code_sha256=code_sha256,
                 duckdb_version=duckdb.__version__,
             )

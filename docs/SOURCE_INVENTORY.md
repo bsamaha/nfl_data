@@ -47,7 +47,7 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Betting lines:** `spread_line` and `total_line` are present for every game from 1999 to 2025. Both moneylines are null for every game from 1999 to 2005, for 135 games in 2006–2009 and for one game in 2017. For the season in progress, lines exist for played games and only the nearest scheduled ones (28 of 121 unplayed games on the check date).
 - **Kickoff time:** `gameday` and `gametime` are strings in US Eastern time with no zone. `gametime` is null for all of 1999. Convert to UTC when building the game table.
 - **Venue and weather:** the 2025 file puts its seven international games at the home team's own stadium, and some 2026 neutral-site games carry the home team's roof (`dome` at the Melbourne Cricket Ground). `temp` and `wind` are empty for 91 of 198 outdoor games in 2022 and most of 2026; play-by-play's `weather` text has them. Section 2.13 of `docs/DATA_VERIFICATION.md` says how `game` corrects both.
-- **Quirks:** `game_type` is `REG`, `WC`, `DIV`, `CON` or `SB`, where most other sources use `REG` and `POST`. `roof` is an empty string for 18 games. 2026 rows are regular-season only; playoff rows appear later.
+- **Quirks:** `game_type` is `REG`, `WC`, `DIV`, `CON` or `SB`, where most other sources use `REG` and `POST`. `roof` is an empty string on the games at a retractable stadium not yet played (`17` on 26 Nov 2026) and reads `open` or `closed` once one is played (Section 2.13 of `docs/DATA_VERIFICATION.md`). 2026 rows are regular-season only; playoff rows appear later.
 - **Other IDs:** `old_game_id`, `pfr` and `espn` are always filled. `gsis` is 99% filled, `pff` 62%, `ftn` 26%.
 
 ### Play-by-play
@@ -223,11 +223,11 @@ Week-based depth charts before 2016 were not measured, and weekly rosters before
 
 ## Feature tables
 
-Built into `data/features/` by `python -m nfl_lake build-features` from `data/core/` (`2015` lookback buffer + `2016+` published rows) and `catalog/draftkings.yml`, gated by publish-time checks (`docs/DATA_VERIFICATION.md` Section 3.4) and recorded in `data/manifest/features_state.json` and `data/manifest/features_quality_report.json`. Exposed under the `features` schema in `connect_lake`, `query`, and `profile`, and frozen inside consumer snapshots when present:
+Built into `data/features/` by `python -m nfl_lake build-features` from `data/core/` (`2015` lookback buffer + `2016+` published rows) and `catalog/draftkings.yml`, gated by publish-time checks (`docs/DATA_VERIFICATION.md` Section 3.4; among them, every column but the outcomes, `report_status` and `practice_status` is filled on each team's next game nearly as often as on the played games of the same week numbers in earlier seasons) and recorded in `data/manifest/features_state.json` and `data/manifest/features_quality_report.json`. Exposed under the `features` schema in `connect_lake`, `query`, and `profile`, and frozen inside consumer snapshots when present:
 
 | Table | Key | Built from |
 |---|---|---|
-| `team_game_features.parquet` | `game_id, team` | Every `2016+` scheduled and played game in `core.game` (`2` rows per game): pre-kickoff venue, rest, and Vegas market context, pre-kickoff `expected_starting_qb_id` resolved from `game_depth_chart` and `player_week_availability` among the team's `player_game_features` candidates (`is_expected_qb_change` and trailing QB EPA/sack/INT rates), strict `ASOF` `< kickoff_utc` `l3`/`l8`/`season` team offense pace/pass-rate/red-zone/EPA/protection rates, team defense/DST rates and positional (`QB`, `RB`, `WR`, `TE`; by `roster_position`, and by `snap_count_position` for `2015`, which has none) points and volume allowed, opponent offense vulnerability, and realized `target_*` DST columns (`NULL` when `NOT is_played`) |
+| `team_game_features.parquet` | `game_id, team` | Every `2016+` scheduled and played game in `core.game` (`2` rows per game): pre-kickoff venue (surface, and `roof_type`: the stadium's `dome`, `outdoors` or `retractable`, never whether a retractable roof was open or closed), rest, and Vegas market context, pre-kickoff `expected_starting_qb_id` resolved from `game_depth_chart` and `player_week_availability` among the team's `player_game_features` candidates (`is_expected_qb_change` and trailing QB EPA/sack/INT rates), strict `ASOF` `< kickoff_utc` `l3`/`l8`/`season` team offense pace/pass-rate/red-zone/EPA/protection rates (no pressure rates until participation has a file for the current season), team defense/DST rates and positional (`QB`, `RB`, `WR`, `TE`; by `roster_position`, and by `snap_count_position` for `2015`, which has none) points and volume allowed, opponent offense vulnerability, and realized `target_*` DST columns (`NULL` when `NOT is_played`) |
 | `player_game_features.parquet` | `game_id, gsis_id` | Every `2016+` pre-kickoff Classic skill candidate (`QB`, `RB`, `WR`, `TE`) on the 53-man active roster (`player_week_availability.roster_status IN ('ACT', 'INA')` merged into `on_active_roster`) or Offense `game_depth_chart` (unless that week's roster has him active on another team, and, outside 2016, unless it gives him another status; a 2016 depth-chart player with another status is a candidate with `on_active_roster` false unless he is ruled `Out`, and then has no row), at most one row per player a week: static bio (`age_years`, `seasons_since_rookie`, `draft_round`, `draft_pick`), availability and practice status, depth-chart rank (`position_order_rank`: `slot_depth_rank`, then halfback before fullback, then prior `offense_snap_share_l8`), vacated `l4` teammate target/air-yards/carry/snap shares, strict `ASOF` `< kickoff_utc` `l1`/`l3`/`l8`/`season`/EWMA usage, red-zone/goal-line opportunities, expected fantasy points and the points over them (`player_game.total_fantasy_points_over_expected`, so both sides are ffopportunity's), Next Gen Stats, PFR efficiency, joined `team_game_features` team and opponent context, and realized `target_*` Classic offense columns (`NULL` when `NOT is_played`, `0` when played and absent from `core.player_game`) |
 
 ### Reading the column lists
@@ -276,8 +276,7 @@ Terms the meanings use:
 | `is_designated_home` | - | The team is the schedule's home team, also at a neutral site |
 | `location` | - | The schedule's `location` of the game: `Home`, or `Neutral` at a neutral site; the same on both rows of a game |
 | `is_division_game` | - | The two teams play in the same division (the schedule's `div_game`) |
-| `roof` | - | `core.game.roof`: `dome`, `outdoors`, `closed` or `open`, and empty where the schedule lists none |
-| `is_indoors` | - | `roof` is `dome` or `closed`; empty where `roof` is |
+| `roof_type` | - | The stadium's roof from `core.game.roof`: `dome` or `outdoors` as listed, and `retractable` where the schedule lists `open`, `closed` or nothing (it leaves a retractable roof empty until the game is played) |
 | `surface` | - | `core.game.surface`, the playing surface, such as `grass` or `fieldturf` |
 | `team_rest_days` | - | Days since the team's previous game of the season (`core.game`'s `home_rest` or `away_rest`, the schedule's figure for its first game) |
 | `opponent_rest_days` | - | The same for the opponent |
@@ -308,14 +307,12 @@ Terms the meanings use:
 | `off_rush_epa_per_carry` | l8 | Rushing EPA (`team_game.rushing_epa`) over carries |
 | `off_points_per_game` | l3 l8 season | Points scored a game, by offense, defense and special teams |
 | `off_sack_rate_suffered` | l3 l8 season | Sacks suffered over dropbacks |
-| `off_pressure_rate_allowed` | l8 | Passes with `play.was_pressure` true over passes where it is filled |
 | `off_interception_rate_thrown` | l8 | Interceptions thrown over pass attempts |
 | `off_turnovers_per_game` | l8 | Turnovers a game |
 | `def_draftkings_dst_points_per_game` | l3 l8 season | DraftKings DST points a game |
 | `def_points_allowed_excluding_offense_per_game` | l3 l8 season | Points allowed a game, as DraftKings counts them against a defense (`team_game.points_allowed_excluding_offense`) |
 | `def_sacks_per_game` | l3 l8 season | Sacks a game (`team_game.team_def_sacks`, team sacks included) |
 | `def_sack_rate_forced` | l8 season | Sacks over the opponent's dropbacks |
-| `def_pressure_rate_forced` | l8 | The opponent's passes with `play.was_pressure` true over its passes where it is filled |
 | `def_interceptions_per_game` | l8 | Interceptions a game |
 | `def_fumble_recoveries_per_game` | l8 | Opponent fumbles recovered a game (`team_game.fumble_recovery_opp`) |
 | `def_takeaways_per_game` | l3 l8 season | Interceptions plus opponent fumbles recovered, a game |
@@ -334,7 +331,6 @@ Terms the meanings use:
 | `def_te_targets_allowed_per_game` | l8 | Targets of the opposing tight ends a game |
 | `opp_off_dropbacks_per_game` | l8 | The opponent's `off_dropbacks_per_game_l8` |
 | `opp_off_sack_rate_suffered` | l8 | The opponent's `off_sack_rate_suffered_l8` |
-| `opp_off_pressure_rate_allowed` | l8 | The opponent's `off_pressure_rate_allowed_l8` |
 | `opp_off_interception_rate_thrown` | l8 | The opponent's `off_interception_rate_thrown_l8` |
 | `opp_off_turnovers_per_game` | l8 | The opponent's `off_turnovers_per_game_l8` |
 | `opp_is_expected_qb_change` | - | The opponent's `is_expected_qb_change` |
@@ -442,7 +438,7 @@ Terms the meanings use:
 | `is_designated_home` | - | His team's, as in `team_game_features` |
 | `location` | - | His team's, as in `team_game_features` |
 | `is_division_game` | - | His team's, as in `team_game_features` |
-| `is_indoors` | - | His team's, as in `team_game_features` |
+| `roof_type` | - | His team's, as in `team_game_features` |
 | `surface` | - | His team's, as in `team_game_features` |
 | `team_rest_days` | - | His team's, as in `team_game_features` |
 | `rest_days_advantage` | - | His team's, as in `team_game_features` |

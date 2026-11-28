@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -32,6 +33,7 @@ from nfl_lake.catalog import load_catalog
 from nfl_lake.core import build_core_tables
 from nfl_lake.features import (
     FEATURE_TABLE_NAMES,
+    FEATURE_TABLE_SPECS,
     FeaturesBuildFailed,
     build_feature_tables,
     features_needs_rebuild,
@@ -1142,6 +1144,10 @@ def _write_core_as_it_stood_before(
             pl.when(not_yet_played).then(pl.lit("00-PREGAME-DUMMY")).otherwise(pl.col(column_name)).alias(column_name)
             for column_name in ("home_qb_id", "away_qb_id")
         ),
+        pl.when(not_yet_played & pl.col("roof").is_in(["open", "closed"]))
+        .then(pl.lit(None, dtype=games.schema["roof"]))
+        .otherwise(pl.col("roof"))
+        .alias("roof"),
     )
     games.write_parquet(dest_dir / "game.parquet")
 
@@ -1170,33 +1176,71 @@ def _write_core_as_it_stood_before(
     ).write_parquet(dest_dir / "game_depth_chart.parquet")
 
 
-def test_time_travel_zero_leakage_across_weekly_and_snapshot_eras(league_build: LeagueBuild, tmp_path: Path):
-    ruled_out, on_reserve = fake_league.QB_RULED_OUT, fake_league.ON_RESERVE
-    cuts = [
-        (ruled_out["season"], ruled_out["week"], ruled_out["team"]),
-        (on_reserve["season"], on_reserve["from_week"], on_reserve["team"]),
-    ]
-    for season, week, team in cuts:
-        kickoff_utc = fake_league.games_by_team_week()[(season, week, team)].kickoff_utc
-        lake_before = LakeStore(tmp_path / f"before_{season}_{week}")
-        _write_core_as_it_stood_before(league_build.lake, lake_before, kickoff_utc, season, week)
-        assert build_feature_tables(lake_before).published
+def _points_of_each_teams_next_game(core_dir: Path) -> pl.DataFrame:
+    games = pl.read_parquet(core_dir / "game.parquet")
+    team_games = pl.concat(
+        games.select(
+            "game_id", "kickoff_utc", pl.col(f"{side}_team").alias("team"), pl.col(f"{side}_score").alias("points")
+        )
+        for side in ("home", "away")
+    )
+    next_game_points = pl.col("points").shift(-1).over("team").fill_null(0)
+    return team_games.sort("kickoff_utc", "game_id").select(
+        "game_id", "team", next_game_points.alias("next_game_points")
+    )
 
-        at_that_kickoff = pl.col("kickoff_utc") == kickoff_utc
-        for table_name, key_columns in (
-            ("team_game_features", ["game_id", "team"]),
-            ("player_game_features", ["game_id", "gsis_id"]),
-        ):
-            expected = read_features(league_build.lake, table_name).filter(at_that_kickoff).sort(key_columns)
-            actual = read_features(lake_before, table_name).filter(at_that_kickoff).sort(key_columns)
-            known_before_kickoff = [
-                column_name
-                for column_name in actual.columns
-                if not column_name.startswith("target_") and column_name not in ("is_played", "in_player_game")
-            ]
-            assert actual.height == expected.height > 0
-            assert actual["is_played"].to_list() == [False] * actual.height
-            assert [name for name in known_before_kickoff if not actual[name].equals(expected[name])] == []
+
+def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(league_build: LeagueBuild, tmp_path: Path):
+    """README: a feature may use the games of earlier weeks and its own game's listings, not the score of the team's
+    next game, 0 until it is played ('Known before kickoff'); every stadium has one roof type; and every column is
+    filled on each team's next game about as often as on the played games of those weeks in earlier seasons. The
+    player builder passed in adds the score of the next game, and the team builder leaves the roof type of DET's
+    stadium empty and off_epa_per_play_l8 empty on every row of the season in progress, as a column from a source
+    with no file for that season would be. The build fails the check of each rule and no other."""
+    lake = LakeStore(tmp_path / "lake")
+    shutil.copytree(league_build.lake.core_dir, lake.core_dir)
+    lake.save_core_state(league_build.lake.load_core_state())
+    team_spec, player_spec = FEATURE_TABLE_SPECS
+    season_in_progress = max(fake_league.SEASONS)
+
+    def build_team_rows_without_a_roof_type_at_a_stadium_or_an_epa_this_season(
+        connection, core_dir: Path, staged_dir: Path
+    ) -> int:
+        row_count = team_spec.build(connection, core_dir, staged_dir)
+        team_path = staged_dir / "team_game_features.parquet"
+        team_rows = pl.read_parquet(team_path)
+        detroit_home_games = team_rows.filter((pl.col("team") == "DET") & pl.col("is_designated_home"))["game_id"]
+        team_rows.with_columns(
+            pl.when(pl.col("game_id").is_in(detroit_home_games.implode()))
+            .then(None)
+            .otherwise(pl.col("roof_type"))
+            .alias("roof_type"),
+            pl.when(pl.col("season") == season_in_progress)
+            .then(None)
+            .otherwise(pl.col("off_epa_per_play_l8"))
+            .alias("off_epa_per_play_l8"),
+        ).write_parquet(team_path)
+        return row_count
+
+    def build_player_rows_with_the_next_games_points(connection, core_dir: Path, staged_dir: Path) -> int:
+        row_count = player_spec.build(connection, core_dir, staged_dir)
+        player_path = staged_dir / "player_game_features.parquet"
+        pl.read_parquet(player_path).join(
+            _points_of_each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left"
+        ).write_parquet(player_path)
+        return row_count
+
+    misbehaving_specs = (
+        replace(team_spec, build=build_team_rows_without_a_roof_type_at_a_stadium_or_an_epa_this_season),
+        replace(player_spec, build=build_player_rows_with_the_next_games_points),
+    )
+    with pytest.raises(FeaturesBuildFailed) as failure:
+        build_feature_tables(lake, table_specs=misbehaving_specs)
+    assert {outcome.name for outcome in failure.value.report.errors} == {
+        "features_known_before_kickoff",
+        "features_one_roof_type_per_venue",
+        "features_next_games_filled_like_past_games",
+    }
 
 
 class LeagueAsItStood(NamedTuple):
@@ -1391,6 +1435,30 @@ def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(
     assert receiver["receiving_target_share_l8"] == pytest.approx(fake_league.RECEIVING_LINES["WR1"][0] / team_targets)
     assert receiver["draftkings_offense_points_l3"] is not None
     assert receiver["draftkings_offense_points_season"] is not None
+
+
+def _roof_type_of_the_stadium(game: fake_league.Game) -> str:
+    if game.home in fake_league.RETRACTABLE_ROOF:
+        return "retractable"
+    return "dome" if game.home in fake_league.DOMES else "outdoors"
+
+
+def test_roof_type_is_the_stadiums_whether_or_not_the_game_was_played(league_build: LeagueBuild):
+    """The schedule says whether a retractable roof was open or closed only once the game is played
+    (docs/DATA_VERIFICATION.md 2.13)."""
+    roof_types = {
+        (game.game_id, _roof_type_of_the_stadium(game)) for game in fake_league.schedule() if game.season >= 2016
+    }
+    team_rows = read_features(league_build.lake, "team_game_features")
+    player_rows = read_features(league_build.lake, "player_game_features")
+    assert set(team_rows.select("game_id", "roof_type").iter_rows()) == roof_types
+    assert set(player_rows.select("game_id", "roof_type").iter_rows()) <= roof_types
+    assert "retractable" in team_rows.filter(~pl.col("is_played"))["roof_type"].to_list()
+    for features in (team_rows, player_rows):
+        text_columns = [name for name, dtype in features.schema.items() if dtype == pl.String]
+        assert features.select(pl.col(text_columns).is_in(["open", "closed"]).any()).row(0) == (False,) * len(
+            text_columns
+        )
 
 
 def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(league_build: LeagueBuild):
@@ -1883,9 +1951,22 @@ def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_wai
     assert team_features_path.read_bytes() == b"damaged"
 
 
-def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_nothing(multiweek_lake: LakeStore):
+@pytest.mark.parametrize(
+    "edited_column",
+    [
+        pl.col("total_line") * (1 + 1e-15),
+        pl.when(pl.col("target_dst_safeties") == 0)
+        .then(-0.0)
+        .otherwise(pl.col("target_dst_safeties"))
+        .alias("target_dst_safeties"),
+    ],
+    ids=["one_unit_in_the_last_place", "the_sign_of_a_zero"],
+)
+def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_nothing(
+    multiweek_lake: LakeStore, edited_column: pl.Expr
+):
     team_path = multiweek_lake.features_dir / "team_game_features.parquet"
-    pl.read_parquet(team_path).with_columns(pl.col("total_line") * (1 + 1e-15)).write_parquet(team_path)
+    pl.read_parquet(team_path).with_columns(edited_column).write_parquet(team_path)
     edited_bytes = team_path.read_bytes()
     features_state = multiweek_lake.load_features_state()
     team_record = features_state.tables["team_game_features"]
