@@ -141,6 +141,13 @@ _PASS_OPPORTUNITY_SQL = (
 _RUSH_OPPORTUNITY_SQL = (
     "coalesce(pl.rush_attempt, 0) = 1 AND coalesce(pl.qb_kneel, 0) = 0 AND coalesce(pl.two_point_attempt, 0) = 0"
 )
+_DROPBACKS_BY_PASSER_SQL = f"""
+            SELECT pl.game_id, pl.passer_id AS gsis_id, CAST(count(*) AS DOUBLE) AS dropbacks,
+                   sum(pl.qb_epa ORDER BY pl.play_id) AS qb_epa
+            FROM core.play pl
+            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.passer_id IS NOT NULL
+              AND coalesce(pl.qb_dropback, 0) = 1 AND coalesce(pl.two_point_attempt, 0) = 0
+            GROUP BY pl.game_id, pl.passer_id"""
 
 
 def _recent_games_weighted_average_sql(value: str) -> str:
@@ -221,7 +228,7 @@ _TEAM_WINDOWED_STATS = (
     _WindowedStat("off_pass_epa_per_dropback", "off_pass_epa_sum", ("l8",), per="off_dropbacks"),
     _WindowedStat("off_rush_epa_per_carry", "off_rush_epa_sum", ("l8",), per="off_carries"),
     _WindowedStat("off_points_per_game", "off_points", ("l3", "l8", "season")),
-    _WindowedStat("off_sack_rate_suffered", "off_sacks_suffered", ("l3", "l8", "season"), per="off_dropbacks"),
+    _WindowedStat("off_sack_rate_suffered", "off_sacks_suffered", ("l3", "l8", "season"), per="off_attempts_and_sacks"),
     _WindowedStat("off_interception_rate_thrown", "off_interceptions", ("l8",), per="off_attempts"),
     _WindowedStat("off_turnovers_per_game", "off_turnovers", ("l8",)),
     _WindowedStat("def_draftkings_dst_points_per_game", "def_draftkings_dst_points", ("l3", "l8", "season")),
@@ -229,7 +236,7 @@ _TEAM_WINDOWED_STATS = (
         "def_points_allowed_excluding_offense_per_game", "def_points_allowed_excluding_offense", ("l3", "l8", "season")
     ),
     _WindowedStat("def_sacks_per_game", "def_sacks", ("l3", "l8", "season")),
-    _WindowedStat("def_sack_rate_forced", "def_sacks", ("l8", "season"), per="opp_dropbacks_faced"),
+    _WindowedStat("def_sack_rate_forced", "def_sacks", ("l8", "season"), per="opp_attempts_and_sacks_faced"),
     _WindowedStat("def_interceptions_per_game", "def_interceptions", ("l8",)),
     _WindowedStat("def_fumble_recoveries_per_game", "def_fumble_recoveries", ("l8",)),
     _WindowedStat("def_takeaways_per_game", "def_takeaways", ("l3", "l8", "season")),
@@ -403,19 +410,21 @@ def _build_team_game_features_table(
             FROM dc_qbs
             GROUP BY game_id, team
         ),
+        dropbacks_by_passer AS ({_DROPBACKS_BY_PASSER_SQL}),
         qb_played_history AS (
             SELECT
                 pg.gsis_id,
                 sched.kickoff_utc,
                 pg.game_id,
-                CAST(coalesce(pg.attempts, 0) + coalesce(pg.sacks_suffered, 0) AS DOUBLE) AS dropbacks,
+                coalesce(passer.dropbacks, 0.0) AS dropbacks,
                 CAST(coalesce(pg.attempts, 0) AS DOUBLE) AS attempts,
                 CAST(coalesce(pg.sacks_suffered, 0) AS DOUBLE) AS sacks_suffered,
                 CAST(coalesce(pg.passing_interceptions, 0) AS DOUBLE) AS interceptions,
-                pg.passing_epa AS passing_epa,
+                passer.qb_epa AS passing_epa,
                 (sched.played_actual_qb_id = pg.gsis_id) AS was_starter
             FROM core.player_game pg
             JOIN team_games sched ON sched.game_id = pg.game_id AND sched.team = pg.team
+            LEFT JOIN dropbacks_by_passer passer ON passer.game_id = pg.game_id AND passer.gsis_id = pg.gsis_id
             WHERE sched.is_played
               AND (pg.roster_position = 'QB' OR coalesce(pg.attempts, 0) > 0)
         ),
@@ -426,7 +435,7 @@ def _build_team_game_features_table(
                 CAST(sum(CASE WHEN was_starter THEN 1 ELSE 0 END) OVER w16 AS INTEGER) AS prior_starts_l16,
                 sum(passing_epa) OVER w8 / NULLIF(sum(CASE WHEN passing_epa IS NOT NULL THEN dropbacks ELSE 0 END) OVER w8, 0)
                     AS pass_epa_per_dropback_l8,
-                sum(sacks_suffered) OVER w8 / NULLIF(sum(dropbacks) OVER w8, 0) AS sack_rate_l8,
+                sum(sacks_suffered) OVER w8 / NULLIF(sum(attempts + sacks_suffered) OVER w8, 0) AS sack_rate_l8,
                 sum(interceptions) OVER w8 / NULLIF(sum(attempts) OVER w8, 0) AS interception_rate_l8
             FROM qb_played_history
             WINDOW
@@ -446,6 +455,7 @@ def _build_team_game_features_table(
                 ) AS DOUBLE) AS neutral_scrimmage_plays,
                 avg(pl.pass_oe ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS pass_oe_avg,
                 CAST(count(*) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS DOUBLE) AS dropbacks,
+                sum(pl.qb_epa ORDER BY pl.play_id) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS dropback_qb_epa,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20) AS DOUBLE) AS redzone_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 5) AS DOUBLE) AS goalline_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20 AND coalesce(CAST(pl.touchdown AS INTEGER), 0) = 1) AS DOUBLE) AS redzone_tds,
@@ -491,13 +501,14 @@ def _build_team_game_features_table(
                 offense_plays.neutral_pass_plays,
                 offense_plays.neutral_scrimmage_plays,
                 offense_plays.pass_oe_avg,
-                CAST(coalesce(tg.attempts, 0) + coalesce(tg.sacks_suffered, 0) AS DOUBLE) AS off_dropbacks,
+                offense_plays.dropbacks AS off_dropbacks,
+                CAST(coalesce(tg.attempts, 0) + coalesce(tg.sacks_suffered, 0) AS DOUBLE) AS off_attempts_and_sacks,
                 CAST(coalesce(tg.attempts, 0) AS DOUBLE) AS off_attempts,
                 CAST(coalesce(tg.carries, 0) AS DOUBLE) AS off_carries,
                 coalesce(offense_plays.redzone_plays, 0.0) AS off_redzone_plays,
                 coalesce(offense_plays.goalline_plays, 0.0) AS off_goalline_plays,
                 offense_plays.epa_per_play AS off_epa_per_play,
-                tg.passing_epa AS off_pass_epa_sum,
+                offense_plays.dropback_qb_epa AS off_pass_epa_sum,
                 tg.rushing_epa AS off_rush_epa_sum,
                 CAST(tg.points_scored AS DOUBLE) AS off_points,
                 CAST(coalesce(tg.sacks_suffered, 0) AS DOUBLE) AS off_sacks_suffered,
@@ -506,13 +517,14 @@ def _build_team_game_features_table(
                 {draftkings_dst_points_expr} AS def_draftkings_dst_points,
                 CAST(tg.points_allowed_excluding_offense AS DOUBLE) AS def_points_allowed_excluding_offense,
                 CAST(coalesce(tg.team_def_sacks, 0) AS DOUBLE) AS def_sacks,
-                CAST(coalesce(opp_tg.attempts, 0) + coalesce(opp_tg.sacks_suffered, 0) AS DOUBLE) AS opp_dropbacks_faced,
+                opponent_offense_plays.dropbacks AS opp_dropbacks_faced,
+                CAST(coalesce(opp_tg.attempts, 0) + coalesce(opp_tg.sacks_suffered, 0) AS DOUBLE) AS opp_attempts_and_sacks_faced,
                 CAST(coalesce(tg.def_interceptions, 0) AS DOUBLE) AS def_interceptions,
                 CAST(coalesce(tg.fumble_recovery_opp, 0) AS DOUBLE) AS def_fumble_recoveries,
                 CAST(coalesce(tg.def_interceptions, 0) + coalesce(tg.fumble_recovery_opp, 0) AS DOUBLE) AS def_takeaways,
                 {dst_touchdowns_sql(alias="tg")} + CAST(coalesce(tg.def_safeties, 0) AS DOUBLE) AS def_td_and_safety_events,
                 opponent_offense_plays.epa_per_play AS def_epa_per_play_allowed,
-                opp_tg.passing_epa AS def_pass_epa_allowed_sum,
+                opponent_offense_plays.dropback_qb_epa AS def_pass_epa_allowed_sum,
                 opp_tg.rushing_epa AS def_rush_epa_allowed_sum,
                 CAST(coalesce(opp_tg.carries, 0) AS DOUBLE) AS opp_carries_faced,
                 opponent_offense_plays.redzone_tds AS def_redzone_tds_allowed,
@@ -793,6 +805,7 @@ def _build_player_game_features_table(
             WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL
             GROUP BY pl.game_id, pl.posteam
         ),
+        dropbacks_by_passer AS ({_DROPBACKS_BY_PASSER_SQL}),
         player_played_stats AS (
             SELECT
                 pg.game_id,
@@ -811,12 +824,12 @@ def _build_player_game_features_table(
                 CAST(coalesce(pg.offense_pct, 0.0) AS DOUBLE) AS offense_snap_share,
                 CAST(coalesce(pg.attempts, 0) AS DOUBLE) AS pass_attempts,
                 CAST(coalesce(pg.completions, 0) AS DOUBLE) AS completions,
-                CAST(coalesce(pg.attempts, 0) + coalesce(pg.sacks_suffered, 0) AS DOUBLE) AS dropbacks,
+                coalesce(passer.dropbacks, 0.0) AS dropbacks,
                 CAST(coalesce(pg.passing_yards, 0) AS DOUBLE) AS passing_yards,
                 CAST(coalesce(pg.passing_tds, 0) AS DOUBLE) AS passing_tds,
                 CAST(coalesce(pg.passing_interceptions, 0) AS DOUBLE) AS passing_interceptions,
                 coalesce(CAST(pg.passing_air_yards AS DOUBLE), 0.0) AS passing_air_yards,
-                pg.passing_epa AS passing_epa,
+                passer.qb_epa AS passing_epa,
                 pg.passing_cpoe AS passing_cpoe,
                 CAST(coalesce(pg.carries, 0) AS DOUBLE) AS carries,
                 CAST(coalesce(pg.carries, 0) AS DOUBLE) / NULLIF(CAST(tg.carries AS DOUBLE), 0.0) AS team_carry_share,
@@ -860,6 +873,7 @@ def _build_player_game_features_table(
             LEFT JOIN core.team_game tg ON tg.game_id = pg.game_id AND tg.team = pg.team
             LEFT JOIN redzone_player_plays redzone_player ON redzone_player.game_id = pg.game_id AND redzone_player.gsis_id = pg.gsis_id
             LEFT JOIN redzone_team_plays redzone_team ON redzone_team.game_id = pg.game_id AND redzone_team.team = pg.team
+            LEFT JOIN dropbacks_by_passer passer ON passer.game_id = pg.game_id AND passer.gsis_id = pg.gsis_id
             LEFT JOIN dc_skill dc ON dc.game_id = pg.game_id AND dc.team = pg.team AND dc.gsis_id = pg.gsis_id
             WHERE atg.is_played
         ),

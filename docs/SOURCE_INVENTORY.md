@@ -256,7 +256,7 @@ The names spell out their words, apart from these short forms:
 Terms the meanings use:
 
 - A play is a pass or a run, by play-by-play's `play_type`, that is not a two-point try (`two_point_attempt`): a sack is a pass and a scramble a run, and kneels and spikes, which have play types of their own, are not plays. Neutral game script means a win probability (`wp`) from 0.20 to 0.80 in quarters 1 to 3.
-- Pass attempts, carries and targets are upstream's counts: a spike is a pass attempt and a sack is not, carries count scrambles and kneels, and a target is a pass attempt thrown to the player. A dropback is a pass attempt or a sack (`attempts` plus `sacks_suffered`), so a scramble is not one. Turnovers are interceptions thrown plus fumbles lost (`fumbles_lost_total`).
+- Pass attempts, carries and targets are upstream's counts: a spike is a pass attempt and a sack is not, carries count scrambles and kneels, and a target is a pass attempt thrown to the player. A dropback is a play with play-by-play's `qb_dropback` 1 that is not a two-point try: a pass attempt, a sack or a scramble, and never a spike. A player's dropbacks are those whose `passer_id` (the player who dropped back, on sacks and scrambles too) is his, and passing EPA is the `qb_epa` of the dropbacks, the EPA play-by-play credits to the quarterback, added up. A sack rate is sacks over pass attempts plus sacks (`attempts` plus `sacks_suffered`), as it is usually counted, so it leaves out scrambles. Turnovers are interceptions thrown plus fumbles lost (`fumbles_lost_total`).
 - The red zone is the opponent's 20-yard line or closer (`yardline_100` of 20 or less), `inside_10` its 10 or closer, and the goal line its 5 or closer. The red-zone pass attempts, carries and targets of `player_game_features`, and the team's red-zone pass attempts and carries of `team_redzone_opportunity_share`, are counted from play-by-play: a pass attempt is a play with `pass_attempt` 1 that is not a sack, a spike (`qb_spike`) or a two-point try, as upstream's flag is also set on every sack, spike and two-point pass, and a carry is one with `rush_attempt` 1 that is not a kneel (`qb_kneel`) or a two-point try, as that flag is also set on every kneel and two-point run. So they leave out the spikes and kneels that the `player_game` pass attempts and carries count.
 - A game is played once it has a final score. The `target_` columns, and `in_player_game`, hold what happened in the game, the values a model learns to predict: they are empty for a game not yet played, and in `player_game_features` they are 0 or false for a candidate with no `player_game` row in a played game.
 - An absent teammate, for the vacated shares, played for the team in one of its last 4 played games and, that week, is on neither its roster nor its injury report, is ruled `Out` or `Doubtful`, or has a roster status other than `ACT` or `INA`. A team-week with no `player_week_availability` rows has none.
@@ -292,7 +292,7 @@ Terms the meanings use:
 | `is_expected_qb_change` | - | `expected_starting_qb_id` is not the quarterback who started the team's previous game (in week 1, its last game of the season before); empty when either is unknown |
 | `expected_qb_prior_starts` | l16 | Starts in the expected quarterback's last 16 games as a quarterback, his games in `player_game` with a `roster_position` of `QB` or a pass thrown; 0 without an expected quarterback |
 | `expected_qb_pass_epa_per_dropback` | l8 | His passing EPA over his dropbacks, in his last 8 games as a quarterback |
-| `expected_qb_sack_rate` | l8 | His sacks over his dropbacks, in those games |
+| `expected_qb_sack_rate` | l8 | His sack rate (`player_game`), in those games |
 | `expected_qb_interception_rate` | l8 | His interceptions over his pass attempts, in those games |
 | `off_prior_games` | l3 l8 season | The games the team's windows hold: up to 3, up to 8, and its played games of the season |
 | `off_plays_per_game` | l3 l8 season | Plays a game (for a game without play-by-play, its `team_game` attempts, sacks and carries) |
@@ -303,16 +303,16 @@ Terms the meanings use:
 | `off_redzone_plays_per_game` | l8 | Plays in the red zone a game |
 | `off_goalline_plays_per_game` | l8 | Plays at the goal line a game |
 | `off_epa_per_play` | l3 l8 season | EPA per play: each game's average, averaged over the games |
-| `off_pass_epa_per_dropback` | l8 | Passing EPA (`team_game.passing_epa`) over dropbacks |
+| `off_pass_epa_per_dropback` | l8 | Passing EPA over dropbacks |
 | `off_rush_epa_per_carry` | l8 | Rushing EPA (`team_game.rushing_epa`) over carries |
 | `off_points_per_game` | l3 l8 season | Points scored a game, by offense, defense and special teams |
-| `off_sack_rate_suffered` | l3 l8 season | Sacks suffered over dropbacks |
+| `off_sack_rate_suffered` | l3 l8 season | Sack rate: sacks suffered over pass attempts plus sacks suffered (`team_game`) |
 | `off_interception_rate_thrown` | l8 | Interceptions thrown over pass attempts |
 | `off_turnovers_per_game` | l8 | Turnovers a game |
 | `def_draftkings_dst_points_per_game` | l3 l8 season | DraftKings DST points a game |
 | `def_points_allowed_excluding_offense_per_game` | l3 l8 season | Points allowed a game, as DraftKings counts them against a defense (`team_game.points_allowed_excluding_offense`) |
 | `def_sacks_per_game` | l3 l8 season | Sacks a game (`team_game.team_def_sacks`, team sacks included) |
-| `def_sack_rate_forced` | l8 season | Sacks over the opponent's dropbacks |
+| `def_sack_rate_forced` | l8 season | Sacks (`team_game.team_def_sacks`) over the opponent's pass attempts plus sacks suffered |
 | `def_interceptions_per_game` | l8 | Interceptions a game |
 | `def_fumble_recoveries_per_game` | l8 | Opponent fumbles recovered a game (`team_game.fumble_recovery_opp`) |
 | `def_takeaways_per_game` | l3 l8 season | Interceptions plus opponent fumbles recovered, a game |
@@ -426,7 +426,7 @@ Terms the meanings use:
 | `ngs_rushing_yards_over_expected_per_carry` | l8 | Next Gen Stats' rushing yards over expected per carry, a game |
 | `ngs_receiving_separation_yards` | l8 | Next Gen Stats' average yards between him and the nearest defender at the catch or incompletion, a game |
 | `ngs_yards_after_catch_over_expected` | l8 | Next Gen Stats' average yards after the catch over expected, a game |
-| `pfr_passing_pressure_rate` | l8 | Pro Football Reference's times pressured per dropback, a game |
+| `pfr_passing_pressure_rate` | l8 | Pro Football Reference's times pressured over its dropbacks (pass attempts, spikes included, sacks and scrambles), a game |
 | `pfr_rushing_yards_after_contact_per_carry` | l8 | Pro Football Reference's yards after contact per carry, a game |
 | `pfr_receiving_drop_rate` | l8 | Pro Football Reference's drops per target, a game |
 | `draftkings_offense_points` | l1 l3 l8 season ewma | DraftKings Classic offense points a game |
