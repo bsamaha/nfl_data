@@ -6,9 +6,9 @@ one: `build_feature_tables` compares it with a tolerance of 0 and publishes noth
 change.
 
 Two floating-point values are the same when they differ by at most the tolerance, `SAME_FLOAT_TOLERANCE` unless the
-caller passes another, times the larger of 1 and their size. Upstream republishes play-by-play and player stats with
-sums such as EPA a few units of the last binary digit apart; section 2.21 of docs/DATA_VERIFICATION.md has the
-measurements.
+caller passes another, times the larger of 1 and their size, and at a tolerance of 0 when they are equal and have the
+same sign. Upstream republishes play-by-play and player stats with sums such as EPA a few units of the last binary
+digit apart; section 2.21 of docs/DATA_VERIFICATION.md has the measurements.
 """
 
 from __future__ import annotations
@@ -28,7 +28,14 @@ _FLOAT_TYPES = frozenset({"DOUBLE", "FLOAT"})
 
 def floats_differ_sql(old_value: str, new_value: str, tolerance: float = SAME_FLOAT_TOLERANCE) -> str:
     """A DuckDB condition that two floating-point values differ by more than `tolerance` times the larger of 1 and
-    their size. A value against NULL differs, and so does NaN or an infinity against any other value."""
+    their size. A value against NULL differs, and so does NaN or an infinity against any other value.
+
+    At a tolerance of 0 two values are the same only when they are equal and have the same sign: DuckDB's `=` and
+    `IS DISTINCT FROM` take `-0.0` and `0.0` as equal, and here they differ."""
+    if tolerance == 0:
+        return (
+            f"({old_value} IS DISTINCT FROM {new_value} OR signbit({old_value}) IS DISTINCT FROM signbit({new_value}))"
+        )
     return (
         f"({old_value} IS DISTINCT FROM {new_value} AND NOT coalesce(isfinite({old_value}) AND isfinite({new_value})"
         f" AND abs({old_value} - {new_value}) <= {tolerance!r} * greatest(1, abs({old_value}), abs({new_value})),"
@@ -89,7 +96,7 @@ def compare_table(
     """Compare a table file by file; a table in several files pairs them by name.
 
     A floating-point value has changed when it moved by more than `float_tolerance` times the larger of 1 and its
-    size, so a tolerance of 0 counts every difference.
+    size, so a tolerance of 0 counts every difference, a zero's sign too.
     """
     change = TableChange(table_name)
     published_by_name = {path.name: path for path in published_files}

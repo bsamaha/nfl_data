@@ -1863,9 +1863,22 @@ def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_wai
     assert team_features_path.read_bytes() == b"damaged"
 
 
-def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_nothing(multiweek_lake: LakeStore):
+@pytest.mark.parametrize(
+    "edited_column",
+    [
+        pl.col("total_line") * (1 + 1e-15),
+        pl.when(pl.col("target_dst_safeties") == 0)
+        .then(-0.0)
+        .otherwise(pl.col("target_dst_safeties"))
+        .alias("target_dst_safeties"),
+    ],
+    ids=["one_unit_in_the_last_place", "the_sign_of_a_zero"],
+)
+def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_nothing(
+    multiweek_lake: LakeStore, edited_column: pl.Expr
+):
     team_path = multiweek_lake.features_dir / "team_game_features.parquet"
-    pl.read_parquet(team_path).with_columns(pl.col("total_line") * (1 + 1e-15)).write_parquet(team_path)
+    pl.read_parquet(team_path).with_columns(edited_column).write_parquet(team_path)
     edited_bytes = team_path.read_bytes()
     features_state = multiweek_lake.load_features_state()
     team_record = features_state.tables["team_game_features"]
