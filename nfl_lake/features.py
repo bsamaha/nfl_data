@@ -1490,11 +1490,57 @@ def _stems_published_at_both(columns: Sequence[str], window: str, twin: str) -> 
     ]
 
 
+def _core_games_played_sql(core_rows: str, columns: str) -> str:
+    return f"""(
+                    SELECT {columns}, game.season, game.kickoff_utc
+                    FROM {core_rows} core_row
+                    JOIN core.game game USING (game_id)
+                    WHERE game.home_score IS NOT NULL AND game.season >= {_LOOKBACK_MIN_SEASON}
+                )"""
+
+
+def _games_played_before_kickoff_sql(feature_rows: str, row_key: str, core_rows: str, counts: str) -> str:
+    return f"""(
+                SELECT feature_row.game_id, feature_row.{row_key},
+                       feature_row.{counts}_l3, feature_row.{counts}_l8, feature_row.{counts}_season,
+                       count(played.kickoff_utc) AS games_played_before,
+                       count(played.kickoff_utc) FILTER (WHERE played.season = feature_row.season)
+                           AS games_played_before_this_season
+                FROM {feature_rows} feature_row
+                LEFT JOIN {_core_games_played_sql(core_rows, f"core_row.{row_key}")} played
+                  ON played.{row_key} = feature_row.{row_key} AND played.kickoff_utc < feature_row.kickoff_utc
+                GROUP BY ALL
+            )"""
+
+
+def _average_of_the_last_16_games_sql(
+    feature_rows: str, row_key: str, core_rows: str, value: str, column: str, half_life_in_games: int | None
+) -> str:
+    weight = "1" if half_life_in_games is None else f"pow(2, -games_back / {half_life_in_games})"
+    played = _core_games_played_sql(core_rows, f"core_row.{row_key}, {value} AS game_value")
+    return f"""(
+                SELECT game_id, {row_key}, {column},
+                       sum(game_value * {weight}) FILTER (WHERE games_back < 16)
+                           / sum({weight}) FILTER (WHERE games_back < 16) AS average_of_the_last_16_games
+                FROM (
+                    SELECT feature_row.game_id, feature_row.{row_key}, feature_row.{column}, played.game_value,
+                           row_number() OVER (
+                               PARTITION BY feature_row.game_id, feature_row.{row_key} ORDER BY played.kickoff_utc DESC
+                           ) - 1 AS games_back
+                    FROM {feature_rows} feature_row
+                    LEFT JOIN {played} played
+                      ON played.{row_key} = feature_row.{row_key} AND played.kickoff_utc < feature_row.kickoff_utc
+                )
+                GROUP BY ALL
+            )"""
+
+
 def _windows_holding_the_same_games_differ_sql(
     team_features: str, team_columns: Sequence[str], player_features: str, player_columns: Sequence[str]
 ) -> str:
-    team = ("team_game_features", team_features, "team")
-    player = ("player_game_features", player_features, "gsis_id")
+    team = ("team_game_features", f"read_parquet('{team_features}')", "team")
+    player = ("player_game_features", f"read_parquet('{player_features}')", "gsis_id")
+    offensive_games = f"(SELECT * FROM core.player_game pg WHERE {_OFFENSIVE_GAME_SQL})"
     later_game_weight = "pow(2, 1 / 4)"
 
     def two_game_ewma(stem: str) -> str:
@@ -1503,6 +1549,22 @@ def _windows_holding_the_same_games_differ_sql(
 
     usage_stems = _stems_published_at_both(player_columns, "_l1", "_ewma")
     rules = [
+        (
+            (table_name, _games_played_before_kickoff_sql(feature_rows, row_key, core_rows, counts), row_key),
+            "true",
+            f"{counts}_l3, _l8 and _season count the games played before kickoff",
+            [
+                (f"{counts}_l3", "least(3, games_played_before)"),
+                (f"{counts}_l8", "least(8, games_played_before)"),
+                (f"{counts}_season", "games_played_before_this_season"),
+            ],
+        )
+        for (table_name, feature_rows, row_key), core_rows, counts in (
+            (team, "core.team_game", "off_prior_games"),
+            (player, offensive_games, "prior_offense_games"),
+        )
+    ]
+    rules += [
         (
             table,
             f"{games_this_season} = {games}",
@@ -1531,6 +1593,36 @@ def _windows_holding_the_same_games_differ_sql(
             [(f"{stem}_ewma", two_game_ewma(stem)) for stem in usage_stems],
         )
     )
+    rules += [
+        (
+            (
+                table_name,
+                _average_of_the_last_16_games_sql(feature_rows, row_key, core_rows, value, column, half_life_in_games),
+                row_key,
+            ),
+            "true",
+            rule,
+            [(column, "average_of_the_last_16_games")],
+        )
+        for (table_name, feature_rows, row_key), core_rows, value, column, half_life_in_games, rule in (
+            (
+                team,
+                "core.team_game",
+                f"{dst_touchdowns_sql(alias='core_row')} + CAST(coalesce(core_row.def_safeties, 0) AS DOUBLE)",
+                "def_td_and_safety_events_per_game_l16",
+                None,
+                "def_td_and_safety_events_per_game_l16 averages the last 16 games played before kickoff",
+            ),
+            (
+                player,
+                offensive_games,
+                "coalesce(CAST(core_row.offense_snaps AS DOUBLE), 0.0)",
+                "offense_snaps_ewma",
+                4,
+                "offense_snaps_ewma weighs his last 16 offensive games before kickoff, halving every 4 games back",
+            ),
+        )
+    ]
     parts = []
     for (table_name, table, row_key), rows, rule, pairs in rules:
         differing = ", ".join(
@@ -1540,7 +1632,7 @@ def _windows_holding_the_same_games_differ_sql(
             f"""
             SELECT '{table_name}' AS table_name, '{rule}' AS rule, game_id, {row_key} AS team_or_gsis_id,
                    list_filter([{differing}], lambda column_name: column_name IS NOT NULL) AS columns_that_differ
-            FROM read_parquet('{table}')
+            FROM {table}
             WHERE {rows}"""
         )
     return f"""
@@ -2237,6 +2329,17 @@ def build_feature_validation_checks(
             name="features_windows_hold_their_games",
             severity="error",
             description=(
+                "The windows hold the games their counts say: on each team_game_features row, off_prior_games_l3, "
+                "_l8 and _season are the last 3, the last 8 and the same season's of the team's core.team_game rows "
+                f"of games with a score in core.game, from {_LOOKBACK_MIN_SEASON} on, that kicked off before the "
+                "row's game, counted here from the core, and def_td_and_safety_events_per_game_l16 is the average of "
+                "the touchdowns a DraftKings DST scores plus the safeties over the last 16 of them, computed here from "
+                "the core, as every _l16 window over the team's own games is taken over the same games; and on each "
+                "player_game_features row prior_offense_games_l3, _l8 and _season are the same of his offensive games "
+                "(his core.player_game rows with an offensive snap, a pass attempt, a sack, a carry or a target), and "
+                "offense_snaps_ewma is the average of their offense_snaps (0 when empty) over the last 16 of them, "
+                "each weighing 2^(-1/4) times the one after it, computed here from the core, as every _ewma column is "
+                "taken over the same games and weights. "
                 "Two windows that hold the same games hold the same value (empty alike, and floats within "
                 f"{SAME_FLOAT_TOLERANCE} times the larger of 1 and their size), for every stem published at both: "
                 "on a team_game_features row whose team played 3 (8) games earlier that season "
