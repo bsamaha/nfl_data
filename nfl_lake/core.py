@@ -28,12 +28,12 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import duckdb
 
-from .changes import TableChange, compare_table
+from .changes import SAME_FLOAT_TOLERANCE, TableChange, compare_table
 from .checks import (
     CheckReport,
     build_clean_readiness_checks,
@@ -48,21 +48,26 @@ from .sql import (
     WIND_IN_WEATHER_TEXT,
     clean_text_sql,
     depth_chart_slot_sql,
+    fumble_recovery_touchdowns_sql,
     normalize_franchise_code_sql,
+    open_utc_duckdb,
     snap_counts_with_player_sql,
     sql_path,
+    write_cleaned_text_parquet,
 )
 from .store import (
     CheckResultRecord,
     CoreState,
     CoreTableRecord,
+    FeaturesState,
     LakeStore,
     QualityReport,
     TableChangeRecord,
     TableQualityRecord,
     compute_file_sha256,
     format_utc_iso,
-    hash_lake_code,
+    hash_core_code,
+    list_changed_files,
     recover_interrupted_core_publish,
     replace_with_retry,
     utc_now,
@@ -194,11 +199,19 @@ def _clean_injury_label_sql(column_expr: str) -> str:
     )
 
 
-class CoreBuildFailed(Exception):
+class BuildFailed(Exception):
+    """A build stopped before publishing anything; `layer` names the layer, `core` or `features`."""
+
+    layer: str
+
     def __init__(self, errors: list[str], report: CheckReport | None = None):
         super().__init__("; ".join(errors))
         self.errors = errors
         self.report = report
+
+
+class CoreBuildFailed(BuildFailed):
+    layer = "core"
 
 
 class CoreBuildDeferred(Exception):
@@ -210,42 +223,12 @@ class CoreBuildDeferred(Exception):
 
 
 @dataclass(frozen=True)
-class CoreBuildSummary:
+class BuildSummary:
     run_id: str
     row_counts_by_table: dict[str, int]
     report: CheckReport
     published: bool
     changes: list[TableChange] | None
-
-
-def _open_utc_duckdb() -> duckdb.DuckDBPyConnection:
-    connection = duckdb.connect()
-    connection.execute("SET TimeZone = 'UTC'")
-    return connection
-
-
-def _quote_name(column_name: str) -> str:
-    return '"' + column_name.replace('"', '""') + '"'
-
-
-def _write_cleaned_text_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
-    """Write the rows of `query` to `dest_path` with every text column cleaned by `clean_text_sql`.
-
-    Upstream pads a few values (`'grass '`, a line break as a practice status) and writes `''` for some empty ones,
-    and either splits one value into two groups, so no core table holds them.
-    """
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    relation = connection.sql(query)
-    selects = ", ".join(
-        f"{clean_text_sql(_quote_name(column_name))} AS {_quote_name(column_name)}"
-        if str(column_type) == "VARCHAR"
-        else _quote_name(column_name)
-        for column_name, column_type in zip(relation.columns, relation.types, strict=True)
-    )
-    connection.execute(
-        f"COPY (SELECT {selects} FROM ({query})) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
-    )
-    return int(connection.sql(f"SELECT count(*) FROM read_parquet('{sql_path(dest_path)}')").fetchall()[0][0])
 
 
 def _require_clean_inputs(clean_dir: Path) -> None:
@@ -263,11 +246,11 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
     play-by-play names the real venue, and the stadium id, roof and surface of such a game are unknown. A
     neutral-site game at an open-air stadium abroad is outdoors whatever the schedule's roof says. Where the
     schedule has no temperature or wind for an outdoor game, play-by-play's weather text often has them.
-    Section 2.13 of docs/DATA_VERIFICATION.md has the measurements.
+    Section 2.13 of docs/DATA_VERIFICATION.md has the measurements. The quarterbacks of a played game are the ones
+    who started it, read from play-by-play rather than the schedule's listing (section 2.18).
     """
     schedules = sql_path(clean_dir / "schedules" / "games.parquet")
     pbp = sql_path(clean_dir / "pbp" / "*.parquet")
-    player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
     players = sql_path(clean_dir / "players" / "players.parquet")
     rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
     open_air_stadiums = ", ".join(f"'{stadium}'" for stadium in _OPEN_AIR_STADIUMS_ABROAD)
@@ -333,46 +316,48 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             SELECT gsis_id, display_name, position
             FROM read_parquet('{players}')
         ),
-        pbp_first_qb AS (
-            SELECT q.game_id, q.team, arg_min(q.pid, (q.order_sequence, q.play_id)) AS qb_id
-            FROM (
-                SELECT p.game_id, p.season, p.week, {normalize_franchise_code_sql("p.posteam")} AS team,
-                       p.order_sequence, p.play_id,
-                       coalesce(NULLIF(p.passer_player_id, ''), NULLIF(p.rusher_player_id, '')) AS pid
-                FROM read_parquet('{pbp}') p
-                WHERE NULLIF(p.posteam, '') IS NOT NULL
-                  AND coalesce(NULLIF(p.passer_player_id, ''), NULLIF(p.rusher_player_id, '')) IS NOT NULL
-            ) q
-            LEFT JOIN qb_roster r
-              ON r.season = q.season AND r.week = q.week AND r.team = q.team AND r.gsis_id = q.pid
-            LEFT JOIN player_qb pq ON pq.gsis_id = q.pid
-            WHERE r.gsis_id IS NOT NULL OR (q.season < 2016 AND pq.position = 'QB')
-            GROUP BY q.game_id, q.team
+        team_play AS (
+            SELECT game_id, season, week, {normalize_franchise_code_sql("posteam")} AS team, order_sequence, play_id,
+                   coalesce(qb_dropback = 1, false) AS dropped_back,
+                   CASE WHEN qb_dropback = 1 THEN coalesce(NULLIF(passer_player_id, ''), NULLIF(rusher_player_id, ''))
+                        ELSE NULLIF(rusher_player_id, '') END AS player_id
+            FROM read_parquet('{pbp}')
+            WHERE NULLIF(posteam, '') IS NOT NULL
         ),
-        stat_qb AS (
-            SELECT st.game_id, {normalize_franchise_code_sql("st.team")} AS team,
-                   arg_max(
-                       st.player_id,
-                       (coalesce(st.attempts, 0), coalesce(st.passing_yards, 0), coalesce(st.carries, 0), st.player_id)
-                   ) AS qb_id,
-                   max(coalesce(st.attempts, 0)) AS max_qb_attempts
-            FROM read_parquet('{player_stats}') st
+        qb_in_game AS (
+            SELECT t.game_id, t.team, t.player_id AS qb_id,
+                   count(*) FILTER (WHERE t.dropped_back) AS dropbacks,
+                   min((t.order_sequence, t.play_id)) FILTER (WHERE t.dropped_back) AS first_dropback,
+                   min((t.order_sequence, t.play_id)) AS first_play
+            FROM team_play t
+            JOIN read_parquet('{schedules}') s USING (game_id)
             LEFT JOIN qb_roster r
-              ON r.season = st.season AND r.week = st.week
-             AND r.team = {normalize_franchise_code_sql("st.team")} AND r.gsis_id = st.player_id
-            LEFT JOIN player_qb pq ON pq.gsis_id = st.player_id
-            WHERE r.gsis_id IS NOT NULL OR (st.season < 2016 AND pq.position = 'QB') OR st.attempts > 0
-            GROUP BY st.game_id, {normalize_franchise_code_sql("st.team")}
+              ON r.season = t.season AND r.week = t.week AND r.team = t.team AND r.gsis_id = t.player_id
+            LEFT JOIN player_qb pq ON pq.gsis_id = t.player_id
+            WHERE r.gsis_id IS NOT NULL
+               OR (t.season < 2016
+                   AND (pq.position = 'QB' OR t.player_id IN (NULLIF(s.home_qb_id, ''), NULLIF(s.away_qb_id, ''))))
+            GROUP BY ALL
+            HAVING count(*) FILTER (WHERE t.dropped_back) > 0
         ),
-        actual_qb AS (
-            SELECT coalesce(p.game_id, s.game_id) AS game_id,
-                   coalesce(p.team, s.team) AS team,
-                   coalesce(p.qb_id, s.qb_id) AS qb_id,
-                   coalesce(pq.display_name, pq.gsis_id) AS qb_name,
-                   coalesce(s.max_qb_attempts, 0) AS max_qb_attempts
-            FROM pbp_first_qb p
-            FULL OUTER JOIN stat_qb s USING (game_id, team)
-            LEFT JOIN player_qb pq ON pq.gsis_id = coalesce(p.qb_id, s.qb_id)
+        first_qbs AS (
+            SELECT game_id, team,
+                   arg_min(qb_id, first_dropback) AS first_to_drop_back,
+                   arg_min(qb_id, first_play) AS first_to_drop_back_or_run
+            FROM qb_in_game
+            GROUP BY ALL
+        ),
+        starting_qb AS (
+            SELECT f.game_id, f.team,
+                   CASE WHEN ran_first.dropbacks > dropped_first.dropbacks THEN f.first_to_drop_back_or_run
+                        ELSE f.first_to_drop_back END AS qb_id
+            FROM first_qbs f
+            JOIN qb_in_game dropped_first
+              ON dropped_first.game_id = f.game_id AND dropped_first.team = f.team
+             AND dropped_first.qb_id = f.first_to_drop_back
+            JOIN qb_in_game ran_first
+              ON ran_first.game_id = f.game_id AND ran_first.team = f.team
+             AND ran_first.qb_id = f.first_to_drop_back_or_run
         ),
         listed AS (
             SELECT s.* EXCLUDE (stadium_id, stadium, roof, surface, home_rest, away_rest, home_qb_id, away_qb_id),
@@ -386,34 +371,10 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
                    ps.later_surface,
                    hr.rest_days AS home_rest,
                    ar.rest_days AS away_rest,
-                   CASE
-                       WHEN s.home_score IS NOT NULL
-                        AND ha.qb_id IS NOT NULL
-                        AND (
-                            hs.player_id IS NULL
-                            OR (coalesce(hs.attempts, 0) = 0 AND ha.max_qb_attempts > 0)
-                            OR (
-                                NULLIF(trim(s.home_qb_name), '') IS NOT NULL
-                                AND lower(trim(lhp.display_name)) IS DISTINCT FROM lower(trim(s.home_qb_name))
-                                AND lower(trim(ha.qb_name)) = lower(trim(s.home_qb_name))
-                            )
-                        )
-                       THEN ha.qb_id ELSE s.home_qb_id
-                   END AS home_qb_id,
-                   CASE
-                       WHEN s.home_score IS NOT NULL
-                        AND aa.qb_id IS NOT NULL
-                        AND (
-                            aws.player_id IS NULL
-                            OR (coalesce(aws.attempts, 0) = 0 AND aa.max_qb_attempts > 0)
-                            OR (
-                                NULLIF(trim(s.away_qb_name), '') IS NOT NULL
-                                AND lower(trim(lap.display_name)) IS DISTINCT FROM lower(trim(s.away_qb_name))
-                                AND lower(trim(aa.qb_name)) = lower(trim(s.away_qb_name))
-                            )
-                        )
-                       THEN aa.qb_id ELSE s.away_qb_id
-                   END AS away_qb_id,
+                   CASE WHEN s.home_score IS NOT NULL AND hq.qb_id IS NOT NULL THEN hq.qb_id ELSE s.home_qb_id END
+                       AS home_qb_id,
+                   CASE WHEN s.home_score IS NOT NULL AND aq.qb_id IS NOT NULL THEN aq.qb_id ELSE s.away_qb_id END
+                       AS away_qb_id,
                    play_venue.stadium AS play_stadium,
                    TRY_CAST(regexp_extract(play_venue.weather, '{TEMPERATURE_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_temp,
                    TRY_CAST(regexp_extract(play_venue.weather, '{WIND_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_wind
@@ -423,16 +384,8 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
             LEFT JOIN play_venue USING (game_id)
             LEFT JOIN team_rest hr ON hr.game_id = s.game_id AND hr.team = {normalize_franchise_code_sql("s.home_team")}
             LEFT JOIN team_rest ar ON ar.game_id = s.game_id AND ar.team = {normalize_franchise_code_sql("s.away_team")}
-            LEFT JOIN read_parquet('{player_stats}') hs
-              ON hs.game_id = s.game_id AND {normalize_franchise_code_sql("hs.team")} = {normalize_franchise_code_sql("s.home_team")}
-             AND hs.player_id = NULLIF(s.home_qb_id, '')
-            LEFT JOIN read_parquet('{player_stats}') aws
-              ON aws.game_id = s.game_id AND {normalize_franchise_code_sql("aws.team")} = {normalize_franchise_code_sql("s.away_team")}
-             AND aws.player_id = NULLIF(s.away_qb_id, '')
-            LEFT JOIN player_qb lhp ON lhp.gsis_id = NULLIF(s.home_qb_id, '')
-            LEFT JOIN player_qb lap ON lap.gsis_id = NULLIF(s.away_qb_id, '')
-            LEFT JOIN actual_qb ha ON ha.game_id = s.game_id AND ha.team = {normalize_franchise_code_sql("s.home_team")}
-            LEFT JOIN actual_qb aa ON aa.game_id = s.game_id AND aa.team = {normalize_franchise_code_sql("s.away_team")}
+            LEFT JOIN starting_qb hq ON hq.game_id = s.game_id AND hq.team = {normalize_franchise_code_sql("s.home_team")}
+            LEFT JOIN starting_qb aq ON aq.game_id = s.game_id AND aq.team = {normalize_franchise_code_sql("s.away_team")}
         ),
         -- Upstream merges 2001-2002 Jacksonville home team stats into the visitor's row (section 2.13 of docs/DATA_VERIFICATION.md).
         box_scores AS (
@@ -542,7 +495,7 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
         LEFT JOIN box_scores USING (game_id)
         ORDER BY game_id
     """
-    return _write_cleaned_text_parquet(connection, query, staged_core_dir / "game.parquet")
+    return write_cleaned_text_parquet(connection, query, staged_core_dir / "game.parquet")
 
 
 def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
@@ -561,38 +514,18 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
                    {norm_defteam} AS defteam,
                    play_type, touchdown,
                    {norm_td_team} AS td_team,
-                   pass_touchdown, rush_touchdown, fumble, fumble_recovery_1_player_id,
-                   td_player_id, interception, interception_player_id, safety,
+                   safety,
                    -- Score delta identifies the scoring team (handles muffed punts recovered in the end zone; section 4.2 of docs/DATA_VERIFICATION.md).
                    coalesce(posteam_score_post > posteam_score, false) AS posteam_gained
             FROM read_parquet('{pbp}')
             WHERE touchdown = 1 OR safety = 1
         ),
-        def_fr AS (
-            SELECT game_id, defteam AS team,
-                   CAST(count(*) AS INTEGER) AS defensive_fumble_recovery_tds
-            FROM scoring_play
-            WHERE defteam IS NOT NULL
-              AND touchdown = 1 AND fumble = 1
-              AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
-              AND fumble_recovery_1_player_id IS NOT NULL
-              AND play_type IN ('pass', 'run')
-              AND td_team = defteam
-              AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)
-            GROUP BY game_id, defteam
-        ),
-        off_fr AS (
-            SELECT game_id, posteam AS team,
-                   CAST(count(*) AS INTEGER) AS offensive_fumble_recovery_tds
-            FROM scoring_play
-            WHERE posteam IS NOT NULL
-              AND touchdown = 1 AND fumble = 1
-              AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
-              AND fumble_recovery_1_player_id IS NOT NULL
-              AND td_player_id IS NOT NULL
-              AND play_type IN ('pass', 'run')
-              AND td_team = posteam
-            GROUP BY game_id, posteam
+        fumble_recovery_td AS (
+            SELECT game_id, team,
+                   CAST(count(*) FILTER (WHERE by_offense) AS INTEGER) AS offensive_fumble_recovery_tds,
+                   CAST(count(*) FILTER (WHERE NOT by_offense) AS INTEGER) AS defensive_fumble_recovery_tds
+            FROM ({fumble_recovery_touchdowns_sql(clean_dir)})
+            GROUP BY game_id, team
         ),
         -- Excluded per catalog/draftkings.yml and section 4.2 of docs/DATA_VERIFICATION.md.
         opponent_points_not_allowed_by_defense AS (
@@ -637,8 +570,8 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
             g.surface,
             g.temp,
             g.wind,
-            coalesce(ofr.offensive_fumble_recovery_tds, 0) AS offensive_fumble_recovery_tds,
-            coalesce(dfr.defensive_fumble_recovery_tds, 0) AS defensive_fumble_recovery_tds,
+            coalesce(fr.offensive_fumble_recovery_tds, 0) AS offensive_fumble_recovery_tds,
+            coalesce(fr.defensive_fumble_recovery_tds, 0) AS defensive_fumble_recovery_tds,
             coalesce(ond.opponent_defensive_td_points, 0) AS opponent_defensive_td_points,
             coalesce(ond.opponent_safety_points, 0) AS opponent_safety_points,
             CAST(CASE WHEN {norm_team} = g.home_team THEN g.away_score ELSE g.home_score END
@@ -648,14 +581,13 @@ def _build_team_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Pat
             t.* EXCLUDE (game_id, team, opponent_team, season, week, season_type)
         FROM read_parquet('{team_stats}') t
         JOIN read_parquet('{game_path}') g USING (game_id)
-        LEFT JOIN off_fr ofr ON ofr.game_id = t.game_id AND ofr.team = {norm_team}
-        LEFT JOIN def_fr dfr ON dfr.game_id = t.game_id AND dfr.team = {norm_team}
+        LEFT JOIN fumble_recovery_td fr ON fr.game_id = t.game_id AND fr.team = {norm_team}
         LEFT JOIN read_parquet('{team_stats}') opp
           ON opp.game_id = t.game_id AND {normalize_franchise_code_sql("opp.team")} = {norm_opp}
         LEFT JOIN opponent_points_not_allowed_by_defense ond ON ond.game_id = t.game_id AND ond.team = {norm_team}
         ORDER BY t.game_id, team
     """
-    return _write_cleaned_text_parquet(connection, query, staged_core_dir / "team_game.parquet")
+    return write_cleaned_text_parquet(connection, query, staged_core_dir / "team_game.parquet")
 
 
 def _build_player_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
@@ -683,7 +615,7 @@ def _build_player_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, 
         LEFT JOIN roster_ids r USING (gsis_id)
         ORDER BY p.gsis_id
     """
-    return _write_cleaned_text_parquet(connection, query, staged_core_dir / "player.parquet")
+    return write_cleaned_text_parquet(connection, query, staged_core_dir / "player.parquet")
 
 
 def _player_game_stat_selects(connection: duckdb.DuckDBPyConnection, player_stats: str) -> str:
@@ -726,15 +658,17 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
 
     `career_position` comes from upstream player stats, which label every season with the player's position today.
     `roster_position` is the position on that week's roster of his team (2016 on), the one known at the time.
+    `snap_count_position` is the position snap_counts lists him at in that game (2013 on).
 
     snap_counts lists every player of a few games under the other team. The stat lines of the same game show
     which games, and those are turned back, so a player who is only in snap_counts gets the right team.
 
     The `expected_` columns are ffverse's expected fantasy points (PPR scoring) and their parts, from 2016; they
-    are empty for a game it has not published yet.
+    are empty for a game it has not published yet. `total_fantasy_points_over_expected` is ffverse's own count of
+    the player's points minus its expected points, so both sides are scored alike (section 2.14 of
+    docs/DATA_VERIFICATION.md).
     """
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
-    pbp = sql_path(clean_dir / "pbp" / "*.parquet")
     game_path = sql_path(staged_core_dir / "game.parquet")
     player_path = sql_path(staged_core_dir / "player.parquet")
     rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
@@ -754,10 +688,13 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     # Prefer snap_counts's PFR id over players.pfr_id for PFR advanced-stats joins (section 2.8 of docs/DATA_VERIFICATION.md).
     pfr_id = "coalesce(snap.pfr_id, NULLIF(p.pfr_id, ''))"
     expected_points_dir = clean_dir / "expected_fantasy_points_week"
+    expected_points_columns = {f"expected_{column}": f"ep.{column}_exp" for column in _EXPECTED_POINTS_STAT_NAMES} | {
+        "total_fantasy_points_over_expected": "ep.total_fantasy_points - ep.total_fantasy_points_exp"
+    }
     if any(expected_points_dir.glob("*.parquet")):
         expected_points = sql_path(expected_points_dir / "*.parquet")
         expected_points_selects = ",\n            ".join(
-            f"ep.{column}_exp AS expected_{column}" for column in _EXPECTED_POINTS_STAT_NAMES
+            f"{expression} AS {name}" for name, expression in expected_points_columns.items()
         )
         expected_points_join = (
             f"LEFT JOIN read_parquet('{expected_points}', union_by_name=true) ep "
@@ -765,7 +702,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
         )
     else:
         expected_points_selects = ",\n            ".join(
-            f"CAST(NULL AS DOUBLE) AS expected_{column}" for column in _EXPECTED_POINTS_STAT_NAMES
+            f"CAST(NULL AS DOUBLE) AS {name}" for name in expected_points_columns
         )
         expected_points_join = ""
     query = f"""
@@ -837,22 +774,11 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             GROUP BY ALL
         ),
         play_fumble_tds AS (
-            SELECT game_id, td_player_id AS player_id,
-                   {normalize_franchise_code_sql("td_team")} AS team,
-                   CAST(count(*) FILTER (
-                       WHERE {normalize_franchise_code_sql("td_team")} = {normalize_franchise_code_sql("posteam")}
-                         AND play_type IN ('pass', 'run')
-                   ) AS INTEGER) AS offensive_fumble_recovery_tds,
-                   CAST(count(*) FILTER (
-                       WHERE {normalize_franchise_code_sql("td_team")} = {normalize_franchise_code_sql("defteam")}
-                         AND play_type IN ('pass', 'run')
-                         AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)
-                   ) AS INTEGER) AS defensive_fumble_recovery_tds
-            FROM read_parquet('{pbp}')
-            WHERE touchdown = 1 AND fumble = 1
-              AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
-              AND fumble_recovery_1_player_id IS NOT NULL AND td_player_id IS NOT NULL
-            GROUP BY game_id, td_player_id, {normalize_franchise_code_sql("td_team")}
+            SELECT game_id, gsis_id AS player_id, team,
+                   CAST(count(*) FILTER (WHERE by_offense) AS INTEGER) AS offensive_fumble_recovery_tds,
+                   CAST(count(*) FILTER (WHERE NOT by_offense) AS INTEGER) AS defensive_fumble_recovery_tds
+            FROM ({fumble_recovery_touchdowns_sql(clean_dir)})
+            GROUP BY game_id, gsis_id, team
         )
         SELECT
             {game_id} AS game_id,
@@ -868,6 +794,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             g.location,
             (s.player_id IS NOT NULL) AS has_stat_line,
             rw.roster_position,
+            snap.position AS snap_count_position,
             {_player_game_stat_selects(connection, player_stats)},
             CAST(snap.offense_snaps AS INTEGER) AS offense_snaps,
             CASE WHEN snap.offense_pct > 1.0 THEN 1.0 ELSE snap.offense_pct END AS offense_pct,
@@ -937,7 +864,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
         {expected_points_join}
         ORDER BY game_id, gsis_id
     """
-    return _write_cleaned_text_parquet(connection, query, staged_core_dir / "player_game.parquet")
+    return write_cleaned_text_parquet(connection, query, staged_core_dir / "player_game.parquet")
 
 
 def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
@@ -1103,9 +1030,7 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
             {ftn_join}
             ORDER BY p.game_id, p.play_id
         """
-        total_rows += _write_cleaned_text_parquet(
-            connection, query, staged_core_dir / "play" / f"play_{season}.parquet"
-        )
+        total_rows += write_cleaned_text_parquet(connection, query, staged_core_dir / "play" / f"play_{season}.parquet")
     return total_rows
 
 
@@ -1200,7 +1125,7 @@ def _build_player_week_availability_table(
             ON practice_secondary.label_key = lower(inj.practice_secondary_injury)
         ORDER BY season, week, team, gsis_id
     """
-    return _write_cleaned_text_parquet(connection, query, staged_core_dir / "player_week_availability.parquet")
+    return write_cleaned_text_parquet(connection, query, staged_core_dir / "player_week_availability.parquet")
 
 
 def _build_depth_chart_snapshot_table(
@@ -1240,7 +1165,7 @@ def _build_depth_chart_snapshot_table(
           ON NULLIF(dc.espn_id, '') = w.espn_id
         ORDER BY snapshot_utc, team, dc.pos_id, dc.pos_rank
     """
-    return _write_cleaned_text_parquet(connection, query, staged_core_dir / "depth_chart_snapshot.parquet")
+    return write_cleaned_text_parquet(connection, query, staged_core_dir / "depth_chart_snapshot.parquet")
 
 
 def _build_depth_chart_week_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
@@ -1288,7 +1213,7 @@ def _build_depth_chart_week_table(connection: duckdb.DuckDBPyConnection, clean_d
           ON tgw.season = dc.season AND tgw.week = dc.week AND tgw.game_type = dc.game_type AND tgw.team = dc.team
         ORDER BY season, week, game_type, team, formation, depth_position, depth_rank, gsis_id
     """
-    return _write_cleaned_text_parquet(connection, query, staged_core_dir / "depth_chart_week.parquet")
+    return write_cleaned_text_parquet(connection, query, staged_core_dir / "depth_chart_week.parquet")
 
 
 def _build_game_depth_chart_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
@@ -1377,29 +1302,32 @@ def _build_game_depth_chart_table(connection: duckdb.DuckDBPyConnection, clean_d
         SELECT * FROM snap_rows
         ORDER BY game_id, team, formation, depth_position, pos_slot, depth_rank, player_key
     """
-    return _write_cleaned_text_parquet(connection, query, staged_core_dir / "game_depth_chart.parquet")
+    return write_cleaned_text_parquet(connection, query, staged_core_dir / "game_depth_chart.parquet")
 
 
 @dataclass(frozen=True)
-class CoreTableSpec:
+class TableSpec:
+    """A table of the core or the feature layer: its key, the function that builds it from the layer below into a
+    staging folder, and the columns whose share of empty values the quality report keeps."""
+
     name: str
     key_columns: tuple[str, ...]
     build: Callable[[duckdb.DuckDBPyConnection, Path, Path], int]
     null_rate_columns: tuple[str, ...]
     partitioned: bool = False
 
-    def parquet_glob(self, core_dir: Path) -> Path:
-        return core_dir / self.name / "*.parquet" if self.partitioned else core_dir / f"{self.name}.parquet"
+    def parquet_glob(self, layer_dir: Path) -> Path:
+        return layer_dir / self.name / "*.parquet" if self.partitioned else layer_dir / f"{self.name}.parquet"
 
-    def list_files(self, core_dir: Path) -> list[Path]:
+    def list_files(self, layer_dir: Path) -> list[Path]:
         if self.partitioned:
-            return sorted((core_dir / self.name).glob("*.parquet"))
-        single_file = core_dir / f"{self.name}.parquet"
+            return sorted((layer_dir / self.name).glob("*.parquet"))
+        single_file = layer_dir / f"{self.name}.parquet"
         return [single_file] if single_file.exists() else []
 
 
-CORE_TABLE_SPECS: tuple[CoreTableSpec, ...] = (
-    CoreTableSpec(
+CORE_TABLE_SPECS: tuple[TableSpec, ...] = (
+    TableSpec(
         name="game",
         key_columns=("game_id",),
         build=_build_game_table,
@@ -1415,7 +1343,7 @@ CORE_TABLE_SPECS: tuple[CoreTableSpec, ...] = (
             "home_qb_id",
         ),
     ),
-    CoreTableSpec(
+    TableSpec(
         name="team_game",
         key_columns=("game_id", "team"),
         build=_build_team_game_table,
@@ -1427,13 +1355,13 @@ CORE_TABLE_SPECS: tuple[CoreTableSpec, ...] = (
             "wind",
         ),
     ),
-    CoreTableSpec(
+    TableSpec(
         name="player",
         key_columns=("gsis_id",),
         build=_build_player_table,
         null_rate_columns=("pfr_id", "espn_id", "sleeper_id", "yahoo_id", "birth_date"),
     ),
-    CoreTableSpec(
+    TableSpec(
         name="player_game",
         key_columns=("game_id", "gsis_id"),
         build=_build_player_game_table,
@@ -1445,32 +1373,32 @@ CORE_TABLE_SPECS: tuple[CoreTableSpec, ...] = (
             "pfr_pass_times_pressured",
         ),
     ),
-    CoreTableSpec(
+    TableSpec(
         name="play",
         key_columns=("game_id", "play_id"),
         build=_build_play_tables,
         null_rate_columns=("order_sequence", "epa", "offense_rb_count", "was_pressure", "ftn_read_thrown"),
         partitioned=True,
     ),
-    CoreTableSpec(
+    TableSpec(
         name="player_week_availability",
         key_columns=("season", "week", "team", "gsis_id"),
         build=_build_player_week_availability_table,
         null_rate_columns=("roster_status", "report_status", "practice_status", "injury_report_modified_utc"),
     ),
-    CoreTableSpec(
+    TableSpec(
         name="depth_chart_snapshot",
         key_columns=("snapshot_utc", "team", "pos_id", "pos_rank"),
         build=_build_depth_chart_snapshot_table,
         null_rate_columns=("gsis_id", "full_name", "snapshot_utc"),
     ),
-    CoreTableSpec(
+    TableSpec(
         name="depth_chart_week",
         key_columns=("season", "week", "game_type", "team", "gsis_id", "formation", "depth_position", "depth_rank"),
         build=_build_depth_chart_week_table,
         null_rate_columns=("game_id", "depth_position", "jersey_number"),
     ),
-    CoreTableSpec(
+    TableSpec(
         name="game_depth_chart",
         key_columns=("game_id", "team", "formation", "depth_position", "pos_slot", "depth_rank", "player_key"),
         build=_build_game_depth_chart_table,
@@ -1492,59 +1420,111 @@ def _hash_clean_inputs(lake: LakeStore) -> dict[str, str]:
 
 def list_changed_clean_inputs(lake: LakeStore, core_state: CoreState) -> list[str]:
     """Clean files that are not the ones the published core tables were built from. Empty when core is current."""
-    current_inputs = _hash_clean_inputs(lake)
-    return sorted(
-        clean_path
-        for clean_path in current_inputs.keys() | core_state.clean_inputs.keys()
-        if current_inputs.get(clean_path) != core_state.clean_inputs.get(clean_path)
-    )
+    return list_changed_files(_hash_clean_inputs(lake), core_state.clean_inputs)
 
 
 def core_was_built_by_this_code(core_state: CoreState) -> bool:
-    """False when the published core tables came from other `nfl_lake` code, so a build now could publish others."""
-    return core_state.code_sha256 == hash_lake_code()
+    """False when other core code built the published core tables, so a build now could publish others.
 
-
-def _publish_staged_core(
-    lake: LakeStore, staged_core_dir: Path, core_state: CoreState, quality_report: QualityReport
-) -> None:
-    """Swap the staged folder in for core/ as a whole, so that core/ never holds tables from two builds.
-
-    Windows refuses to move a folder while a file in it is open, so a core file that is open in another program
-    fails the first move, before anything has changed. The previous core folder sits in `_core_backup/`, outside
-    `_staging/`, until `core_state.json` is saved. If the run dies before that, the next run puts back whichever
-    of the two folders `core_state.json` records (`recover_interrupted_core_publish`).
+    The core code is every `nfl_lake` module but `features.py`, which only the feature build runs.
     """
-    backup_dir = lake.core_backup_dir
+    return core_state.code_sha256 == hash_core_code()
+
+
+def build_tables(
+    connection: duckdb.DuckDBPyConnection,
+    specs: Sequence[TableSpec],
+    input_dir: Path,
+    staged_dir: Path,
+    failed: type[BuildFailed],
+) -> dict[str, int]:
+    """Build each table of `specs` from `input_dir` into `staged_dir`, and return the rows of each.
+
+    A table that cannot be built raises `failed`, which names it under the layer folder `staged_dir` stands for.
+    """
+    row_counts: dict[str, int] = {}
+    for index, spec in enumerate(specs, start=1):
+        logger.info("building %s/%s (%d/%d)", staged_dir.name, spec.name, index, len(specs))
+        table_started = time.monotonic()
+        try:
+            row_counts[spec.name] = spec.build(connection, input_dir, staged_dir)
+        except duckdb.Error as error:
+            reason = str(error).partition("\n")[0]
+            raise failed([f"{staged_dir.name}/{spec.name} could not be built: {reason}"]) from error
+        logger.info(
+            "staged %s/%s (%d rows, %.1fs)",
+            staged_dir.name,
+            spec.name,
+            row_counts[spec.name],
+            time.monotonic() - table_started,
+        )
+    return row_counts
+
+
+def record_tables(
+    lake: LakeStore, specs: Sequence[TableSpec], staged_dir: Path, published_dir: Path, row_counts: dict[str, int]
+) -> dict[str, CoreTableRecord]:
+    """The rows of each staged table and the checksum of each of its files, by the path it is published at."""
+    return {
+        spec.name: CoreTableRecord(
+            rows=row_counts[spec.name],
+            files={
+                lake.relative_posix_path(published_dir / staged_path.relative_to(staged_dir)): compute_file_sha256(
+                    staged_path
+                )
+                for staged_path in spec.list_files(staged_dir)
+            },
+        )
+        for spec in specs
+    }
+
+
+def publish_staged_tables(
+    staged_dir: Path,
+    published_dir: Path,
+    backup_dir: Path,
+    save_state: Callable[[], None],
+    save_quality_report: Callable[[], None],
+    failed: type[BuildFailed],
+) -> None:
+    """Swap the staged folder in for the published one as a whole, so that it never holds tables from two builds.
+
+    Windows refuses to move a folder while a file in it is open, so a published file that is open in another
+    program fails the first move, before anything has changed. The previous folder sits in `backup_dir`, outside
+    `_staging/`, until `save_state` has recorded the new one. If the run dies before that, the next run puts back
+    whichever of the two folders the state file records (`recover_interrupted_core_publish` and
+    `recover_interrupted_features_publish`).
+    """
+    layer = published_dir.name
     shutil.rmtree(backup_dir, ignore_errors=True)
     try:
-        if lake.core_dir.exists():
-            replace_with_retry(lake.core_dir, backup_dir)
+        if published_dir.exists():
+            replace_with_retry(published_dir, backup_dir)
         try:
-            replace_with_retry(staged_core_dir, lake.core_dir)
+            replace_with_retry(staged_dir, published_dir)
         except OSError:
             if backup_dir.exists():
-                replace_with_retry(backup_dir, lake.core_dir)
+                replace_with_retry(backup_dir, published_dir)
             raise
     except OSError as error:
         reason = error.strerror or error
-        raise CoreBuildFailed(
-            [f"{lake.core_dir} could not be replaced ({reason}); close any program using a core file and try again"]
+        raise failed(
+            [f"{published_dir} could not be replaced ({reason}); close any program using a {layer} file and try again"]
         ) from error
     try:
-        lake.save_core_state(core_state)
+        save_state()
     except OSError as error:
-        replace_with_retry(lake.core_dir, staged_core_dir)
+        replace_with_retry(published_dir, staged_dir)
         if backup_dir.exists():
-            replace_with_retry(backup_dir, lake.core_dir)
+            replace_with_retry(backup_dir, published_dir)
         reason = error.strerror or error
-        raise CoreBuildFailed(
-            [f"manifest/core_state.json could not be written ({reason}); close any program using it and try again"]
+        raise failed(
+            [f"manifest/{layer}_state.json could not be written ({reason}); close any program using it and try again"]
         ) from error
     try:
-        lake.save_quality_report(quality_report)
+        save_quality_report()
     except OSError as error:
-        logger.warning("manifest/quality_report.json could not be written (%s)", error.strerror or error)
+        logger.warning("the quality report of %s/ could not be written (%s)", layer, error.strerror or error)
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 
@@ -1567,15 +1547,21 @@ def _aggregate_null_rates(null_rate_columns: tuple[str, ...], rows: Sequence[tup
     }
 
 
-def _profile_core_tables(connection: duckdb.DuckDBPyConnection, core_dir: Path) -> dict[str, TableQualityRecord]:
+def profile_tables(
+    connection: duckdb.DuckDBPyConnection, specs: Sequence[TableSpec], layer_dir: Path, failed: type[BuildFailed]
+) -> dict[str, TableQualityRecord]:
+    """The share of empty values in each table's profiled columns: over all its rows, since 2016 and in the latest
+    season. A table that cannot be read is left out with a warning; one that lacks a profiled column raises `failed`."""
     profiles: dict[str, TableQualityRecord] = {}
-    for spec in CORE_TABLE_SPECS:
-        table_sql = f"read_parquet('{sql_path(spec.parquet_glob(core_dir))}', union_by_name=true)"
+    for spec in specs:
+        table_sql = f"read_parquet('{sql_path(spec.parquet_glob(layer_dir))}', union_by_name=true)"
         try:
             columns = [row[0] for row in connection.sql(f"DESCRIBE SELECT * FROM {table_sql}").fetchall()]
             missing_columns = [col for col in spec.null_rate_columns if col not in columns]
             if missing_columns:
-                raise CoreBuildFailed([f"core/{spec.name} is missing profiled column(s): {', '.join(missing_columns)}"])
+                raise failed(
+                    [f"{layer_dir.name}/{spec.name} is missing profiled column(s): {', '.join(missing_columns)}"]
+                )
             if "season" not in columns:
                 null_exprs = ", ".join(
                     f'avg(CASE WHEN "{col}" IS NULL THEN 1.0 ELSE 0.0 END)' for col in spec.null_rate_columns
@@ -1596,7 +1582,9 @@ def _profile_core_tables(connection: duckdb.DuckDBPyConnection, core_dir: Path) 
                 f"SELECT season, count(*) AS row_count{null_count_exprs} FROM {table_sql} GROUP BY season"
             ).fetchall()
         except duckdb.Error as error:
-            logger.warning("core/%s is not in the quality report: %s", spec.name, str(error).partition("\n")[0])
+            logger.warning(
+                "%s/%s is not in the quality report: %s", layer_dir.name, spec.name, str(error).partition("\n")[0]
+            )
             continue
         seasons = [int(row[0]) for row in season_rows if row[0] is not None]
         season_min = min(seasons) if seasons else None
@@ -1619,12 +1607,13 @@ def _profile_core_tables(connection: duckdb.DuckDBPyConnection, core_dir: Path) 
     return profiles
 
 
-def _assemble_quality_report(
+def assemble_quality_report(
     run_id: str,
     report: CheckReport,
     table_profiles: dict[str, TableQualityRecord],
     table_changes: list[TableChange] | None,
 ) -> QualityReport:
+    """The quality report of a build: every check's outcome, the profiles of the tables and what changed."""
     checks = [
         CheckResultRecord(
             name=outcome.name,
@@ -1660,34 +1649,41 @@ def _assemble_quality_report(
     return QualityReport(run_id=run_id, checks=checks, table_profiles=table_profiles, table_changes=changes_record)
 
 
-def _compare_with_published(
-    connection: duckdb.DuckDBPyConnection, lake: LakeStore, staged_core_dir: Path
+def compare_with_published(
+    connection: duckdb.DuckDBPyConnection,
+    specs: Sequence[TableSpec],
+    published_dir: Path,
+    staged_dir: Path,
+    *,
+    float_tolerance: float = SAME_FLOAT_TOLERANCE,
 ) -> list[TableChange] | None:
-    """What publishing the staged tables would change, or None when no core tables are published.
+    """What publishing the staged tables would change, or None when no tables of this layer are published.
 
     A table that cannot be compared says so in its own entry and never stops a build: rebuilding is the remedy
     for a published file that cannot be read.
     """
-    if not lake.core_dir.exists():
+    if not published_dir.exists():
         return None
+    layer = published_dir.name
     diff_started = time.monotonic()
-    logger.info("comparing %d core table(s) against published", len(CORE_TABLE_SPECS))
+    logger.info("comparing %d %s table(s) against published", len(specs), layer)
     table_changes: list[TableChange] = []
-    for spec in CORE_TABLE_SPECS:
+    for spec in specs:
         table_started = time.monotonic()
         try:
             table_change = compare_table(
                 connection,
                 spec.name,
                 spec.key_columns,
-                spec.list_files(lake.core_dir),
-                spec.list_files(staged_core_dir),
+                spec.list_files(published_dir),
+                spec.list_files(staged_dir),
+                float_tolerance=float_tolerance,
             )
         except duckdb.Error as error:
             table_change = TableChange(spec.name, not_compared=str(error).partition("\n")[0])
-        logger.debug("compared core/%s in %.2fs", spec.name, time.monotonic() - table_started)
+        logger.debug("compared %s/%s in %.2fs", layer, spec.name, time.monotonic() - table_started)
         table_changes.append(table_change)
-    logger.info("compared %d core table(s) in %.1fs", len(CORE_TABLE_SPECS), time.monotonic() - diff_started)
+    logger.info("compared %d %s table(s) in %.1fs", len(specs), layer, time.monotonic() - diff_started)
     return table_changes
 
 
@@ -1697,7 +1693,7 @@ def check_clean_readiness(lake: LakeStore, *, as_of_date: date | None = None) ->
     Raises CoreBuildFailed when one of them fails, and CoreBuildDeferred when a recent game has not reached every
     feed yet, which is when a core build waits.
     """
-    connection = _open_utc_duckdb()
+    connection = open_utc_duckdb()
     try:
         clean_checks = build_clean_readiness_checks(lake.clean_dir, as_of_date=as_of_date)
         logger.info("running %d clean readiness check(s)", len(clean_checks))
@@ -1723,7 +1719,7 @@ def check_clean_readiness(lake: LakeStore, *, as_of_date: date | None = None) ->
     return clean_report
 
 
-def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: date | None = None) -> CoreBuildSummary:
+def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: date | None = None) -> BuildSummary:
     """Build every core table into staging, run the checks, and publish only if all errors pass.
 
     A dry run builds and checks the same way and stops before publishing. It holds the lock while it runs,
@@ -1732,6 +1728,7 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
     build_started = time.monotonic()
     started_at = utc_now()
     run_id = f"core_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
+    checks_as_of = as_of_date or started_at.date()
     staged_core_dir = lake.staging_dir / run_id / "core"
 
     with lake.acquire_lock():
@@ -1741,25 +1738,12 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:
             clean_inputs = _hash_clean_inputs(lake)
-            clean_report = check_clean_readiness(lake, as_of_date=as_of_date)
-            connection = _open_utc_duckdb()
+            clean_report = check_clean_readiness(lake, as_of_date=checks_as_of)
+            connection = open_utc_duckdb()
             try:
-                row_counts: dict[str, int] = {}
-                for index, spec in enumerate(CORE_TABLE_SPECS, start=1):
-                    logger.info("building core/%s (%d/%d)", spec.name, index, len(CORE_TABLE_SPECS))
-                    table_started = time.monotonic()
-                    try:
-                        row_counts[spec.name] = spec.build(connection, lake.clean_dir, staged_core_dir)
-                    except duckdb.Error as error:
-                        reason = str(error).partition("\n")[0]
-                        raise CoreBuildFailed([f"core/{spec.name} could not be built: {reason}"]) from error
-                    logger.info(
-                        "staged core/%s (%d rows, %.1fs)",
-                        spec.name,
-                        row_counts[spec.name],
-                        time.monotonic() - table_started,
-                    )
-
+                row_counts = build_tables(
+                    connection, CORE_TABLE_SPECS, lake.clean_dir, staged_core_dir, CoreBuildFailed
+                )
                 core_checks = build_core_validation_checks(
                     staged_core_dir,
                     lake.clean_dir,
@@ -1777,9 +1761,15 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
                     len(core_report.warnings),
                 )
                 table_changes = (
-                    _compare_with_published(connection, lake, staged_core_dir) if core_report.passed else None
+                    compare_with_published(connection, CORE_TABLE_SPECS, lake.core_dir, staged_core_dir)
+                    if core_report.passed
+                    else None
                 )
-                table_profiles = _profile_core_tables(connection, staged_core_dir) if core_report.passed else None
+                table_profiles = (
+                    profile_tables(connection, CORE_TABLE_SPECS, staged_core_dir, CoreBuildFailed)
+                    if core_report.passed
+                    else None
+                )
             finally:
                 connection.close()
 
@@ -1790,30 +1780,27 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
                 raise CoreBuildFailed([format_check_outcome(err) for err in core_report.errors], combined_report)
             if dry_run:
                 logger.info("%s dry run finished in %.1fs", run_id, time.monotonic() - build_started)
-                return CoreBuildSummary(run_id, row_counts, combined_report, published=False, changes=table_changes)
+                return BuildSummary(run_id, row_counts, combined_report, published=False, changes=table_changes)
 
             core_state = CoreState(
                 run_id=run_id,
                 built_at=format_utc_iso(utc_now()),
+                checks_as_of=checks_as_of.isoformat(),
                 clean_inputs=clean_inputs,
-                tables={
-                    spec.name: CoreTableRecord(
-                        rows=row_counts[spec.name],
-                        files={
-                            lake.relative_posix_path(
-                                lake.core_dir / staged_path.relative_to(staged_core_dir)
-                            ): compute_file_sha256(staged_path)
-                            for staged_path in spec.list_files(staged_core_dir)
-                        },
-                    )
-                    for spec in CORE_TABLE_SPECS
-                },
-                code_sha256=hash_lake_code(),
+                tables=record_tables(lake, CORE_TABLE_SPECS, staged_core_dir, lake.core_dir, row_counts),
+                code_sha256=hash_core_code(),
             )
-            quality_report = _assemble_quality_report(run_id, combined_report, table_profiles or {}, table_changes)
-            _publish_staged_core(lake, staged_core_dir, core_state, quality_report)
+            quality_report = assemble_quality_report(run_id, combined_report, table_profiles or {}, table_changes)
+            publish_staged_tables(
+                staged_core_dir,
+                lake.core_dir,
+                lake.core_backup_dir,
+                lambda: lake.save_core_state(core_state),
+                lambda: lake.save_quality_report(quality_report),
+                CoreBuildFailed,
+            )
             logger.info("%s published core tables in %.1fs", run_id, time.monotonic() - build_started)
-            return CoreBuildSummary(run_id, row_counts, combined_report, published=True, changes=table_changes)
+            return BuildSummary(run_id, row_counts, combined_report, published=True, changes=table_changes)
         finally:
             shutil.rmtree(lake.staging_dir, ignore_errors=True)
 
@@ -1834,41 +1821,45 @@ def core_needs_rebuild(lake: LakeStore) -> str | None:
     return None
 
 
-def find_core_damage(lake: LakeStore) -> str | None:
-    """Return a short reason when `data/core/` is not the files `core_state.json` records, or None when it is.
+def find_layer_damage(
+    lake: LakeStore,
+    specs: Sequence[TableSpec],
+    published_dir: Path,
+    backup_dir: Path,
+    load_state: Callable[[], CoreState | FeaturesState | None],
+) -> str | None:
+    """Return a short reason when `published_dir` is not the files its state file records, or None when it is.
 
-    A core that is only behind the clean layer, or was never built, is not damaged: its readers get what was
+    A layer that is only behind the one below it, or was never built, is not damaged: its readers get what was
     published. A missing or changed file is damage, and waiting for a later build does not make it harmless.
     """
-    if not lake.core_dir.exists() and lake.core_backup_dir.exists():
-        return "an interrupted core swap needs recovery"
+    layer = published_dir.name
+    if not published_dir.exists() and backup_dir.exists():
+        return f"an interrupted {layer} swap needs recovery"
     try:
-        core_state = lake.load_core_state()
+        state = load_state()
     except ValueError:
-        return "manifest/core_state.json is damaged"
-    if core_state is None:
+        return f"manifest/{layer}_state.json is damaged"
+    if state is None:
         return None
     expected_root_files = {
-        lake.relative_posix_path(lake.core_dir / f"{spec.name}.parquet")
-        for spec in CORE_TABLE_SPECS
-        if not spec.partitioned
+        lake.relative_posix_path(published_dir / f"{spec.name}.parquet") for spec in specs if not spec.partitioned
     }
-    if lake.core_dir.exists():
-        for root_parquet in sorted(lake.core_dir.glob("*.parquet")):
+    if published_dir.exists():
+        for root_parquet in sorted(published_dir.glob("*.parquet")):
             if lake.relative_posix_path(root_parquet) not in expected_root_files:
-                return f"untracked core file {root_parquet.name}"
-    for spec in CORE_TABLE_SPECS:
-        table_record = core_state.tables.get(spec.name)
+                return f"untracked {layer} file {root_parquet.name}"
+    for spec in specs:
+        table_record = state.tables.get(spec.name)
         if table_record is None or not table_record.files:
-            return f"core/{spec.name} is missing from core_state.json"
-        if spec.partitioned and (lake.core_dir / spec.name).exists():
-            actual_partition_files = {lake.relative_posix_path(path) for path in spec.list_files(lake.core_dir)}
+            return f"{layer}/{spec.name} is missing from {layer}_state.json"
+        if spec.partitioned and (published_dir / spec.name).exists():
+            actual_partition_files = {lake.relative_posix_path(path) for path in spec.list_files(published_dir)}
             if actual_partition_files - set(table_record.files):
-                return f"untracked core/{spec.name} file on disk"
+                return f"untracked {layer}/{spec.name} file on disk"
         for rel_path, expected_sha256 in sorted(table_record.files.items()):
-            file_path = lake.root_dir / rel_path
             try:
-                actual_sha256 = compute_file_sha256(file_path)
+                actual_sha256 = compute_file_sha256(lake.root_dir / rel_path)
             except OSError:
                 return f"{rel_path} is missing or unreadable"
             if actual_sha256 != expected_sha256:
@@ -1876,67 +1867,111 @@ def find_core_damage(lake: LakeStore) -> str | None:
     return None
 
 
-def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, list[str]]:
-    """Verify published `data/core/` tables against `core_state.json`, the clean layer and the core checks."""
-    core_state = lake.load_core_state()
-    if core_state is None:
-        if any(lake.core_dir.rglob("*.parquet")):
-            return 0, ["core/ holds files that manifest/core_state.json does not record; run build-core"]
+def find_core_damage(lake: LakeStore) -> str | None:
+    """Return a short reason when `data/core/` is not the files `core_state.json` records, or None when it is."""
+    return find_layer_damage(lake, CORE_TABLE_SPECS, lake.core_dir, lake.core_backup_dir, lake.load_core_state)
+
+
+def verify_layer_files(
+    lake: LakeStore,
+    specs: Sequence[TableSpec],
+    published_dir: Path,
+    state: CoreState | FeaturesState | None,
+    *,
+    deep: bool,
+    build_command: str,
+) -> tuple[int, list[str]]:
+    """The published files against `state`: every recorded file there, no other, and with `deep` each checksum.
+
+    Returns the number of recorded files checked and an error for each problem, which names `build_command`.
+    """
+    layer = published_dir.name
+    if state is None:
+        if published_dir.exists() and any(published_dir.rglob("*.parquet")):
+            return 0, [f"{layer}/ holds files that manifest/{layer}_state.json does not record; run {build_command}"]
         return 0, []
     errors: list[str] = []
     checked_files = 0
     expected_root_files = {
-        lake.relative_posix_path(lake.core_dir / f"{spec.name}.parquet")
-        for spec in CORE_TABLE_SPECS
-        if not spec.partitioned
+        lake.relative_posix_path(published_dir / f"{spec.name}.parquet") for spec in specs if not spec.partitioned
     }
-    if lake.core_dir.exists():
-        for root_parquet in sorted(lake.core_dir.glob("*.parquet")):
+    if published_dir.exists():
+        for root_parquet in sorted(published_dir.glob("*.parquet")):
             rel_root_path = lake.relative_posix_path(root_parquet)
             if rel_root_path not in expected_root_files:
-                errors.append(f"{rel_root_path}: untracked core file on disk; run build-core to clean up")
-    for spec in CORE_TABLE_SPECS:
-        table_record = core_state.tables.get(spec.name)
+                errors.append(f"{rel_root_path}: untracked {layer} file on disk; run {build_command} to clean up")
+    for spec in specs:
+        table_record = state.tables.get(spec.name)
         if table_record is None or not table_record.files:
-            errors.append(f"core/{spec.name}: no files recorded in manifest/core_state.json; run build-core")
+            errors.append(f"{layer}/{spec.name}: no files recorded in manifest/{layer}_state.json; run {build_command}")
             continue
-        if spec.partitioned and (lake.core_dir / spec.name).exists():
-            actual_partition_files = {lake.relative_posix_path(path) for path in spec.list_files(lake.core_dir)}
+        if spec.partitioned and (published_dir / spec.name).exists():
+            actual_partition_files = {lake.relative_posix_path(path) for path in spec.list_files(published_dir)}
             for extra_path in sorted(actual_partition_files - set(table_record.files)):
-                errors.append(f"{extra_path}: untracked core file on disk; run build-core to clean up")
+                errors.append(f"{extra_path}: untracked {layer} file on disk; run {build_command} to clean up")
         for rel_path, expected_sha256 in sorted(table_record.files.items()):
             checked_files += 1
             file_path = lake.root_dir / rel_path
             if not file_path.exists():
-                errors.append(f"{rel_path}: core file is missing; run build-core to rebuild it")
+                errors.append(f"{rel_path}: {layer} file is missing; run {build_command} to rebuild it")
             elif deep:
                 try:
                     actual_sha256 = compute_file_sha256(file_path)
                 except OSError as error:
-                    errors.append(f"{rel_path}: core file cannot be read ({type(error).__name__}); run build-core")
+                    errors.append(
+                        f"{rel_path}: {layer} file cannot be read ({type(error).__name__}); run {build_command}"
+                    )
                 else:
                     if actual_sha256 != expected_sha256:
                         errors.append(
-                            f"{rel_path}: core file no longer matches its recorded checksum; run build-core to rebuild it"
+                            f"{rel_path}: {layer} file no longer matches its recorded checksum; "
+                            f"run {build_command} to rebuild it"
                         )
-    if errors:
+    return checked_files, errors
+
+
+def verify_layer_rows(
+    connection: duckdb.DuckDBPyConnection,
+    specs: Sequence[TableSpec],
+    published_dir: Path,
+    state: CoreState | FeaturesState,
+    build_command: str,
+) -> list[str]:
+    """An error for each published table whose rows are not the count `state` records, or that cannot be read."""
+    layer = published_dir.name
+    errors: list[str] = []
+    for spec in specs:
+        recorded_rows = state.tables[spec.name].rows
+        try:
+            actual_rows = int(
+                connection.sql(
+                    f"SELECT count(*) FROM read_parquet('{sql_path(spec.parquet_glob(published_dir))}')"
+                ).fetchall()[0][0]
+            )
+        except duckdb.Error as error:
+            errors.append(f"{layer}/{spec.name}: {layer} parquet cannot be read ({error}); run {build_command}")
+            continue
+        if actual_rows != recorded_rows:
+            errors.append(f"{layer}/{spec.name}: has {actual_rows} rows, recorded {recorded_rows}; run {build_command}")
+    return errors
+
+
+def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, list[str]]:
+    """Verify published `data/core/` tables against `core_state.json`, the clean layer and the core checks.
+
+    The clean checks that depend on the date take the date the build took as today, which `core_state.json`
+    records, so a frozen snapshot gets the same answer whenever it is verified.
+    """
+    core_state = lake.load_core_state()
+    checked_files, errors = verify_layer_files(
+        lake, CORE_TABLE_SPECS, lake.core_dir, core_state, deep=deep, build_command="build-core"
+    )
+    if errors or core_state is None:
         return checked_files, errors
 
-    connection = _open_utc_duckdb()
+    connection = open_utc_duckdb()
     try:
-        for spec in CORE_TABLE_SPECS:
-            recorded_rows = core_state.tables[spec.name].rows
-            try:
-                actual_rows = int(
-                    connection.sql(
-                        f"SELECT count(*) FROM read_parquet('{sql_path(spec.parquet_glob(lake.core_dir))}')"
-                    ).fetchall()[0][0]
-                )
-            except duckdb.Error as error:
-                errors.append(f"core/{spec.name}: core parquet cannot be read ({error}); run build-core")
-                continue
-            if actual_rows != recorded_rows:
-                errors.append(f"core/{spec.name}: has {actual_rows} rows, recorded {recorded_rows}; run build-core")
+        errors = verify_layer_rows(connection, CORE_TABLE_SPECS, lake.core_dir, core_state, "build-core")
         if errors:
             return checked_files, errors
         changed_inputs = list_changed_clean_inputs(lake, core_state)
@@ -1946,9 +1981,14 @@ def verify_core_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, lis
                 f"file(s) have changed since, such as {changed_inputs[0]}; run build-core"
             )
             return checked_files, [stale_core]
+        checks_as_of = (
+            date.fromisoformat(core_state.checks_as_of)
+            if core_state.checks_as_of
+            else datetime.fromisoformat(core_state.built_at).date()
+        )
         report = run_checks(
             connection,
-            build_clean_readiness_checks(lake.clean_dir)
+            build_clean_readiness_checks(lake.clean_dir, as_of_date=checks_as_of)
             + build_core_validation_checks(
                 lake.core_dir, lake.clean_dir, lake.set_aside_dir, table_keys=CORE_TABLE_KEYS, connection=connection
             ),

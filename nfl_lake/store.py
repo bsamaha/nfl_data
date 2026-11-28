@@ -72,6 +72,7 @@ _WINDOWS_RESERVED_STEMS = frozenset(
     {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 )
 _SNAPSHOT_MANIFEST_FILES = ("core_state.json", "ingest_manifest.json", "quality_report.json")
+_PACKAGE_DIR = Path(__file__).parent
 
 LakeRelativePath = str
 Sha256Hex = str
@@ -86,12 +87,24 @@ def compute_file_sha256(file_path: Path) -> str:
         return hashlib.file_digest(file_handle, "sha256").hexdigest()
 
 
-def hash_lake_code() -> str:
-    """One SHA-256 over the `nfl_lake` modules, the same in every checkout of the same code."""
+def _hash_modules(module_paths: list[Path]) -> str:
     digest = hashlib.sha256()
-    for module_path in sorted(Path(__file__).parent.glob("*.py")):
+    for module_path in sorted(module_paths):
         digest.update(module_path.name.encode() + b"\0" + module_path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return digest.hexdigest()
+
+
+def hash_core_code(package_dir: Path = _PACKAGE_DIR) -> str:
+    """One SHA-256 over the modules a core build runs, the same in every checkout of the same code.
+
+    `features.py` is left out, so editing it leaves core current.
+    """
+    return _hash_modules([path for path in package_dir.glob("*.py") if path.name != "features.py"])
+
+
+def hash_features_code(package_dir: Path = _PACKAGE_DIR) -> str:
+    """One SHA-256 over every `nfl_lake` module: a feature build runs `features.py` and the core code it imports."""
+    return _hash_modules(list(package_dir.glob("*.py")))
 
 
 def validate_snapshot_id(snapshot_id: str) -> str:
@@ -119,19 +132,26 @@ class CoreTableRecord(_CoreRecord):
 
 
 class CoreState(_CoreRecord):
-    """What `manifest/core_state.json` holds: one core build, what it read and what it published."""
+    """What `manifest/core_state.json` holds: one core build, what it read and what it published.
+
+    `checks_as_of` is the UTC date that the build's clean-layer checks that depend on the date, such as the FTN error
+    for a game played more than 60 days before, took as today: the date the build started, or the `as_of_date` it
+    was given. `verify` runs them as of the same date. A record written before builds kept that date has none, and
+    `verify` then takes the date of `built_at`.
+    """
 
     run_id: str
     built_at: str
     clean_inputs: dict[LakeRelativePath, Sha256Hex]
     tables: dict[str, CoreTableRecord]
     code_sha256: Sha256Hex = ""
+    checks_as_of: str = ""
 
 
 class FeaturesState(_CoreRecord):
-    """What `manifest/features_state.json` holds: one feature build, the checksums of every core file as it was when
-    the build ran (`depth_chart_snapshot` and `depth_chart_week` included, which the build does not read), of the
-    DraftKings rules and of the `nfl_lake` code, the DuckDB version that built it, and what it published.
+    """What `manifest/features_state.json` holds: one feature build, the checksums of the files of the core tables
+    the build reads as they were when it ran, of the DraftKings rules and of the `nfl_lake` code, the DuckDB version
+    that built it, and what it published.
 
     `core_run_id` is the core run that was published when the features were built. Whether they are behind the core
     tables is judged by `core_inputs`, not by it, because a `build-core` that rewrites the same files publishes them
@@ -647,16 +667,21 @@ def recovery_restores_recorded_features(lake: LakeStore) -> bool:
     return not lake.features_dir.exists() or not _holds_recorded_features(lake, lake.features_dir)
 
 
+def list_changed_files(current: dict[str, str], recorded: dict[str, str]) -> list[str]:
+    """The paths whose checksum in `current` is not the one in `recorded`, a path in only one of them included."""
+    return sorted(path for path in current.keys() | recorded.keys() if current.get(path) != recorded.get(path))
+
+
 def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> list[str]:
     """The core files whose checksum in `core_state.json` is not the one `features_state.json` records, sorted.
 
     Empty when `core_state.json` records the checksums the features were built with, whatever run published them.
-    Only the core tables of which `features_state.json` records a file are compared, so a core table it records no
-    file of, such as one added after the build, does not count, while a new or missing file of a recorded table
-    does. The build records every core table, `depth_chart_snapshot` and `depth_chart_week` included, which it does
-    not read. A core file that no longer matches `core_state.json` is damage of the core layer, not a change of it,
-    so it is left to `find_core_damage`. A `core_state.json` that cannot be read records no file, so every input
-    counts as changed.
+    Only the core tables of which `features_state.json` records a file are compared, so a core table it records no file
+    of, such as one added after the build, does not count, while a new or missing file of a recorded table does. The
+    build records the files of the seven core tables it reads, so a change to `depth_chart_snapshot` or
+    `depth_chart_week` alone does not count either. A core file that no longer matches `core_state.json` is damage of
+    the core layer, not a change of it, so it is left to `find_core_damage`. A `core_state.json` that cannot be read
+    records no file, so every input counts as changed.
     """
     try:
         core_state = lake.load_core_state()
@@ -667,11 +692,7 @@ def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> 
         for table_record in core_state.tables.values():
             if table_record.files.keys() & features_state.core_inputs.keys():
                 published.update(table_record.files)
-    return sorted(
-        rel_path
-        for rel_path in published.keys() | features_state.core_inputs.keys()
-        if published.get(rel_path) != features_state.core_inputs.get(rel_path)
-    )
+    return list_changed_files(published, features_state.core_inputs)
 
 
 def _is_reparse_link(path: Path) -> bool:
@@ -879,11 +900,7 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
 
         actual_clean_hashes, clean_files = _validate_ingest_layer(lake.clean_dir, expected_clean, lake)
         _, set_aside_files = _validate_ingest_layer(lake.set_aside_dir, expected_set_aside, lake)
-        stale_clean_inputs = sorted(
-            rel_path
-            for rel_path in actual_clean_hashes.keys() | core_state.clean_inputs.keys()
-            if actual_clean_hashes.get(rel_path) != core_state.clean_inputs.get(rel_path)
-        )
+        stale_clean_inputs = list_changed_files(actual_clean_hashes, core_state.clean_inputs)
         if stale_clean_inputs:
             raise ValueError(
                 f"cannot create snapshot: core/ is behind clean/ ({', '.join(stale_clean_inputs)}); run build-core first"

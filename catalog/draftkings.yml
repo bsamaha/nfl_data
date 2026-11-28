@@ -1,9 +1,9 @@
-# DraftKings NFL scoring and lineup rules.
-# Read by `nfl_lake/draftkings.py` as the single source of DraftKings scoring weights and contest rules.
-# The offense, dst and classic entries agree with the text of the NFL Classic rules page (25 Nov 2026), and
+# DraftKings NFL Classic scoring.
+# Read by `nfl_lake/draftkings.py` as the single source of DraftKings scoring weights.
+# The offense and dst entries agree with the text of the NFL Classic rules page (25 Nov 2026), and
 # lake edge cases are verified in `docs/DATA_VERIFICATION.md` Section 4.
 
-# Points for offensive players. The same in classic, showdown and best ball.
+# Points for offensive players.
 offense:
   passing_yards: 0.04  # per yard
   passing_tds: 4
@@ -21,7 +21,7 @@ offense:
   return_tds: 6  # punt, kickoff or field goal return
   offensive_fumble_recovery_tds: 6
 
-# Team defense and special teams. Used in classic and showdown.
+# Team defense and special teams.
 # A fumble recovery also goes to a team's defense when its offense recovers a fumble by the opposing defense,
 # as after an offensive turnover.
 dst:
@@ -33,6 +33,7 @@ dst:
   blocked_kicks: 2
   kick_punt_return_tds: 6
   two_point_returns: 2
+  # Points allowed count only points given up while defense or special teams is on the field (`docs/DATA_VERIFICATION.md` §4.2).
   points_allowed_brackets:
     "0": 10
     "1-6": 7
@@ -41,53 +42,3 @@ dst:
     "21-27": 0
     "28-34": -1
     "35+": -4
-  # Points allowed count only points given up while defense or special teams is on the field (`docs/DATA_VERIFICATION.md` §4.2).
-  points_allowed_excludes: [opponent_defensive_td_points, opponent_safety_points]
-
-# Kickers. Used in showdown only; applies to any player with kicking stats (`fg_att > 0` or `pat_att > 0`).
-kicker:
-  fg_0_39: 3
-  fg_40_49: 4
-  fg_50_plus: 5
-  pat_made: 1
-
-contest_formats:
-  classic:
-    salary_cap: 50000
-    lineup_slots: {QB: 1, RB: 2, WR: 3, TE: 1, FLEX: 1, DST: 1}
-    min_nfl_games: 2
-    flex_positions: [RB, WR, TE]
-
-  showdown:
-    salary_cap: 50000
-    captain_multiplier: {points: 1.5, salary: 1.5}
-    lineup_slots: {CPT: 1, FLEX: 5}
-    flex_positions: [QB, RB, WR, TE, K, DST]  # CPT takes the same positions (`offense + kicker` for non-DST)
-
-  # Uses `offense` scoring only across REG weeks 1-17; NFL Week 18 (since 2021) and all postseason weeks are excluded.
-  bestball:
-    roster_size: 20
-    starter_slots: {QB: 1, RB: 2, WR: 3, TE: 1, FLEX: 1}  # the weekly starters
-    flex_positions: [RB, WR, TE]
-    # A scoring period runs Thursday through the following Wednesday. If a team plays twice in a period,
-    # only the first full game counts.
-    rounds:  # tournament round: NFL weeks
-      1: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
-      2: [15]
-      3: [16]
-      4: [17]
-    advancement: >-
-      At the end of each round a specified number of entries advance from each contest based on placement.
-      The remaining wild-card spots go to the highest-scoring entries across the round that did not advance.
-      Advancing entries keep the same drafted roster.
-    tie_breakers:  # applied in order within a round
-      - highest single-week score in the round
-      - next-highest single-week score, and so on through the lowest-scoring week in the round
-      - highest-scoring single player in the round
-      - next-highest-scoring single player, and so on
-      - highest cumulative score through all completed rounds
-      - earliest draft slot
-    draft_limits:  # as labelled 2025-04; not verified
-      min_nfl_teams: 2
-      position_caps: {QB: 5, TE: 5}
-      auto_draft_position_caps: {QB: 3, RB: 6, WR: 8, TE: 3}

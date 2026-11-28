@@ -27,6 +27,8 @@ The cases, by the constant that names them:
 - RETRACTABLE_ROOF: five stadiums whose schedule rows say open or closed once a game is played and nothing before.
   Each of the five teams has a 2025 home game still to play, and DAL's next game is one of them.
 - GAME_DAY_INACTIVE: every team's fifth receiver is inactive in every week it plays.
+- POSITION_TODAY: a receiver on every roster, depth chart and snap count whom players.parquet and the stat lines list
+  as a tight end, since upstream writes a player's position today into every season he played.
 - 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows the same DraftKings
   points a game to wide receivers.
 
@@ -41,7 +43,7 @@ from __future__ import annotations
 
 import functools
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -95,6 +97,7 @@ NOT_IN_PLAYERS = {"season": 2025, "team": "MIA", "player": "00-MIAQB4"}
 RETRACTABLE_ROOF = {"ARI": "PHO00", "ATL": "ATL97", "DAL": "DAL00", "HOU": "HOU00", "IND": "IND00"}
 DOMES = frozenset({"DET", "LV", "MIN", "NO"})
 GAME_DAY_INACTIVE = "WR5"
+POSITION_TODAY = {"player": "00-PHIWR2", "position": "TE"}
 
 PINNED_GAMES = {
     (2016, 9): (("NYJ", "JAX", "early"), ("BUF", "TEN", "late")),
@@ -241,6 +244,8 @@ def players() -> dict[str, Player]:
     for team in TEAMS:
         for role, positions in _positions_of_roles(team).items():
             registry[player_id(team, role)] = Player(player_id(team, role), team, role, *positions, len(registry))
+    moved = registry[POSITION_TODAY["player"]]
+    registry[moved.gsis_id] = replace(moved, position_today=POSITION_TODAY["position"])
     extra = NOT_IN_PLAYERS["player"]
     registry[extra] = Player(extra, NOT_IN_PLAYERS["team"], "QB4", "QB", "QB", "QB", len(registry))
     return registry

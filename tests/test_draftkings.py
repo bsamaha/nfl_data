@@ -16,7 +16,6 @@ from nfl_lake.core import CORE_TABLE_KEYS
 from nfl_lake.draftkings import (
     DEFAULT_DRAFTKINGS_PATH,
     dst_points_sql,
-    kicker_points_sql,
     load_draftkings_rules,
     offense_points_sql,
 )
@@ -36,15 +35,6 @@ STAT_KEYS_OFFENSE = (
     "receiving_2pt_conversions",
     "special_teams_tds",
     "offensive_fumble_recovery_tds",
-)
-STAT_KEYS_KICKER = (
-    "fg_made_0_19",
-    "fg_made_20_29",
-    "fg_made_30_39",
-    "fg_made_40_49",
-    "fg_made_50_59",
-    "fg_made_60_",
-    "pat_made",
 )
 STAT_KEYS_DST = (
     "team_def_sacks",
@@ -91,32 +81,21 @@ def test_load_default_draftkings_rules():
     assert rules.offense.passing_300_yards_bonus.threshold == 300
     assert rules.offense.passing_300_yards_bonus.points == 3
     assert rules.dst.sacks == 1
-    assert rules.kicker.fg_50_plus == 5.0
-    assert rules.contest_formats.showdown.captain_multiplier.points == 1.5
-    assert rules.contest_formats.bestball.rounds[4] == (17,)
 
 
 def test_custom_yaml_weights_propagate_to_duckdb_sql(tmp_path: Path):
     raw = yaml.safe_load(DEFAULT_DRAFTKINGS_PATH.read_text(encoding="utf-8"))
     raw["offense"]["passing_tds"] = 6
     raw["offense"]["passing_300_yards_bonus"] = {"threshold": 250, "points": 5}
-    raw["kicker"]["fg_50_plus"] = 7
     raw["dst"]["points_allowed_brackets"] = {"0-3": 12, "4-10": 5, "11+": -2}
 
     custom_path = tmp_path / "custom_dk.yml"
     custom_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     rules = load_draftkings_rules(custom_path)
 
-    player_row = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        **dict.fromkeys(STAT_KEYS_KICKER, 0),
-        "passing_yards": 260,
-        "passing_tds": 2,
-        "fg_made_50_59": 1,
-    }
+    player_row = {**dict.fromkeys(STAT_KEYS_OFFENSE, 0), "passing_yards": 260, "passing_tds": 2}
     expected_offense = 260 * 0.04 + 2 * 6 + 5
     assert _duckdb_eval_one(offense_points_sql(rules), player_row) == pytest.approx(expected_offense)
-    assert _duckdb_eval_one(kicker_points_sql(rules), player_row) == pytest.approx(7.0)
 
     dst_row = {**dict.fromkeys(STAT_KEYS_DST, 0), "points_allowed_excluding_offense": 4}
     assert _duckdb_eval_one(dst_points_sql(rules), dst_row) == pytest.approx(5.0)
@@ -133,14 +112,6 @@ def _with_pa_brackets(brackets: dict[str, float]):
     return _apply
 
 
-def _with_duplicate_bestball_weeks(raw: dict) -> None:
-    raw["contest_formats"]["bestball"]["rounds"] = {1: [1, 2], 2: [2, 3]}
-
-
-def _with_out_of_range_bestball_week(raw: dict) -> None:
-    raw["contest_formats"]["bestball"]["rounds"] = {1: [1, 19]}
-
-
 @pytest.mark.parametrize(
     "mutator",
     [
@@ -149,8 +120,6 @@ def _with_out_of_range_bestball_week(raw: dict) -> None:
         _with_pa_brackets({"0-6": 7, "5-10": 4, "11+": 0}),
         _with_pa_brackets({"1-6": 7, "7+": 0}),
         _with_pa_brackets({"0": 10, "1-6": 7}),
-        _with_duplicate_bestball_weeks,
-        _with_out_of_range_bestball_week,
     ],
 )
 def test_invalid_draftkings_yaml_rejected(tmp_path: Path, mutator):
@@ -160,15 +129,6 @@ def test_invalid_draftkings_yaml_rejected(tmp_path: Path, mutator):
     bad_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     with pytest.raises(ValidationError):
         load_draftkings_rules(bad_path)
-
-
-def test_custom_bestball_week_18_accepted(tmp_path: Path):
-    raw = yaml.safe_load(DEFAULT_DRAFTKINGS_PATH.read_text(encoding="utf-8"))
-    raw["contest_formats"]["bestball"]["rounds"] = {1: [1, 18]}
-    custom_path = tmp_path / "bb18_dk.yml"
-    custom_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    rules = load_draftkings_rules(custom_path)
-    assert rules.contest_formats.bestball.rounds[1] == (1, 18)
 
 
 def test_edge_cases_return_fumbles_st_fumble_tds_and_brackets():
@@ -181,14 +141,10 @@ def test_edge_cases_return_fumbles_st_fumble_tds_and_brackets():
         "offensive_fumble_recovery_tds": 0,
         "special_teams_tds": 0,
         "points_allowed_excluding_offense": 14,
-        "off_fr_sum": 1,
     }
     assert _duckdb_eval_one(dst_points_sql(), kicking_unit_st_fr_td) == pytest.approx(7.0)
     assert _duckdb_eval_one(
         dst_points_sql(), {**kicking_unit_st_fr_td, "offensive_fumble_recovery_tds": 1}
-    ) == pytest.approx(1.0)
-    assert _duckdb_eval_one(
-        dst_points_sql(offensive_fumble_recovery_tds_expr="off_fr_sum"), kicking_unit_st_fr_td
     ) == pytest.approx(1.0)
 
     uncredited_team_sack = {
@@ -240,14 +196,6 @@ def test_section_5_anchor_scores():
         "fumbles_lost_total": 1,
     }
     otton = dict.fromkeys(STAT_KEYS_OFFENSE, 0)
-    moody = {
-        **dict.fromkeys(STAT_KEYS_KICKER, 0),
-        "fg_made_20_29": 1,
-        "fg_made_30_39": 1,
-        "fg_made_40_49": 2,
-        "fg_made_50_59": 2,
-        "pat_made": 2,
-    }
     den_dst = {
         **dict.fromkeys(STAT_KEYS_DST, 0),
         "team_def_sacks": 3.0,
@@ -274,7 +222,6 @@ def test_section_5_anchor_scores():
     ):
         assert _duckdb_eval_one(offense_points_sql(), row) == pytest.approx(expected)
 
-    assert _duckdb_eval_one(kicker_points_sql(), moody) == pytest.approx(26.0)
     assert _duckdb_eval_one(dst_points_sql(), den_dst) == pytest.approx(20.0)
     assert _duckdb_eval_one(dst_points_sql(), cle_dst) == pytest.approx(3.0)
 
@@ -423,14 +370,6 @@ def _write_dk_synthetic_lake(root: Path, *, include_anchors: bool = True, season
             "receiving_2pt_conversions": 0,
             "special_teams_tds": 0,
             "offensive_fumble_recovery_tds": 0,
-            "fg_made": 0,
-            "fg_made_0_19": 0,
-            "fg_made_20_29": 0,
-            "fg_made_30_39": 0,
-            "fg_made_40_49": 0,
-            "fg_made_50_59": 0,
-            "fg_made_60_": 0,
-            "pat_made": 0,
         }
         base.update(stats)
         return base
@@ -490,19 +429,6 @@ def _write_dk_synthetic_lake(root: Path, *, include_anchors: bool = True, season
                 receiving_tds=1,
                 fumbles_lost_total=1,
                 rushing_fumbles_lost=1,
-            ),
-            _pg_row(
-                "2024_01_NYJ_SF",
-                "00-0038562",
-                2024,
-                "SF",
-                0.0,
-                fg_made=6,
-                fg_made_20_29=1,
-                fg_made_30_39=1,
-                fg_made_40_49=2,
-                fg_made_50_59=2,
-                pat_made=2,
             ),
             _pg_row("2025_03_NYJ_TB", "00-0038129", 2025, "TB", 0.0),
         ]
@@ -571,29 +497,20 @@ def _run_dk_checks(root: Path) -> dict[str, int]:
 def test_dk_core_checks_pass_on_valid_synthetic_lake(tmp_path: Path):
     _write_dk_synthetic_lake(tmp_path, include_anchors=True)
     counts = _run_dk_checks(tmp_path)
-    assert counts == {
-        "dk_kicker_buckets_exact": 0,
-        "dk_offense_reconciles_ppr": 0,
-        "dk_anchor_scores_exact": 0,
-    }
+    assert counts == {"dk_offense_reconciles_ppr": 0, "dk_anchor_scores_exact": 0}
 
 
 def test_dk_core_checks_pass_when_no_2016_or_anchor_games(tmp_path: Path):
     _write_dk_synthetic_lake(tmp_path, include_anchors=False, season_override=2014)
     counts = _run_dk_checks(tmp_path)
-    assert counts == {
-        "dk_kicker_buckets_exact": 0,
-        "dk_offense_reconciles_ppr": 0,
-        "dk_anchor_scores_exact": 0,
-    }
+    assert counts == {"dk_offense_reconciles_ppr": 0, "dk_anchor_scores_exact": 0}
 
 
-def test_dk_core_checks_detect_kicker_bucket_and_ppr_and_anchor_tampering(tmp_path: Path):
+def test_dk_core_checks_detect_ppr_and_anchor_tampering(tmp_path: Path):
     _write_dk_synthetic_lake(tmp_path, include_anchors=True)
     pg_path = tmp_path / "core" / "player_game.parquet"
     pg = pl.read_parquet(pg_path)
     pg_tampered = pg.with_columns(
-        pl.when(pl.col("gsis_id") == "00-0038562").then(5).otherwise(pl.col("fg_made")).alias("fg_made"),
         pl.when((pl.col("game_id") == "2024_09_JAX_PHI") & (pl.col("gsis_id") == "00-0034844"))
         .then(1.0)
         .otherwise(pl.col("fantasy_points_ppr"))
@@ -611,7 +528,6 @@ def test_dk_core_checks_detect_kicker_bucket_and_ppr_and_anchor_tampering(tmp_pa
     ).write_parquet(tg_path)
 
     counts = _run_dk_checks(tmp_path)
-    assert counts["dk_kicker_buckets_exact"] == 1
     assert counts["dk_offense_reconciles_ppr"] == 1
     assert counts["dk_anchor_scores_exact"] == 2
 
@@ -619,7 +535,6 @@ def test_dk_core_checks_detect_kicker_bucket_and_ppr_and_anchor_tampering(tmp_pa
 def test_dk_checks_fail_loudly_on_dropped_dk_columns(tmp_path: Path):
     for table_file, dropped_col, expected_failing in (
         ("player_game.parquet", "fumbles_lost_total", {"dk_offense_reconciles_ppr", "dk_anchor_scores_exact"}),
-        ("player_game.parquet", "fg_made_60_", {"dk_kicker_buckets_exact", "dk_anchor_scores_exact"}),
         ("team_game.parquet", "def_punt_blocks", {"dk_anchor_scores_exact"}),
     ):
         lake_dir = tmp_path / f"drop_{dropped_col}"
@@ -629,11 +544,7 @@ def test_dk_checks_fail_loudly_on_dropped_dk_columns(tmp_path: Path):
 
         report = _run_dk_report(lake_dir)
         outcomes_by_name = {outcome.name: outcome for outcome in report.outcomes}
-        assert set(outcomes_by_name) == {
-            "dk_kicker_buckets_exact",
-            "dk_offense_reconciles_ppr",
-            "dk_anchor_scores_exact",
-        }
+        assert set(outcomes_by_name) == {"dk_offense_reconciles_ppr", "dk_anchor_scores_exact"}
         assert not report.passed
         error_names = {outcome.name for outcome in report.errors}
         assert expected_failing <= error_names
@@ -647,11 +558,7 @@ def test_dk_checks_all_emitted_and_fail_on_corrupt_player_game(tmp_path: Path):
 
     report = _run_dk_report(tmp_path)
     outcomes_by_name = {outcome.name: outcome for outcome in report.outcomes}
-    assert set(outcomes_by_name) == {
-        "dk_kicker_buckets_exact",
-        "dk_offense_reconciles_ppr",
-        "dk_anchor_scores_exact",
-    }
+    assert set(outcomes_by_name) == {"dk_offense_reconciles_ppr", "dk_anchor_scores_exact"}
     assert not report.passed
     assert {outcome.name for outcome in report.errors} == set(outcomes_by_name)
     assert all(outcome.query_error is not None for outcome in report.outcomes)

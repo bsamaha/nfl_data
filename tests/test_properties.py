@@ -1,12 +1,15 @@
-"""Properties of the parts that only compute: the key rules, the --seasons option and upstream file matching.
+"""Properties of the parts that only compute: the key rules, the --seasons option, upstream file matching and
+the code fingerprints.
 
 Hypothesis generates the inputs, so each test holds for every case it can build and not for a list someone
 thought of. What a whole run does with these parts is in test_update.py and test_cli.py.
 """
 
 import argparse
+import ast
+import shutil
 import string
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import polars as pl
 import pytest
@@ -14,9 +17,10 @@ from conftest import make_catalog
 from hypothesis import given
 from hypothesis import strategies as st
 
+import nfl_lake
 from nfl_lake.cli import parse_season_filter
 from nfl_lake.contract import ContractError, apply_clean_contract, count_key_violations
-from nfl_lake.store import validate_snapshot_id
+from nfl_lake.store import hash_core_code, hash_features_code, validate_snapshot_id
 
 KEY_COLUMNS = ["player_id", "game_id"]
 player_ids = st.sampled_from(["a", "b", "c", "", None])
@@ -223,3 +227,32 @@ def test_validate_snapshot_id_rejects_windows_reserved_stems_case_insensitively(
             validate_snapshot_id(f"{cased_stem}.{extension}")
     suffixed = f"{cased_stem}_{extension or '1'}"
     assert validate_snapshot_id(suffixed) == suffixed
+
+
+def _imports_the_feature_module(node: ast.AST) -> bool:
+    if isinstance(node, ast.Import):
+        return any(alias.name == "nfl_lake.features" for alias in node.names)
+    if isinstance(node, ast.ImportFrom):
+        module = "." * node.level + (node.module or "")
+        if module in {".features", "nfl_lake.features"}:
+            return True
+        return module in {".", "nfl_lake"} and any(alias.name == "features" for alias in node.names)
+    return False
+
+
+def test_only_an_edit_outside_features_py_changes_the_core_code_fingerprint(tmp_path: Path):
+    package_dir = Path(nfl_lake.__file__).parent
+    package_copy = tmp_path / "nfl_lake"
+    shutil.copytree(package_dir, package_copy, ignore=shutil.ignore_patterns("__pycache__"))
+    for module in sorted(package_copy.glob("*.py")):
+        original = module.read_bytes()
+        module.write_bytes(original + b"\n# edited\n")
+        assert (hash_core_code(package_copy) == hash_core_code()) == (module.name == "features.py"), module.name
+        assert hash_features_code(package_copy) != hash_features_code(), module.name
+        module.write_bytes(original)
+    modules_importing_features = {
+        module.name
+        for module in package_dir.glob("*.py")
+        if any(_imports_the_feature_module(node) for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))))
+    }
+    assert modules_importing_features == {"cli.py"}

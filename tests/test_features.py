@@ -14,14 +14,14 @@ import polars as pl
 import pytest
 import yaml
 
-from nfl_lake.checks import build_feature_validation_checks, run_checks
+from nfl_lake.checks import run_checks
 from nfl_lake.cli import main
 from nfl_lake.core import build_core_tables
 from nfl_lake.features import (
-    FEATURE_TABLE_KEYS,
     FEATURE_TABLE_NAMES,
     FeaturesBuildFailed,
     build_feature_tables,
+    build_feature_validation_checks,
     features_needs_rebuild,
     verify_feature_tables,
 )
@@ -1098,6 +1098,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 "posteam": ["KC", "KC"],
                 "receptions": [0.0, 12.0],
                 "receptions_exp": [0.0, 10.5],
+                "total_fantasy_points": [19.0, 39.5],
                 "total_fantasy_points_exp": [18.5, 21.0],
                 "total_touchdown_exp": [1.8, 0.9],
                 **_filler(
@@ -1428,6 +1429,72 @@ def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_b
     assert kc_wrs.select("gsis_id", "slot_depth_rank").rows() == [("00-KCWR2", 1), ("00-KCWR1", 1)]
 
 
+@pytest.mark.parametrize(
+    ("week_1_chart_formation", "week_1_chart_position", "week_1_snap_count_position"),
+    [("Defense", "CB", "WR"), ("Offense", "WR", "CB")],
+)
+def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_position_in_that_game(
+    tmp_path: Path, week_1_chart_formation: str, week_1_chart_position: str, week_1_snap_count_position: str
+):
+    """KC's first back, Out in week 2, is a defensive back on the week-1 roster, while upstream labels him a running
+    back today. In week 1 he played as a receiver: KC's offensive chart lists him there, or, when only its defensive
+    chart lists him, the snap counts do. So his week-1 snaps are vacated for KC's receivers in week 2, not for its
+    backs."""
+    lake = LakeStore(tmp_path / "lake")
+    _populate_multiweek_lake(lake)
+    in_week_1 = (pl.col("week") == 1) & (pl.col("gsis_id") == "00-KCRB1")
+    rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    pl.read_parquet(rosters_path).with_columns(
+        pl.when(in_week_1).then(pl.lit("DB")).otherwise(pl.col("position")).alias("position")
+    ).write_parquet(rosters_path)
+    depth_path = lake.clean_file_path("depth_charts_week", "depth_charts_2025.parquet")
+    pl.read_parquet(depth_path).with_columns(
+        pl.when(in_week_1).then(pl.lit(week_1_chart_formation)).otherwise(pl.col("formation")).alias("formation"),
+        pl.when(in_week_1)
+        .then(pl.lit(week_1_chart_position))
+        .otherwise(pl.col("depth_position"))
+        .alias("depth_position"),
+    ).write_parquet(depth_path)
+    snaps_path = lake.clean_file_path("snap_counts", "snap_counts_2025.parquet")
+    in_the_week_1_snap_counts = (pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("pfr_player_id") == "KCRB1P")
+    pl.read_parquet(snaps_path).with_columns(
+        pl.when(in_the_week_1_snap_counts)
+        .then(pl.lit(week_1_snap_count_position))
+        .otherwise(pl.col("position"))
+        .alias("position")
+    ).write_parquet(snaps_path)
+    assert build_core_tables(lake).published
+    assert build_feature_tables(lake).published
+
+    week_2 = pl.read_parquet(lake.features_dir / "player_game_features.parquet").filter(
+        pl.col("game_id") == "2025_02_BUF_KC"
+    )
+    vacated = dict(zip(week_2["gsis_id"], week_2["same_position_vacated_snap_share_l4"], strict=True))
+    assert (vacated["00-KCWR1"], vacated["00-KCRB2"]) == pytest.approx((1.0, 0.0))
+
+
+def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(tmp_path: Path):
+    lake = LakeStore(tmp_path / "lake")
+    _populate_multiweek_lake(lake)
+    expected_points_path = lake.clean_file_path("expected_fantasy_points_week", "ep_weekly_2025.parquet")
+    ffverse_counts_one_more_passing_yard = pl.col("player_id") == "00-KCQB1"
+    pl.read_parquet(expected_points_path).with_columns(
+        pl.when(ffverse_counts_one_more_passing_yard)
+        .then(pl.col("total_fantasy_points") + 0.04)
+        .otherwise(pl.col("total_fantasy_points"))
+        .alias("total_fantasy_points")
+    ).write_parquet(expected_points_path)
+    assert build_core_tables(lake).published
+    assert build_feature_tables(lake).published
+
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    kc_qb1_wk3 = pf.filter((pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCQB1")).row(
+        0, named=True
+    )
+    assert kc_qb1_wk3["prior_exp_fp_games_l8"] == 1
+    assert kc_qb1_wk3["fantasy_points_over_expected_l8"] == pytest.approx(19.0 + 0.04 - 18.5)
+
+
 def _sync_a_new_lake(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> tuple[LakeStore, Path, Path]:
@@ -1670,7 +1737,7 @@ def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_noth
     _populate_multiweek_lake(lake)
     build_feature_tables(lake)
     team_path = lake.features_dir / "team_game_features.parquet"
-    pl.read_parquet(team_path).with_columns(pl.col("total_line") + 1.0).write_parquet(team_path)
+    pl.read_parquet(team_path).with_columns(pl.col("total_line") * (1 + 1e-15)).write_parquet(team_path)
     edited_bytes = team_path.read_bytes()
     features_state = lake.load_features_state()
     team_record = features_state.tables["team_game_features"]
@@ -1711,19 +1778,13 @@ def test_feature_checks_block_bad_publish_and_keep_previous_features(tmp_path: P
     try:
         report = run_checks(
             conn,
-            build_feature_validation_checks(bad_dir, lake.core_dir, table_keys=FEATURE_TABLE_KEYS, connection=conn),
+            build_feature_validation_checks(bad_dir, lake.core_dir, conn),
         )
     finally:
         conn.close()
     failing_names = {err.name for err in report.errors}
     assert "features_no_post_kickoff_columns_exposed" in failing_names
     assert "features_no_nonfinite_floats_and_valid_ranges" in failing_names
-
-    bad_dk_path = tmp_path / "bad_dk.yml"
-    bad_dk_path.write_text("offense: {}", encoding="utf-8")
-    with pytest.raises(ValueError):
-        build_feature_tables(lake, draftkings_path=bad_dk_path)
-    assert compute_file_sha256(lake.features_dir / "player_game_features.parquet") == original_sha
 
     (lake.core_dir / "player_game.parquet").unlink()
     with pytest.raises(FeaturesBuildFailed):

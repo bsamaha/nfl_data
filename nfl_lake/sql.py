@@ -1,8 +1,10 @@
-"""Shared DuckDB SQL helpers and domain constants for building and checking the core tables."""
+"""Shared DuckDB helpers and domain constants for building, checking and querying the core and feature tables."""
 
 from __future__ import annotations
 
 from pathlib import Path
+
+import duckdb
 
 NFL_FRANCHISE_CODES = (
     "ARI",
@@ -59,11 +61,51 @@ def clean_text_sql(column_expr: str) -> str:
     return f"NULLIF(trim({column_expr}, ' ' || chr(9) || chr(10) || chr(13)), '')"
 
 
+def open_utc_duckdb() -> duckdb.DuckDBPyConnection:
+    """An in-memory DuckDB connection that shows and compares timestamps in UTC."""
+    connection = duckdb.connect()
+    connection.execute("SET TimeZone = 'UTC'")
+    return connection
+
+
+def quote_name(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def write_cleaned_text_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
+    """Write the rows of `query` to `dest_path` with every text column cleaned by `clean_text_sql`.
+
+    Upstream pads a few values (`'grass '`, a line break as a practice status) and writes `''` for some empty ones,
+    and either splits one value into two groups, so no core or feature table holds them.
+    """
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    relation = connection.sql(query)
+    selects = ", ".join(
+        f"{clean_text_sql(quote_name(column_name))} AS {quote_name(column_name)}"
+        if str(column_type) == "VARCHAR"
+        else quote_name(column_name)
+        for column_name, column_type in zip(relation.columns, relation.types, strict=True)
+    )
+    connection.execute(
+        f"COPY (SELECT {selects} FROM ({query})) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+    )
+    return int(connection.sql(f"SELECT count(*) FROM read_parquet('{sql_path(dest_path)}')").fetchall()[0][0])
+
+
 def depth_chart_slot_sql(depth_position_expr: str, position_expr: str) -> str:
     """The slot a weekly depth chart lists a player in: upstream's `depth_position` or the player's position
     where upstream names no slot (a line break and spaces on 1.5% of rows, 2016-2024), with `'PK'` normalized to `'K'`."""
     slot = f"coalesce({clean_text_sql(depth_position_expr)}, {position_expr})"
     return f"CASE {slot} WHEN 'PK' THEN 'K' ELSE {slot} END"
+
+
+def skill_position_sql(position_expr: str) -> str:
+    """The DraftKings Classic position a position label names: `RB` for `RB`, `FB` and `HB`, and `QB`, `WR` or `TE` for
+    itself; NULL for any other label."""
+    return (
+        f"CASE WHEN {position_expr} IN ('RB', 'FB', 'HB') THEN 'RB' "
+        f"WHEN {position_expr} IN ('QB', 'WR', 'TE') THEN {position_expr} END"
+    )
 
 
 def normalize_franchise_code_sql(column_expr: str) -> str:
@@ -78,6 +120,29 @@ def normalize_franchise_code_sql(column_expr: str) -> str:
     )
 
 
+def fumble_recovery_touchdowns_sql(clean_dir: Path) -> str:
+    """SQL for one row per touchdown scored on a pass or run play by the player who recovered a fumble.
+
+    Each row has the scorer (`gsis_id`), his `team` and `by_offense`, true when his team had the ball. A touchdown by
+    the player who intercepted the pass is an interception return, which upstream counts in `def_tds` and this leaves
+    out (section 4.2 of docs/DATA_VERIFICATION.md).
+    """
+    pbp = sql_path(clean_dir / "pbp" / "*.parquet")
+    td_team = normalize_franchise_code_sql("td_team")
+    posteam = normalize_franchise_code_sql("posteam")
+    defteam = normalize_franchise_code_sql("defteam")
+    return f"""
+        SELECT game_id, td_player_id AS gsis_id, {td_team} AS team, {td_team} = {posteam} AS by_offense
+        FROM read_parquet('{pbp}')
+        WHERE touchdown = 1 AND fumble = 1 AND play_type IN ('pass', 'run')
+          AND coalesce(pass_touchdown, 0) = 0 AND coalesce(rush_touchdown, 0) = 0
+          AND fumble_recovery_1_player_id IS NOT NULL AND td_player_id IS NOT NULL
+          AND ({td_team} = {posteam}
+               OR ({td_team} = {defteam}
+                   AND NOT (coalesce(interception, 0) = 1 AND td_player_id = interception_player_id)))
+    """
+
+
 def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
     """SQL for every non-zero `snap_counts` row with its resolved `player_id` (`gsis_id`, NULL where unsafe).
 
@@ -85,6 +150,8 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
     ids across namesakes and opponent rosters can collide, resolution prefers that week's own-team roster, gates
     `player.pfr_id` on career span, third-team roster listings, and OL/defense mismatches, then falls back
     to unique same-team name matches in game stats or that week's roster (section 2.8 of docs/DATA_VERIFICATION.md).
+
+    Each row also keeps the `position` snap_counts lists the player at in that game.
     """
     snaps = sql_path(clean_dir / "snap_counts" / "*.parquet")
     player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
@@ -97,7 +164,7 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
                    {normalize_franchise_code_sql("sn.team")} AS team,
                    {normalize_franchise_code_sql("sn.opponent")} AS opponent,
                    sn.offense_snaps, sn.offense_pct, sn.defense_snaps, sn.defense_pct, sn.st_snaps, sn.st_pct,
-                   sn.player AS snap_name, sn.position AS snap_pos
+                   sn.player AS snap_name, sn.position
             FROM read_parquet('{snaps}') sn
             JOIN read_parquet('{game}') g USING (game_id)
             WHERE coalesce(sn.offense_snaps, 0) + coalesce(sn.defense_snaps, 0) + coalesce(sn.st_snaps, 0) > 0
@@ -134,12 +201,12 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
                                  )
                                  AND NOT (
                                      listing.season >= {STRICT_MIN_SEASON}
-                                     AND listing.snap_pos IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
+                                     AND listing.position IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
                                      AND p.career_position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
                                  )
                                  AND NOT (
                                      listing.season >= {STRICT_MIN_SEASON}
-                                     AND listing.snap_pos IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
+                                     AND listing.position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
                                      AND p.career_position IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
                                  )
                              )
@@ -186,7 +253,7 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
             QUALIFY count(*) OVER (PARTITION BY a.game_id, a.pfr_id) = 1
                 AND count(*) OVER (PARTITION BY a.game_id, r.gsis_id) = 1
         )
-        SELECT after_stat.* EXCLUDE (snap_name, snap_pos, player_id, resolved_player_id),
+        SELECT after_stat.* EXCLUDE (snap_name, player_id, resolved_player_id),
                coalesce(after_stat.resolved_player_id, rescued_roster.player_id) AS player_id
         FROM after_stat
         LEFT JOIN rescued_roster USING (game_id, pfr_id)

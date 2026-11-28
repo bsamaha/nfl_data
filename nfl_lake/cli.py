@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NoReturn
@@ -20,6 +20,8 @@ from .changes import format_table_change
 from .checks import format_check_outcome
 from .core import (
     CORE_TABLE_NAMES,
+    BuildFailed,
+    BuildSummary,
     CoreBuildDeferred,
     CoreBuildFailed,
     build_core_tables,
@@ -42,7 +44,16 @@ from .features import (
 from .ingest import UpdateFailed, format_name_sample, get_lake_status, run_update, verify_lake
 from .query import connect_lake, format_query_result, format_table_profile, profile_table, run_read_only_query
 from .source import GitHubReleasesSource, LocalFolderSource, ReleaseRoutedSource, SourceError, UpstreamSource
-from .store import LakeLocked, LakeStore, format_utc_iso, list_changed_core_inputs, utc_now
+from .store import (
+    CoreState,
+    FeaturesState,
+    LakeLocked,
+    LakeStore,
+    QualityReport,
+    format_utc_iso,
+    list_changed_core_inputs,
+    utc_now,
+)
 
 
 class _CurrentStderrHandler(logging.StreamHandler):
@@ -185,10 +196,8 @@ def _handle_cli_errors() -> Iterator[None]:
         else:
             publish_outcome = "nothing was published; the clean layer is unchanged"
         _exit_with_errors(error.errors + [publish_outcome])
-    except CoreBuildFailed as error:
-        _exit_with_errors(error.errors + ["nothing was published; the core layer is unchanged"])
-    except FeaturesBuildFailed as error:
-        _exit_with_errors(error.errors + ["nothing was published; the features layer is unchanged"])
+    except BuildFailed as error:
+        _exit_with_errors(error.errors + [f"nothing was published; the {error.layer} layer is unchanged"])
     except (LakeLocked, SourceError, ValueError, OSError, yaml.YAMLError, duckdb.Error) as error:
         _exit_with_errors([str(error)])
 
@@ -315,16 +324,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
             print(f"  ERROR {error_message}")
     core_state = lake.load_core_state()
     if core_state is not None:
-        core_width = max(len("core table"), *(len(name) for name in CORE_TABLE_NAMES)) + 2
-        print()
-        print(f"{'core table':<{core_width}}{'files':>6}{'rows':>12}")
-        for table_name in CORE_TABLE_NAMES:
-            table_record = core_state.tables.get(table_name)
-            if table_record is None:
-                print(f"{table_name:<{core_width}}{0:>6}{0:>12}  (missing)")
-            else:
-                print(f"{table_name:<{core_width}}{len(table_record.files):>6}{table_record.rows:>12,}")
-        print(f"core built {core_state.built_at} by {core_state.run_id}")
+        _print_layer_tables("core", "core table", CORE_TABLE_NAMES, core_state)
         core_damage = find_core_damage(lake)
         if core_damage is not None:
             print(f"core needs repair: {core_damage}; run build-core")
@@ -336,34 +336,13 @@ def _cmd_status(args: argparse.Namespace) -> None:
             )
         if not core_was_built_by_this_code(core_state):
             print("core was built by other nfl_lake code than this checkout's; build-core --dry-run shows what changes")
-        try:
-            quality_report = lake.load_quality_report()
-        except ValueError as error:
-            print(f"quality: {error}")
-        else:
-            if quality_report is None or quality_report.run_id != core_state.run_id:
-                print("quality: no quality report for this core build; the next build-core writes one")
-            else:
-                warnings = [check for check in quality_report.checks if check.failure_count]
-                print(
-                    f"quality of the published core build: {len(quality_report.checks)} checks, "
-                    f"{len(warnings)} warning(s); see {lake.manifest_dir / 'quality_report.json'}"
-                )
-                for check in warnings:
-                    print(f"  WARN {check.name} ({check.failure_count} failing): {check.description}")
+        _print_layer_quality(
+            "core", core_state.run_id, lake.load_quality_report, lake.manifest_dir / "quality_report.json"
+        )
     features_state = lake.load_features_state()
     features_damage = find_features_damage(lake)
     if features_state is not None:
-        feat_width = max(len("feature table"), *(len(name) for name in FEATURE_TABLE_NAMES)) + 2
-        print()
-        print(f"{'feature table':<{feat_width}}{'files':>6}{'rows':>12}")
-        for table_name in FEATURE_TABLE_NAMES:
-            table_record = features_state.tables.get(table_name)
-            if table_record is None:
-                print(f"{table_name:<{feat_width}}{0:>6}{0:>12}  (missing)")
-            else:
-                print(f"{table_name:<{feat_width}}{len(table_record.files):>6}{table_record.rows:>12,}")
-        print(f"features built {features_state.built_at} by {features_state.run_id}")
+        _print_layer_tables("features", "feature table", FEATURE_TABLE_NAMES, features_state)
     elif features_damage is not None:
         print()
     if features_damage is not None:
@@ -380,51 +359,61 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 "features was built by other nfl_lake code or DraftKings rules than this checkout's; "
                 "build-features --dry-run shows what changes"
             )
-        try:
-            features_quality_report = lake.load_features_quality_report()
-        except ValueError as error:
-            print(f"features quality: {error}")
+        _print_layer_quality(
+            "features",
+            features_state.run_id,
+            lake.load_features_quality_report,
+            lake.manifest_dir / "features_quality_report.json",
+        )
+
+
+def _print_layer_tables(
+    layer: str, table_label: str, table_names: Sequence[str], state: CoreState | FeaturesState
+) -> None:
+    width = max(len(table_label), *(len(name) for name in table_names)) + 2
+    print()
+    print(f"{table_label:<{width}}{'files':>6}{'rows':>12}")
+    for table_name in table_names:
+        table_record = state.tables.get(table_name)
+        if table_record is None:
+            print(f"{table_name:<{width}}{0:>6}{0:>12}  (missing)")
         else:
-            if features_quality_report is None or features_quality_report.run_id != features_state.run_id:
-                print("features quality: no quality report for this features build; the next build-features writes one")
-            else:
-                feat_warnings = [check for check in features_quality_report.checks if check.failure_count]
-                print(
-                    f"quality of the published features build: {len(features_quality_report.checks)} checks, "
-                    f"{len(feat_warnings)} warning(s); see {lake.manifest_dir / 'features_quality_report.json'}"
-                )
-                for check in feat_warnings:
-                    print(f"  WARN {check.name} ({check.failure_count} failing): {check.description}")
+            print(f"{table_name:<{width}}{len(table_record.files):>6}{table_record.rows:>12,}")
+    print(f"{layer} built {state.built_at} by {state.run_id}")
 
 
-def _print_core_summary(summary) -> None:
+def _print_layer_quality(
+    layer: str, run_id: str, load_quality_report: Callable[[], QualityReport | None], quality_report_path: Path
+) -> None:
+    try:
+        quality_report = load_quality_report()
+    except ValueError as error:
+        print(f"{layer} quality: {error}")
+        return
+    if quality_report is None or quality_report.run_id != run_id:
+        print(f"{layer} quality: no quality report for this {layer} build; the next build-{layer} writes one")
+        return
+    warnings = [check for check in quality_report.checks if check.failure_count]
+    print(
+        f"quality of the published {layer} build: {len(quality_report.checks)} checks, "
+        f"{len(warnings)} warning(s); see {quality_report_path}"
+    )
+    for check in warnings:
+        print(f"  WARN {check.name} ({check.failure_count} failing): {check.description}")
+
+
+def _print_build_summary(summary: BuildSummary, layer: str, table_label: str) -> None:
     print(f"{summary.run_id}: ok" if summary.published else f"{summary.run_id}: ok (dry run, nothing published)")
-    core_width = max([len("core table"), *(len(name) for name in summary.row_counts_by_table)]) + 2
+    width = max([len(table_label), *(len(name) for name in summary.row_counts_by_table)]) + 2
     for table_name, row_count in summary.row_counts_by_table.items():
-        print(f"  core/{table_name:<{core_width}}{row_count:>11,} rows")
+        print(f"  {layer}/{table_name:<{width}}{row_count:>11,} rows")
     print(f"  checks: {len(summary.report.outcomes)} run, 0 errors, {len(summary.report.warnings)} warning(s)")
     for warning in summary.report.warnings:
         print(f"  WARN {format_check_outcome(warning)}")
     if summary.changes is None:
-        print("  no published core tables to compare with")
+        print(f"  no published {table_label}s to compare with")
     else:
-        print("  against the core tables published before:")
-        for table_change in summary.changes:
-            print(f"    {format_table_change(table_change)}")
-
-
-def _print_features_summary(summary) -> None:
-    print(f"{summary.run_id}: ok" if summary.published else f"{summary.run_id}: ok (dry run, nothing published)")
-    feat_width = max([len("feature table"), *(len(name) for name in summary.row_counts_by_table)]) + 2
-    for table_name, row_count in summary.row_counts_by_table.items():
-        print(f"  features/{table_name:<{feat_width}}{row_count:>11,} rows")
-    print(f"  checks: {len(summary.report.outcomes)} run, 0 errors, {len(summary.report.warnings)} warning(s)")
-    for warning in summary.report.warnings:
-        print(f"  WARN {format_check_outcome(warning)}")
-    if summary.changes is None:
-        print("  no published feature tables to compare with")
-    else:
-        print("  against the feature tables published before:")
+        print(f"  against the {table_label}s published before:")
         for table_change in summary.changes:
             print(f"    {format_table_change(table_change)}")
 
@@ -436,13 +425,13 @@ def _cmd_build_core(args: argparse.Namespace) -> None:
     except CoreBuildDeferred as deferred:
         _report_deferral_or_exit_on_core_damage(lake, deferred, [])
         raise SystemExit(EXIT_DEFERRED) from None
-    _print_core_summary(summary)
+    _print_build_summary(summary, "core", "core table")
 
 
 def _cmd_build_features(args: argparse.Namespace) -> None:
     lake = _open_lake()
     summary = build_feature_tables(lake, dry_run=args.dry_run)
-    _print_features_summary(summary)
+    _print_build_summary(summary, "features", "feature table")
 
 
 def _cmd_sync(args: argparse.Namespace) -> None:
@@ -537,7 +526,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
                 update_errors + core_error.errors + ["nothing was published; the core layer is unchanged"]
             )
         else:
-            _print_core_summary(core_summary)
+            _print_build_summary(core_summary, "core", "core table")
     else:
         print("core: up to date")
     if find_features_damage(lake) is not None or lake.load_features_state() is not None:
@@ -550,7 +539,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
                 _exit_with_errors(
                     update_errors + feat_error.errors + ["nothing was published; the features layer is unchanged"]
                 )
-            _print_features_summary(features_summary)
+            _print_build_summary(features_summary, "features", "feature table")
         else:
             print("features: up to date")
     _exit_after_sync(update_errors, core_deferred)

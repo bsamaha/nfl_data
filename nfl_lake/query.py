@@ -19,7 +19,7 @@ from typing import Any, Literal, Self
 
 import duckdb
 
-from .sql import sql_path
+from .sql import quote_name, sql_path
 from .store import LakeStore
 
 OutputFormat = Literal["table", "csv", "json"]
@@ -76,13 +76,9 @@ class TableProfileResult:
     entries: tuple[ColumnSeasonProfile, ...]
 
 
-def _quote_ident(identifier: str) -> str:
-    return '"' + identifier.replace('"', '""') + '"'
-
-
 def _register_parquet_view(connection: duckdb.DuckDBPyConnection, schema: str, name: str, parquet_source: Path) -> None:
     connection.execute(
-        f"CREATE VIEW {_quote_ident(schema)}.{_quote_ident(name)} AS "
+        f"CREATE VIEW {quote_name(schema)}.{quote_name(name)} AS "
         f"SELECT * FROM read_parquet('{sql_path(parquet_source)}', union_by_name=true)"
     )
 
@@ -109,7 +105,7 @@ def _register_model_layer_views(connection: duckdb.DuckDBPyConnection, schema: s
 
 def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore) -> None:
     for schema in _LAKE_SCHEMAS:
-        connection.execute(f"CREATE SCHEMA {_quote_ident(schema)}")
+        connection.execute(f"CREATE SCHEMA {quote_name(schema)}")
 
     _register_model_layer_views(connection, "core", lake.core_dir)
     _register_model_layer_views(connection, "features", lake.features_dir)
@@ -283,7 +279,7 @@ def profile_table(
     """Profile per-season coverage, null rates, numeric summary stats, and distinct counts for a lake table."""
     schema_name, view_name = _resolve_table(connection, table)
     canonical_table = f"{schema_name}.{view_name}"
-    qualified_sql = f"{_quote_ident(schema_name)}.{_quote_ident(view_name)}"
+    qualified_sql = f"{quote_name(schema_name)}.{quote_name(view_name)}"
 
     describe_rows = connection.execute(f"DESCRIBE {qualified_sql}").fetchall()
     column_types = {str(row[0]): str(row[1]) for row in describe_rows}
@@ -316,7 +312,7 @@ def profile_table(
         select_exprs = [f"{group_select}count(*) AS _row_count"]
         numeric_flags: list[bool] = []
         for col_index, col in enumerate(batch_columns):
-            col_ident = _quote_ident(col)
+            col_ident = quote_name(col)
             base = _base_type(column_types[col])
             is_numeric = base in _NUMERIC_BASE_TYPES
             numeric_flags.append(is_numeric)
@@ -367,7 +363,7 @@ def profile_table(
             if has_season:
                 select_exprs.append('"season"')
             for col_index, col in enumerate(batch_columns):
-                select_exprs.append(f"count(DISTINCT {_quote_ident(col)}) AS _distinct_{col_index}")
+                select_exprs.append(f"count(DISTINCT {quote_name(col)}) AS _distinct_{col_index}")
             sql = f"SELECT {', '.join(select_exprs)} FROM {qualified_sql}{group_clause}"
             for row in connection.execute(sql).fetchall():
                 if has_season:
