@@ -1172,6 +1172,13 @@ def test_a_later_game_leaves_the_pfr_id_matches_of_an_earlier_game_unchanged(lak
         (pl.col("game_id") == "2015_01_KC_OAK") & pl.col("gsis_id").is_in(["00-KCOL1", "00-KCOL2", "00-NAMESAKE"])
     )
     assert linemen.sort("gsis_id").select("gsis_id", "offense_snaps").rows() == [("00-KCOL1", 60), ("00-KCOL2", 60)]
+    later_game_lines = player_game.filter(
+        (pl.col("game_id") == "2015_02_KC_OAK") & pl.col("gsis_id").is_in(["00-KCOL2", "00-NAMESAKE"])
+    )
+    assert later_game_lines.sort("gsis_id").select("gsis_id", "has_stat_line").rows() == [
+        ("00-KCOL2", True),
+        ("00-NAMESAKE", True),
+    ]
 
 
 def test_injury_report_times_through_2020_are_read_as_pacific_clock_time(lake: LakeStore):
