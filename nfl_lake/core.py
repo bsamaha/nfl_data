@@ -412,7 +412,8 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
                    CASE WHEN at_home_stadium_on_paper THEN coalesce(play_stadium, listed_stadium)
                         ELSE listed_stadium END AS stadium,
                    CASE WHEN location = 'Neutral'
-                         AND (CASE WHEN at_home_stadium_on_paper THEN play_stadium ELSE listed_stadium END)
+                         AND (CASE WHEN at_home_stadium_on_paper THEN coalesce(play_stadium, listed_stadium)
+                                   ELSE listed_stadium END)
                              IN ({open_air_stadiums}) THEN 'outdoors'
                         WHEN at_home_stadium_on_paper THEN NULL
                         ELSE listed_roof END AS roof,

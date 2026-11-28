@@ -904,6 +904,29 @@ def test_an_outdoor_game_without_a_temperature_takes_it_from_the_weather_text(la
     assert plays["temp"].unique().to_list() == [59]
 
 
+def test_a_game_abroad_listed_under_the_home_teams_stadium_id_is_outdoors_before_it_is_played(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    # The schedule lists the London game 2026_05_PHI_JAX under Jacksonville's stadium id (section 2.13 of docs/DATA_VERIFICATION.md).
+    game_abroad = "2025_05_KC_OAK"
+    _add_unplayed_game(lake, game_abroad)
+    is_the_game_abroad = pl.col("game_id") == game_abroad
+    _rewrite_clean(
+        lake,
+        "schedules",
+        "games.parquet",
+        pl.when(is_the_game_abroad).then(pl.lit("REG")).otherwise(pl.col("game_type")).alias("game_type"),
+        pl.when(is_the_game_abroad)
+        .then(pl.lit("Tottenham Hotspur Stadium"))
+        .otherwise(pl.col("stadium"))
+        .alias("stadium"),
+    )
+
+    build_core_tables(lake)
+
+    games = pl.read_parquet(lake.core_dir / "game.parquet").filter(is_the_game_abroad)
+    assert games.select("stadium_id", "stadium", "roof").rows() == [(None, "Tottenham Hotspur Stadium", "outdoors")]
+
+
 def test_an_injury_label_upstream_spells_two_ways_is_written_one_way(lake: LakeStore):
     _populate_valid_clean_lake(lake)
     _rewrite_clean(

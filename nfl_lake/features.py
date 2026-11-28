@@ -1247,6 +1247,20 @@ _GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF = (
     "home_qb_name",
     "away_qb_name",
 )
+_GAME_BETTING_LINE_COLUMNS = (
+    "spread_line",
+    "total_line",
+    "home_implied_total",
+    "away_implied_total",
+    "home_moneyline",
+    "away_moneyline",
+    "home_vig_free_win_probability",
+    "away_vig_free_win_probability",
+    "home_spread_odds",
+    "away_spread_odds",
+    "over_odds",
+    "under_odds",
+)
 # A week whose depth charts still list a player who had joined another team (docs/DATA_VERIFICATION.md 3.4).
 _WEEKS_REBUILT_BEFORE_KICKOFF = ((2016, 9),)
 _PLAYER_COLUMNS_KEPT_FOR_A_CAREER = frozenset(
@@ -1442,16 +1456,25 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
         compared AS (
             SELECT table_name, column_name, sum(reference_rows) AS reference_rows,
                    sum(next_game_rows * reference_fill) / sum(next_game_rows) AS reference_fill,
+                   sqrt(sum(next_game_rows * reference_fill * (1 - reference_fill))) / sum(next_game_rows)
+                       AS standard_error,
                    sum(next_game_rows) AS next_game_rows,
                    sum(next_game_filled_rows) / sum(next_game_rows) AS next_game_fill
             FROM groups_compared
             GROUP BY table_name, column_name
+        ),
+        judged AS (
+            SELECT *,
+                   CASE WHEN reference_fill >= 0.5 THEN reference_fill - 0.10
+                        WHEN reference_fill >= 0.05 THEN 0.5 * reference_fill
+                   END - 2 * standard_error AS lowest_passing_fill
+            FROM compared
         )
         SELECT table_name, column_name, reference_rows, round(reference_fill, 3) AS reference_fill,
-               next_game_rows, round(next_game_fill, 3) AS next_game_fill
-        FROM compared
-        WHERE ((reference_fill >= 0.5 AND next_game_fill < reference_fill - 0.10)
-               OR (reference_fill >= 0.05 AND reference_fill < 0.5 AND next_game_fill < 0.5 * reference_fill))
+               next_game_rows, round(next_game_fill, 3) AS next_game_fill,
+               round(lowest_passing_fill, 3) AS lowest_passing_fill
+        FROM judged
+        WHERE next_game_fill < lowest_passing_fill
           AND (SELECT count(*) FROM next_games) >= {_FEWEST_NEXT_GAMES_JUDGED}
         ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name"""
 
@@ -1599,21 +1622,32 @@ def _labels_rotated_sql(source_sql: str, columns: Sequence[str]) -> str:
         FROM source{joins}"""
 
 
+def _game_columns_emptied_before(rebuilt: FeaturesRebuiltBeforeKickoff) -> dict[str, str]:
+    from_that_kickoff = f"kickoff_utc >= {rebuilt.first_kickoff_sql}"
+    after_that_week = f"(season > {rebuilt.season} OR (season = {rebuilt.season} AND week > {rebuilt.week}))"
+    return (
+        dict.fromkeys(_GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF, from_that_kickoff)
+        | {"roof": f"{from_that_kickoff} AND roof IN ('open', 'closed')"}
+        | dict.fromkeys(_GAME_BETTING_LINE_COLUMNS, after_that_week)
+    )
+
+
 def _write_core_as_it_stood_before(
     connection: duckdb.DuckDBPyConnection, core_dir: Path, dest_dir: Path, rebuilt: FeaturesRebuiltBeforeKickoff
 ) -> None:
     """Copy the core tables the feature build reads into `dest_dir` as they stood before `rebuilt.first_kickoff`
     (docs/DATA_VERIFICATION.md 3.4): the schedule lists a game not yet played with no score, weather or referee and a
-    retractable roof empty, and a week's rosters list its game-day inactives `ACT` until the inactive list is
-    announced. Each table is written in the order of its key, as the core writes it.
+    retractable roof empty, and its betting lines only from about a week before it, while a feature may read the lines
+    of its own game only. A week's rosters list its game-day inactives `ACT` until the inactive list is announced.
+    Each table is written in the order of its key, as the core writes it.
     """
     season, week, kickoff = rebuilt.season, rebuilt.week, rebuilt.first_kickoff_sql
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
     games_before = f"(SELECT game_id FROM {games} WHERE kickoff_utc < {kickoff})"
     through_that_week = f"(season < {season} OR (season = {season} AND week <= {week}))"
-    hidden_after_kickoff = ", ".join(
-        f"CASE WHEN kickoff_utc >= {kickoff} THEN NULL ELSE {quote_name(column)} END AS {quote_name(column)}"
-        for column in _GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF
+    game_columns_as_they_stood = ", ".join(
+        f"CASE WHEN {emptied_on} THEN NULL ELSE {quote_name(column)} END AS {quote_name(column)}"
+        for column, emptied_on in _game_columns_emptied_before(rebuilt).items()
     )
 
     def table(name: str) -> str:
@@ -1624,10 +1658,7 @@ def _write_core_as_it_stood_before(
 
     rows_as_they_stood = {
         "game": f"""
-            SELECT * REPLACE (
-                {hidden_after_kickoff},
-                CASE WHEN kickoff_utc >= {kickoff} AND roof IN ('open', 'closed') THEN NULL ELSE roof END AS roof
-            )
+            SELECT * REPLACE ({game_columns_as_they_stood})
             FROM {games}
             WHERE season < {season} OR (season = {season} AND (game_type = 'REG' OR week <= {week}))""",
         "team_game": f"SELECT * FROM {table('team_game')} WHERE game_id IN {games_before}",
@@ -1753,7 +1784,14 @@ def _differences_from_rebuilds_sql(
                         f"'built_value': CAST({built_value} AS VARCHAR), "
                         f"'rebuilt_value': CAST({rebuilt_value} AS VARCHAR)}} END"
                     )
-                which = f"'{rebuilt.week_label}' AS rebuilt_before, '{spec.name}' AS table_name, '{games}' AS games"
+                rows_compared = (
+                    f"(SELECT count(*) FROM (SELECT {key_list} FROM {built} WHERE {rows}) "
+                    f"JOIN (SELECT {key_list} FROM {rebuilt_table} WHERE {rows}) USING ({key_list}))"
+                )
+                which = (
+                    f"'{rebuilt.week_label}' AS rebuilt_before, '{spec.name}' AS table_name, '{games}' AS games, "
+                    f"{rows_compared} AS rows_compared"
+                )
                 parts.append(
                     f"""
                     SELECT {which}, cell.column_name, count(*) AS differing_rows, min(row_key) AS first_row,
@@ -1779,11 +1817,12 @@ def _differences_from_rebuilds_sql(
                         HAVING count(*) > 0"""
                     )
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
+    emptied_by_the_rebuilds = {column for rebuilt in rebuilds for column in _game_columns_emptied_before(rebuilt)}
     for column in _parquet_column_types(connection, sql_path(core_dir / "game.parquet")):
-        if column not in _GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF:
+        if column not in emptied_by_the_rebuilds:
             parts.append(
                 f"""
-                SELECT NULL, 'core.game', 'not yet played', '{column}', count(*), min(game_id), NULL, NULL
+                SELECT NULL, 'core.game', 'not yet played', count(*), '{column}', count(*), min(game_id), NULL, NULL
                 FROM {games}
                 WHERE home_score IS NULL
                 HAVING count(*) > 0 AND count({quote_name(column)}) = 0"""
@@ -1974,16 +2013,19 @@ def build_feature_validation_checks(
                 "week by week and apart for teams that had and had not played a game earlier that season, each part "
                 "weighed by its share of the next games' rows: where those rows fill a column on a share of half or "
                 "more, the next games' rows fill it on a share at most 0.10 lower, and where they fill it on 5% to "
-                "half, on at least half their share. So a column that the games to come lack, as one from a source "
-                "with no file for the season in progress does, fails. The outcomes (target_*, is_played and "
-                "in_player_game) are left out, and so are report_status and practice_status, which fill as the "
-                "week's injury reports come out, and the betting lines ("
+                "half, on at least half their share, each less two standard errors of the next games' share (the "
+                "square root of the sum, over the parts, of the next games' rows times the earlier share times one "
+                "less it, divided by the next games' rows), by which the next games' share can fall short by chance. "
+                "So a column that the games to come lack, as one from a source with no file for the season in "
+                "progress does, fails, and a column the earlier rows fill on every row has no such allowance. The "
+                "outcomes (target_*, is_played and in_player_game) are left out, and so are report_status and "
+                "practice_status, which fill as the week's injury reports come out, and the betting lines ("
                 + ", ".join(sorted(_BETTING_LINE_COLUMNS))
                 + "), which the schedule can take off a game after listing them. The next games are judged only "
                 f"when {_FEWEST_NEXT_GAMES_JUDGED} or more teams have one: once a week's Sunday early games are over, "
                 "and in the postseason, fewer nearly always do, and one game's own empty values, such as a new "
                 "starting quarterback's rates, move a column's share past the margin (docs/DATA_VERIFICATION.md 3.4). "
-                "Rows are the columns that fail, with both shares"
+                "Rows are the columns that fail, with both shares and the lowest share that passes"
             ),
             query=_columns_filled_less_on_next_games_sql(connection, features_dir),
         ),
@@ -2410,12 +2452,14 @@ def build_feature_validation_checks(
                 description=(
                     f"Rebuilt from the core as it stood before the first kickoff of {weeks} (games not yet "
                     "scheduled then left out; from then on no score, weather, referee, quarterbacks who played, "
-                    "retractable roof state, stat lines or plays; no later rosters, injury reports or depth charts; "
+                    "retractable roof state, stat lines or plays; no later rosters, injury reports or depth charts, "
+                    "and no betting lines of a later week's games; "
                     "that week's game-day inactives ACT; and each player label that holds the value of today moved "
                     "to another of its values), both tables equal this build exactly, on every column of the rows of "
                     "games before that week and on every column but the outcomes of that week's rows; and every "
                     "core.game column that is empty on all games not yet played is one the rebuilds hide. Rows are "
-                    "the columns that differ, the rows in one build only, and such core.game columns"
+                    "the columns that differ, the rows in one build only, and such core.game columns, each with the "
+                    "number of rows the two builds compared (for a core.game column, the games not yet played)"
                 ),
                 query=_differences_from_rebuilds_sql(connection, features_dir, core_dir, rebuilt_before_kickoff),
             )
