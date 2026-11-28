@@ -1127,8 +1127,9 @@ def _write_core_as_it_stood_before(
         shutil.copyfile(source_dir / f"{table_name}.parquet", dest_dir / f"{table_name}.parquet")
 
     listed = (pl.col("season") < season) | ((pl.col("season") == season) & (pl.col("week") <= week))
+    on_the_schedule = listed | ((pl.col("season") == season) & (pl.col("game_type") == "REG"))
     not_yet_played = pl.col("kickoff_utc") >= kickoff_utc
-    games = pl.read_parquet(source_dir / "game.parquet").filter(listed)
+    games = pl.read_parquet(source_dir / "game.parquet").filter(on_the_schedule)
     games = games.with_columns(
         *(
             pl.when(not_yet_played)
@@ -1154,7 +1155,7 @@ def _write_core_as_it_stood_before(
             dest_dir / "play" / play_path.name
         )
 
-    games_to_come = games.filter(not_yet_played)
+    games_to_come = games.filter(listed & not_yet_played)
     teams_to_play = sorted({*games_to_come["home_team"], *games_to_come["away_team"]})
     before_their_game = (pl.col("season") == season) & (pl.col("week") == week) & pl.col("team").is_in(teams_to_play)
     pl.read_parquet(source_dir / "player_week_availability.parquet").filter(listed).with_columns(
@@ -1164,7 +1165,7 @@ def _write_core_as_it_stood_before(
         .alias("roster_status")
     ).write_parquet(dest_dir / "player_week_availability.parquet")
     pl.read_parquet(source_dir / "game_depth_chart.parquet").filter(
-        pl.col("game_id").is_in(games["game_id"].to_list())
+        pl.col("game_id").is_in(games.filter(listed)["game_id"].to_list())
         & (pl.col("snapshot_utc").is_null() | (pl.col("snapshot_utc") < kickoff_utc))
     ).write_parquet(dest_dir / "game_depth_chart.parquet")
 
@@ -1193,6 +1194,36 @@ def test_time_travel_zero_leakage_across_weekly_and_snapshot_eras(league_build: 
             assert actual.height == expected.height > 0
             assert actual["is_played"].to_list() == [False] * actual.height
             assert [name for name in known_before_kickoff if not actual[name].equals(expected[name])] == []
+
+
+class LeagueAsItStood(NamedTuple):
+    kickoff_utc: datetime
+    lake: LakeStore
+
+
+@pytest.fixture(scope="module")
+def latest_season_start(league_build: LeagueBuild, tmp_path_factory: pytest.TempPathFactory) -> list[LeagueAsItStood]:
+    season = max(fake_league.SEASONS)
+    week_1_kickoffs = sorted(
+        {game.kickoff_utc for game in fake_league.schedule() if (game.season, game.week) == (season, 1)}
+    )
+    builds = []
+    for kickoff_utc in week_1_kickoffs[:2]:
+        lake = LakeStore(tmp_path_factory.mktemp("season_start") / "lake")
+        _write_core_as_it_stood_before(league_build.lake, lake, kickoff_utc, season, 1)
+        build_feature_tables(lake)
+        builds.append(LeagueAsItStood(kickoff_utc, lake))
+    return builds
+
+
+def test_build_features_publishes_before_a_season_starts_and_after_its_first_game(
+    latest_season_start: list[LeagueAsItStood],
+):
+    for build in latest_season_start:
+        assert set(build.lake.load_features_state().tables) == set(FEATURE_TABLE_NAMES)
+        for table_name in FEATURE_TABLE_NAMES:
+            games_to_come = read_features(build.lake, table_name).filter(pl.col("kickoff_utc") >= build.kickoff_utc)
+            assert games_to_come.height > 0
 
 
 def test_row_order_invariance(league_build: LeagueBuild, tmp_path: Path):
