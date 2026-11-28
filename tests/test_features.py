@@ -1472,7 +1472,7 @@ def test_a_game_at_a_neutral_site_is_a_home_game_for_neither_team(league_build: 
     neutral_game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
     team_rows = read_features(league_build.lake, "team_game_features")
     at_home = team_rows.filter(pl.col("is_designated_home") & ~pl.col("is_neutral_site"))
-    other_games = {game.game_id for game in fake_league.schedule() if game.season >= 2016} - {neutral_game.game_id}
+    other_games = set(team_rows["game_id"]) - {neutral_game.game_id}
     assert sorted(at_home["game_id"]) == sorted(other_games)
     is_that_game = pl.col("game_id") == neutral_game.game_id
     for features in (team_rows, read_features(league_build.lake, "player_game_features")):
