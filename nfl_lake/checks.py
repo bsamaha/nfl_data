@@ -866,6 +866,29 @@ def build_core_validation_checks(
             """,
         ),
         DataCheck(
+            name="core_snap_rows_not_given_to_a_namesake",
+            severity="error",
+            description="No player_game row with snaps but no stat line and no roster row of its team that week is of a player with no stat line for that team that season while another player of his name has one",
+            query=f"""
+                WITH team_season_stat_line AS (
+                    SELECT DISTINCT season, team, gsis_id, full_name FROM read_parquet('{player_game}') WHERE has_stat_line
+                )
+                SELECT pg.season, pg.team, pg.gsis_id, pg.full_name, list(pg.game_id ORDER BY pg.game_id) AS game_ids
+                FROM read_parquet('{player_game}') pg
+                WHERE NOT pg.has_stat_line AND pg.roster_position IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM team_season_stat_line own
+                      WHERE own.season = pg.season AND own.team = pg.team AND own.gsis_id = pg.gsis_id
+                  )
+                  AND EXISTS (
+                      SELECT 1 FROM team_season_stat_line other
+                      WHERE other.season = pg.season AND other.team = pg.team AND other.full_name = pg.full_name
+                        AND other.gsis_id <> pg.gsis_id
+                  )
+                GROUP BY ALL
+            """,
+        ),
+        DataCheck(
             name="core_depth_chart_week_players_on_the_team",
             severity="error",
             description="Every depth_chart_week player is listed with that team in player_week_availability in the same season",
