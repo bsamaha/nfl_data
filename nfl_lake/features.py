@@ -141,6 +141,10 @@ _PASS_OPPORTUNITY_SQL = (
 _RUSH_OPPORTUNITY_SQL = (
     "coalesce(pl.rush_attempt, 0) = 1 AND coalesce(pl.qb_kneel, 0) = 0 AND coalesce(pl.two_point_attempt, 0) = 0"
 )
+_OFFENSIVE_GAME_SQL = (
+    "coalesce(pg.offense_snaps, 0) > 0"
+    " OR coalesce(pg.attempts, 0) + coalesce(pg.sacks_suffered, 0) + coalesce(pg.carries, 0) + coalesce(pg.targets, 0) > 0"
+)
 _DROPBACKS_BY_PASSER_SQL = f"""
             SELECT pl.game_id, pl.passer_id AS gsis_id, CAST(count(*) AS DOUBLE) AS dropbacks,
                    sum(pl.qb_epa ORDER BY pl.play_id) AS qb_epa
@@ -878,7 +882,7 @@ def _build_player_game_features_table(
             LEFT JOIN redzone_team_plays redzone_team ON redzone_team.game_id = pg.game_id AND redzone_team.team = pg.team
             LEFT JOIN dropbacks_by_passer passer ON passer.game_id = pg.game_id AND passer.gsis_id = pg.gsis_id
             LEFT JOIN dc_skill dc ON dc.game_id = pg.game_id AND dc.team = pg.team AND dc.gsis_id = pg.gsis_id
-            WHERE atg.is_played
+            WHERE atg.is_played AND ({_OFFENSIVE_GAME_SQL})
         ),
         player_rolling_cross AS (
             SELECT
@@ -886,8 +890,8 @@ def _build_player_game_features_table(
                 kickoff_utc,
                 team AS last_played_team,
                 team_played_seq AS last_played_team_seq,
-                CAST(count(*) OVER w3 AS INTEGER) AS prior_played_games_l3,
-                CAST(count(*) OVER w8 AS INTEGER) AS prior_played_games_l8,
+                CAST(count(*) OVER w3 AS INTEGER) AS prior_offense_games_l3,
+                CAST(count(*) OVER w8 AS INTEGER) AS prior_offense_games_l8,
                 {_rolling_window_selects(_PLAYER_WINDOWED_STATS)}
             FROM player_played_stats
             WINDOW
@@ -921,20 +925,20 @@ def _build_player_game_features_table(
                 c.gsis_id,
                 c.kickoff_utc,
                 c.game_id,
-                (coalesce(pg.offense_snaps, 0) > 0 OR coalesce(pg.has_stat_line, false)) AS was_active_offense
+                ({_OFFENSIVE_GAME_SQL}) AS played_offense
             FROM candidates c
             JOIN team_games atg ON atg.game_id = c.game_id AND atg.team = c.team
             LEFT JOIN core.player_game pg
               ON pg.game_id = c.game_id AND pg.gsis_id = c.gsis_id
             WHERE atg.is_played
         ),
-        candidate_active_rolling AS (
+        candidate_offense_rolling AS (
             SELECT
                 gsis_id,
                 kickoff_utc,
-                avg(CASE WHEN was_active_offense THEN 1.0 ELSE 0.0 END) OVER (
+                avg(CASE WHEN played_offense THEN 1.0 ELSE 0.0 END) OVER (
                     PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 7 PRECEDING AND CURRENT ROW
-                ) AS prior_candidate_active_rate_l8
+                ) AS prior_candidate_played_offense_rate_l8
             FROM candidate_played_outcomes
         ),
         player_rolling_season AS (
@@ -942,7 +946,7 @@ def _build_player_game_features_table(
                 gsis_id,
                 season,
                 kickoff_utc,
-                CAST(count(*) OVER ws AS INTEGER) AS prior_played_games_season,
+                CAST(count(*) OVER ws AS INTEGER) AS prior_offense_games_season,
                 {_season_window_selects(_PLAYER_WINDOWED_STATS)}
             FROM player_played_stats
             WINDOW ws AS (PARTITION BY gsis_id, season ORDER BY kickoff_utc, game_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
@@ -1050,10 +1054,10 @@ def _build_player_game_features_table(
             coalesce(vac.team_vacated_air_yards_share_l4, 0.0) AS team_vacated_air_yards_share_l4,
             coalesce(vac.team_vacated_carry_share_l4, 0.0) AS team_vacated_carry_share_l4,
             coalesce(vac.same_position_vacated_snap_share_l4, 0.0) AS same_position_vacated_snap_share_l4,
-            coalesce(prc.prior_played_games_l3, 0) AS prior_played_games_l3,
-            coalesce(prc.prior_played_games_l8, 0) AS prior_played_games_l8,
-            coalesce(prs.prior_played_games_season, 0) AS prior_played_games_season,
-            active_rate.prior_candidate_active_rate_l8,
+            coalesce(prc.prior_offense_games_l3, 0) AS prior_offense_games_l3,
+            coalesce(prc.prior_offense_games_l8, 0) AS prior_offense_games_l8,
+            coalesce(prs.prior_offense_games_season, 0) AS prior_offense_games_season,
+            offense_rate.prior_candidate_played_offense_rate_l8,
             {_window_columns(_PLAYER_WINDOWED_STATS, rolling="prc", season="prs")},
             tf.is_designated_home,
             tf.location,
@@ -1134,8 +1138,8 @@ def _build_player_game_features_table(
           ON prc.gsis_id = c.gsis_id AND prc.kickoff_utc < c.kickoff_utc
         ASOF LEFT JOIN player_rolling_season prs
           ON prs.gsis_id = c.gsis_id AND prs.season = c.season AND prs.kickoff_utc < c.kickoff_utc
-        ASOF LEFT JOIN candidate_active_rolling active_rate
-          ON active_rate.gsis_id = c.gsis_id AND active_rate.kickoff_utc < c.kickoff_utc
+        ASOF LEFT JOIN candidate_offense_rolling offense_rate
+          ON offense_rate.gsis_id = c.gsis_id AND offense_rate.kickoff_utc < c.kickoff_utc
         LEFT JOIN vacated_by_candidate vac
           ON vac.game_id = c.game_id AND vac.gsis_id = c.gsis_id
         LEFT JOIN core.player_game pg
@@ -1756,7 +1760,7 @@ def build_feature_validation_checks(
                 UNION ALL
                 SELECT 'player_bounds', game_id, gsis_id
                 FROM read_parquet('{player_features}')
-                WHERE (prior_candidate_active_rate_l8 IS NOT NULL AND prior_candidate_active_rate_l8 NOT BETWEEN 0.0 AND 1.0)
+                WHERE (prior_candidate_played_offense_rate_l8 IS NOT NULL AND prior_candidate_played_offense_rate_l8 NOT BETWEEN 0.0 AND 1.0)
                    OR (offense_snap_share_l8 IS NOT NULL AND offense_snap_share_l8 NOT BETWEEN 0.0 AND 1.000001)
                    OR (offense_snap_share_ewma IS NOT NULL AND offense_snap_share_ewma NOT BETWEEN 0.0 AND 1.000001)
                    OR (completion_rate_l8 IS NOT NULL AND completion_rate_l8 NOT BETWEEN 0.0 AND 1.0)

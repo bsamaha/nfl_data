@@ -1435,7 +1435,7 @@ def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(
         .row(0, named=True)
     )
     team_targets = _targets_a_game(season, config.played_weeks, "KC")
-    assert receiver["prior_played_games_l8"] == 8
+    assert receiver["prior_offense_games_l8"] == 8
     assert receiver["receiving_target_share_l8"] == pytest.approx(fake_league.RECEIVING_LINES["WR1"][0] / team_targets)
     assert receiver["draftkings_offense_points_l3"] is not None
     assert receiver["draftkings_offense_points_season"] is not None
@@ -1496,18 +1496,18 @@ def _played_games_before(team: str, game: fake_league.Game, games: int) -> list[
     return earlier[-games:]
 
 
-def test_plays_and_opportunities_leave_out_tries_kneels_and_spikes_and_dropbacks_take_in_scrambles(
-    league_build: LeagueBuild,
-):
+def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild):
     """docs/SOURCE_INVENTORY.md, Terms: a play is a pass or a run that is not a two-point try; a red-zone pass attempt,
     carry or target is not a sack, spike, kneel or two-point try; a dropback is a pass attempt, sack or scramble that
-    is not a two-point try, with its qb_epa as passing EPA; a sack rate divides by pass attempts plus sacks; and
-    turnovers are interceptions thrown and fumbles lost on sacks, runs and receptions. The game of
-    TRIES_KNEEL_AND_SPIKE and SCRAMBLE has those plays in its play-by-play only, and its other plays are the ones its
-    box scores add up; its team stats also count FUMBLES_LOST's fumbles, a muffed punt among them."""
+    is not a two-point try, with its qb_epa as passing EPA; a sack rate divides by pass attempts plus sacks;
+    turnovers are interceptions thrown and fumbles lost on sacks, runs and receptions; and a player's windows hold
+    his offensive games. The game of TRIES_KNEEL_AND_SPIKE and SCRAMBLE has those plays in its play-by-play only,
+    and its other plays are the ones its box scores add up; its team stats also count FUMBLES_LOST's fumbles, a muffed
+    punt among them, and SPECIAL_TEAMS_ONLY's receiver plays it on special teams only."""
     case = fake_league.TRIES_KNEEL_AND_SPIKE
-    fumbles = fake_league.FUMBLES_LOST
+    fumbles, special_teams_only = fake_league.FUMBLES_LOST, fake_league.SPECIAL_TEAMS_ONLY
     assert fake_league.SCRAMBLE == case == {key: fumbles[key] for key in case}
+    assert case == {key: special_teams_only[key] for key in case}
     assert fumbles["muffed_punt"] > 0
     team = case["team"]
     game = fake_league.games_by_team_week()[(case["season"], case["week"], team)]
@@ -1600,6 +1600,22 @@ def test_plays_and_opportunities_leave_out_tries_kneels_and_spikes_and_dropbacks
     }
     rows = {row["gsis_id"]: row for row in rows_of_next_game("player_game_features", team).iter_rows(named=True)}
     assert {key: rows[key[0]][key[1]] for key in expected_players} == pytest.approx(expected_players)
+
+    his_rows = {
+        row["game_id"]: row
+        for row in read_features(league_build.lake, "player_game_features")
+        .filter(pl.col("gsis_id") == special_teams_only["player"])
+        .iter_rows(named=True)
+    }
+    in_that_game = his_rows[game.game_id]
+    assert (in_that_game["in_player_game"], in_that_game["target_played_offense_snap"]) == (True, False)
+    after_it = his_rows[next_game_of(team).game_id]
+    assert (
+        after_it["prior_offense_games_l8"],
+        after_it["prior_offense_games_season"],
+        after_it["offense_snaps_l1"],
+        after_it["prior_candidate_played_offense_rate_l8"],
+    ) == (0, 0, None, 0.0)
 
 
 def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiweek_build: LakeStore):

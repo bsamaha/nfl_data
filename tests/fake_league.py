@@ -38,6 +38,8 @@ The cases, by the constant that names them:
   gain.
 - FUMBLES_LOST: in the same game the team also loses a fumble on a sack, a run and a reception, and a punt it muffs,
   in its team stats only: no player line or play holds them.
+- SPECIAL_TEAMS_ONLY: in the same game a receiver who never plays offense plays special teams only, with a stat line
+  that holds no offensive stat, as upstream writes one for a special-teams tackle.
 - 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows wide receivers
   LOOKBACK_WR_POINTS_PER_GAME DraftKings points a game.
 
@@ -123,6 +125,7 @@ POSITION_TODAY = {"player": "00-PHIWR2", "position": "TE"}
 TRIES_KNEEL_AND_SPIKE = {"season": 2025, "week": 1, "team": "BAL"}
 SCRAMBLE = {"season": 2025, "week": 1, "team": "BAL"}
 FUMBLES_LOST = {"season": 2025, "week": 1, "team": "BAL", "sack": 1, "rushing": 1, "receiving": 1, "muffed_punt": 1}
+SPECIAL_TEAMS_ONLY = {"season": 2025, "week": 1, "team": "BAL", "player": "00-BALWR6", "special_teams_snaps": 12}
 
 PINNED_GAMES = {
     (2016, 9): (("NYJ", "JAX", "early"), ("BUF", "TEN", "late")),
@@ -590,7 +593,10 @@ def team_game(game: Game, team: str) -> TeamGame:
         _play(game, team, roles["QB1"], kind, gsis_id, gain, scored, index, len(ordered), rng)
         for index, (kind, gsis_id, gain, scored) in enumerate(ordered)
     )
-    lines = _lines(roles, receiving, rushing, interceptions, plays, rng)
+    on_special_teams_only = (
+        {"special teams only": SPECIAL_TEAMS_ONLY["player"]} if _is_the_game_of(SPECIAL_TEAMS_ONLY, game, team) else {}
+    )
+    lines = _lines(roles | on_special_teams_only, receiving, rushing, interceptions, plays, rng)
     return TeamGame(
         game, team, roles, lines, plays, passing_touchdowns + rushing_touchdowns, field_goals, interceptions
     )
@@ -882,6 +888,8 @@ def snaps(side: TeamGame) -> list[tuple[Player, int, int, int]]:
         if role in side.roles
     ]
     played += [(players()[player_id(side.team, role)], team_snaps, 0, 0) for role in LINE_POSITIONS]
+    if _is_the_game_of(SPECIAL_TEAMS_ONLY, side.game, side.team):
+        played.append((players()[SPECIAL_TEAMS_ONLY["player"]], 0, 0, SPECIAL_TEAMS_ONLY["special_teams_snaps"]))
     return played + [(players()[player_id(side.team, role)], 0, side.defense_snaps, 0) for role in DEFENSE_POSITIONS]
 
 
