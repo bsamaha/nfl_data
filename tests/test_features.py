@@ -1259,6 +1259,37 @@ def test_row_order_invariance(league_build: LeagueBuild, tmp_path: Path):
         assert [name for name in built.columns if not from_reversed[name].equals(built[name])] == []
 
 
+SOURCE_INVENTORY = Path(__file__).parents[1] / "docs" / "SOURCE_INVENTORY.md"
+ABBREVIATIONS_A_READER_HAS_TO_GUESS = frozenset(
+    words("rz20 rz10 rz5 pct exp fp yd yds yac att std dk ryoe wopr cpoe div rec avg opps gl5")
+)
+
+
+def documented_columns(table_name: str) -> list[str]:
+    lines = SOURCE_INVENTORY.read_text(encoding="utf-8").splitlines()
+    columns = []
+    for line in lines[lines.index(f"### Columns of `{table_name}`") + 1 :]:
+        if line.startswith("#"):
+            break
+        if line.startswith("| `"):
+            stem, windows = (cell.strip().strip("`") for cell in line.split("|")[1:3])
+            columns.extend([stem] if windows == "-" else [f"{stem}_{window}" for window in windows.split()])
+    return columns
+
+
+def test_published_feature_columns_are_the_documented_ones(league_build: LeagueBuild):
+    published = {table_name: read_features(league_build.lake, table_name).columns for table_name in FEATURE_TABLE_NAMES}
+    for table_name, column_names in published.items():
+        assert column_names == documented_columns(table_name)
+    abbreviated = [
+        f"{table_name}.{column_name}"
+        for table_name, column_names in published.items()
+        for column_name in column_names
+        if ABBREVIATIONS_A_READER_HAS_TO_GUESS.intersection(column_name.split("_"))
+    ]
+    assert abbreviated == ["player_game_features.passing_cpoe_l8"]
+
+
 def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league_build: LeagueBuild):
     case = fake_league.QB_RULED_OUT
     game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
@@ -1559,7 +1590,7 @@ def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(m
     kc_qb1_wk3 = pf.filter((pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCQB1")).row(
         0, named=True
     )
-    assert kc_qb1_wk3["prior_exp_fp_games_l8"] == 1
+    assert kc_qb1_wk3["prior_games_with_expected_fantasy_points_l8"] == 1
     assert kc_qb1_wk3["fantasy_points_over_expected_l8"] == pytest.approx(19.0 + 0.04 - 18.5)
 
 
