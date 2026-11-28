@@ -250,7 +250,6 @@ The names spell out their words, apart from these short forms:
 - `epa`: expected points added, the change a play makes to the offense's expected points, from play-by-play.
 - `td`, `tds`: touchdown, touchdowns.
 - `ngs_`, `pfr_`: values from Next Gen Stats and Pro Football Reference, through the `player_game` columns that start with them.
-- `cpoe`: completion percentage over expected, in `passing_cpoe_l8` only.
 - `id`: identifier (`gsis_id` is the NFL's player ID, the key of `core.player`). `utc`: Coordinated Universal Time. `vig`: the bookmaker's margin, which `team_vig_free_win_probability` takes out of the moneylines (the betting odds on the winner).
 
 Terms the meanings use:
@@ -298,7 +297,7 @@ Terms the meanings use:
 | `off_prior_games` | l3 l8 season | The games the team's windows hold: up to 3, up to 8, and its played games of the season |
 | `off_plays_per_game` | l3 l8 season | Plays a game (for a game without play-by-play, its `team_game` attempts, sacks and carries) |
 | `off_neutral_pass_rate` | l3 l8 season | Passes over plays, in neutral game script |
-| `off_pass_rate_over_expected` | l8 | Play-by-play's `pass_oe` (on a play, `pass` minus `xpass`, times 100) averaged over the plays of a game, then over the games |
+| `off_pass_rate_over_expected` | l8 | Play-by-play's `pass` (1 on a pass, a sack or a scramble) minus its `xpass` (the chance its model gave of one), added up over the plays that have an `xpass`, over those plays: the share of plays the team dropped back on less the share expected, from -1 to 1. Two-point tries are left out; they have no `xpass` |
 | `off_dropbacks_per_game` | l3 l8 season | Dropbacks a game |
 | `off_carries_per_game` | l3 l8 season | Carries a game |
 | `off_redzone_plays_per_game` | l8 | Plays in the red zone a game |
@@ -394,7 +393,7 @@ Terms the meanings use:
 | `passing_interceptions` | l8 | Interceptions thrown a game |
 | `passing_air_yards` | l8 | Air yards of his pass attempts a game |
 | `passing_epa_per_dropback` | l8 | Passing EPA over dropbacks |
-| `passing_cpoe` | l8 | Upstream's completion percentage over expected (`passing_cpoe`, in percentage points) times pass attempts, over pass attempts |
+| `completion_rate_over_expected` | l8 | Upstream's completion percentage over expected (`passing_cpoe`: a game's completion rate less the rate its model expected, in percentage points) over 100, times pass attempts, over pass attempts, so from -1 to 1 where `completion_rate` runs from 0 to 1 |
 | `carries` | l1 l3 l8 season | Carries a game |
 | `team_carry_share` | l3 l8 season | His share of his team's carries a game (0 when the team had none) |
 | `rushing_yards` | l3 l8 season | Rushing yards a game |

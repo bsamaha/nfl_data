@@ -213,7 +213,7 @@ def _window_columns(stats: tuple[_WindowedStat, ...], *, rolling: str, season: s
 _TEAM_WINDOWED_STATS = (
     _WindowedStat("off_plays_per_game", "off_plays", ("l3", "l8", "season")),
     _WindowedStat("off_neutral_pass_rate", "neutral_pass_plays", ("l3", "l8", "season"), per="neutral_scrimmage_plays"),
-    _WindowedStat("off_pass_rate_over_expected", "pass_oe_avg", ("l8",)),
+    _WindowedStat("off_pass_rate_over_expected", "pass_over_expected", ("l8",), per="pass_expected_plays"),
     _WindowedStat("off_dropbacks_per_game", "off_dropbacks", ("l3", "l8", "season")),
     _WindowedStat("off_carries_per_game", "off_carries", ("l3", "l8", "season")),
     _WindowedStat("off_redzone_plays_per_game", "off_redzone_plays", ("l8",)),
@@ -260,7 +260,7 @@ _PLAYER_WINDOWED_STATS = (
     _WindowedStat("passing_interceptions", "passing_interceptions", ("l8",)),
     _WindowedStat("passing_air_yards", "passing_air_yards", ("l8",)),
     _WindowedStat("passing_epa_per_dropback", "passing_epa", ("l8",), per="dropbacks"),
-    _WindowedStat("passing_cpoe", "passing_cpoe * pass_attempts", ("l8",), per="pass_attempts"),
+    _WindowedStat("completion_rate_over_expected", "passing_cpoe / 100 * pass_attempts", ("l8",), per="pass_attempts"),
     _WindowedStat("carries", "carries", ("l1", "l3", "l8", "season")),
     _WindowedStat("team_carry_share", "coalesce(team_carry_share, 0.0)", ("l3", "l8", "season")),
     _WindowedStat("rushing_yards", "rushing_yards", ("l3", "l8", "season")),
@@ -451,7 +451,12 @@ def _build_team_game_features_table(
                 CAST(count(*) FILTER (
                     WHERE pl.play_type IN ('pass', 'run') AND pl.wp BETWEEN 0.20 AND 0.80 AND CAST(pl.qtr AS INTEGER) <= 3
                 ) AS DOUBLE) AS neutral_scrimmage_plays,
-                avg(pl.pass_oe ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS pass_oe_avg,
+                sum(pl."pass" - pl.xpass ORDER BY pl.play_id) FILTER (
+                    WHERE pl.play_type IN ('pass', 'run') AND coalesce(pl.two_point_attempt, 0) = 0
+                ) AS pass_over_expected,
+                CAST(count(pl.xpass) FILTER (
+                    WHERE pl.play_type IN ('pass', 'run') AND coalesce(pl.two_point_attempt, 0) = 0
+                ) AS DOUBLE) AS pass_expected_plays,
                 CAST(count(*) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS DOUBLE) AS dropbacks,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20) AS DOUBLE) AS redzone_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 5) AS DOUBLE) AS goalline_plays,
@@ -497,7 +502,8 @@ def _build_team_game_features_table(
                 coalesce(offense_plays.scrimmage_plays, CAST(coalesce(tg.attempts, 0) + coalesce(tg.sacks_suffered, 0) + coalesce(tg.carries, 0) AS DOUBLE)) AS off_plays,
                 offense_plays.neutral_pass_plays,
                 offense_plays.neutral_scrimmage_plays,
-                offense_plays.pass_oe_avg,
+                offense_plays.pass_over_expected,
+                offense_plays.pass_expected_plays,
                 CAST(coalesce(tg.attempts, 0) + coalesce(tg.sacks_suffered, 0) AS DOUBLE) AS off_dropbacks,
                 CAST(coalesce(tg.attempts, 0) AS DOUBLE) AS off_attempts,
                 CAST(coalesce(tg.carries, 0) AS DOUBLE) AS off_carries,
@@ -1761,7 +1767,10 @@ def build_feature_validation_checks(
         DataCheck(
             name="features_no_nonfinite_floats_and_valid_ranges",
             severity="error",
-            description="Zero NaN/Inf across all float feature columns, and bounded rate/probability features lie in [0, 1]",
+            description=(
+                "Zero NaN/Inf across all float feature columns, bounded rate/probability features lie in [0, 1], and "
+                "the rates over expected, each a rate minus its expected rate, in [-1, 1]"
+            ),
             query=f"""
                 SELECT 'team_nonfinite' AS check_kind, game_id, team AS entity_id
                 FROM read_parquet('{team_features}')
@@ -1777,6 +1786,7 @@ def build_feature_validation_checks(
                    OR (off_neutral_pass_rate_l8 IS NOT NULL AND off_neutral_pass_rate_l8 NOT BETWEEN 0.0 AND 1.0)
                    OR (off_sack_rate_suffered_l8 IS NOT NULL AND off_sack_rate_suffered_l8 NOT BETWEEN 0.0 AND 1.0)
                    OR (def_sack_rate_forced_l8 IS NOT NULL AND def_sack_rate_forced_l8 NOT BETWEEN 0.0 AND 1.0)
+                   OR (off_pass_rate_over_expected_l8 IS NOT NULL AND off_pass_rate_over_expected_l8 NOT BETWEEN -1.0 AND 1.0)
                 UNION ALL
                 SELECT 'player_bounds', game_id, gsis_id
                 FROM read_parquet('{player_features}')
@@ -1784,6 +1794,7 @@ def build_feature_validation_checks(
                    OR (offense_snap_share_l8 IS NOT NULL AND offense_snap_share_l8 NOT BETWEEN 0.0 AND 1.000001)
                    OR (offense_snap_share_ewma IS NOT NULL AND offense_snap_share_ewma NOT BETWEEN 0.0 AND 1.000001)
                    OR (completion_rate_l8 IS NOT NULL AND completion_rate_l8 NOT BETWEEN 0.0 AND 1.0)
+                   OR (completion_rate_over_expected_l8 IS NOT NULL AND completion_rate_over_expected_l8 NOT BETWEEN -1.0 AND 1.0)
                    OR (catch_rate_l8 IS NOT NULL AND catch_rate_l8 NOT BETWEEN 0.0 AND 1.000001)
                    OR (team_carry_share_l8 IS NOT NULL AND team_carry_share_l8 NOT BETWEEN 0.0 AND 1.000001)
             """,

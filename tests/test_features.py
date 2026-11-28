@@ -726,7 +726,9 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             (pl.col("play_type") == "run").cast(pl.Int32).alias("rush_attempt"),
             (pl.col("pass_touchdown") + pl.col("rush_touchdown")).alias("touchdown"),
             pl.lit(0.15).alias("epa"),
-            pl.lit(1.5).alias("pass_oe"),
+            pl.col("qb_dropback").alias("pass"),
+            pl.lit(0.6).alias("xpass"),
+            pl.lit(0.0).alias("two_point_attempt"),
             pl.lit("Sunny Temp: 68° F, Wind: NW 7 mph").alias("weather"),
             pl.col("home_team").alias("stadium"),
             pl.col("home_team").alias("game_stadium"),
@@ -1331,7 +1333,7 @@ def test_published_feature_columns_are_the_documented_ones(league_build: LeagueB
         for column_name in column_names
         if ABBREVIATIONS_A_READER_HAS_TO_GUESS.intersection(column_name.split("_"))
     ]
-    assert abbreviated == ["player_game_features.passing_cpoe_l8"]
+    assert abbreviated == []
 
 
 def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league_build: LeagueBuild):
