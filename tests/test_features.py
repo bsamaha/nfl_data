@@ -1246,6 +1246,33 @@ def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_bu
     )
 
 
+def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and_is_absent_for_his_teammates(
+    league_build: LeagueBuild,
+):
+    """A 2016 roster status can be stale (docs/DATA_VERIFICATION.md 3.4): the charted player is a candidate, so his
+    points count toward recall, while on_active_roster and his teammates' vacated shares follow the status."""
+    case = fake_league.STALE_SUSPENSION
+    game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
+    role = fake_league.players()[case["player"]].role
+    team_rows = read_features(league_build.lake, "player_game_features").filter(
+        (pl.col("game_id") == game.game_id) & (pl.col("team") == case["team"])
+    )
+    his_row = team_rows.filter(pl.col("gsis_id") == case["player"]).row(0, named=True)
+    his_points = fake_league.team_game(game, case["team"]).lines[case["player"]]["fantasy_points_ppr"]
+    assert (his_row["on_active_roster"], his_row["in_player_game"]) == (False, True)
+    assert his_row["target_draftkings_offense_points"] == pytest.approx(his_points)
+
+    teammates = team_rows.filter(pl.col("gsis_id") != case["player"])
+    his_target_share = fake_league.RECEIVING_LINES[role][0] / _targets_a_game(
+        case["season"], case["week"], case["team"]
+    )
+    assert teammates["team_vacated_target_share_l4"].to_list() == pytest.approx([his_target_share] * teammates.height)
+    receivers = teammates.filter(pl.col("classic_position") == "WR")
+    assert receivers["same_position_vacated_snap_share_l4"].to_list() == pytest.approx(
+        [fake_league.OFFENSE_SNAP_SHARES[role]] * receivers.height, abs=0.01
+    )
+
+
 def test_a_game_day_inactive_is_on_the_active_roster_and_scores_nothing(league_build: LeagueBuild):
     inactive_ids = [fake_league.player_id(team, fake_league.GAME_DAY_INACTIVE) for team in fake_league.TEAMS]
     played_team_games_with_rosters = sum(
