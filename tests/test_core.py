@@ -1097,6 +1097,37 @@ def test_snaps_under_a_namesakes_pfr_id_before_2016_reach_the_player_of_that_nam
     assert player_game.filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
 
 
+def test_a_later_game_leaves_the_player_game_rows_of_an_earlier_game_unchanged(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    _move_the_valid_clean_lake_to_2015(lake)
+    # As with Chris Williams in 2014: players gives the lineman no PFR id, no weekly roster lists him, and his only
+    # stat line of the season comes in a game after his first snaps.
+    _rewrite_clean(
+        lake,
+        "players",
+        "players.parquet",
+        pl.when(pl.col("gsis_id") == "00-KCOL1")
+        .then(pl.lit(None, dtype=pl.String))
+        .otherwise(pl.col("pfr_id"))
+        .alias("pfr_id"),
+    )
+    build_core_tables(lake)
+    first_game_rows = (
+        pl.read_parquet(lake.core_dir / "player_game.parquet")
+        .filter(pl.col("game_id") == "2015_01_KC_OAK")
+        .sort("gsis_id")
+    )
+
+    _play_the_game_again_a_week_later(lake, "2015_01_KC_OAK", "2015_02_KC_OAK")
+    _give_the_lineman_an_empty_stat_line_and_his_name_in_snap_counts(lake, 2015, "2015_02_KC_OAK")
+    build_core_tables(lake)
+
+    player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    assert player_game.filter(pl.col("game_id") == "2015_01_KC_OAK").sort("gsis_id").equals(first_game_rows)
+    lineman = player_game.filter(pl.col("gsis_id") == "00-KCOL1")
+    assert lineman.select("game_id", "has_stat_line", "offense_snaps").rows() == [("2015_02_KC_OAK", True, 60)]
+
+
 def test_injury_report_times_through_2020_are_read_as_pacific_clock_time(lake: LakeStore):
     _populate_valid_clean_lake(lake)
     # Upstream marks these as UTC, but noon here is noon in California: 19:00 UTC in September, 20:00 in November.
