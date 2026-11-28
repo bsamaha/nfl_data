@@ -35,7 +35,7 @@ from nfl_lake.core import (
     core_was_built_by_this_code,
     verify_core_tables,
 )
-from nfl_lake.store import LakeLocked, LakeStore, compute_file_sha256, recover_interrupted_core_publish
+from nfl_lake.store import LakeLocked, LakeStore, compute_file_sha256, hash_core_code, recover_interrupted_core_publish
 
 GAME_1 = "2025_01_KC_OAK"
 GAME_2 = "2025_22_LAR_BUF"
@@ -1304,6 +1304,7 @@ def test_cli_build_core_exits_0_when_healthy_and_1_when_blocked(lake: LakeStore,
 @pytest.mark.usefixtures("built_lake")
 def test_a_core_built_by_other_code_is_told_apart(lake: LakeStore):
     assert core_was_built_by_this_code(lake.load_core_state())
+    assert lake.load_core_state().code_sha256 == hash_core_code()
 
     lake.save_core_state(lake.load_core_state().model_copy(update={"code_sha256": "0" * 64}))
 
