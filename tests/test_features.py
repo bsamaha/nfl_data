@@ -1136,13 +1136,22 @@ def _write_core_as_it_stood_before(
     on_the_schedule = listed | ((pl.col("season") == season) & (pl.col("game_type") == "REG"))
     not_yet_played = pl.col("kickoff_utc") >= kickoff_utc
     games = pl.read_parquet(source_dir / "game.parquet").filter(on_the_schedule)
+    betting_lines = words(
+        "spread_line total_line home_implied_total away_implied_total home_moneyline away_moneyline "
+        "home_vig_free_win_probability away_vig_free_win_probability home_spread_odds away_spread_odds over_odds under_odds"
+    )
+    unknown_at_the_cut = (
+        (not_yet_played, words("home_score away_score result total overtime box_scores_add_up temp wind")),
+        (~listed, betting_lines),
+    )
     games = games.with_columns(
         *(
-            pl.when(not_yet_played)
+            pl.when(unknown)
             .then(pl.lit(None, dtype=games.schema[column_name]))
             .otherwise(pl.col(column_name))
             .alias(column_name)
-            for column_name in words("home_score away_score result total overtime box_scores_add_up temp wind")
+            for unknown, column_names in unknown_at_the_cut
+            for column_name in column_names
         ),
         *(
             pl.when(not_yet_played).then(pl.lit("00-PREGAME-DUMMY")).otherwise(pl.col(column_name)).alias(column_name)
