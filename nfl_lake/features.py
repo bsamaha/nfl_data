@@ -1276,16 +1276,25 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
         compared AS (
             SELECT table_name, column_name, sum(reference_rows) AS reference_rows,
                    sum(next_game_rows * reference_fill) / sum(next_game_rows) AS reference_fill,
+                   sqrt(sum(next_game_rows * reference_fill * (1 - reference_fill))) / sum(next_game_rows)
+                       AS standard_error,
                    sum(next_game_rows) AS next_game_rows,
                    sum(next_game_filled_rows) / sum(next_game_rows) AS next_game_fill
             FROM groups_compared
             GROUP BY table_name, column_name
+        ),
+        judged AS (
+            SELECT *,
+                   CASE WHEN reference_fill >= 0.5 THEN reference_fill - 0.10
+                        WHEN reference_fill >= 0.05 THEN 0.5 * reference_fill
+                   END - 2 * standard_error AS lowest_passing_fill
+            FROM compared
         )
         SELECT table_name, column_name, reference_rows, round(reference_fill, 3) AS reference_fill,
-               next_game_rows, round(next_game_fill, 3) AS next_game_fill
-        FROM compared
-        WHERE (reference_fill >= 0.5 AND next_game_fill < reference_fill - 0.10)
-           OR (reference_fill >= 0.05 AND reference_fill < 0.5 AND next_game_fill < 0.5 * reference_fill)
+               next_game_rows, round(next_game_fill, 3) AS next_game_fill,
+               round(lowest_passing_fill, 3) AS lowest_passing_fill
+        FROM judged
+        WHERE next_game_fill < lowest_passing_fill
         ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name"""
 
 
@@ -1697,10 +1706,14 @@ def build_feature_validation_checks(
                 "week by week and apart for teams that had and had not played a game earlier that season, each part "
                 "weighed by its share of the next games' rows: where those rows fill a column on a share of half or "
                 "more, the next games' rows fill it on a share at most 0.10 lower, and where they fill it on 5% to "
-                "half, on at least half their share. So a column that the games to come lack, as one from a source "
-                "with no file for the season in progress does, fails. The outcomes (target_*, is_played and "
-                "in_player_game) are left out, and so are report_status and practice_status, which fill as the "
-                "week's injury reports come out. Rows are the columns that fail, with both shares"
+                "half, on at least half their share, each less two standard errors of the next games' share (the "
+                "square root of the sum, over the parts, of the next games' rows times the earlier share times one "
+                "less it, divided by the next games' rows), by which the few next games of a postseason round can "
+                "fall short by chance. So a column that the games to come lack, as one from a source with no file "
+                "for the season in progress does, fails, and a column the earlier rows fill on every row has no "
+                "such allowance. The outcomes (target_*, is_played and in_player_game) are left out, and so are "
+                "report_status and practice_status, which fill as the week's injury reports come out. Rows are the "
+                "columns that fail, with both shares and the lowest share that passes"
             ),
             query=_columns_filled_less_on_next_games_sql(connection, features_dir),
         ),
