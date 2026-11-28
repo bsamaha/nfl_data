@@ -106,9 +106,9 @@ _TEAM_GAMES_SQL = "\n            UNION ALL".join(
                 {is_home} AS is_designated_home,
                 g.location,
                 CAST(coalesce(g.div_game, 0) AS INTEGER) AS div_game,
-                g.roof,
-                CASE WHEN g.roof IN ('dome', 'closed') THEN true
-                     WHEN g.roof IS NOT NULL THEN false END AS is_indoors,
+                -- Upstream leaves a retractable roof empty until the game (docs/DATA_VERIFICATION.md 2.13).
+                CASE WHEN g.roof IN ('dome', 'outdoors') THEN g.roof
+                     WHEN g.roof IN ('open', 'closed') OR g.roof IS NULL THEN 'retractable' END AS roof_type,
                 g.surface AS pregame_surface,
                 CAST(g.{own}_rest AS INTEGER) AS team_rest,
                 CAST(g.{other}_rest AS INTEGER) AS opponent_rest,
@@ -558,8 +558,7 @@ def _build_team_game_features_table(
                 st.is_designated_home,
                 st.location,
                 st.div_game,
-                st.roof,
-                st.is_indoors,
+                st.roof_type,
                 st.pregame_surface,
                 st.team_rest,
                 st.opponent_rest,
@@ -1033,7 +1032,7 @@ def _build_player_game_features_table(
             tf.is_designated_home,
             tf.location,
             tf.div_game,
-            tf.is_indoors,
+            tf.roof_type,
             tf.pregame_surface,
             tf.team_rest,
             tf.rest_advantage,
@@ -1277,6 +1276,25 @@ def build_feature_validation_checks(
             severity="error",
             description="No post-kickoff game column or today-snapshot player/roster status column is exposed in feature tables",
             query=forbidden_sql,
+        ),
+        DataCheck(
+            name="features_one_roof_type_per_venue",
+            severity="error",
+            description=(
+                "Every venue (core.game.stadium_id, or the stadium where it has none) has one roof_type, never empty, "
+                "on all its team_game_features rows, played or not, as the schedule says whether a retractable roof "
+                "was open or closed only once its game is played (docs/DATA_VERIFICATION.md 2.13)"
+            ),
+            query=f"""
+                SELECT coalesce(g.stadium_id, g.stadium) AS venue, count(*) AS team_rows,
+                       list(DISTINCT coalesce(tf.roof_type, 'empty') ORDER BY coalesce(tf.roof_type, 'empty'))
+                           AS roof_types
+                FROM read_parquet('{team_features}') tf
+                JOIN core.game g USING (game_id)
+                GROUP BY venue
+                HAVING count(DISTINCT tf.roof_type) != 1 OR count(tf.roof_type) < count(*)
+                ORDER BY venue
+            """,
         ),
         DataCheck(
             name="features_candidate_recall_of_dk_points",

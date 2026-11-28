@@ -1142,6 +1142,10 @@ def _write_core_as_it_stood_before(
             pl.when(not_yet_played).then(pl.lit("00-PREGAME-DUMMY")).otherwise(pl.col(column_name)).alias(column_name)
             for column_name in ("home_qb_id", "away_qb_id")
         ),
+        pl.when(not_yet_played & pl.col("roof").is_in(["open", "closed"]))
+        .then(pl.lit(None, dtype=games.schema["roof"]))
+        .otherwise(pl.col("roof"))
+        .alias("roof"),
     )
     games.write_parquet(dest_dir / "game.parquet")
 
@@ -1360,6 +1364,30 @@ def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(
     assert receiver["receiving_target_share_l8"] == pytest.approx(fake_league.RECEIVING_LINES["WR1"][0] / team_targets)
     assert receiver["draftkings_offense_points_l3"] is not None
     assert receiver["draftkings_offense_points_season"] is not None
+
+
+def _roof_type_of_the_stadium(game: fake_league.Game) -> str:
+    if game.home in fake_league.RETRACTABLE_ROOF:
+        return "retractable"
+    return "dome" if game.home in fake_league.DOMES else "outdoors"
+
+
+def test_roof_type_is_the_stadiums_whether_or_not_the_game_was_played(league_build: LeagueBuild):
+    """The schedule says whether a retractable roof was open or closed only once the game is played
+    (docs/DATA_VERIFICATION.md 2.13)."""
+    roof_types = {
+        (game.game_id, _roof_type_of_the_stadium(game)) for game in fake_league.schedule() if game.season >= 2016
+    }
+    team_rows = read_features(league_build.lake, "team_game_features")
+    player_rows = read_features(league_build.lake, "player_game_features")
+    assert set(team_rows.select("game_id", "roof_type").iter_rows()) == roof_types
+    assert set(player_rows.select("game_id", "roof_type").iter_rows()) <= roof_types
+    assert "retractable" in team_rows.filter(~pl.col("is_played"))["roof_type"].to_list()
+    for features in (team_rows, player_rows):
+        text_columns = [name for name, dtype in features.schema.items() if dtype == pl.String]
+        assert features.select(pl.col(text_columns).is_in(["open", "closed"]).any()).row(0) == (False,) * len(
+            text_columns
+        )
 
 
 def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(league_build: LeagueBuild):
