@@ -113,7 +113,7 @@ _TEAM_GAMES_SQL = "\n            UNION ALL".join(
                 g.kickoff_utc,
                 (g.home_score IS NOT NULL) AS is_played,
                 {is_home} AS is_designated_home,
-                g.location,
+                (g.location = 'Neutral') AS is_neutral_site,
                 (coalesce(g.div_game, 0) = 1) AS is_division_game,
                 -- Upstream leaves a retractable roof empty until the game (docs/DATA_VERIFICATION.md 2.13).
                 CASE WHEN g.roof IN ('dome', 'outdoors') THEN g.roof
@@ -589,7 +589,7 @@ def _build_team_game_features_table(
                 sched.kickoff_utc,
                 sched.is_played,
                 sched.is_designated_home,
-                sched.location,
+                sched.is_neutral_site,
                 sched.is_division_game,
                 sched.roof_type,
                 sched.surface,
@@ -1060,7 +1060,7 @@ def _build_player_game_features_table(
             offense_rate.prior_candidate_played_offense_rate_l8,
             {_window_columns(_PLAYER_WINDOWED_STATS, rolling="prc", season="prs")},
             tf.is_designated_home,
-            tf.location,
+            tf.is_neutral_site,
             tf.is_division_game,
             tf.roof_type,
             tf.surface,

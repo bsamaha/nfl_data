@@ -1465,6 +1465,21 @@ def test_roof_type_is_the_stadiums_whether_or_not_the_game_was_played(league_bui
         )
 
 
+def test_a_game_at_a_neutral_site_is_a_home_game_for_neither_team(league_build: LeagueBuild):
+    """README: a row is a home game for its team when is_designated_home is true and is_neutral_site false, and
+    is_neutral_site is the same on every row of a game."""
+    case = fake_league.NEUTRAL_SITE
+    neutral_game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
+    team_rows = read_features(league_build.lake, "team_game_features")
+    at_home = team_rows.filter(pl.col("is_designated_home") & ~pl.col("is_neutral_site"))
+    other_games = {game.game_id for game in fake_league.schedule() if game.season >= 2016} - {neutral_game.game_id}
+    assert sorted(at_home["game_id"]) == sorted(other_games)
+    is_that_game = pl.col("game_id") == neutral_game.game_id
+    for features in (team_rows, read_features(league_build.lake, "player_game_features")):
+        assert features.filter(is_that_game).height > 0
+        assert features.select(pl.col("is_neutral_site").eq_missing(is_that_game).all()).item()
+
+
 def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(league_build: LeagueBuild):
     trade = fake_league.TRADE
     new_team_game = fake_league.games_by_team_week()[(trade["season"], trade["week"], trade["to"])]

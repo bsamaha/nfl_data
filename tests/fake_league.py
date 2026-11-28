@@ -40,6 +40,8 @@ The cases, by the constant that names them:
   in its team stats only: no player line or play holds them.
 - SPECIAL_TEAMS_ONLY: in the same game a receiver who never plays offense plays special teams only, with a stat line
   that holds no offensive stat, as upstream writes one for a special-teams tackle.
+- NEUTRAL_SITE: a team's 2025 week-3 game is played in London: the schedule lists it at a neutral site, under
+  Wembley's own stadium id, as it lists most games abroad.
 - 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows wide receivers
   LOOKBACK_WR_POINTS_PER_GAME DraftKings points a game.
 
@@ -126,6 +128,7 @@ TRIES_KNEEL_AND_SPIKE = {"season": 2025, "week": 1, "team": "BAL"}
 SCRAMBLE = {"season": 2025, "week": 1, "team": "BAL"}
 FUMBLES_LOST = {"season": 2025, "week": 1, "team": "BAL", "sack": 1, "rushing": 1, "receiving": 1, "muffed_punt": 1}
 SPECIAL_TEAMS_ONLY = {"season": 2025, "week": 1, "team": "BAL", "player": "00-BALWR6", "special_teams_snaps": 12}
+NEUTRAL_SITE = {"season": 2025, "week": 3, "team": "JAX", "stadium_id": "LON00", "stadium": "Wembley Stadium"}
 
 PINNED_GAMES = {
     (2016, 9): (("NYJ", "JAX", "early"), ("BUF", "TEN", "late")),
@@ -869,14 +872,29 @@ def game_plays(game: Game) -> tuple[dict[str, object], ...]:
 
 
 def venue_of(game: Game) -> dict[str, str | None]:
-    """The schedule's stadium, roof and surface of a game: a retractable roof reads open or closed once played."""
+    """The schedule's location, stadium, roof and surface of a game: a retractable roof reads open or closed once
+    played."""
+    if any(_is_the_game_of(NEUTRAL_SITE, game, team) for team in (game.home, game.away)):
+        return {
+            "location": "Neutral",
+            "stadium_id": NEUTRAL_SITE["stadium_id"],
+            "stadium": NEUTRAL_SITE["stadium"],
+            "roof": "outdoors",
+            "surface": "grass",
+        }
     stadium_id, roof, surface = f"{game.home}00", "outdoors", "grass"
     if game.home in DOMES:
         roof, surface = "dome", "fieldturf"
     if game.home in RETRACTABLE_ROOF:
         stadium_id, surface = RETRACTABLE_ROOF[game.home], "fieldturf"
         roof = ("open" if game.week <= 2 else "closed") if game.played else None
-    return {"stadium_id": stadium_id, "stadium": f"{game.home} Stadium", "roof": roof, "surface": surface}
+    return {
+        "location": "Home",
+        "stadium_id": stadium_id,
+        "stadium": f"{game.home} Stadium",
+        "roof": roof,
+        "surface": surface,
+    }
 
 
 def snaps(side: TeamGame) -> list[tuple[Player, int, int, int]]:
@@ -1090,7 +1108,6 @@ def _schedule_frame() -> pl.DataFrame:
             "gametime": game.gametime,
             "away_team": game.away,
             "home_team": game.home,
-            "location": "Home",
             "old_game_id": game.game_id.replace("_", ""),
             "pfr": game.game_id,
             "espn": game.game_id,
