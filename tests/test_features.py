@@ -1722,6 +1722,7 @@ def test_an_interrupted_feature_publish_is_put_back(ingested_lake: IngestedLake,
     assert checksums_of_files_under(lake.features_dir) == published
     assert not lake.features_backup_dir.exists()
     assert lake.load_features_state().run_id == features_run_id
+    assert any(lake.features_backup_dir.name in note for note in lake.load_run_records()[-1]["notes"])
 
 
 def test_sync_rebuilds_features_whose_record_is_damaged(ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]):
