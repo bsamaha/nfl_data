@@ -509,7 +509,8 @@ def _build_team_game_features_table(
                 ) AS DOUBLE) AS neutral_scrimmage_plays,
                 sum(pl."pass" - pl.xpass ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run'))
                     AS pass_over_expected,
-                CAST(count(pl.xpass) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS DOUBLE) AS pass_expected_plays,
+                CAST(count(pl."pass" - pl.xpass) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS DOUBLE)
+                    AS pass_expected_plays,
                 CAST(count(*) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS DOUBLE) AS dropbacks,
                 sum(pl.qb_epa ORDER BY pl.play_id) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS dropback_qb_epa,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20) AS DOUBLE) AS redzone_plays,

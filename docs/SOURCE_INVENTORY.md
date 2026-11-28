@@ -301,7 +301,7 @@ Terms the meanings use:
 | `off_prior_games` | l3 l8 season | The games the team's windows hold: up to 3, up to 8, and its played games of the season |
 | `off_plays_per_game` | l3 l8 season | Plays a game (for a game without play-by-play, its `team_game` attempts, sacks and carries) |
 | `off_neutral_pass_rate` | l3 l8 season | Passes over plays, in neutral game script |
-| `off_pass_rate_over_expected` | l3 l8 season | Play-by-play's `pass` (1 on a pass, a sack or a scramble) minus its `xpass` (the chance its model gave of one), added up over the plays that have an `xpass`, over those plays: the share of plays the team dropped back on less the share expected, from -1 to 1. Two-point tries are left out; they have no `xpass` |
+| `off_pass_rate_over_expected` | l3 l8 season | Play-by-play's `pass` (1 on a pass, a sack or a scramble) minus its `xpass` (the chance its model gave of one), added up over the plays that have both, over those plays: the share of plays the team dropped back on less the share expected, from -1 to 1. Two-point tries are left out; they have no `xpass` |
 | `off_dropbacks_per_game` | l3 l8 season | Dropbacks a game |
 | `off_carries_per_game` | l3 l8 season | Carries a game |
 | `off_redzone_plays_per_game` | l3 l8 season | Plays in the red zone a game |
