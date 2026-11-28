@@ -1437,6 +1437,15 @@ def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(
     assert receiver["draftkings_offense_points_season"] is not None
 
 
+def test_the_injury_report_flag_is_false_on_the_games_whose_report_is_not_out(league_build: LeagueBuild):
+    """README: injury_report_has_game_statuses is false on a next game until its report gives game statuses. Every
+    played team-game of the league has a game status on its report, and the week in progress has no report yet."""
+    for table_name in FEATURE_TABLE_NAMES:
+        rows = read_features(league_build.lake, table_name)
+        flags = rows.group_by("is_played").agg(pl.col("injury_report_has_game_statuses").unique()).sort("is_played")
+        assert flags.rows() == [(False, [False]), (True, [True])]
+
+
 def _roof_type_of_the_stadium(game: fake_league.Game) -> str:
     if game.home in fake_league.RETRACTABLE_ROOF:
         return "retractable"

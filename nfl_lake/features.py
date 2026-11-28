@@ -396,6 +396,12 @@ def _build_team_game_features_table(
             FROM dc_qbs
             GROUP BY game_id, team
         ),
+        team_week_injury_reports AS (
+            SELECT season, week, team,
+                   bool_or(report_status IN ('Out', 'Doubtful', 'Questionable')) AS has_game_statuses
+            FROM core.player_week_availability
+            GROUP BY season, week, team
+        ),
         qb_played_history AS (
             SELECT
                 pg.gsis_id,
@@ -577,6 +583,7 @@ def _build_team_game_features_table(
                 sched.team_implied_total,
                 sched.opponent_implied_total,
                 sched.team_vig_free_win_probability,
+                coalesce(team_injury_report.has_game_statuses, false) AS injury_report_has_game_statuses,
                 eqb.expected_starting_qb_id,
                 CASE
                     WHEN eqb.expected_starting_qb_id IS NOT NULL AND tc.last_played_qb_id IS NOT NULL
@@ -592,6 +599,9 @@ def _build_team_game_features_table(
                 {_window_columns(_TEAM_WINDOWED_STATS, rolling="tc", season="ts")}
             FROM team_games sched
             LEFT JOIN expected_qb_by_game eqb ON eqb.game_id = sched.game_id AND eqb.team = sched.team
+            LEFT JOIN team_week_injury_reports team_injury_report
+              ON team_injury_report.season = sched.season AND team_injury_report.week = sched.week
+             AND team_injury_report.team = sched.team
             ASOF LEFT JOIN team_rolling_cross tc
               ON tc.team = sched.team AND tc.kickoff_utc < sched.kickoff_utc
             ASOF LEFT JOIN team_rolling_season ts
@@ -1015,6 +1025,7 @@ def _build_player_game_features_table(
             c.report_status,
             c.practice_status,
             c.is_resting_veteran,
+            tf.injury_report_has_game_statuses,
             c.depth_source_kind,
             c.slot_depth_rank,
             c.position_order_rank,
@@ -1640,6 +1651,25 @@ def build_feature_validation_checks(
                 GROUP BY pf.season
                 HAVING count(*) >= 200
                    AND count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false)) > 0.005 * count(*)
+            """,
+        ),
+        DataCheck(
+            name="features_injury_reports_list_game_statuses",
+            severity="error",
+            description=(
+                "In every season with 200 or more played team_game_features rows, injury_report_has_game_statuses is "
+                "true on at least 90% of them: the team's injury report of that week gives a player Out, Doubtful or "
+                "Questionable, as it would not if a season's injury file lost its game statuses"
+            ),
+            query=f"""
+                SELECT season, count(*) AS played_team_rows,
+                       count(*) FILTER (WHERE injury_report_has_game_statuses) AS rows_with_game_statuses
+                FROM read_parquet('{team_features}')
+                WHERE is_played
+                GROUP BY season
+                HAVING count(*) >= 200
+                   AND count(*) FILTER (WHERE injury_report_has_game_statuses) < 0.90 * count(*)
+                ORDER BY season
             """,
         ),
         DataCheck(
