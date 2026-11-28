@@ -1334,6 +1334,15 @@ def _stems_published_at_both(columns: Sequence[str], window: str, twin: str) -> 
     ]
 
 
+def _core_games_played_sql(core_rows: str, columns: str) -> str:
+    return f"""(
+                    SELECT {columns}, game.season, game.kickoff_utc
+                    FROM {core_rows} core_row
+                    JOIN core.game game USING (game_id)
+                    WHERE game.home_score IS NOT NULL AND game.season >= {_LOOKBACK_MIN_SEASON}
+                )"""
+
+
 def _games_played_before_kickoff_sql(feature_rows: str, row_key: str, core_rows: str, counts: str) -> str:
     return f"""(
                 SELECT feature_row.game_id, feature_row.{row_key},
@@ -1342,12 +1351,31 @@ def _games_played_before_kickoff_sql(feature_rows: str, row_key: str, core_rows:
                        count(played.kickoff_utc) FILTER (WHERE played.season = feature_row.season)
                            AS games_played_before_this_season
                 FROM {feature_rows} feature_row
-                LEFT JOIN (
-                    SELECT core_row.{row_key}, game.season, game.kickoff_utc
-                    FROM {core_rows} core_row
-                    JOIN core.game game USING (game_id)
-                    WHERE game.home_score IS NOT NULL AND game.season >= {_LOOKBACK_MIN_SEASON}
-                ) played ON played.{row_key} = feature_row.{row_key} AND played.kickoff_utc < feature_row.kickoff_utc
+                LEFT JOIN {_core_games_played_sql(core_rows, f"core_row.{row_key}")} played
+                  ON played.{row_key} = feature_row.{row_key} AND played.kickoff_utc < feature_row.kickoff_utc
+                GROUP BY ALL
+            )"""
+
+
+def _offense_snaps_over_the_last_16_games_sql(player_rows: str) -> str:
+    weight = "pow(2, -games_back / 4)"
+    played = _core_games_played_sql(
+        "core.player_game", "core_row.gsis_id, coalesce(CAST(core_row.offense_snaps AS DOUBLE), 0.0) AS offense_snaps"
+    )
+    return f"""(
+                SELECT game_id, gsis_id, offense_snaps_ewma,
+                       sum(offense_snaps * {weight}) FILTER (WHERE games_back < 16)
+                           / sum({weight}) FILTER (WHERE games_back < 16) AS offense_snaps_over_the_last_16_games
+                FROM (
+                    SELECT feature_row.game_id, feature_row.gsis_id, feature_row.offense_snaps_ewma,
+                           played.offense_snaps,
+                           row_number() OVER (
+                               PARTITION BY feature_row.game_id, feature_row.gsis_id ORDER BY played.kickoff_utc DESC
+                           ) - 1 AS games_back
+                    FROM {player_rows} feature_row
+                    LEFT JOIN {played} played
+                      ON played.gsis_id = feature_row.gsis_id AND played.kickoff_utc < feature_row.kickoff_utc
+                )
                 GROUP BY ALL
             )"""
 
@@ -1407,6 +1435,15 @@ def _windows_holding_the_same_games_differ_sql(
             "prior_played_games_l8 = 2",
             "_ewma weighs the later of 2 games 2^(1/4) times the earlier",
             [(f"{stem}_ewma", two_game_ewma(stem)) for stem in usage_stems],
+        )
+    )
+    player_table_name, player_rows, player_key = player
+    rules.append(
+        (
+            (player_table_name, _offense_snaps_over_the_last_16_games_sql(player_rows), player_key),
+            "true",
+            "offense_snaps_ewma weighs the last 16 games played before kickoff, halving every 4 games back",
+            [("offense_snaps_ewma", "offense_snaps_over_the_last_16_games")],
         )
     )
     parts = []
@@ -1947,7 +1984,9 @@ def build_feature_validation_checks(
                 "_l8 and _season are the last 3, the last 8 and the same season's of the team's core.team_game rows "
                 f"of games with a score in core.game, from {_LOOKBACK_MIN_SEASON} on, that kicked off before the "
                 "row's game, counted here from the core, and on each player_game_features row prior_played_games_l3, "
-                "_l8 and _season are the same of his core.player_game rows. "
+                "_l8 and _season are the same of his core.player_game rows, and offense_snaps_ewma is the average of "
+                "their offense_snaps (0 when empty) over the last 16 of them, each weighing 2^(-1/4) times the one "
+                "after it, computed here from the core, as every _ewma column is taken over the same games and weights. "
                 "Two windows that hold the same games hold the same value (empty alike, and floats within "
                 f"{SAME_FLOAT_TOLERANCE} times the larger of 1 and their size), for every stem published at both: "
                 "on a team_game_features row whose team played 3 (8) games earlier that season "
