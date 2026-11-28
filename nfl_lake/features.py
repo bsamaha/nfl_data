@@ -1357,24 +1357,23 @@ def _games_played_before_kickoff_sql(feature_rows: str, row_key: str, core_rows:
             )"""
 
 
-def _offense_snaps_over_the_last_16_games_sql(player_rows: str) -> str:
-    weight = "pow(2, -games_back / 4)"
-    played = _core_games_played_sql(
-        "core.player_game", "core_row.gsis_id, coalesce(CAST(core_row.offense_snaps AS DOUBLE), 0.0) AS offense_snaps"
-    )
+def _average_of_the_last_16_games_sql(
+    feature_rows: str, row_key: str, core_rows: str, value: str, column: str, half_life_in_games: int | None
+) -> str:
+    weight = "1" if half_life_in_games is None else f"pow(2, -games_back / {half_life_in_games})"
+    played = _core_games_played_sql(core_rows, f"core_row.{row_key}, {value} AS game_value")
     return f"""(
-                SELECT game_id, gsis_id, offense_snaps_ewma,
-                       sum(offense_snaps * {weight}) FILTER (WHERE games_back < 16)
-                           / sum({weight}) FILTER (WHERE games_back < 16) AS offense_snaps_over_the_last_16_games
+                SELECT game_id, {row_key}, {column},
+                       sum(game_value * {weight}) FILTER (WHERE games_back < 16)
+                           / sum({weight}) FILTER (WHERE games_back < 16) AS average_of_the_last_16_games
                 FROM (
-                    SELECT feature_row.game_id, feature_row.gsis_id, feature_row.offense_snaps_ewma,
-                           played.offense_snaps,
+                    SELECT feature_row.game_id, feature_row.{row_key}, feature_row.{column}, played.game_value,
                            row_number() OVER (
-                               PARTITION BY feature_row.game_id, feature_row.gsis_id ORDER BY played.kickoff_utc DESC
+                               PARTITION BY feature_row.game_id, feature_row.{row_key} ORDER BY played.kickoff_utc DESC
                            ) - 1 AS games_back
-                    FROM {player_rows} feature_row
+                    FROM {feature_rows} feature_row
                     LEFT JOIN {played} played
-                      ON played.gsis_id = feature_row.gsis_id AND played.kickoff_utc < feature_row.kickoff_utc
+                      ON played.{row_key} = feature_row.{row_key} AND played.kickoff_utc < feature_row.kickoff_utc
                 )
                 GROUP BY ALL
             )"""
@@ -1437,15 +1436,36 @@ def _windows_holding_the_same_games_differ_sql(
             [(f"{stem}_ewma", two_game_ewma(stem)) for stem in usage_stems],
         )
     )
-    player_table_name, player_rows, player_key = player
-    rules.append(
+    rules += [
         (
-            (player_table_name, _offense_snaps_over_the_last_16_games_sql(player_rows), player_key),
+            (
+                table_name,
+                _average_of_the_last_16_games_sql(feature_rows, row_key, core_rows, value, column, half_life_in_games),
+                row_key,
+            ),
             "true",
-            "offense_snaps_ewma weighs the last 16 games played before kickoff, halving every 4 games back",
-            [("offense_snaps_ewma", "offense_snaps_over_the_last_16_games")],
+            rule,
+            [(column, "average_of_the_last_16_games")],
         )
-    )
+        for (table_name, feature_rows, row_key), core_rows, value, column, half_life_in_games, rule in (
+            (
+                team,
+                "core.team_game",
+                f"{dst_touchdowns_sql(alias='core_row')} + CAST(coalesce(core_row.def_safeties, 0) AS DOUBLE)",
+                "def_td_and_safety_events_per_game_l16",
+                None,
+                "def_td_and_safety_events_per_game_l16 averages the last 16 games played before kickoff",
+            ),
+            (
+                player,
+                "core.player_game",
+                "coalesce(CAST(core_row.offense_snaps AS DOUBLE), 0.0)",
+                "offense_snaps_ewma",
+                4,
+                "offense_snaps_ewma weighs the last 16 games played before kickoff, halving every 4 games back",
+            ),
+        )
+    ]
     parts = []
     for (table_name, table, row_key), rows, rule, pairs in rules:
         differing = ", ".join(
@@ -1983,7 +2003,10 @@ def build_feature_validation_checks(
                 "The windows hold the games their counts say: on each team_game_features row, off_prior_games_l3, "
                 "_l8 and _season are the last 3, the last 8 and the same season's of the team's core.team_game rows "
                 f"of games with a score in core.game, from {_LOOKBACK_MIN_SEASON} on, that kicked off before the "
-                "row's game, counted here from the core, and on each player_game_features row prior_played_games_l3, "
+                "row's game, counted here from the core, and def_td_and_safety_events_per_game_l16 is the average of "
+                "the touchdowns a DraftKings DST scores plus the safeties over the last 16 of them, computed here from "
+                "the core, as every _l16 column of a team stem is taken over the same games; and on each "
+                "player_game_features row prior_played_games_l3, "
                 "_l8 and _season are the same of his core.player_game rows, and offense_snaps_ewma is the average of "
                 "their offense_snaps (0 when empty) over the last 16 of them, each weighing 2^(-1/4) times the one "
                 "after it, computed here from the core, as every _ewma column is taken over the same games and weights. "
