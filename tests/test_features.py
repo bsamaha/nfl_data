@@ -1244,16 +1244,18 @@ def test_build_features_publishes_before_a_season_starts_and_after_its_first_gam
 def test_games_added_to_the_core_leave_the_rows_of_the_games_before_them_identical(
     league_build: LeagueBuild, latest_season_start: list[LeagueAsItStood]
 ):
-    before_the_season = latest_season_start[0]
-    earlier_games = pl.col("kickoff_utc") < before_the_season.kickoff_utc
-    for table_name, key_columns in (
-        ("team_game_features", ["game_id", "team"]),
-        ("player_game_features", ["game_id", "gsis_id"]),
-    ):
-        with_the_season = read_features(league_build.lake, table_name).filter(earlier_games).sort(key_columns)
-        before_it = read_features(before_the_season.lake, table_name).filter(earlier_games).sort(key_columns)
-        assert before_it.height == with_the_season.height > 0
-        assert [name for name in with_the_season.columns if not before_it[name].equals(with_the_season[name])] == []
+    for fewer_games in latest_season_start:
+        earlier_games = pl.col("kickoff_utc") < fewer_games.kickoff_utc
+        for table_name, key_columns in (
+            ("team_game_features", ["game_id", "team"]),
+            ("player_game_features", ["game_id", "gsis_id"]),
+        ):
+            with_more_games = read_features(league_build.lake, table_name).filter(earlier_games).sort(key_columns)
+            before_them = read_features(fewer_games.lake, table_name).filter(earlier_games).sort(key_columns)
+            assert before_them.height == with_more_games.height > 0
+            assert [
+                name for name in with_more_games.columns if not before_them[name].equals(with_more_games[name])
+            ] == []
 
 
 def test_row_order_invariance(league_build: LeagueBuild, tmp_path: Path):

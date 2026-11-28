@@ -1,13 +1,14 @@
 """A generated 32-team league, written as the upstream nflverse files that `update` reads.
 
 Seasons 2015 and 2016 are complete: 17 weeks, with four teams on a bye in each of weeks 4-11. 2016 also has a
-postseason: four wild-card games in week 18, then two divisional games between their winners in week 19, so four teams
-play 18 games and their divisional rows average 17 games in a season window, more than the 16 that DuckDB adds up in
-window order (docs/DATA_VERIFICATION.md 3.4). 2025 is in progress: weeks 1-6 played, week 7 next, weeks 8 and 9 on the
-schedule, byes in weeks 5-9. Every regular-season week has a Thursday, an early and a late Sunday, a Sunday night and a
-Monday game. Rosters, injury reports and depth charts start in 2016, where the catalog starts ingesting rosters and
-charts. A team-week lists 16 skill players (3 QB, 4 RB, 6 WR, 3 TE), 5 linemen and 11 defenders on its roster, and its
-chart lists every one of the skill players: a weekly chart in 2016, snapshots in 2025.
+postseason of sixteen teams: eight wild-card games in week 18, four divisional games between their winners in week 19
+and two conference games in week 20, so the rows of the later rounds average 17 and 18 games in a season window, more
+than the 16 that DuckDB adds up in window order (docs/DATA_VERIFICATION.md 3.4). DuckDB 2.0.1 adds some of those
+player frames out of order, and every team frame of the league in order. 2025 is in progress: weeks 1-6 played, week 7
+next, weeks 8 and 9 on the schedule, byes in weeks 5-9. Every regular-season week has a Thursday, an early and a late
+Sunday, a Sunday night and a Monday game. Rosters, injury reports and depth charts start in 2016, where the catalog
+starts ingesting rosters and charts. A team-week lists 16 skill players (3 QB, 4 RB, 6 WR, 3 TE), 5 linemen and 11
+defenders on its roster, and its chart lists every one of the skill players: a weekly chart in 2016, snapshots in 2025.
 The defenders are on the field for every defensive snap and have no stat lines. Rosters cover the played weeks and the
 week in progress, never a bye. Box scores add up and equal the play-by-play sums, every 2016 injury report row has its
 time, every played team-game has a game status on its injury report, and FTN charts every play of every 2025 game
@@ -87,10 +88,10 @@ SEASONS = {
     2016: Season(
         date(2016, 9, 8),
         weeks=17,
-        played_weeks=19,
+        played_weeks=20,
         bye_weeks=range(4, 12),
         first_team_on_bye=16,
-        postseason_rounds=("WC", "DIV"),
+        postseason_rounds=("WC", "DIV", "CON"),
     ),
     2025: Season(date(2025, 9, 4), weeks=9, played_weeks=6, bye_weeks=range(5, 10), first_team_on_bye=0),
 }
@@ -128,8 +129,11 @@ SLOT_KICKOFFS = {
     "monday": (4, "20:15"),
 }
 SLOTS_BEFORE_EARLY = ("thursday", "night", "monday", "late", "late", "late")
-POSTSEASON_TEAMS = ("SEA", "GB", "DET", "NYG", "HOU", "LV", "DAL", "ATL")
-POSTSEASON_SLOTS = ("early", "late", "night", "monday")
+POSTSEASON_TEAMS = (
+    *("SEA", "GB", "DET", "NYG", "HOU", "LV", "DAL", "ATL"),
+    *("ARI", "CAR", "CHI", "CIN", "DEN", "IND", "MIN", "TB"),
+)
+POSTSEASON_SLOTS = ("early", "late", "night", "monday") * 2
 
 SKILL_ROLES = (
     *("QB1", "QB2", "QB3"),
