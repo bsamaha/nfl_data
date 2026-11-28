@@ -1324,15 +1324,15 @@ def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(l
     assert trade_week.select("game_id", "team").rows() == [(new_team_game.game_id, trade["to"])]
 
 
-def test_the_2015_lookback_counts_a_receiver_who_is_a_tight_end_today_as_a_receiver(league_build: LeagueBuild):
-    """Every 2015 receiver line is the same, POSITION_TODAY's too, so every team starts 2016 having allowed receivers
-    the same DraftKings points a game."""
-    team_features = pl.read_parquet(league_build.lake.features_dir / "team_game_features.parquet")
-    week_1 = team_features.filter((pl.col("season") == 2016) & (pl.col("week") == 1))
-    receiver_points_allowed = week_1["def_wr_draftkings_points_allowed_per_game_l8"]
-    assert week_1.height == len(fake_league.TEAMS)
-    assert receiver_points_allowed.n_unique() == 1
-    assert receiver_points_allowed.min() > 0
+def test_the_2015_lookback_counts_receivers_by_the_position_they_played_that_season(league_build: LeagueBuild):
+    """2015 has no weekly rosters, and upstream lists POSITION_TODAY's receiver as a tight end in every season. Every
+    2015 receiver line is the same, his too, so every team starts 2016 having allowed receivers the same points."""
+    week_1 = read_features(league_build.lake, "team_game_features").filter(
+        (pl.col("season") == 2016) & (pl.col("week") == 1)
+    )
+    assert week_1["def_wr_draftkings_points_allowed_per_game_l8"].to_list() == pytest.approx(
+        [fake_league.LOOKBACK_WR_POINTS_PER_GAME] * len(fake_league.TEAMS)
+    )
 
 
 def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiweek_build: LakeStore):

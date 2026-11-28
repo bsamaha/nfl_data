@@ -29,8 +29,8 @@ The cases, by the constant that names them:
 - GAME_DAY_INACTIVE: every team's fifth receiver is inactive in every week it plays.
 - POSITION_TODAY: a receiver on every roster, depth chart and snap count whom players.parquet and the stat lines list
   as a tight end, since upstream writes a player's position today into every season he played.
-- 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows the same DraftKings
-  points a game to wide receivers.
+- 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows wide receivers
+  LOOKBACK_WR_POINTS_PER_GAME DraftKings points a game.
 
 Play EPA, expected pass rates and expected fantasy points are almost never exact binary fractions, and most DraftKings
 points are not either (2015's identical receiver lines are), so a float sum of three or more of them taken in another
@@ -57,6 +57,7 @@ TEAMS = (
 )
 DATASETS_NOT_GENERATED = ("pbp_participation",)
 LOOKBACK_SEASON = 2015
+LOOKBACK_WR_POINTS_PER_GAME = 36.0
 
 
 @dataclass(frozen=True)
