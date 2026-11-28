@@ -32,6 +32,8 @@ The cases, by the constant that names them:
 - GAME_DAY_INACTIVE: every team's fifth receiver is inactive in every week it plays.
 - POSITION_TODAY: a receiver on every roster, depth chart and snap count whom players.parquet and the stat lines list
   as a tight end, since upstream writes a player's position today into every season he played.
+- TRIES_KNEEL_AND_SPIKE: a team's first game of 2025 also has, in its play-by-play only, a failed two-point pass and
+  run and a kneel and a spike by its quarterback inside the 20, each for no gain.
 - 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows wide receivers
   LOOKBACK_WR_POINTS_PER_GAME DraftKings points a game.
 
@@ -114,6 +116,7 @@ RETRACTABLE_ROOF = {"ARI": "PHO00", "ATL": "ATL97", "DAL": "DAL00", "HOU": "HOU0
 DOMES = frozenset({"DET", "LV", "MIN", "NO"})
 GAME_DAY_INACTIVE = "WR5"
 POSITION_TODAY = {"player": "00-PHIWR2", "position": "TE"}
+TRIES_KNEEL_AND_SPIKE = {"season": 2025, "week": 1, "team": "BAL"}
 
 PINNED_GAMES = {
     (2016, 9): (("NYJ", "JAX", "early"), ("BUF", "TEN", "late")),
@@ -617,6 +620,9 @@ def _play(
         "rush_attempt": float(not is_pass),
         "sack": float(kind == "sack"),
         "interception": float(kind == "interception"),
+        "two_point_attempt": 0.0,
+        "qb_kneel": 0.0,
+        "qb_spike": 0.0,
         "passer_player_id": quarterback if is_pass else None,
         "receiver_player_id": gsis_id if is_pass else None,
         "rusher_player_id": None if is_pass else gsis_id,
@@ -632,6 +638,89 @@ def _play(
         "qb_epa": epa,
         "xpass": xpass,
         "pass_oe": 100 * (float(is_pass) - xpass),
+        "fumble": 0.0,
+        "safety": 0.0,
+        "defensive_two_point_conv": 0.0,
+        "tackle_with_assist": 0.0,
+    }
+
+
+def plays_only_in_play_by_play(game: Game, team: str) -> tuple[dict[str, object], ...]:
+    """TRIES_KNEEL_AND_SPIKE's plays of the team's game, which no box score counts: a failed two-point pass and run,
+    and a kneel and a spike by the quarterback inside the 20, each for no gain."""
+    case = TRIES_KNEEL_AND_SPIKE
+    if (game.season, game.week, team) != (case["season"], case["week"], case["team"]):
+        return ()
+    roles = roles_for(game.season, game.week, team)
+    rng = random.Random(f"{game.game_id}-{team}-play-by-play-only")
+    plays = (
+        {
+            "play_type": "pass",
+            "qtr": 2.0,
+            "yardline_100": 2.0,
+            "wp": 0.55,
+            "qb_dropback": 1.0,
+            "pass_attempt": 1.0,
+            "two_point_attempt": 1.0,
+            "passer_player_id": roles["QB1"],
+            "receiver_player_id": roles["TE1"],
+            "two_point_conv_result": "failure",
+        },
+        {
+            "play_type": "run",
+            "qtr": 4.0,
+            "yardline_100": 2.0,
+            "wp": 0.6,
+            "rush_attempt": 1.0,
+            "two_point_attempt": 1.0,
+            "rusher_player_id": roles["RB1"],
+            "two_point_conv_result": "failure",
+        },
+        {
+            "play_type": "qb_spike",
+            "qtr": 2.0,
+            "yardline_100": 14.0,
+            "wp": 0.5,
+            "pass_attempt": 1.0,
+            "qb_spike": 1.0,
+            "passer_player_id": roles["QB1"],
+        },
+        {
+            "play_type": "qb_kneel",
+            "qtr": 4.0,
+            "yardline_100": 12.0,
+            "wp": 0.97,
+            "rush_attempt": 1.0,
+            "qb_kneel": 1.0,
+            "rusher_player_id": roles["QB1"],
+            "rushing_yards": 0.0,
+        },
+    )
+    return tuple(_play_for_no_gain(game, team, rng) | play for play in plays)
+
+
+def _play_for_no_gain(game: Game, team: str, rng: random.Random) -> dict[str, object]:
+    epa = round(rng.uniform(-0.9, 0.3), 3)
+    return {
+        "posteam": team,
+        "defteam": game.opponent_of(team),
+        **dict.fromkeys(("qb_dropback", "pass_attempt", "rush_attempt", "sack", "interception"), 0.0),
+        **dict.fromkeys(("two_point_attempt", "qb_kneel", "qb_spike"), 0.0),
+        "passer_player_id": None,
+        "receiver_player_id": None,
+        "rusher_player_id": None,
+        "passing_yards": None,
+        "rushing_yards": None,
+        "lateral_rushing_yards": 0.0,
+        "pass_touchdown": 0.0,
+        "rush_touchdown": 0.0,
+        "touchdown": 0.0,
+        "td_team": None,
+        "td_player_id": None,
+        "epa": epa,
+        "qb_epa": epa,
+        "xpass": None,
+        "pass_oe": None,
         "fumble": 0.0,
         "safety": 0.0,
         "defensive_two_point_conv": 0.0,
@@ -732,9 +821,15 @@ def game_plays(game: Game) -> tuple[dict[str, object], ...]:
         "roof": venue["roof"],
         "surface": venue["surface"],
     }
+    plays = (
+        *home.plays,
+        *plays_only_in_play_by_play(game, game.home),
+        *away.plays,
+        *plays_only_in_play_by_play(game, game.away),
+    )
     return tuple(
         shared | play | {"play_id": float(number), "order_sequence": float(number)}
-        for number, play in enumerate((*home.plays, *away.plays), start=1)
+        for number, play in enumerate(plays, start=1)
     )
 
 
@@ -784,6 +879,7 @@ PLAY_SCHEMA = (
     | _columns("play_id order_sequence qtr yardline_100 wp", REAL)
     | _columns("season week", WHOLE)
     | _columns("qb_dropback pass_attempt rush_attempt sack interception touchdown pass_touchdown rush_touchdown", REAL)
+    | _columns("two_point_attempt qb_kneel qb_spike", REAL)
     | _columns("passer_player_id receiver_player_id rusher_player_id td_team td_player_id", TEXT)
     | _columns("passing_yards rushing_yards lateral_rushing_yards epa qb_epa xpass pass_oe", REAL)
     | _columns("total_home_score total_away_score posteam_score posteam_score_post", REAL)

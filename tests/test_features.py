@@ -724,6 +724,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             pl.col("play_id").alias("order_sequence"),
             (pl.col("play_type") == "pass").cast(pl.Int32).alias("pass_attempt"),
             (pl.col("play_type") == "run").cast(pl.Int32).alias("rush_attempt"),
+            *[pl.lit(0.0).alias(col) for col in words("two_point_attempt qb_kneel qb_spike")],
             (pl.col("pass_touchdown") + pl.col("rush_touchdown")).alias("touchdown"),
             pl.lit(0.15).alias("epa"),
             pl.lit(1.5).alias("pass_oe"),
@@ -1481,6 +1482,77 @@ def test_the_2015_lookback_counts_receivers_by_the_position_they_played_that_sea
     assert week_1["def_wr_draftkings_points_allowed_per_game_l8"].to_list() == pytest.approx(
         [fake_league.LOOKBACK_WR_POINTS_PER_GAME] * len(fake_league.TEAMS)
     )
+
+
+def _played_games_before(team: str, game: fake_league.Game, games: int) -> list[fake_league.Game]:
+    earlier = [
+        played
+        for played in fake_league.schedule()
+        if played.played and team in (played.home, played.away) and played.kickoff_utc < game.kickoff_utc
+    ]
+    return earlier[-games:]
+
+
+def test_plays_and_red_zone_opportunities_leave_out_two_point_tries_kneels_and_spikes(league_build: LeagueBuild):
+    """docs/SOURCE_INVENTORY.md, Terms: a play is a pass or a run that is not a two-point try, and a red-zone pass
+    attempt, carry or target is not a sack, spike, kneel or two-point try. TRIES_KNEEL_AND_SPIKE's game has all four
+    inside the 20 in its play-by-play, and its other plays are the ones its box scores add up."""
+    case = fake_league.TRIES_KNEEL_AND_SPIKE
+    team = case["team"]
+    game = fake_league.games_by_team_week()[(case["season"], case["week"], team)]
+    left_out = fake_league.plays_only_in_play_by_play(game, team)
+    assert sorted(play["play_type"] for play in left_out) == ["pass", "qb_kneel", "qb_spike", "run"]
+    assert all(play["yardline_100"] <= 20 for play in left_out)
+    next_game = fake_league.games_by_team_week()[(case["season"], case["week"] + 1, team)]
+    box_score_plays = [fake_league.team_game(played, team).plays for played in _played_games_before(team, next_game, 8)]
+    plays = fake_league.team_game(game, team).plays
+    assert box_score_plays[-1] == plays
+
+    def a_game(counted: Callable[[dict], bool]) -> float:
+        return sum(sum(map(counted, game_plays)) for game_plays in box_score_plays) / len(box_score_plays)
+
+    team_row = (
+        read_features(league_build.lake, "team_game_features")
+        .filter((pl.col("game_id") == next_game.game_id) & (pl.col("team") == team))
+        .row(0, named=True)
+    )
+    neutral = [play for play in plays if 0.2 <= play["wp"] <= 0.8 and play["qtr"] <= 3]
+    expected_team = {
+        "off_plays_per_game_season": len(plays),
+        "off_epa_per_play_season": sum(play["epa"] for play in plays) / len(plays),
+        "off_neutral_pass_rate_season": sum(play["play_type"] == "pass" for play in neutral) / len(neutral),
+        "off_redzone_plays_per_game_l8": a_game(lambda play: play["yardline_100"] <= 20),
+        "off_goalline_plays_per_game_l8": a_game(lambda play: play["yardline_100"] <= 5),
+    }
+    assert {column: team_row[column] for column in expected_team} == pytest.approx(expected_team)
+
+    roles = fake_league.roles_for(case["season"], case["week"], team)
+    quarterback, running_back, tight_end = roles["QB1"], roles["RB1"], roles["TE1"]
+
+    def opportunities(gsis_id: str, player_column: str, yardline: int) -> float:
+        return a_game(
+            lambda play: play[player_column] == gsis_id and not play["sack"] and play["yardline_100"] <= yardline
+        )
+
+    his_redzone_opportunities = opportunities(running_back, "rusher_player_id", 20) + opportunities(
+        running_back, "receiver_player_id", 20
+    )
+    expected_players = {
+        (quarterback, "redzone_pass_attempts_l8"): opportunities(quarterback, "passer_player_id", 20),
+        (quarterback, "inside_10_pass_attempts_l8"): opportunities(quarterback, "passer_player_id", 10),
+        (quarterback, "redzone_carries_l8"): opportunities(quarterback, "rusher_player_id", 20),
+        (running_back, "redzone_carries_l8"): opportunities(running_back, "rusher_player_id", 20),
+        (running_back, "goalline_carries_l8"): opportunities(running_back, "rusher_player_id", 5),
+        (tight_end, "redzone_targets_l8"): opportunities(tight_end, "receiver_player_id", 20),
+        (tight_end, "inside_10_targets_l8"): opportunities(tight_end, "receiver_player_id", 10),
+        (running_back, "team_redzone_opportunity_share_l8"): his_redzone_opportunities
+        / a_game(lambda play: not play["sack"] and play["yardline_100"] <= 20),
+    }
+    player_rows = read_features(league_build.lake, "player_game_features").filter(
+        (pl.col("game_id") == next_game.game_id) & (pl.col("team") == team)
+    )
+    rows = {row["gsis_id"]: row for row in player_rows.iter_rows(named=True)}
+    assert {key: rows[key[0]][key[1]] for key in expected_players} == pytest.approx(expected_players)
 
 
 def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiweek_build: LakeStore):

@@ -134,6 +134,13 @@ _TEAM_GAMES_SQL = "\n            UNION ALL".join(
             WHERE g.season >= {_LOOKBACK_MIN_SEASON}"""
     for own, other, is_home, spread_sign in (("home", "away", "true", ""), ("away", "home", "false", "-"))
 )
+_PASS_OPPORTUNITY_SQL = (
+    "coalesce(pl.pass_attempt, 0) = 1 AND coalesce(pl.sack, 0) = 0 AND coalesce(pl.qb_spike, 0) = 0"
+    " AND coalesce(pl.two_point_attempt, 0) = 0"
+)
+_RUSH_OPPORTUNITY_SQL = (
+    "coalesce(pl.rush_attempt, 0) = 1 AND coalesce(pl.qb_kneel, 0) = 0 AND coalesce(pl.two_point_attempt, 0) = 0"
+)
 
 
 def _recent_games_weighted_average_sql(value: str) -> str:
@@ -444,7 +451,7 @@ def _build_team_game_features_table(
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20 AND coalesce(CAST(pl.touchdown AS INTEGER), 0) = 1) AS DOUBLE) AS redzone_tds,
                 avg(pl.epa ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play
             FROM core.play pl
-            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL
+            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL AND coalesce(pl.two_point_attempt, 0) = 0
             GROUP BY pl.game_id, pl.posteam
         ),
         allowed_by_position AS (
@@ -753,8 +760,7 @@ def _build_player_game_features_table(
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 10) AS DOUBLE) AS inside_10_pass_attempts,
                        0.0 AS redzone_carries, 0.0 AS goalline_carries, 0.0 AS redzone_targets, 0.0 AS inside_10_targets
                 FROM core.play pl
-                WHERE pl.season >= {_LOOKBACK_MIN_SEASON}
-                  AND coalesce(CAST(pl.pass_attempt AS INTEGER), 0) = 1 AND coalesce(CAST(pl.sack AS INTEGER), 0) = 0 AND pl.passer_player_id IS NOT NULL
+                WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND {_PASS_OPPORTUNITY_SQL} AND pl.passer_player_id IS NOT NULL
                 GROUP BY pl.game_id, pl.passer_player_id
                 UNION ALL
                 SELECT pl.game_id, pl.rusher_player_id AS gsis_id,
@@ -763,8 +769,7 @@ def _build_player_game_features_table(
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 5) AS DOUBLE),
                        0.0, 0.0
                 FROM core.play pl
-                WHERE pl.season >= {_LOOKBACK_MIN_SEASON}
-                  AND coalesce(CAST(pl.rush_attempt AS INTEGER), 0) = 1 AND pl.rusher_player_id IS NOT NULL
+                WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND {_RUSH_OPPORTUNITY_SQL} AND pl.rusher_player_id IS NOT NULL
                 GROUP BY pl.game_id, pl.rusher_player_id
                 UNION ALL
                 SELECT pl.game_id, pl.receiver_player_id AS gsis_id,
@@ -772,8 +777,7 @@ def _build_player_game_features_table(
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 20) AS DOUBLE),
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 10) AS DOUBLE)
                 FROM core.play pl
-                WHERE pl.season >= {_LOOKBACK_MIN_SEASON}
-                  AND coalesce(CAST(pl.pass_attempt AS INTEGER), 0) = 1 AND coalesce(CAST(pl.sack AS INTEGER), 0) = 0 AND pl.receiver_player_id IS NOT NULL
+                WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND {_PASS_OPPORTUNITY_SQL} AND pl.receiver_player_id IS NOT NULL
                 GROUP BY pl.game_id, pl.receiver_player_id
             )
             GROUP BY game_id, gsis_id
@@ -783,8 +787,7 @@ def _build_player_game_features_table(
                 pl.game_id,
                 pl.posteam AS team,
                 CAST(count(*) FILTER (
-                    WHERE pl.yardline_100 <= 20
-                      AND ((coalesce(CAST(pl.pass_attempt AS INTEGER), 0) = 1 AND coalesce(CAST(pl.sack AS INTEGER), 0) = 0) OR coalesce(CAST(pl.rush_attempt AS INTEGER), 0) = 1)
+                    WHERE pl.yardline_100 <= 20 AND (({_PASS_OPPORTUNITY_SQL}) OR ({_RUSH_OPPORTUNITY_SQL}))
                 ) AS DOUBLE) AS team_redzone_opportunities
             FROM core.play pl
             WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL
