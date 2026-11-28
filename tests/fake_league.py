@@ -36,6 +36,8 @@ The cases, by the constant that names them:
   run and a kneel and a spike by its quarterback inside the 20, each for no gain.
 - SCRAMBLE: in the same game, also in its play-by-play only, a scramble by that quarterback outside the 20, for no
   gain.
+- FUMBLES_LOST: in the same game the team also loses a fumble on a sack, a run and a reception, and a punt it muffs,
+  in its team stats only: no player line or play holds them.
 - 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows wide receivers
   LOOKBACK_WR_POINTS_PER_GAME DraftKings points a game.
 
@@ -120,6 +122,7 @@ GAME_DAY_INACTIVE = "WR5"
 POSITION_TODAY = {"player": "00-PHIWR2", "position": "TE"}
 TRIES_KNEEL_AND_SPIKE = {"season": 2025, "week": 1, "team": "BAL"}
 SCRAMBLE = {"season": 2025, "week": 1, "team": "BAL"}
+FUMBLES_LOST = {"season": 2025, "week": 1, "team": "BAL", "sack": 1, "rushing": 1, "receiving": 1, "muffed_punt": 1}
 
 PINNED_GAMES = {
     (2016, 9): (("NYJ", "JAX", "early"), ("BUF", "TEN", "late")),
@@ -939,8 +942,9 @@ TEAM_STATS_SCHEMA = (
     | _columns("fg_made fg_att pat_made pat_att def_interceptions def_sacks", WHOLE)
     | _columns("passing_epa rushing_epa", REAL)
     | _columns(
-        "fumbles_lost_total def_tds special_teams_tds fumble_recovery_tds fumble_recovery_opp rushing_2pt_conversions "
-        "receiving_2pt_conversions def_2pt_made def_safeties def_punt_blocks def_pat_blocks def_fg_blocks",
+        "sack_fumbles_lost rushing_fumbles_lost receiving_fumbles_lost fumbles_lost_total def_tds special_teams_tds "
+        "fumble_recovery_tds fumble_recovery_opp rushing_2pt_conversions receiving_2pt_conversions def_2pt_made "
+        "def_safeties def_punt_blocks def_pat_blocks def_fg_blocks",
         WHOLE,
     )
 )
@@ -1197,9 +1201,17 @@ def _team_stats_frame(sides: list[TeamGame]) -> pl.DataFrame:
                 "def_sacks": 1,
                 "passing_epa": sum(play["epa"] for play in side.plays if play["play_type"] == "pass"),
                 "rushing_epa": sum(play["epa"] for play in side.plays if play["play_type"] == "run"),
+                **_fumbles_lost(side),
             }
         )
     return _frame(rows, TEAM_STATS_SCHEMA).with_columns(pl.col(pl.Int32).fill_null(0))
+
+
+def _fumbles_lost(side: TeamGame) -> dict[str, int]:
+    if not _is_the_game_of(FUMBLES_LOST, side.game, side.team):
+        return {}
+    on_offense = {f"{kind}_fumbles_lost": FUMBLES_LOST[kind] for kind in ("sack", "rushing", "receiving")}
+    return on_offense | {"fumbles_lost_total": sum(on_offense.values()) + FUMBLES_LOST["muffed_punt"]}
 
 
 def _snap_frame(sides: list[TeamGame]) -> pl.DataFrame:

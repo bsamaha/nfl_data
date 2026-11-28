@@ -513,7 +513,10 @@ def _build_team_game_features_table(
                 CAST(tg.points_scored AS DOUBLE) AS off_points,
                 CAST(coalesce(tg.sacks_suffered, 0) AS DOUBLE) AS off_sacks_suffered,
                 CAST(coalesce(tg.passing_interceptions, 0) AS DOUBLE) AS off_interceptions,
-                CAST(coalesce(tg.passing_interceptions, 0) AS DOUBLE) + coalesce(CAST(tg.fumbles_lost_total AS DOUBLE), 0.0) AS off_turnovers,
+                CAST(
+                    coalesce(tg.passing_interceptions, 0) + coalesce(tg.sack_fumbles_lost, 0)
+                    + coalesce(tg.rushing_fumbles_lost, 0) + coalesce(tg.receiving_fumbles_lost, 0) AS DOUBLE
+                ) AS off_turnovers,
                 {draftkings_dst_points_expr} AS def_draftkings_dst_points,
                 CAST(tg.points_allowed_excluding_offense AS DOUBLE) AS def_points_allowed_excluding_offense,
                 CAST(coalesce(tg.team_def_sacks, 0) AS DOUBLE) AS def_sacks,

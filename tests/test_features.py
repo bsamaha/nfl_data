@@ -634,7 +634,8 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 for col in words(
                     """def_tds special_teams_tds fumble_recovery_tds fumble_recovery_opp
                     rushing_2pt_conversions receiving_2pt_conversions def_2pt_made def_safeties
-                    def_sacks def_punt_blocks def_pat_blocks def_fg_blocks"""
+                    def_sacks def_punt_blocks def_pat_blocks def_fg_blocks
+                    sack_fumbles_lost rushing_fumbles_lost receiving_fumbles_lost"""
                 )
             ],
         ),
@@ -1500,11 +1501,14 @@ def test_plays_and_opportunities_leave_out_tries_kneels_and_spikes_and_dropbacks
 ):
     """docs/SOURCE_INVENTORY.md, Terms: a play is a pass or a run that is not a two-point try; a red-zone pass attempt,
     carry or target is not a sack, spike, kneel or two-point try; a dropback is a pass attempt, sack or scramble that
-    is not a two-point try, with its qb_epa as passing EPA; and a sack rate divides by pass attempts plus sacks. The
-    game of TRIES_KNEEL_AND_SPIKE and SCRAMBLE has those plays in its play-by-play only, and its other plays are the
-    ones its box scores add up."""
+    is not a two-point try, with its qb_epa as passing EPA; a sack rate divides by pass attempts plus sacks; and
+    turnovers are interceptions thrown and fumbles lost on sacks, runs and receptions. The game of
+    TRIES_KNEEL_AND_SPIKE and SCRAMBLE has those plays in its play-by-play only, and its other plays are the ones its
+    box scores add up; its team stats also count FUMBLES_LOST's fumbles, a muffed punt among them."""
     case = fake_league.TRIES_KNEEL_AND_SPIKE
-    assert fake_league.SCRAMBLE == case
+    fumbles = fake_league.FUMBLES_LOST
+    assert fake_league.SCRAMBLE == case == {key: fumbles[key] for key in case}
+    assert fumbles["muffed_punt"] > 0
     team = case["team"]
     game = fake_league.games_by_team_week()[(case["season"], case["week"], team)]
     only_in_play_by_play = fake_league.plays_only_in_play_by_play(game, team)
@@ -1545,6 +1549,8 @@ def test_plays_and_opportunities_leave_out_tries_kneels_and_spikes_and_dropbacks
     plays = counted[-1]
     neutral = [play for play in plays if 0.2 <= play["wp"] <= 0.8 and play["qtr"] <= 3]
     sack_rate = sum(play["sack"] for play in box_score_passes) / len(box_score_passes)
+    interceptions = sum(fake_league.team_game(played, team).interceptions for played in window)
+    fumbles_lost_on_offense = fumbles["sack"] + fumbles["rushing"] + fumbles["receiving"]
     roles = fake_league.roles_for(case["season"], case["week"], team)
     quarterback, running_back, tight_end = roles["QB1"], roles["RB1"], roles["TE1"]
     team_row = rows_of_next_game("team_game_features", team).row(0, named=True)
@@ -1560,6 +1566,7 @@ def test_plays_and_opportunities_leave_out_tries_kneels_and_spikes_and_dropbacks
         "off_sack_rate_suffered_l8": sack_rate,
         "expected_qb_pass_epa_per_dropback_l8": epa_per_dropback(counted),
         "expected_qb_sack_rate_l8": sack_rate,
+        "off_turnovers_per_game_l8": (interceptions + fumbles_lost_on_offense) / len(window),
     }
     assert {column: team_row[column] for column in expected_team} == pytest.approx(expected_team)
 
