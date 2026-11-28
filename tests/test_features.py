@@ -1329,8 +1329,8 @@ def test_a_game_day_inactive_is_on_the_active_roster_and_scores_nothing(league_b
     )
     assert inactive_rows.height == played_team_games_with_rosters
     assert inactive_rows["on_active_roster"].all()
-    assert not inactive_rows["in_player_game"].any()
-    assert inactive_rows["target_draftkings_offense_points"].to_list() == [0.0] * inactive_rows.height
+    outcomes = inactive_rows.select(pl.col("in_player_game"), pl.col("^target_.*$")).cast(pl.Float64)
+    assert [name for name in outcomes.columns if outcomes[name].ne_missing(0.0).any()] == []
 
 
 def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(league_build: LeagueBuild):
