@@ -3,6 +3,7 @@ a small lake written here: point-in-time rows, row-order invariance, candidates,
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -1697,6 +1698,24 @@ def test_a_snapshot_records_the_code_each_layer_was_built_by(
     with connect_lake(lake.root_dir, snapshot="both_layers") as connection:
         counted = run_read_only_query(connection, "SELECT count(*) FROM features.player_game_features").rows
     assert counted == ((features_state.tables["player_game_features"].rows,),)
+
+
+def test_a_snapshot_leaves_out_the_quality_report_of_another_feature_build(
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake = ingested_lake.lake
+    assert run_cli(lake.root_dir, "snapshot", "create", "--name", "with_its_report").exit_code == 0
+    report_path = lake.manifest_dir / "features_quality_report.json"
+    earlier_report = {**json.loads(report_path.read_text(encoding="utf-8")), "run_id": "feat_of_an_earlier_build"}
+    report_path.write_text(json.dumps(earlier_report), encoding="utf-8")
+    assert run_cli(lake.root_dir, "snapshot", "create", "--name", "without_it").exit_code == 0
+
+    def manifests(snapshot_id: str) -> set[str]:
+        return {path.name for path in (lake.snapshot_dir(snapshot_id) / "manifest").iterdir()}
+
+    assert "features_quality_report.json" in manifests("with_its_report")
+    assert manifests("without_it") == manifests("with_its_report") - {"features_quality_report.json"}
+    assert run_cli(lake.root_dir, "snapshot", "verify", "without_it").exit_code == 0
 
 
 def test_a_feature_build_that_fails_a_check_publishes_nothing(
