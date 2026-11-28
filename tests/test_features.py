@@ -1190,18 +1190,22 @@ def _points_of_each_teams_next_game(core_dir: Path) -> pl.DataFrame:
     )
 
 
-def test_a_build_with_a_later_score_and_a_stadium_without_a_roof_type_fails_exactly_those_two_checks(
-    league_build: LeagueBuild, tmp_path: Path
-):
-    """README's 'Known before kickoff': a feature may use the games of earlier weeks and its own game's listings, not
-    the score of the team's next game, 0 until it is played; and every stadium has one roof type. Each table builder
-    passed in breaks one of the two rules, and the build fails the check of each and no other."""
+def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(league_build: LeagueBuild, tmp_path: Path):
+    """README: a feature may use the games of earlier weeks and its own game's listings, not the score of the team's
+    next game, 0 until it is played ('Known before kickoff'); every stadium has one roof type; and every column is
+    filled on each team's next game about as often as on the played games of those weeks in earlier seasons. The
+    player builder passed in adds the score of the next game, and the team builder leaves the roof type of DET's
+    stadium empty and off_epa_per_play_l8 empty on every row of the season in progress, as a column from a source
+    with no file for that season would be. The build fails the check of each rule and no other."""
     lake = LakeStore(tmp_path / "lake")
     shutil.copytree(league_build.lake.core_dir, lake.core_dir)
     lake.save_core_state(league_build.lake.load_core_state())
     team_spec, player_spec = FEATURE_TABLE_SPECS
+    season_in_progress = max(fake_league.SEASONS)
 
-    def build_team_rows_with_a_stadium_without_a_roof_type(connection, core_dir: Path, staged_dir: Path) -> int:
+    def build_team_rows_without_a_roof_type_at_a_stadium_or_an_epa_this_season(
+        connection, core_dir: Path, staged_dir: Path
+    ) -> int:
         row_count = team_spec.build(connection, core_dir, staged_dir)
         team_path = staged_dir / "team_game_features.parquet"
         team_rows = pl.read_parquet(team_path)
@@ -1210,7 +1214,11 @@ def test_a_build_with_a_later_score_and_a_stadium_without_a_roof_type_fails_exac
             pl.when(pl.col("game_id").is_in(detroit_home_games.implode()))
             .then(None)
             .otherwise(pl.col("roof_type"))
-            .alias("roof_type")
+            .alias("roof_type"),
+            pl.when(pl.col("season") == season_in_progress)
+            .then(None)
+            .otherwise(pl.col("off_epa_per_play_l8"))
+            .alias("off_epa_per_play_l8"),
         ).write_parquet(team_path)
         return row_count
 
@@ -1223,7 +1231,7 @@ def test_a_build_with_a_later_score_and_a_stadium_without_a_roof_type_fails_exac
         return row_count
 
     misbehaving_specs = (
-        replace(team_spec, build=build_team_rows_with_a_stadium_without_a_roof_type),
+        replace(team_spec, build=build_team_rows_without_a_roof_type_at_a_stadium_or_an_epa_this_season),
         replace(player_spec, build=build_player_rows_with_the_next_games_points),
     )
     with pytest.raises(FeaturesBuildFailed) as failure:
@@ -1231,6 +1239,7 @@ def test_a_build_with_a_later_score_and_a_stadium_without_a_roof_type_fails_exac
     assert {outcome.name for outcome in failure.value.report.errors} == {
         "features_known_before_kickoff",
         "features_one_roof_type_per_venue",
+        "features_next_games_filled_like_past_games",
     }
 
 

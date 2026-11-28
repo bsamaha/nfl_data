@@ -1168,6 +1168,7 @@ _PLAYER_COLUMNS_KEPT_FOR_A_CAREER = frozenset(
 )
 _PLAYER_GAME_LABELS_OF_TODAY = ("career_position", "position_group", "headshot_url")
 _OUTCOME_COLUMNS = frozenset({"is_played", "in_player_game"})
+_COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS = frozenset({"report_status", "practice_status"})
 _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
     {
         "def_draftkings_dst_points_per_game_l3",
@@ -1195,6 +1196,83 @@ def _parquet_column_types(connection: duckdb.DuckDBPyConnection, parquet_path: s
 
 def _any_nonfinite_sql(columns: list[str]) -> str:
     return " OR ".join(f'("{col}" IS NOT NULL AND NOT isfinite("{col}"))' for col in columns)
+
+
+def _is_outcome_column(column: str) -> bool:
+    return column.startswith("target_") or column in _OUTCOME_COLUMNS
+
+
+def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection, features_dir: Path) -> str:
+    filled_by_group = []
+    for spec in FEATURE_TABLE_SPECS:
+        table_path = sql_path(features_dir / f"{spec.name}.parquet")
+        columns = [
+            column
+            for column in _parquet_column_types(connection, table_path)
+            if not _is_outcome_column(column) and column not in _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS
+        ]
+        filled_by_group.append(
+            f"""
+            SELECT '{spec.name}' AS table_name, week, played_earlier_this_season, is_next_game, row_count,
+                   unnest([{", ".join(f"'{column}'" for column in columns)}]) AS column_name,
+                   unnest(filled_counts) AS filled_rows
+            FROM (
+                SELECT team_game.week, team_game.played_earlier_this_season, team_game.is_next_game,
+                       count(*) AS row_count,
+                       [{", ".join(f"count(feature_row.{quote_name(column)})" for column in columns)}] AS filled_counts
+                FROM read_parquet('{table_path}') feature_row
+                JOIN team_games_compared team_game USING (game_id, team)
+                GROUP BY ALL
+            )"""
+        )
+    return f"""
+        WITH team_games AS (
+            SELECT game_id, team, season, week, kickoff_utc, is_played,
+                   count(*) FILTER (WHERE is_played) OVER (
+                       PARTITION BY season, team ORDER BY kickoff_utc, game_id
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                   ) > 0 AS played_earlier_this_season
+            FROM read_parquet('{sql_path(features_dir / "team_game_features.parquet")}')
+        ),
+        next_games AS (
+            SELECT game_id, team, season, week
+            FROM team_games
+            WHERE NOT is_played
+            QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1
+        ),
+        team_games_compared AS (
+            SELECT team_games.game_id, team_games.team, team_games.week, team_games.played_earlier_this_season,
+                   next_games.game_id IS NOT NULL AS is_next_game
+            FROM team_games
+            LEFT JOIN next_games USING (game_id, team)
+            WHERE next_games.game_id IS NOT NULL
+               OR (team_games.is_played
+                   AND team_games.week IN (SELECT week FROM next_games)
+                   AND team_games.season < (SELECT min(season) FROM next_games))
+        ),
+        filled_by_group AS ({" UNION ALL ".join(filled_by_group)}),
+        groups_compared AS (
+            SELECT table_name, column_name, reference.row_count AS reference_rows,
+                   reference.filled_rows / reference.row_count AS reference_fill,
+                   next_game.row_count AS next_game_rows, next_game.filled_rows AS next_game_filled_rows
+            FROM filled_by_group next_game
+            JOIN filled_by_group reference USING (table_name, column_name, week, played_earlier_this_season)
+            WHERE next_game.is_next_game AND NOT reference.is_next_game
+        ),
+        compared AS (
+            SELECT table_name, column_name, sum(reference_rows) AS reference_rows,
+                   sum(next_game_rows * reference_fill) / sum(next_game_rows) AS reference_fill,
+                   sum(next_game_rows) AS next_game_rows,
+                   sum(next_game_filled_rows) / sum(next_game_rows) AS next_game_fill
+            FROM groups_compared
+            GROUP BY table_name, column_name
+        )
+        SELECT table_name, column_name, reference_rows, round(reference_fill, 3) AS reference_fill,
+               next_game_rows, round(next_game_fill, 3) AS next_game_fill
+        FROM compared
+        WHERE (reference_fill >= 0.5 AND next_game_fill < reference_fill - 0.10)
+           OR (reference_fill >= 0.05 AND reference_fill < 0.5 AND next_game_fill < 0.5 * reference_fill)
+        ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name"""
 
 
 class FeaturesRebuiltBeforeKickoff(NamedTuple):
@@ -1395,8 +1473,7 @@ def _differences_from_rebuilds_sql(
             ):
                 cells = []
                 for column, column_type in column_types.items():
-                    is_outcome = column.startswith("target_") or column in _OUTCOME_COLUMNS
-                    if column in spec.key_columns or (is_outcome and not outcomes_compared):
+                    if column in spec.key_columns or (_is_outcome_column(column) and not outcomes_compared):
                         continue
                     built_value, rebuilt_value = f"built.{quote_name(column)}", f"rebuilt.{quote_name(column)}"
                     differs = (
@@ -1586,6 +1663,23 @@ def build_feature_validation_checks(
                 HAVING count(DISTINCT tf.roof_type) != 1 OR count(tf.roof_type) < count(*)
                 ORDER BY venue
             """,
+        ),
+        DataCheck(
+            name="features_next_games_filled_like_past_games",
+            severity="error",
+            description=(
+                "Every column is filled on the rows of each team's next game not yet played (its earliest "
+                "team_game_features row with is_played false, and the player_game_features rows of that game and "
+                "team) nearly as often as on the played rows of the same week numbers in the seasons before, compared "
+                "week by week and apart for teams that had and had not played a game earlier that season, each part "
+                "weighed by its share of the next games' rows: where those rows fill a column on a share of half or "
+                "more, the next games' rows fill it on a share at most 0.10 lower, and where they fill it on 5% to "
+                "half, on at least half their share. So a column that the games to come lack, as one from a source "
+                "with no file for the season in progress does, fails. The outcomes (target_*, is_played and "
+                "in_player_game) are left out, and so are report_status and practice_status, which fill as the "
+                "week's injury reports come out. Rows are the columns that fail, with both shares"
+            ),
+            query=_columns_filled_less_on_next_games_sql(connection, features_dir),
         ),
         DataCheck(
             name="features_candidate_recall_of_dk_points",

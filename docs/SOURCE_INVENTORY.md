@@ -223,7 +223,7 @@ Week-based depth charts before 2016 were not measured, and weekly rosters before
 
 ## Feature tables
 
-Built into `data/features/` by `python -m nfl_lake build-features` from `data/core/` (`2015` lookback buffer + `2016+` published rows) and `catalog/draftkings.yml`, gated by publish-time checks (`docs/DATA_VERIFICATION.md` Section 3.4) and recorded in `data/manifest/features_state.json` and `data/manifest/features_quality_report.json`. Exposed under the `features` schema in `connect_lake`, `query`, and `profile`, and frozen inside consumer snapshots when present:
+Built into `data/features/` by `python -m nfl_lake build-features` from `data/core/` (`2015` lookback buffer + `2016+` published rows) and `catalog/draftkings.yml`, gated by publish-time checks (`docs/DATA_VERIFICATION.md` Section 3.4; among them, every column but the outcomes, `report_status` and `practice_status` is filled on each team's next game nearly as often as on the played games of the same week numbers in earlier seasons) and recorded in `data/manifest/features_state.json` and `data/manifest/features_quality_report.json`. Exposed under the `features` schema in `connect_lake`, `query`, and `profile`, and frozen inside consumer snapshots when present:
 
 | Table | Key | Built from |
 |---|---|---|
