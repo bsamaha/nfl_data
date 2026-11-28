@@ -1724,7 +1724,8 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
     turnovers are interceptions thrown and fumbles lost on sacks, runs and receptions; and a player's windows hold
     his offensive games. The game of TRIES_KNEEL_AND_SPIKE and SCRAMBLE has those plays in its play-by-play only,
     and its other plays are the ones its box scores add up; its team stats also count FUMBLES_LOST's fumbles, a muffed
-    punt among them, and SPECIAL_TEAMS_ONLY's receiver plays it on special teams only."""
+    punt among them; the reception it fumbles away is a dropback whose qb_epa is not its epa; and SPECIAL_TEAMS_ONLY's
+    receiver plays it on special teams only."""
     case = fake_league.TRIES_KNEEL_AND_SPIKE
     fumbles, special_teams_only = fake_league.FUMBLES_LOST, fake_league.SPECIAL_TEAMS_ONLY
     assert fake_league.SCRAMBLE == case == {key: fumbles[key] for key in case}
@@ -1768,6 +1769,7 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
         return sum(play["qb_epa"] for play in dropbacks) / len(dropbacks)
 
     plays = counted[-1]
+    assert any(play["qb_epa"] != play["epa"] for play in plays if play["qb_dropback"])
     neutral = [play for play in plays if 0.2 <= play["wp"] <= 0.8 and play["qtr"] <= 3]
     sack_rate = sum(play["sack"] for play in box_score_passes) / len(box_score_passes)
     interceptions = sum(fake_league.team_game(played, team).interceptions for played in window)
