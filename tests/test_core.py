@@ -1131,6 +1131,54 @@ def test_a_later_game_leaves_the_player_game_rows_of_an_earlier_game_unchanged(l
     assert lineman.select("game_id", "has_stat_line", "offense_snaps").rows() == [("2015_02_KC_OAK", True, 60)]
 
 
+def test_a_later_game_leaves_the_pfr_id_matches_of_an_earlier_game_unchanged(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    _move_the_valid_clean_lake_to_2015(lake)
+    # As with Tony Washington in 2015: players gives the lineman's PFR id to a namesake, and no weekly roster lists
+    # either of them.
+    _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2015)
+    _give_the_lineman_an_empty_stat_line_and_his_name_in_snap_counts(lake, 2015, "2015_01_KC_OAK")
+    # As with Zach Fulton in 2015: players gives another lineman his own PFR id, no weekly roster lists him, and his
+    # first stat line of the season comes after his first snaps.
+    _rewrite_clean(
+        lake,
+        "players",
+        "players.parquet",
+        pl.when(pl.col("gsis_id") == "00-KCOL2").then(2015).otherwise(pl.col("rookie_season")).alias("rookie_season"),
+    )
+    _rewrite_clean(
+        lake,
+        "snap_counts",
+        "snap_counts_2015.parquet",
+        pl.when(pl.col("pfr_player_id") == "KCOl02")
+        .then(pl.lit("KC OL 2"))
+        .otherwise(pl.col("player"))
+        .alias("player"),
+    )
+    build_core_tables(lake)
+    first_game_rows = (
+        pl.read_parquet(lake.core_dir / "player_game.parquet")
+        .filter(pl.col("game_id") == "2015_01_KC_OAK")
+        .sort("gsis_id")
+    )
+
+    _play_the_game_again_a_week_later(lake, "2015_01_KC_OAK", "2015_02_KC_OAK")
+    stats_path = lake.clean_file_path("stats_player_week", "stats_player_week_2015.parquet")
+    stats = pl.read_parquet(stats_path)
+    empty_stat_line = stats.filter((pl.col("player_id") == "00-KCOL1") & (pl.col("game_id") == "2015_02_KC_OAK"))
+    first_stat_lines = [
+        empty_stat_line.with_columns(pl.lit(player_id).alias("player_id"), pl.lit(name).alias("player_display_name"))
+        for player_id, name in (("00-NAMESAKE", "KC OL 1"), ("00-KCOL2", "KC OL 2"))
+    ]
+    pl.concat([stats, *first_stat_lines]).write_parquet(stats_path)
+    build_core_tables(lake)
+
+    player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
+    assert player_game.filter(pl.col("game_id") == "2015_01_KC_OAK").sort("gsis_id").equals(first_game_rows)
+    linemen = first_game_rows.filter(pl.col("gsis_id").is_in(["00-KCOL1", "00-KCOL2", "00-NAMESAKE"]))
+    assert linemen.select("gsis_id", "offense_snaps").rows() == [("00-KCOL1", 60), ("00-KCOL2", 60)]
+
+
 def test_injury_report_times_through_2020_are_read_as_pacific_clock_time(lake: LakeStore):
     _populate_valid_clean_lake(lake)
     # Upstream marks these as UTC, but noon here is noon in California: 19:00 UTC in September, 20:00 in November.
