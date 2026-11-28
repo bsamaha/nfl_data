@@ -417,7 +417,7 @@ Terms the meanings use:
 | `redzone_targets` | l8 | Targets in the red zone a game |
 | `inside_10_targets` | l8 | Targets from the opponent's 10 or closer a game |
 | `team_redzone_opportunity_share` | l8 | His red-zone carries and targets over his team's red-zone pass attempts and carries |
-| `prior_games_with_expected_fantasy_points` | l8 | Of his last 8 games, how many have ffopportunity's expected points |
+| `prior_games_with_expected_fantasy_points` | l8 | Of his last 8 offensive games, how many have ffopportunity's expected points |
 | `expected_total_fantasy_points` | l3 l8 | ffopportunity's expected fantasy points a game, scored with a point per reception |
 | `expected_receptions` | l8 | ffopportunity's expected receptions a game |
 | `expected_total_touchdowns` | l8 | ffopportunity's expected touchdowns a game |
@@ -430,11 +430,11 @@ Terms the meanings use:
 | `pfr_rushing_yards_after_contact_per_carry` | l8 | Pro Football Reference's yards after contact per carry, a game |
 | `pfr_receiving_drop_rate` | l8 | Pro Football Reference's drops per target, a game |
 | `draftkings_offense_points` | l1 l3 l8 season ewma | DraftKings Classic offense points a game |
-| `draftkings_offense_points_standard_deviation` | l8 | The sample standard deviation of his DraftKings points over his last 8 games |
-| `draftkings_offense_points_max` | l8 | His most DraftKings points in one of his last 8 games |
-| `hit_300_passing_yards_rate` | l16 | The share of his last 16 games with 300 or more passing yards, DraftKings' bonus line |
-| `hit_100_rushing_yards_rate` | l16 | The share of his last 16 games with 100 or more rushing yards |
-| `hit_100_receiving_yards_rate` | l16 | The share of his last 16 games with 100 or more receiving yards |
+| `draftkings_offense_points_standard_deviation` | l8 | The sample standard deviation of his DraftKings points over his last 8 offensive games |
+| `draftkings_offense_points_max` | l8 | His most DraftKings points in one of his last 8 offensive games |
+| `hit_300_passing_yards_rate` | l16 | The share of his last 16 offensive games with 300 or more passing yards, DraftKings' bonus line |
+| `hit_100_rushing_yards_rate` | l16 | The share of his last 16 offensive games with 100 or more rushing yards |
+| `hit_100_receiving_yards_rate` | l16 | The share of his last 16 offensive games with 100 or more receiving yards |
 | `is_designated_home` | - | His team's, as in `team_game_features` |
 | `location` | - | His team's, as in `team_game_features` |
 | `is_division_game` | - | His team's, as in `team_game_features` |
