@@ -100,6 +100,14 @@ def _depth_chart_listing_is_candidate_sql(*, listing: str, season: str, week: st
             )"""
 
 
+_LISTED_STARTERS_AT_POSITION = {"QB": 1, "RB": 1, "WR": 3, "TE": 1}
+
+
+def _listed_starters_at_position_sql(position: str) -> str:
+    cases = " ".join(f"WHEN '{name}' THEN {starters}" for name, starters in _LISTED_STARTERS_AT_POSITION.items())
+    return f"CASE {position} {cases} END"
+
+
 _TEAM_GAMES_SQL = "\n            UNION ALL".join(
     f"""
             SELECT
@@ -895,7 +903,6 @@ def _build_player_game_features_table(
             SELECT
                 c.*,
                 CAST(row_number() OVER position_order AS INTEGER) AS position_order_rank,
-                coalesce(c.slot_depth_rank = 1, false) AS is_listed_starter,
                 CAST(count(*) FILTER (
                     WHERE coalesce(c.report_status, '') IN ('Out', 'Doubtful')
                 ) OVER (position_order ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) > 0 AS BOOLEAN)
@@ -1027,9 +1034,10 @@ def _build_player_game_features_table(
             c.is_resting_veteran,
             tf.injury_report_has_game_statuses,
             c.depth_source_kind,
-            c.slot_depth_rank,
             c.position_order_rank,
-            c.is_listed_starter,
+            c.slot_depth_rank IS NOT NULL
+                AND c.position_order_rank <= {_listed_starters_at_position_sql("c.classic_position")}
+                AS is_listed_starter,
             coalesce(tf.expected_starting_qb_id = c.gsis_id, false) AS is_expected_starting_qb,
             c.higher_ranked_teammate_out_or_doubtful,
             CASE
@@ -1204,6 +1212,7 @@ _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
 )
 _LEAGUE_MEAN_BAND_FLOOR = 0.75
 _SEASON_WINDOW_GAMES_HELD_TO_THE_BAND = 3
+_LEAST_SHARE_OF_LISTED_STARTERS_AMONG_THE_SNAP_LEADERS = {"QB": 0.80, "RB": 0.60, "WR": 0.75, "TE": 0.65}
 
 
 def _parquet_column_types(connection: duckdb.DuckDBPyConnection, parquet_path: str) -> dict[str, str]:
@@ -1624,6 +1633,11 @@ def build_feature_validation_checks(
         if forbidden_found
         else "SELECT CAST(NULL AS VARCHAR) AS forbidden_column WHERE false"
     )
+    lineup = _LISTED_STARTERS_AT_POSITION
+    least_shares = _LEAST_SHARE_OF_LISTED_STARTERS_AMONG_THE_SNAP_LEADERS
+    lineup_sql = ", ".join(f"('{position}', {lineup[position]}, {least_shares[position]})" for position in lineup)
+    lineup_words = ", ".join(f"{starters} {position}" for position, starters in lineup.items())
+    least_share_words = ", ".join(f"{least_shares[position]:.0%} of {position}" for position in lineup)
 
     checks = [
         DataCheck(
@@ -1805,6 +1819,62 @@ def build_feature_validation_checks(
             """,
         ),
         DataCheck(
+            name="features_listed_starters_lead_their_position_in_snaps",
+            severity="error",
+            description=(
+                "For each depth_source_kind with 100 or more played team-games whose chart lists a candidate, "
+                f"is_listed_starter is true in each such team-game on at most {lineup_words}, on average on at least "
+                f"0.98 times as many, and at least {least_share_words} listed starters were snap leaders at their "
+                "position: fewer of their team's candidates there took more offense snaps in that game than starters "
+                "are listed there"
+            ),
+            query=f"""
+                WITH lineup AS (
+                    SELECT *
+                    FROM (VALUES {lineup_sql}) AS lineup(classic_position, starters_listed, least_share_among_snap_leaders)
+                ),
+                charted_team_games AS (
+                    SELECT game_id, team, min(depth_source_kind) AS depth_source_kind
+                    FROM read_parquet('{player_features}')
+                    WHERE is_played AND depth_source_kind IS NOT NULL
+                    GROUP BY game_id, team
+                ),
+                candidates_by_snaps AS (
+                    SELECT game_id, team, classic_position, is_listed_starter,
+                           rank() OVER (
+                               PARTITION BY game_id, team, classic_position ORDER BY target_offense_snaps DESC
+                           ) AS snap_rank
+                    FROM read_parquet('{player_features}')
+                    WHERE is_played
+                ),
+                team_game_starters AS (
+                    SELECT tg.depth_source_kind, lineup.classic_position, lineup.starters_listed,
+                           lineup.least_share_among_snap_leaders, tg.game_id, tg.team,
+                           count(*) FILTER (WHERE c.is_listed_starter) AS listed_starters,
+                           count(*) FILTER (WHERE c.is_listed_starter AND c.snap_rank <= lineup.starters_listed)
+                               AS listed_starters_among_snap_leaders
+                    FROM charted_team_games tg
+                    CROSS JOIN lineup
+                    LEFT JOIN candidates_by_snaps c
+                      ON c.game_id = tg.game_id AND c.team = tg.team AND c.classic_position = lineup.classic_position
+                    GROUP BY ALL
+                )
+                SELECT depth_source_kind, classic_position, count(*) AS played_team_games,
+                       round(avg(listed_starters), 4) AS listed_starters_per_team_game,
+                       max(listed_starters) AS most_listed_starters_in_a_team_game,
+                       round(sum(listed_starters_among_snap_leaders) / NULLIF(sum(listed_starters), 0), 4)
+                           AS share_among_snap_leaders
+                FROM team_game_starters
+                GROUP BY depth_source_kind, classic_position, starters_listed, least_share_among_snap_leaders
+                HAVING count(*) >= 100
+                   AND (max(listed_starters) > starters_listed
+                        OR avg(listed_starters) < 0.98 * starters_listed
+                        OR sum(listed_starters_among_snap_leaders)
+                           < least_share_among_snap_leaders * sum(listed_starters))
+                ORDER BY depth_source_kind, classic_position
+            """,
+        ),
+        DataCheck(
             name="features_per_game_league_means_near_their_median",
             severity="error",
             description=(
@@ -1969,7 +2039,7 @@ FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
         key_columns=("game_id", "gsis_id"),
         build=_build_player_game_features_table,
         null_rate_columns=(
-            "slot_depth_rank",
+            "depth_source_kind",
             "offense_snap_share_l8",
             "receiving_target_share_l8",
             "expected_total_fantasy_points_l8",

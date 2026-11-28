@@ -1470,6 +1470,27 @@ def test_roof_type_is_the_stadiums_whether_or_not_the_game_was_played(league_bui
         )
 
 
+def test_both_chart_eras_list_one_quarterback_running_back_and_tight_end_and_three_receivers_as_starters(
+    league_build: LeagueBuild,
+):
+    """A weekly chart lists the first two receivers at depth 1 and the third at depth 2, and a snapshot the first
+    three at depth 1 in their slots; FULLBACK's chart lists him at depth 1 beside the first running back in both."""
+    rows = read_features(league_build.lake, "player_game_features")
+    starters = rows.group_by("game_id", "team").agg(
+        pl.col("depth_source_kind").drop_nulls().first(),
+        *(
+            pl.col("is_listed_starter").filter(pl.col("classic_position") == position).sum().alias(position)
+            for position in ("QB", "RB", "WR", "TE")
+        ),
+    )
+    assert sorted(set(starters.drop("game_id", "team").iter_rows())) == [
+        ("snapshot", 1, 1, 3, 1),
+        ("weekly", 1, 1, 3, 1),
+    ]
+    fullback = rows.filter(pl.col("gsis_id") == fake_league.FULLBACK["player"])
+    assert fullback.height > 0 and not fullback["is_listed_starter"].any()
+
+
 def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(league_build: LeagueBuild):
     trade = fake_league.TRADE
     new_team_game = fake_league.games_by_team_week()[(trade["season"], trade["week"], trade["to"])]
@@ -1564,9 +1585,9 @@ def test_fullback_listed_beside_the_halfback_ranks_behind_him(multiweek_lake: La
     kc_rbs = pf.filter(
         (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC") & (pl.col("classic_position") == "RB")
     ).sort("position_order_rank")
-    assert kc_rbs.select("gsis_id", "slot_depth_rank", "higher_ranked_teammate_out_or_doubtful").rows() == [
-        ("00-KCRB2", 1, False),
-        ("00-KCRB1", 1, False),
+    assert kc_rbs.select("gsis_id", "is_listed_starter", "higher_ranked_teammate_out_or_doubtful").rows() == [
+        ("00-KCRB2", True, False),
+        ("00-KCRB1", False, False),
     ]
 
 
@@ -1606,7 +1627,7 @@ def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_b
     kc_wrs = pf.filter(
         (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC") & (pl.col("classic_position") == "WR")
     ).sort("position_order_rank")
-    assert kc_wrs.select("gsis_id", "slot_depth_rank").rows() == [("00-KCWR2", 1), ("00-KCWR1", 1)]
+    assert kc_wrs["gsis_id"].to_list() == ["00-KCWR2", "00-KCWR1"]
 
 
 @pytest.mark.parametrize(
