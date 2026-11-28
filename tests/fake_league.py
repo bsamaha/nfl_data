@@ -34,6 +34,16 @@ The cases, by the constant that names them:
 - GAME_DAY_INACTIVE: every team's fifth receiver is inactive in every week it plays.
 - POSITION_TODAY: a receiver on every roster, depth chart and snap count whom players.parquet and the stat lines list
   as a tight end, since upstream writes a player's position today into every season he played.
+- TRIES_KNEEL_AND_SPIKE: a team's first game of 2025 also has, in its play-by-play only, a failed two-point pass and
+  run and a kneel and a spike by its quarterback inside the 20, each for no gain.
+- SCRAMBLE: in the same game, also in its play-by-play only, a scramble by that quarterback outside the 20, for no
+  gain.
+- FUMBLES_LOST: in the same game the team also loses a fumble on a sack, a run and a reception, and a punt it muffs,
+  in its team stats only: no player line or play holds them.
+- SPECIAL_TEAMS_ONLY: in the same game a receiver who never plays offense plays special teams only, with a stat line
+  that holds no offensive stat, as upstream writes one for a special-teams tackle.
+- NEUTRAL_SITE: a team's 2025 week-3 game is played in London: the schedule lists it at a neutral site, under
+  Wembley's own stadium id, as it lists most games abroad.
 - 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows wide receivers
   LOOKBACK_WR_POINTS_PER_GAME DraftKings points a game.
 
@@ -123,6 +133,11 @@ RETRACTABLE_ROOF = {"ARI": "PHO00", "ATL": "ATL97", "DAL": "DAL00", "HOU": "HOU0
 DOMES = frozenset({"DET", "LV", "MIN", "NO"})
 GAME_DAY_INACTIVE = "WR5"
 POSITION_TODAY = {"player": "00-PHIWR2", "position": "TE"}
+TRIES_KNEEL_AND_SPIKE = {"season": 2025, "week": 1, "team": "BAL"}
+SCRAMBLE = {"season": 2025, "week": 1, "team": "BAL"}
+FUMBLES_LOST = {"season": 2025, "week": 1, "team": "BAL", "sack": 1, "rushing": 1, "receiving": 1, "muffed_punt": 1}
+SPECIAL_TEAMS_ONLY = {"season": 2025, "week": 1, "team": "BAL", "player": "00-BALWR6", "special_teams_snaps": 12}
+NEUTRAL_SITE = {"season": 2025, "week": 3, "team": "JAX", "stadium_id": "LON00", "stadium": "Wembley Stadium"}
 
 PINNED_GAMES = {
     (2016, 9): (("NYJ", "JAX", "early"), ("BUF", "TEN", "late")),
@@ -593,7 +608,10 @@ def team_game(game: Game, team: str) -> TeamGame:
         _play(game, team, roles["QB1"], kind, gsis_id, gain, scored, index, len(ordered), rng)
         for index, (kind, gsis_id, gain, scored) in enumerate(ordered)
     )
-    lines = _lines(roles, receiving, rushing, interceptions, plays, rng)
+    on_special_teams_only = (
+        {"special teams only": SPECIAL_TEAMS_ONLY["player"]} if _is_the_game_of(SPECIAL_TEAMS_ONLY, game, team) else {}
+    )
+    lines = _lines(roles | on_special_teams_only, receiving, rushing, interceptions, plays, rng)
     return TeamGame(
         game, team, roles, lines, plays, passing_touchdowns + rushing_touchdowns, field_goals, interceptions
     )
@@ -629,7 +647,12 @@ def _play(
         "rush_attempt": float(not is_pass),
         "sack": float(kind == "sack"),
         "interception": float(kind == "interception"),
+        "two_point_attempt": 0.0,
+        "qb_kneel": 0.0,
+        "qb_spike": 0.0,
+        "qb_scramble": 0.0,
         "passer_player_id": quarterback if is_pass else None,
+        "passer_id": quarterback if is_pass else None,
         "receiver_player_id": gsis_id if is_pass else None,
         "rusher_player_id": None if is_pass else gsis_id,
         "passing_yards": float(gain) if kind == "complete" else None,
@@ -645,7 +668,110 @@ def _play(
         "pass": float(is_pass),
         "xpass": xpass,
         "pass_oe": 100 * (float(is_pass) - xpass),
-        "two_point_attempt": 0.0,
+        "fumble": 0.0,
+        "safety": 0.0,
+        "defensive_two_point_conv": 0.0,
+        "tackle_with_assist": 0.0,
+    }
+
+
+def plays_only_in_play_by_play(game: Game, team: str) -> tuple[dict[str, object], ...]:
+    """TRIES_KNEEL_AND_SPIKE's and SCRAMBLE's plays of the team's game, which no box score counts: a failed two-point
+    pass and run and a kneel and a spike by the quarterback inside the 20, and a scramble by him outside it, each for
+    no gain."""
+    roles = roles_for(game.season, game.week, team)
+    plays: list[dict[str, object]] = []
+    if _is_the_game_of(TRIES_KNEEL_AND_SPIKE, game, team):
+        plays += [
+            {
+                "play_type": "pass",
+                "qtr": 2.0,
+                "yardline_100": 2.0,
+                "wp": 0.55,
+                "qb_dropback": 1.0,
+                "pass_attempt": 1.0,
+                "two_point_attempt": 1.0,
+                "passer_player_id": roles["QB1"],
+                "passer_id": roles["QB1"],
+                "receiver_player_id": roles["TE1"],
+                "two_point_conv_result": "failure",
+            },
+            {
+                "play_type": "run",
+                "qtr": 4.0,
+                "yardline_100": 2.0,
+                "wp": 0.6,
+                "rush_attempt": 1.0,
+                "two_point_attempt": 1.0,
+                "rusher_player_id": roles["RB1"],
+                "two_point_conv_result": "failure",
+            },
+            {
+                "play_type": "qb_spike",
+                "qtr": 2.0,
+                "yardline_100": 14.0,
+                "wp": 0.5,
+                "pass_attempt": 1.0,
+                "qb_spike": 1.0,
+                "passer_player_id": roles["QB1"],
+            },
+            {
+                "play_type": "qb_kneel",
+                "qtr": 4.0,
+                "yardline_100": 12.0,
+                "wp": 0.97,
+                "rush_attempt": 1.0,
+                "qb_kneel": 1.0,
+                "rusher_player_id": roles["QB1"],
+                "rushing_yards": 0.0,
+            },
+        ]
+    if _is_the_game_of(SCRAMBLE, game, team):
+        plays.append(
+            {
+                "play_type": "run",
+                "qtr": 3.0,
+                "yardline_100": 30.0,
+                "wp": 0.45,
+                "qb_dropback": 1.0,
+                "rush_attempt": 1.0,
+                "qb_scramble": 1.0,
+                "rusher_player_id": roles["QB1"],
+                "passer_id": roles["QB1"],
+                "rushing_yards": 0.0,
+            }
+        )
+    rng = random.Random(f"{game.game_id}-{team}-play-by-play-only")
+    return tuple(_play_for_no_gain(game, team, rng) | play for play in plays)
+
+
+def _is_the_game_of(case: dict[str, object], game: Game, team: str) -> bool:
+    return (game.season, game.week, team) == (case["season"], case["week"], case["team"])
+
+
+def _play_for_no_gain(game: Game, team: str, rng: random.Random) -> dict[str, object]:
+    epa = round(rng.uniform(-0.9, 0.3), 3)
+    return {
+        "posteam": team,
+        "defteam": game.opponent_of(team),
+        **dict.fromkeys(("qb_dropback", "pass_attempt", "rush_attempt", "sack", "interception"), 0.0),
+        **dict.fromkeys(("two_point_attempt", "qb_kneel", "qb_spike", "qb_scramble"), 0.0),
+        "passer_player_id": None,
+        "passer_id": None,
+        "receiver_player_id": None,
+        "rusher_player_id": None,
+        "passing_yards": None,
+        "rushing_yards": None,
+        "lateral_rushing_yards": 0.0,
+        "pass_touchdown": 0.0,
+        "rush_touchdown": 0.0,
+        "touchdown": 0.0,
+        "td_team": None,
+        "td_player_id": None,
+        "epa": epa,
+        "qb_epa": epa,
+        "xpass": None,
+        "pass_oe": None,
         "fumble": 0.0,
         "safety": 0.0,
         "defensive_two_point_conv": 0.0,
@@ -746,21 +872,42 @@ def game_plays(game: Game) -> tuple[dict[str, object], ...]:
         "roof": venue["roof"],
         "surface": venue["surface"],
     }
+    plays = (
+        *home.plays,
+        *plays_only_in_play_by_play(game, game.home),
+        *away.plays,
+        *plays_only_in_play_by_play(game, game.away),
+    )
     return tuple(
         shared | play | {"play_id": float(number), "order_sequence": float(number)}
-        for number, play in enumerate((*home.plays, *away.plays), start=1)
+        for number, play in enumerate(plays, start=1)
     )
 
 
 def venue_of(game: Game) -> dict[str, str | None]:
-    """The schedule's stadium, roof and surface of a game: a retractable roof reads open or closed once played."""
+    """The schedule's location, stadium, roof and surface of a game: a retractable roof reads open or closed once
+    played."""
+    if any(_is_the_game_of(NEUTRAL_SITE, game, team) for team in (game.home, game.away)):
+        return {
+            "location": "Neutral",
+            "stadium_id": NEUTRAL_SITE["stadium_id"],
+            "stadium": NEUTRAL_SITE["stadium"],
+            "roof": "outdoors",
+            "surface": "grass",
+        }
     stadium_id, roof, surface = f"{game.home}00", "outdoors", "grass"
     if game.home in DOMES:
         roof, surface = "dome", "fieldturf"
     if game.home in RETRACTABLE_ROOF:
         stadium_id, surface = RETRACTABLE_ROOF[game.home], "fieldturf"
         roof = ("open" if game.week <= 2 else "closed") if game.played else None
-    return {"stadium_id": stadium_id, "stadium": f"{game.home} Stadium", "roof": roof, "surface": surface}
+    return {
+        "location": "Home",
+        "stadium_id": stadium_id,
+        "stadium": f"{game.home} Stadium",
+        "roof": roof,
+        "surface": surface,
+    }
 
 
 def snaps(side: TeamGame) -> list[tuple[Player, int, int, int]]:
@@ -772,6 +919,8 @@ def snaps(side: TeamGame) -> list[tuple[Player, int, int, int]]:
         if role in side.roles
     ]
     played += [(players()[player_id(side.team, role)], team_snaps, 0, 0) for role in LINE_POSITIONS]
+    if _is_the_game_of(SPECIAL_TEAMS_ONLY, side.game, side.team):
+        played.append((players()[SPECIAL_TEAMS_ONLY["player"]], 0, 0, SPECIAL_TEAMS_ONLY["special_teams_snaps"]))
     return played + [(players()[player_id(side.team, role)], 0, side.defense_snaps, 0) for role in DEFENSE_POSITIONS]
 
 
@@ -798,9 +947,10 @@ PLAY_SCHEMA = (
     | _columns("play_id order_sequence qtr yardline_100 wp", REAL)
     | _columns("season week", WHOLE)
     | _columns("qb_dropback pass_attempt rush_attempt sack interception touchdown pass_touchdown rush_touchdown", REAL)
-    | _columns("passer_player_id receiver_player_id rusher_player_id td_team td_player_id", TEXT)
+    | _columns("two_point_attempt qb_kneel qb_spike qb_scramble", REAL)
+    | _columns("passer_player_id passer_id receiver_player_id rusher_player_id td_team td_player_id", TEXT)
     | _columns("passing_yards rushing_yards lateral_rushing_yards epa qb_epa xpass pass_oe", REAL)
-    | _columns("pass two_point_attempt", REAL)
+    | _columns("pass", REAL)
     | _columns("total_home_score total_away_score posteam_score posteam_score_post", REAL)
     | _columns("weather stadium game_stadium stadium_id roof surface", TEXT)
     | _columns("temp wind", WHOLE)
@@ -832,8 +982,9 @@ TEAM_STATS_SCHEMA = (
     | _columns("fg_made fg_att pat_made pat_att def_interceptions def_sacks", WHOLE)
     | _columns("passing_epa rushing_epa", REAL)
     | _columns(
-        "fumbles_lost_total def_tds special_teams_tds fumble_recovery_tds fumble_recovery_opp rushing_2pt_conversions "
-        "receiving_2pt_conversions def_2pt_made def_safeties def_punt_blocks def_pat_blocks def_fg_blocks",
+        "sack_fumbles_lost rushing_fumbles_lost receiving_fumbles_lost fumbles_lost_total def_tds special_teams_tds "
+        "fumble_recovery_tds fumble_recovery_opp rushing_2pt_conversions receiving_2pt_conversions def_2pt_made "
+        "def_safeties def_punt_blocks def_pat_blocks def_fg_blocks",
         WHOLE,
     )
 )
@@ -974,7 +1125,6 @@ def _schedule_frame() -> pl.DataFrame:
             "gametime": game.gametime,
             "away_team": game.away,
             "home_team": game.home,
-            "location": "Home",
             "old_game_id": game.game_id.replace("_", ""),
             "pfr": game.game_id,
             "espn": game.game_id,
@@ -1093,9 +1243,17 @@ def _team_stats_frame(sides: list[TeamGame]) -> pl.DataFrame:
                 "def_sacks": 1,
                 "passing_epa": sum(play["epa"] for play in side.plays if play["play_type"] == "pass"),
                 "rushing_epa": sum(play["epa"] for play in side.plays if play["play_type"] == "run"),
+                **_fumbles_lost(side),
             }
         )
     return _frame(rows, TEAM_STATS_SCHEMA).with_columns(pl.col(pl.Int32).fill_null(0))
+
+
+def _fumbles_lost(side: TeamGame) -> dict[str, int]:
+    if not _is_the_game_of(FUMBLES_LOST, side.game, side.team):
+        return {}
+    on_offense = {f"{kind}_fumbles_lost": FUMBLES_LOST[kind] for kind in ("sack", "rushing", "receiving")}
+    return on_offense | {"fumbles_lost_total": sum(on_offense.values()) + FUMBLES_LOST["muffed_punt"]}
 
 
 def _snap_frame(sides: list[TeamGame]) -> pl.DataFrame:

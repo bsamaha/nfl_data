@@ -634,7 +634,8 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 for col in words(
                     """def_tds special_teams_tds fumble_recovery_tds fumble_recovery_opp
                     rushing_2pt_conversions receiving_2pt_conversions def_2pt_made def_safeties
-                    def_sacks def_punt_blocks def_pat_blocks def_fg_blocks"""
+                    def_sacks def_punt_blocks def_pat_blocks def_fg_blocks
+                    sack_fumbles_lost rushing_fumbles_lost receiving_fumbles_lost"""
                 )
             ],
         ),
@@ -724,11 +725,13 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             pl.col("play_id").alias("order_sequence"),
             (pl.col("play_type") == "pass").cast(pl.Int32).alias("pass_attempt"),
             (pl.col("play_type") == "run").cast(pl.Int32).alias("rush_attempt"),
+            *[pl.lit(0.0).alias(col) for col in words("two_point_attempt qb_kneel qb_spike")],
+            pl.col("passer_player_id").alias("passer_id"),
             (pl.col("pass_touchdown") + pl.col("rush_touchdown")).alias("touchdown"),
             pl.lit(0.15).alias("epa"),
             pl.col("qb_dropback").alias("pass"),
             pl.lit(0.6).alias("xpass"),
-            pl.lit(0.0).alias("two_point_attempt"),
+            pl.lit(0.15).alias("qb_epa"),
             pl.lit("Sunny Temp: 68° F, Wind: NW 7 mph").alias("weather"),
             pl.col("home_team").alias("stadium"),
             pl.col("home_team").alias("game_stadium"),
@@ -1458,7 +1461,7 @@ def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(
         .row(0, named=True)
     )
     team_targets = _targets_a_game(season, config.played_weeks, "KC")
-    assert receiver["prior_played_games_l8"] == 8
+    assert receiver["prior_offense_games_l8"] == 8
     assert receiver["receiving_target_share_l8"] == pytest.approx(fake_league.RECEIVING_LINES["WR1"][0] / team_targets)
     assert receiver["draftkings_offense_points_l3"] is not None
     assert receiver["draftkings_offense_points_season"] is not None
@@ -1518,6 +1521,21 @@ def test_both_chart_eras_list_one_quarterback_running_back_and_tight_end_and_thr
     assert fullback.height > 0 and not fullback["is_listed_starter"].any()
 
 
+def test_a_game_at_a_neutral_site_is_a_home_game_for_neither_team(league_build: LeagueBuild):
+    """README: a row is a home game for its team when is_designated_home is true and is_neutral_site false, and
+    is_neutral_site is the same on every row of a game."""
+    case = fake_league.NEUTRAL_SITE
+    neutral_game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
+    team_rows = read_features(league_build.lake, "team_game_features")
+    at_home = team_rows.filter(pl.col("is_designated_home") & ~pl.col("is_neutral_site"))
+    other_games = {game.game_id for game in fake_league.schedule() if game.season >= 2016} - {neutral_game.game_id}
+    assert sorted(at_home["game_id"]) == sorted(other_games)
+    is_that_game = pl.col("game_id") == neutral_game.game_id
+    for features in (team_rows, read_features(league_build.lake, "player_game_features")):
+        assert features.filter(is_that_game).height > 0
+        assert features.select(pl.col("is_neutral_site").eq_missing(is_that_game).all()).item()
+
+
 def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(league_build: LeagueBuild):
     trade = fake_league.TRADE
     new_team_game = fake_league.games_by_team_week()[(trade["season"], trade["week"], trade["to"])]
@@ -1571,6 +1589,137 @@ def test_each_opponent_column_of_a_player_row_holds_one_unit(league_build: Leagu
     targets_filled = rows.group_by(position).agg(pl.col("opp_def_same_position_targets_allowed_per_game_l8").count())
     filled = dict(targets_filled.rows())
     assert filled["QB"] == 0 and min(filled["RB"], filled["WR"], filled["TE"]) > 0
+
+
+def _played_games_before(team: str, game: fake_league.Game, games: int) -> list[fake_league.Game]:
+    earlier = [
+        played
+        for played in fake_league.schedule()
+        if played.played and team in (played.home, played.away) and played.kickoff_utc < game.kickoff_utc
+    ]
+    return earlier[-games:]
+
+
+def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild):
+    """docs/SOURCE_INVENTORY.md, Terms: a play is a pass or a run that is not a two-point try; a red-zone pass attempt,
+    carry or target is not a sack, spike, kneel or two-point try; a dropback is a pass attempt, sack or scramble that
+    is not a two-point try, with its qb_epa as passing EPA; a sack rate divides by pass attempts plus sacks;
+    turnovers are interceptions thrown and fumbles lost on sacks, runs and receptions; and a player's windows hold
+    his offensive games. The game of TRIES_KNEEL_AND_SPIKE and SCRAMBLE has those plays in its play-by-play only,
+    and its other plays are the ones its box scores add up; its team stats also count FUMBLES_LOST's fumbles, a muffed
+    punt among them, and SPECIAL_TEAMS_ONLY's receiver plays it on special teams only."""
+    case = fake_league.TRIES_KNEEL_AND_SPIKE
+    fumbles, special_teams_only = fake_league.FUMBLES_LOST, fake_league.SPECIAL_TEAMS_ONLY
+    assert fake_league.SCRAMBLE == case == {key: fumbles[key] for key in case}
+    assert case == {key: special_teams_only[key] for key in case}
+    assert fumbles["muffed_punt"] > 0
+    team = case["team"]
+    game = fake_league.games_by_team_week()[(case["season"], case["week"], team)]
+    only_in_play_by_play = fake_league.plays_only_in_play_by_play(game, team)
+    scramble = tuple(play for play in only_in_play_by_play if play["qb_scramble"])
+    left_out = [play for play in only_in_play_by_play if not play["qb_scramble"]]
+    assert sorted(play["play_type"] for play in left_out) == ["pass", "qb_kneel", "qb_spike", "run"]
+    assert all(play["yardline_100"] <= 20 for play in left_out)
+    assert [play["yardline_100"] > 20 for play in scramble] == [True]
+
+    def counted_plays(window: list[fake_league.Game], offense: str) -> list[tuple[dict, ...]]:
+        return [
+            (*fake_league.team_game(played, offense).plays, *(scramble if (played, offense) == (game, team) else ()))
+            for played in window
+        ]
+
+    def next_game_of(of_team: str) -> fake_league.Game:
+        return fake_league.games_by_team_week()[(case["season"], case["week"] + 1, of_team)]
+
+    def rows_of_next_game(table_name: str, of_team: str) -> pl.DataFrame:
+        return read_features(league_build.lake, table_name).filter(
+            (pl.col("game_id") == next_game_of(of_team).game_id) & (pl.col("team") == of_team)
+        )
+
+    window = _played_games_before(team, next_game_of(team), 8)
+    assert window[-1] == game
+    counted = counted_plays(window, team)
+    box_score_passes = [
+        play for played in window for play in fake_league.team_game(played, team).plays if play["play_type"] == "pass"
+    ]
+
+    def a_game(is_counted: Callable[[dict], bool]) -> float:
+        return sum(sum(map(is_counted, game_plays)) for game_plays in counted) / len(counted)
+
+    def epa_per_dropback(games_plays: list[tuple[dict, ...]]) -> float:
+        dropbacks = [play for game_plays in games_plays for play in game_plays if play["qb_dropback"]]
+        return sum(play["qb_epa"] for play in dropbacks) / len(dropbacks)
+
+    plays = counted[-1]
+    neutral = [play for play in plays if 0.2 <= play["wp"] <= 0.8 and play["qtr"] <= 3]
+    sack_rate = sum(play["sack"] for play in box_score_passes) / len(box_score_passes)
+    interceptions = sum(fake_league.team_game(played, team).interceptions for played in window)
+    fumbles_lost_on_offense = fumbles["sack"] + fumbles["rushing"] + fumbles["receiving"]
+    roles = fake_league.roles_for(case["season"], case["week"], team)
+    quarterback, running_back, tight_end = roles["QB1"], roles["RB1"], roles["TE1"]
+    team_row = rows_of_next_game("team_game_features", team).row(0, named=True)
+    assert team_row["expected_starting_qb_id"] == quarterback
+    expected_team = {
+        "off_plays_per_game_season": len(plays),
+        "off_epa_per_play_season": sum(play["epa"] for play in plays) / len(plays),
+        "off_neutral_pass_rate_season": sum(play["play_type"] == "pass" for play in neutral) / len(neutral),
+        "off_redzone_plays_per_game_l8": a_game(lambda play: play["yardline_100"] <= 20),
+        "off_goalline_plays_per_game_l8": a_game(lambda play: play["yardline_100"] <= 5),
+        "off_dropbacks_per_game_season": sum(play["qb_dropback"] for play in plays),
+        "off_pass_epa_per_dropback_l8": epa_per_dropback(counted),
+        "off_sack_rate_suffered_l8": sack_rate,
+        "expected_qb_pass_epa_per_dropback_l8": epa_per_dropback(counted),
+        "expected_qb_sack_rate_l8": sack_rate,
+        "off_turnovers_per_game_l8": (interceptions + fumbles_lost_on_offense) / len(window),
+    }
+    assert {column: team_row[column] for column in expected_team} == pytest.approx(expected_team)
+
+    opponent = game.opponent_of(team)
+    allowed = [
+        counted_plays([played], played.opponent_of(opponent))[0]
+        for played in _played_games_before(opponent, next_game_of(opponent), 8)
+    ]
+    opponent_row = rows_of_next_game("team_game_features", opponent).row(0, named=True)
+    assert opponent_row["def_pass_epa_allowed_per_dropback_l8"] == pytest.approx(epa_per_dropback(allowed))
+
+    def opportunities(gsis_id: str, player_column: str, yardline: int) -> float:
+        return a_game(
+            lambda play: play[player_column] == gsis_id and not play["sack"] and play["yardline_100"] <= yardline
+        )
+
+    his_redzone_opportunities = opportunities(running_back, "rusher_player_id", 20) + opportunities(
+        running_back, "receiver_player_id", 20
+    )
+    expected_players = {
+        (quarterback, "redzone_pass_attempts_l8"): opportunities(quarterback, "passer_player_id", 20),
+        (quarterback, "inside_10_pass_attempts_l8"): opportunities(quarterback, "passer_player_id", 10),
+        (quarterback, "redzone_carries_l8"): opportunities(quarterback, "rusher_player_id", 20),
+        (quarterback, "passing_epa_per_dropback_l8"): epa_per_dropback(counted),
+        (running_back, "redzone_carries_l8"): opportunities(running_back, "rusher_player_id", 20),
+        (running_back, "goalline_carries_l8"): opportunities(running_back, "rusher_player_id", 5),
+        (tight_end, "redzone_targets_l8"): opportunities(tight_end, "receiver_player_id", 20),
+        (tight_end, "inside_10_targets_l8"): opportunities(tight_end, "receiver_player_id", 10),
+        (running_back, "team_redzone_opportunity_share_l8"): his_redzone_opportunities
+        / a_game(lambda play: not play["sack"] and play["yardline_100"] <= 20),
+    }
+    rows = {row["gsis_id"]: row for row in rows_of_next_game("player_game_features", team).iter_rows(named=True)}
+    assert {key: rows[key[0]][key[1]] for key in expected_players} == pytest.approx(expected_players)
+
+    his_rows = {
+        row["game_id"]: row
+        for row in read_features(league_build.lake, "player_game_features")
+        .filter(pl.col("gsis_id") == special_teams_only["player"])
+        .iter_rows(named=True)
+    }
+    in_that_game = his_rows[game.game_id]
+    assert (in_that_game["in_player_game"], in_that_game["target_played_offense_snap"]) == (True, False)
+    after_it = his_rows[next_game_of(team).game_id]
+    assert (
+        after_it["prior_offense_games_l8"],
+        after_it["prior_offense_games_season"],
+        after_it["offense_snaps_l1"],
+        after_it["prior_candidate_played_offense_rate_l8"],
+    ) == (0, 0, None, 0.0)
 
 
 def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiweek_build: LakeStore):
