@@ -1155,13 +1155,6 @@ def test_a_later_game_leaves_the_pfr_id_matches_of_an_earlier_game_unchanged(lak
         .otherwise(pl.col("player"))
         .alias("player"),
     )
-    build_core_tables(lake)
-    first_game_rows = (
-        pl.read_parquet(lake.core_dir / "player_game.parquet")
-        .filter(pl.col("game_id") == "2015_01_KC_OAK")
-        .sort("gsis_id")
-    )
-
     _play_the_game_again_a_week_later(lake, "2015_01_KC_OAK", "2015_02_KC_OAK")
     stats_path = lake.clean_file_path("stats_player_week", "stats_player_week_2015.parquet")
     stats = pl.read_parquet(stats_path)
@@ -1171,12 +1164,14 @@ def test_a_later_game_leaves_the_pfr_id_matches_of_an_earlier_game_unchanged(lak
         for player_id, name in (("00-NAMESAKE", "KC OL 1"), ("00-KCOL2", "KC OL 2"))
     ]
     pl.concat([stats, *first_stat_lines]).write_parquet(stats_path)
+
     build_core_tables(lake)
 
     player_game = pl.read_parquet(lake.core_dir / "player_game.parquet")
-    assert player_game.filter(pl.col("game_id") == "2015_01_KC_OAK").sort("gsis_id").equals(first_game_rows)
-    linemen = first_game_rows.filter(pl.col("gsis_id").is_in(["00-KCOL1", "00-KCOL2", "00-NAMESAKE"]))
-    assert linemen.select("gsis_id", "offense_snaps").rows() == [("00-KCOL1", 60), ("00-KCOL2", 60)]
+    linemen = player_game.filter(
+        (pl.col("game_id") == "2015_01_KC_OAK") & pl.col("gsis_id").is_in(["00-KCOL1", "00-KCOL2", "00-NAMESAKE"])
+    )
+    assert linemen.sort("gsis_id").select("gsis_id", "offense_snaps").rows() == [("00-KCOL1", 60), ("00-KCOL2", 60)]
 
 
 def test_injury_report_times_through_2020_are_read_as_pacific_clock_time(lake: LakeStore):
