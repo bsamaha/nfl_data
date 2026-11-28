@@ -1555,6 +1555,24 @@ def test_each_opponent_column_of_a_player_row_holds_one_unit(league_build: Leagu
     assert filled["QB"] == 0 and min(filled["RB"], filled["WR"], filled["TE"]) > 0
 
 
+def test_the_pass_rate_over_expected_adds_up_the_plays_of_the_last_8_games(league_build: LeagueBuild):
+    """README: off_pass_rate_over_expected_l8 is the share of plays a team dropped back on, less the share xpass
+    expected, over the plays of its last 8 played games. It once averaged each game's own figure, so a game of few
+    plays counted as much as one of many."""
+    played_games: dict[str, list[fake_league.Game]] = {team: [] for team in fake_league.TEAMS}
+    for game in fake_league.schedule():
+        if game.played:
+            played_games[game.home].append(game)
+            played_games[game.away].append(game)
+    team_rows = read_features(league_build.lake, "team_game_features")
+    expected = []
+    for team, kickoff_utc in team_rows.select("team", "kickoff_utc").iter_rows():
+        last_8 = [game for game in played_games[team] if game.kickoff_utc < kickoff_utc][-8:]
+        plays = [play for game in last_8 for play in fake_league.team_game(game, team).plays]
+        expected.append(sum(play["pass"] - play["xpass"] for play in plays) / len(plays))
+    assert team_rows["off_pass_rate_over_expected_l8"].to_list() == pytest.approx(expected, abs=1e-12)
+
+
 def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiweek_build: LakeStore):
     pf = read_features(multiweek_build, "player_game_features")
     kc_rb2_wk2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-KCRB2")).row(
