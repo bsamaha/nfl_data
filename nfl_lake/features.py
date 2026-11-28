@@ -1334,11 +1334,29 @@ def _stems_published_at_both(columns: Sequence[str], window: str, twin: str) -> 
     ]
 
 
+def _games_played_before_kickoff_sql(feature_rows: str, row_key: str, core_rows: str, counts: str) -> str:
+    return f"""(
+                SELECT feature_row.game_id, feature_row.{row_key},
+                       feature_row.{counts}_l3, feature_row.{counts}_l8, feature_row.{counts}_season,
+                       count(played.kickoff_utc) AS games_played_before,
+                       count(played.kickoff_utc) FILTER (WHERE played.season = feature_row.season)
+                           AS games_played_before_this_season
+                FROM {feature_rows} feature_row
+                LEFT JOIN (
+                    SELECT core_row.{row_key}, game.season, game.kickoff_utc
+                    FROM {core_rows} core_row
+                    JOIN core.game game USING (game_id)
+                    WHERE game.home_score IS NOT NULL AND game.season >= {_LOOKBACK_MIN_SEASON}
+                ) played ON played.{row_key} = feature_row.{row_key} AND played.kickoff_utc < feature_row.kickoff_utc
+                GROUP BY ALL
+            )"""
+
+
 def _windows_holding_the_same_games_differ_sql(
     team_features: str, team_columns: Sequence[str], player_features: str, player_columns: Sequence[str]
 ) -> str:
-    team = ("team_game_features", team_features, "team")
-    player = ("player_game_features", player_features, "gsis_id")
+    team = ("team_game_features", f"read_parquet('{team_features}')", "team")
+    player = ("player_game_features", f"read_parquet('{player_features}')", "gsis_id")
     later_game_weight = "pow(2, 1 / 4)"
 
     def two_game_ewma(stem: str) -> str:
@@ -1347,6 +1365,22 @@ def _windows_holding_the_same_games_differ_sql(
 
     usage_stems = _stems_published_at_both(player_columns, "_l1", "_ewma")
     rules = [
+        (
+            (table_name, _games_played_before_kickoff_sql(feature_rows, row_key, core_rows, counts), row_key),
+            "true",
+            f"{counts}_l3, _l8 and _season count the games played before kickoff",
+            [
+                (f"{counts}_l3", "least(3, games_played_before)"),
+                (f"{counts}_l8", "least(8, games_played_before)"),
+                (f"{counts}_season", "games_played_before_this_season"),
+            ],
+        )
+        for (table_name, feature_rows, row_key), core_rows, counts in (
+            (team, "core.team_game", "off_prior_games"),
+            (player, "core.player_game", "prior_played_games"),
+        )
+    ]
+    rules += [
         (
             table,
             f"{games_this_season} = {games}",
@@ -1384,7 +1418,7 @@ def _windows_holding_the_same_games_differ_sql(
             f"""
             SELECT '{table_name}' AS table_name, '{rule}' AS rule, game_id, {row_key} AS team_or_gsis_id,
                    list_filter([{differing}], lambda column_name: column_name IS NOT NULL) AS columns_that_differ
-            FROM read_parquet('{table}')
+            FROM {table}
             WHERE {rows}"""
         )
     return f"""
@@ -1909,6 +1943,11 @@ def build_feature_validation_checks(
             name="features_windows_hold_their_games",
             severity="error",
             description=(
+                "The windows hold the games their counts say: on each team_game_features row, off_prior_games_l3, "
+                "_l8 and _season are the last 3, the last 8 and the same season's of the team's core.team_game rows "
+                f"of games with a score in core.game, from {_LOOKBACK_MIN_SEASON} on, that kicked off before the "
+                "row's game, counted here from the core, and on each player_game_features row prior_played_games_l3, "
+                "_l8 and _season are the same of his core.player_game rows. "
                 "Two windows that hold the same games hold the same value (empty alike, and floats within "
                 f"{SAME_FLOAT_TOLERANCE} times the larger of 1 and their size), for every stem published at both: "
                 "on a team_game_features row whose team played 3 (8) games earlier that season "
