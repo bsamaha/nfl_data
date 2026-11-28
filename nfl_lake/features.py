@@ -2005,7 +2005,7 @@ def build_feature_validation_checks(
                 f"of games with a score in core.game, from {_LOOKBACK_MIN_SEASON} on, that kicked off before the "
                 "row's game, counted here from the core, and def_td_and_safety_events_per_game_l16 is the average of "
                 "the touchdowns a DraftKings DST scores plus the safeties over the last 16 of them, computed here from "
-                "the core, as every _l16 column of a team stem is taken over the same games; and on each "
+                "the core, as every _l16 window over the team's own games is taken over the same games; and on each "
                 "player_game_features row prior_played_games_l3, "
                 "_l8 and _season are the same of his core.player_game rows, and offense_snaps_ewma is the average of "
                 "their offense_snaps (0 when empty) over the last 16 of them, each weighing 2^(-1/4) times the one "
