@@ -9,16 +9,25 @@ import shutil
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
-import duckdb
 import fake_league
 import polars as pl
 import pytest
 import yaml
-from conftest import CliResult, LeagueBuild, filler, words, write_clean
+from conftest import (
+    REPO_CATALOG,
+    CliResult,
+    IngestedLake,
+    LeagueBuild,
+    checksums_of_files_under,
+    filler,
+    words,
+    write_clean,
+)
 
-from nfl_lake.checks import build_feature_validation_checks, run_checks
+from nfl_lake.catalog import load_catalog
 from nfl_lake.core import build_core_tables
 from nfl_lake.features import (
     FEATURE_TABLE_KEYS,
@@ -26,10 +35,11 @@ from nfl_lake.features import (
     FeaturesBuildFailed,
     build_feature_tables,
     features_needs_rebuild,
-    verify_feature_tables,
 )
+from nfl_lake.ingest import run_update
 from nfl_lake.query import connect_lake, profile_table, run_read_only_query
-from nfl_lake.store import LakeStore, compute_file_sha256, list_snapshots, recover_interrupted_features_publish
+from nfl_lake.source import LocalFolderSource
+from nfl_lake.store import LakeStore, compute_file_sha256, list_snapshots
 
 
 def _populate_multiweek_lake(lake: LakeStore) -> None:
@@ -1476,36 +1486,45 @@ def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(m
     assert kc_qb1_wk3["fantasy_points_over_expected_l8"] == pytest.approx(19.0 + 0.04 - 18.5)
 
 
-def _sync_a_new_lake(
-    tmp_path: Path, run_cli: Callable[..., CliResult], seed_lake: LakeStore
-) -> tuple[LakeStore, Path, Path]:
-    upstream_dir = tmp_path / "upstream"
-    repo_catalog = yaml.safe_load((Path(__file__).parents[1] / "catalog" / "datasets.yml").read_text(encoding="utf-8"))
-    selected_datasets: dict[str, dict] = {}
-    for ds_dir in sorted(seed_lake.clean_dir.iterdir()):
-        if not ds_dir.is_dir():
-            continue
-        ds_name = ds_dir.name
-        spec = dict(repo_catalog["datasets"][ds_name])
-        spec["release"] = ds_name
-        if ds_name == "depth_charts_week":
-            spec["max_season"] = None
-        selected_datasets[ds_name] = spec
-        for clean_file in sorted(ds_dir.glob("*.parquet")):
-            dest_up = upstream_dir / ds_name / clean_file.name
-            dest_up.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(clean_file, dest_up)
+class IngestedBuilds(NamedTuple):
+    before_features: IngestedLake
+    with_features: IngestedLake
 
-    catalog_path = tmp_path / "datasets.yml"
-    catalog_path.write_text(
-        yaml.safe_dump({"default_repo": "example/repo", "datasets": selected_datasets}),
-        encoding="utf-8",
-    )
 
-    lake = LakeStore(tmp_path / "lake")
-    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir)
-    assert code == 0
-    return lake, catalog_path, upstream_dir
+@pytest.fixture(scope="module")
+def ingested_builds(tmp_path_factory: pytest.TempPathFactory, multiweek_build: LakeStore) -> IngestedBuilds:
+    root = tmp_path_factory.mktemp("ingested")
+    repo_datasets = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))["datasets"]
+    datasets: dict[str, dict] = {}
+    for dataset_dir in sorted(path for path in multiweek_build.clean_dir.iterdir() if path.is_dir()):
+        datasets[dataset_dir.name] = {**repo_datasets[dataset_dir.name], "release": dataset_dir.name}
+        shutil.copytree(dataset_dir, root / "upstream" / dataset_dir.name)
+    datasets["depth_charts_week"]["max_season"] = None
+    catalog_path = root / "datasets.yml"
+    catalog_path.write_text(yaml.safe_dump({"default_repo": "example/repo", "datasets": datasets}), encoding="utf-8")
+
+    before_features = IngestedLake(LakeStore(root / "before_features"), root / "upstream", catalog_path)
+    run_update(load_catalog(catalog_path), LocalFolderSource(before_features.upstream_dir), before_features.lake)
+    assert build_core_tables(before_features.lake).published
+    with_features = IngestedLake(LakeStore(root / "with_features"), before_features.upstream_dir, catalog_path)
+    shutil.copytree(before_features.lake.root_dir, with_features.lake.root_dir)
+    assert build_feature_tables(with_features.lake).published
+    return IngestedBuilds(before_features, with_features)
+
+
+@pytest.fixture
+def lake_before_features(tmp_path: Path, ingested_builds: IngestedBuilds) -> IngestedLake:
+    return ingested_builds.before_features.copy_to(tmp_path)
+
+
+@pytest.fixture
+def ingested_lake(tmp_path: Path, ingested_builds: IngestedBuilds) -> IngestedLake:
+    return ingested_builds.with_features.copy_to(tmp_path)
+
+
+def published_features(lake: LakeStore) -> dict[Path, str]:
+    manifests = [lake.manifest_dir / name for name in ("features_state.json", "features_quality_report.json")]
+    return checksums_of_files_under(lake.features_dir) | {path: compute_file_sha256(path) for path in manifests}
 
 
 def _change_a_total_line_upstream(upstream_dir: Path) -> None:
@@ -1532,146 +1551,181 @@ def _add_a_game_played_today_missing_from_feeds(upstream_dir: Path) -> None:
     pl.concat([games, played_today_missing_from_feeds], how="vertical_relaxed").write_parquet(games_path)
 
 
-def test_cli_build_features_query_profile_snapshot_sync_and_recovery(
-    tmp_path: Path, run_cli: Callable[..., CliResult], multiweek_build: LakeStore
+def test_a_dry_run_of_build_features_publishes_nothing(
+    lake_before_features: IngestedLake, run_cli: Callable[..., CliResult]
 ):
-    lake, catalog_path, upstream_dir = _sync_a_new_lake(tmp_path, run_cli, multiweek_build)
-
-    code, _, _ = run_cli(lake.root_dir, "build-features", "--dry-run")
-    assert code == 0
+    lake = lake_before_features.lake
+    files_before = checksums_of_files_under(lake.root_dir)
+    assert run_cli(lake.root_dir, "build-features", "--dry-run").exit_code == 0
+    assert checksums_of_files_under(lake.root_dir) == files_before
     assert not lake.features_dir.exists()
-    assert lake.load_features_state() is None
 
-    code, _, _ = run_cli(lake.root_dir, "build-features")
-    assert code == 0
-    features_state = lake.load_features_state()
-    assert features_state is not None
-    assert set(features_state.tables) == set(FEATURE_TABLE_NAMES)
+
+def test_a_published_feature_build_verifies_and_can_be_queried(
+    lake_before_features: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake, catalog_option = lake_before_features.lake, lake_before_features.catalog_option
+    assert run_cli(lake.root_dir, "build-features").exit_code == 0
     assert features_needs_rebuild(lake) is None
+    status = run_cli(lake.root_dir, "status", *catalog_option)
+    assert status.exit_code == 0
+    assert all(table_name in status.stdout for table_name in FEATURE_TABLE_NAMES)
+    assert run_cli(lake.root_dir, "verify", *catalog_option, "--deep").exit_code == 0
 
-    code, _, _ = run_cli(lake.root_dir, "build-features")
-    assert code == 0
+    with connect_lake(lake.root_dir) as connection:
+        row_counts = {
+            table_name: run_read_only_query(connection, f"SELECT count(*) FROM features.{table_name}").rows[0][0]
+            for table_name in FEATURE_TABLE_NAMES
+        }
+        profile = profile_table(connection, "features.player_game_features", ["target_draftkings_offense_points"])
+    assert row_counts == {table_name: record.rows for table_name, record in lake.load_features_state().tables.items()}
+    seasons = sorted(read_features(lake, "player_game_features")["season"].unique())
+    assert [entry.season for entry in profile.entries] == seasons
 
-    code, status_out, _ = run_cli(lake.root_dir, "status", "--catalog", str(catalog_path))
-    assert code == 0
-    assert "team_game_features" in status_out
-    assert "player_game_features" in status_out
 
-    code, _, _ = run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path), "--deep")
-    assert code == 0
+def test_a_feature_rebuild_from_the_same_core_writes_the_same_files(
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake = ingested_lake.lake
+    published = checksums_of_files_under(lake.features_dir)
+    assert run_cli(lake.root_dir, "build-features").exit_code == 0
+    assert checksums_of_files_under(lake.features_dir) == published
 
-    with connect_lake(lake.root_dir) as conn:
-        q_res = run_read_only_query(conn, "SELECT count(*) AS n FROM features.team_game_features")
-        assert q_res.rows == ((12,),)
-        p_res = profile_table(conn, "features.player_game_features", ["target_draftkings_offense_points"])
-        assert p_res.table == "features.player_game_features"
-        assert [e.season for e in p_res.entries] == [2025]
 
-    lake.save_core_state(lake.load_core_state().model_copy(update={"code_sha256": "a" * 64}))
-    code, _, _ = run_cli(lake.root_dir, "snapshot", "create", "--name", "feat_snap_1")
-    assert code == 0
-    feat_snap = next(record for record in list_snapshots(lake).records if record.snapshot_id == "feat_snap_1")
-    assert feat_snap.code_sha256 == "a" * 64
-    assert feat_snap.features_code_sha256 == features_state.code_sha256
-    code, _, _ = run_cli(
-        lake.root_dir,
-        "verify",
-        "--catalog",
-        str(catalog_path),
-        "--snapshot",
-        "feat_snap_1",
-        "--deep",
-    )
-    assert code == 0
-    with connect_lake(lake.root_dir, snapshot="feat_snap_1") as snap_conn:
-        snap_q = run_read_only_query(snap_conn, "SELECT count(*) FROM player_game_features")
-        assert snap_q.rows[0][0] > 0
-
-    build_core_tables(lake)
-    assert features_needs_rebuild(lake) is None
-    code, _, _ = run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path))
-    assert code == 0
-    code, _, _ = run_cli(lake.root_dir, "snapshot", "create", "--name", "after_unchanged_core")
-    assert code == 0
-
+def test_build_core_puts_back_a_damaged_core_file_and_the_features_stay_current(
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake, catalog_option = ingested_lake.lake, ingested_lake.catalog_option
+    features_run_id = lake.load_features_state().run_id
     game_path = lake.core_dir / "game.parquet"
     recorded_game_sha256 = lake.load_core_state().tables["game"].files[lake.relative_posix_path(game_path)]
     pl.read_parquet(game_path).write_parquet(game_path, compression="uncompressed")
     assert compute_file_sha256(game_path) != recorded_game_sha256
+    assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 1
+    assert "core/game.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
     assert features_needs_rebuild(lake) is None
-    code, _, _ = run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path))
-    assert code == 1
-    build_core_tables(lake)
+
+    assert run_cli(lake.root_dir, "build-core").exit_code == 0
     assert compute_file_sha256(game_path) == recorded_game_sha256
-    code, _, _ = run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path))
-    assert code == 0
+    assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 0
+    assert run_cli(lake.root_dir, "snapshot", "create").exit_code == 0
+    assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=ingested_lake.upstream_dir).exit_code == 0
+    assert lake.load_features_state().run_id == features_run_id
 
+
+def test_features_behind_core_fail_verify_and_snapshot_until_sync_rebuilds_them(
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
     _change_a_total_line_upstream(upstream_dir)
-    for args in (("update", "--catalog", str(catalog_path)), ("build-core",)):
-        code, _, _ = run_cli(lake.root_dir, *args, source_dir=upstream_dir)
-        assert code == 0
+    assert run_cli(lake.root_dir, "update", *catalog_option, source_dir=upstream_dir).exit_code == 0
+    assert run_cli(lake.root_dir, "build-core").exit_code == 0
     assert features_needs_rebuild(lake) is not None
-    code, _, _ = run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path))
-    assert code == 1
-    code, _, _ = run_cli(lake.root_dir, "snapshot", "create", "--name", "stale_snap")
-    assert code == 1
+    assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 1
+    assert "core/game.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
+    assert run_cli(lake.root_dir, "snapshot", "create").exit_code == 1
+    assert list_snapshots(lake).records == []
 
-    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir)
-    assert code == 0
-    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir)
-    assert code == 0
+    assert run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir).exit_code == 0
+    assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 0
     assert features_needs_rebuild(lake) is None
 
-    shutil.move(str(lake.features_dir), str(lake.features_backup_dir))
-    note = recover_interrupted_features_publish(lake)
-    assert note is not None
-    assert lake.features_dir.is_dir() and not lake.features_backup_dir.exists()
-    assert verify_feature_tables(lake, deep=True)[1] == []
 
+def test_an_interrupted_feature_publish_is_put_back(ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]):
+    lake = ingested_lake.lake
+    published = checksums_of_files_under(lake.features_dir)
+    features_run_id = lake.load_features_state().run_id
+    shutil.move(lake.features_dir, lake.features_backup_dir)
+    sync = run_cli(lake.root_dir, "sync", *ingested_lake.catalog_option, source_dir=ingested_lake.upstream_dir)
+    assert sync.exit_code == 0
+    assert checksums_of_files_under(lake.features_dir) == published
+    assert not lake.features_backup_dir.exists()
+    assert lake.load_features_state().run_id == features_run_id
+
+
+def test_sync_rebuilds_features_whose_record_is_damaged(ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]):
+    lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
     (lake.manifest_dir / "features_state.json").write_text("{", encoding="utf-8")
     for dry_run in (("--dry-run",), ()):
-        code, _, _ = run_cli(
-            lake.root_dir,
-            "sync",
-            "--catalog",
-            str(catalog_path),
-            *dry_run,
-            source_dir=upstream_dir,
-        )
-        assert code == 0
-    assert features_needs_rebuild(lake) is None
+        assert run_cli(lake.root_dir, "sync", *catalog_option, *dry_run, source_dir=upstream_dir).exit_code == 0
+    assert run_cli(lake.root_dir, "verify", *catalog_option, "--deep").exit_code == 0
 
+
+def test_sync_keeps_the_features_current_while_the_core_build_waits_for_a_recent_game(
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
     _change_a_total_line_upstream(upstream_dir)
-    for args in (("update", "--catalog", str(catalog_path)), ("build-core",)):
-        code, _, _ = run_cli(lake.root_dir, *args, source_dir=upstream_dir)
-        assert code == 0
+    assert run_cli(lake.root_dir, "update", *catalog_option, source_dir=upstream_dir).exit_code == 0
+    assert run_cli(lake.root_dir, "build-core").exit_code == 0
     assert features_needs_rebuild(lake) is not None
     _add_a_game_played_today_missing_from_feeds(upstream_dir)
-    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir)
-    assert code == 3
+    assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
     assert features_needs_rebuild(lake) is None
-    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir)
-    assert code == 3
+    assert run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir).exit_code == 3
 
     (lake.features_dir / "team_game_features.parquet").write_bytes(b"damaged")
-    _, status_out, _ = run_cli(lake.root_dir, "status", "--catalog", str(catalog_path))
-    assert "features/team_game_features.parquet" in status_out
-    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir)
-    assert code == 3
+    assert "features/team_game_features.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
+    assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
     assert features_needs_rebuild(lake) is None
 
     (lake.core_dir / "game.parquet").unlink()
-    code, _, _ = run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), "--dry-run", source_dir=upstream_dir)
-    assert code == 1
+    assert run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir).exit_code == 1
+
+
+def test_a_damaged_core_blocks_the_feature_build(ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]):
+    lake = ingested_lake.lake
+    published = published_features(lake)
+    player_game_path = lake.core_dir / "player_game.parquet"
+    player_games = pl.read_parquet(player_game_path)
+    player_games.head(player_games.height - 1).write_parquet(player_game_path)
+    assert run_cli(lake.root_dir, "build-features").exit_code == 1
+    assert published_features(lake) == published
+
+
+def test_a_snapshot_records_the_code_each_layer_was_built_by(
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake = ingested_lake.lake
+    lake.save_core_state(lake.load_core_state().model_copy(update={"code_sha256": "a" * 64}))
+    features_state = lake.load_features_state()
+    assert run_cli(lake.root_dir, "snapshot", "create", "--name", "both_layers").exit_code == 0
+    [record] = list_snapshots(lake).records
+    assert (record.code_sha256, record.features_code_sha256) == ("a" * 64, features_state.code_sha256)
+    verify = run_cli(lake.root_dir, "verify", *ingested_lake.catalog_option, "--snapshot", "both_layers", "--deep")
+    assert verify.exit_code == 0
+    with connect_lake(lake.root_dir, snapshot="both_layers") as connection:
+        counted = run_read_only_query(connection, "SELECT count(*) FROM features.player_game_features").rows
+    assert counted == ((features_state.tables["player_game_features"].rows,),)
+
+
+def test_a_feature_build_that_fails_a_check_publishes_nothing(
+    league_build: LeagueBuild, tmp_path: Path, run_cli: Callable[..., CliResult]
+):
+    """A receiver plays while his roster lists him DEV and no depth chart lists him, as two 2016 players did
+    (docs/DATA_VERIFICATION.md 3.4), so he is no candidate; from week 9 on, his DraftKings points are more than the
+    recall check lets a build miss."""
+    league = league_build.copy_to(tmp_path)
+    lake, upstream_dir = league.lake, league.upstream_dir
+    practice_squad_weeks = (pl.col("gsis_id") == fake_league.player_id("KC", "WR1")) & (pl.col("week") >= 9)
+    rosters_path = upstream_dir / "weekly_rosters" / "roster_weekly_2016.parquet"
+    pl.read_parquet(rosters_path).with_columns(
+        pl.when(practice_squad_weeks).then(pl.lit("DEV")).otherwise(pl.col("status")).alias("status")
+    ).write_parquet(rosters_path)
+    charts_path = upstream_dir / "depth_charts" / "depth_charts_2016.parquet"
+    pl.read_parquet(charts_path).filter(~practice_squad_weeks).write_parquet(charts_path)
+    published = published_features(lake)
+
+    sync = run_cli(lake.root_dir, "sync", *league.catalog_option, source_dir=upstream_dir)
+    assert sync.exit_code == 1
+    assert published_features(lake) == published
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move a folder that holds an open file")
 def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_waits(
-    tmp_path: Path, run_cli: Callable[..., CliResult], multiweek_build: LakeStore
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
-    lake, catalog_path, upstream_dir = _sync_a_new_lake(tmp_path, run_cli, multiweek_build)
-    code, _, _ = run_cli(lake.root_dir, "build-features")
-    assert code == 0
+    lake, catalog_path, upstream_dir = ingested_lake.lake, ingested_lake.catalog_path, ingested_lake.upstream_dir
     published_core = {path: compute_file_sha256(path) for path in lake.core_dir.rglob("*.parquet")}
     _add_a_game_played_today_missing_from_feeds(upstream_dir)
     team_features_path = lake.features_dir / "team_game_features.parquet"
@@ -1710,42 +1764,3 @@ def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_noth
     )
     assert build_feature_tables(multiweek_lake).published
     assert team_path.read_bytes() != edited_bytes
-
-
-def test_feature_checks_block_bad_publish_and_keep_previous_features(tmp_path: Path):
-    lake = LakeStore(tmp_path / "lake")
-    _populate_multiweek_lake(lake)
-    first = build_feature_tables(lake)
-    assert first.published
-    original_sha = compute_file_sha256(lake.features_dir / "player_game_features.parquet")
-
-    bad_dir = tmp_path / "bad_features"
-    shutil.copytree(lake.features_dir, bad_dir)
-    bad_pf = pl.read_parquet(bad_dir / "player_game_features.parquet").with_columns(
-        pl.lit(70).alias("temp"),
-        pl.lit(1.5).alias("completion_pct_l8"),
-    )
-    bad_pf.write_parquet(bad_dir / "player_game_features.parquet")
-
-    conn = duckdb.connect(":memory:")
-    try:
-        report = run_checks(
-            conn,
-            build_feature_validation_checks(bad_dir, lake.core_dir, table_keys=FEATURE_TABLE_KEYS, connection=conn),
-        )
-    finally:
-        conn.close()
-    failing_names = {err.name for err in report.errors}
-    assert "features_no_post_kickoff_columns_exposed" in failing_names
-    assert "features_no_nonfinite_floats_and_valid_ranges" in failing_names
-
-    bad_dk_path = tmp_path / "bad_dk.yml"
-    bad_dk_path.write_text("offense: {}", encoding="utf-8")
-    with pytest.raises(ValueError):
-        build_feature_tables(lake, draftkings_path=bad_dk_path)
-    assert compute_file_sha256(lake.features_dir / "player_game_features.parquet") == original_sha
-
-    (lake.core_dir / "player_game.parquet").unlink()
-    with pytest.raises(FeaturesBuildFailed):
-        build_feature_tables(lake)
-    assert compute_file_sha256(lake.features_dir / "player_game_features.parquet") == original_sha

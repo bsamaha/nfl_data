@@ -1,11 +1,12 @@
-"""Shared fixtures: a fake nflverse on disk, an empty lake, the generated league built once, a catalog builder, a
-command runner and a clean-file writer.
+"""Shared fixtures: a fake nflverse on disk, an empty lake, the generated league built once with the upstream folder
+and catalog it was ingested from, a catalog builder, a command runner and a clean-file writer.
 
 The tests check what a run did: which files are on disk, what was fetched and published, which exit code came back.
 None of them matches the wording of a message, so each bad input has exactly one fault.
 """
 
 import os
+import shutil
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ import pytest
 import yaml
 from hypothesis import settings
 
-from nfl_lake.catalog import Catalog
+from nfl_lake.catalog import Catalog, load_catalog
 from nfl_lake.cli import main
 from nfl_lake.core import CoreBuildSummary, build_core_tables
 from nfl_lake.features import FeaturesBuildSummary, build_feature_tables
@@ -110,29 +111,46 @@ REPO_CATALOG = Path(__file__).parents[1] / "catalog" / "datasets.yml"
 
 
 @dataclass(frozen=True)
-class LeagueBuild:
+class IngestedLake:
     lake: LakeStore
+    upstream_dir: Path
+    catalog_path: Path
+
+    @property
+    def catalog_option(self) -> tuple[str, str]:
+        return ("--catalog", str(self.catalog_path))
+
+    def copy_to(self, dest_dir: Path) -> IngestedLake:
+        shutil.copytree(self.upstream_dir, dest_dir / "upstream")
+        shutil.copytree(self.lake.root_dir, dest_dir / "lake")
+        return IngestedLake(LakeStore(dest_dir / "lake"), dest_dir / "upstream", self.catalog_path)
+
+
+@dataclass(frozen=True)
+class LeagueBuild(IngestedLake):
     core: CoreBuildSummary
     features: FeaturesBuildSummary
 
 
-def _checksums_of_files_under(root_dir: Path) -> dict[Path, str]:
+def checksums_of_files_under(root_dir: Path) -> dict[Path, str]:
     return {path: compute_file_sha256(path) for path in sorted(root_dir.rglob("*")) if path.is_file()}
 
 
 @pytest.fixture(scope="session")
 def league_build(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LeagueBuild]:
     root = tmp_path_factory.mktemp("league")
-    fake_league.league_files().write_upstream(root / "upstream")
+    upstream_dir, catalog_path = root / "upstream", root / "datasets.yml"
+    fake_league.league_files().write_upstream(upstream_dir)
     catalog_spec = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))
     for dataset_name in fake_league.DATASETS_NOT_GENERATED:
         del catalog_spec["datasets"][dataset_name]
+    catalog_path.write_text(yaml.safe_dump(catalog_spec, sort_keys=False), encoding="utf-8")
     lake = LakeStore(root / "lake")
-    run_update(Catalog.model_validate(catalog_spec), LocalFolderSource(root / "upstream"), lake)
-    build = LeagueBuild(lake=lake, core=build_core_tables(lake), features=build_feature_tables(lake))
-    published = _checksums_of_files_under(lake.root_dir)
+    run_update(load_catalog(catalog_path), LocalFolderSource(upstream_dir), lake)
+    build = LeagueBuild(lake, upstream_dir, catalog_path, build_core_tables(lake), build_feature_tables(lake))
+    published = checksums_of_files_under(root)
     yield build
-    assert _checksums_of_files_under(lake.root_dir) == published, "a test wrote to the league every test shares"
+    assert checksums_of_files_under(root) == published, "a test wrote to the league every test shares"
 
 
 def make_catalog(**datasets: dict) -> Catalog:
