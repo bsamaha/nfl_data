@@ -2056,7 +2056,7 @@ def build_core_validation_checks(
             DataCheck(
                 name="core_play_ftn_coverage_since_2023",
                 severity="error",
-                description="From 2023 onward, games in clean/ftn_charting with 50+ eligible plays fill FTN play-action, hash, and QB location on every eligible play and read_thrown on every pass",
+                description="From 2023 onward, games in clean/ftn_charting fill FTN play-action, hash, and QB location on every eligible play and read_thrown on every pass",
                 query=f"""
                     WITH charted_games AS (
                         SELECT DISTINCT nflverse_game_id AS game_id
@@ -2073,13 +2073,10 @@ def build_core_validation_checks(
                     JOIN charted_games cg USING (game_id)
                     WHERE p.season >= 2023
                     GROUP BY p.season, p.game_id
-                    HAVING eligible_plays >= 50
-                       AND (
-                           with_pa != eligible_plays
-                           OR with_hash != eligible_plays
-                           OR with_qb_loc != eligible_plays
-                           OR with_read_thrown != pass_plays
-                       )
+                    HAVING with_pa != eligible_plays
+                        OR with_hash != eligible_plays
+                        OR with_qb_loc != eligible_plays
+                        OR with_read_thrown != pass_plays
                 """,
             )
         )

@@ -7,7 +7,6 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
 import polars as pl
@@ -18,6 +17,7 @@ from conftest import (
     STATS_DATASET_SPEC,
     STATS_FILE_ID,
     STATS_FILENAME,
+    CliResult,
     make_catalog,
     make_stats_frame,
 )
@@ -27,17 +27,6 @@ from nfl_lake.ingest import run_update
 from nfl_lake.store import LakeLocked, LakeStore
 
 CATALOG_COMMANDS = {"update", "sync", "status", "verify"}
-
-
-@dataclass(frozen=True)
-class CliResult:
-    exit_code: int
-    stdout: str
-    stderr: str
-
-    @property
-    def output(self) -> str:
-        return self.stdout + self.stderr
 
 
 @pytest.fixture

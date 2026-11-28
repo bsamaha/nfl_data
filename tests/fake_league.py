@@ -1,10 +1,13 @@
 """A generated 32-team league, written as the upstream nflverse files that `update` reads.
 
-Seasons 2015 and 2016 are complete: 17 weeks, with four teams on a bye in each of weeks 4-11. 2025 is in progress: weeks
-1-6 played, week 7 next, weeks 8 and 9 on the schedule, byes in weeks 5-9. Every week has a Thursday, an early and a
-late Sunday, a Sunday night and a Monday game. Rosters, injury reports and depth charts start in 2016, where the catalog
-starts ingesting rosters and charts. A team-week lists 16 skill players (3 QB, 4 RB, 6 WR, 3 TE), 5 linemen and 11
-defenders on its roster, and its chart lists every one of the skill players: a weekly chart in 2016, snapshots in 2025.
+Seasons 2015 and 2016 are complete: 17 weeks, with four teams on a bye in each of weeks 4-11. 2016 also has a
+postseason: four wild-card games in week 18, then two divisional games between their winners in week 19, so four teams
+play 18 games and their divisional rows average 17 games in a season window, more than the 16 that DuckDB adds up in
+window order (docs/DATA_VERIFICATION.md 3.4). 2025 is in progress: weeks 1-6 played, week 7 next, weeks 8 and 9 on the
+schedule, byes in weeks 5-9. Every regular-season week has a Thursday, an early and a late Sunday, a Sunday night and a
+Monday game. Rosters, injury reports and depth charts start in 2016, where the catalog starts ingesting rosters and
+charts. A team-week lists 16 skill players (3 QB, 4 RB, 6 WR, 3 TE), 5 linemen and 11 defenders on its roster, and its
+chart lists every one of the skill players: a weekly chart in 2016, snapshots in 2025.
 The defenders are on the field for every defensive snap and have no stat lines. Rosters cover the played weeks and the
 week in progress, never a bye. Box scores add up and equal the play-by-play sums, every 2016 injury report row has its
 time, every played team-game has a game status on its injury report, and FTN charts every play of every 2025 game
@@ -29,8 +32,8 @@ The cases, by the constant that names them:
 - GAME_DAY_INACTIVE: every team's fifth receiver is inactive in every week it plays.
 - POSITION_TODAY: a receiver on every roster, depth chart and snap count whom players.parquet and the stat lines list
   as a tight end, since upstream writes a player's position today into every season he played.
-- 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows the same DraftKings
-  points a game to wide receivers.
+- 2015 lookback: every 2015 wide receiver line is the same, so through 2015 every defense allows wide receivers
+  LOOKBACK_WR_POINTS_PER_GAME DraftKings points a game.
 
 Play EPA, expected pass rates and expected fantasy points are almost never exact binary fractions, and most DraftKings
 points are not either (2015's identical receiver lines are), so a float sum of three or more of them taken in another
@@ -58,6 +61,7 @@ TEAMS = (
 )
 DATASETS_NOT_GENERATED = ("pbp_participation",)
 LOOKBACK_SEASON = 2015
+LOOKBACK_WR_POINTS_PER_GAME = 36.0
 
 
 @dataclass(frozen=True)
@@ -67,16 +71,28 @@ class Season:
     played_weeks: int
     bye_weeks: range
     first_team_on_bye: int
+    postseason_rounds: tuple[str, ...] = ()
+
+    @property
+    def last_week(self) -> int:
+        return self.weeks + len(self.postseason_rounds)
 
     @property
     def roster_weeks(self) -> int:
         """The played weeks and the week in progress."""
-        return min(self.weeks, self.played_weeks + 1)
+        return min(self.last_week, self.played_weeks + 1)
 
 
 SEASONS = {
     2015: Season(date(2015, 9, 10), weeks=17, played_weeks=17, bye_weeks=range(4, 12), first_team_on_bye=0),
-    2016: Season(date(2016, 9, 8), weeks=17, played_weeks=17, bye_weeks=range(4, 12), first_team_on_bye=16),
+    2016: Season(
+        date(2016, 9, 8),
+        weeks=17,
+        played_weeks=19,
+        bye_weeks=range(4, 12),
+        first_team_on_bye=16,
+        postseason_rounds=("WC", "DIV"),
+    ),
     2025: Season(date(2025, 9, 4), weeks=9, played_weeks=6, bye_weeks=range(5, 10), first_team_on_bye=0),
 }
 FIRST_SEASON_WITH = {"rosters": 2016, "next_gen_stats": 2016, "expected_points": 2016, "pfr": 2018, "ftn": 2022}
@@ -113,6 +129,8 @@ SLOT_KICKOFFS = {
     "monday": (4, "20:15"),
 }
 SLOTS_BEFORE_EARLY = ("thursday", "night", "monday", "late", "late", "late")
+POSTSEASON_TEAMS = ("SEA", "GB", "DET", "NYG", "HOU", "LV", "DAL", "ATL")
+POSTSEASON_SLOTS = ("early", "late", "night", "monday")
 
 SKILL_ROLES = (
     *("QB1", "QB2", "QB3"),
@@ -279,6 +297,15 @@ class Game:
     def played(self) -> bool:
         return self.week <= SEASONS[self.season].played_weeks
 
+    @property
+    def game_type(self) -> str:
+        config = SEASONS[self.season]
+        return "REG" if self.week <= config.weeks else config.postseason_rounds[self.week - config.weeks - 1]
+
+    @property
+    def season_type(self) -> str:
+        return "REG" if self.game_type == "REG" else "POST"
+
     def opponent_of(self, team: str) -> str:
         return self.away if team == self.home else self.home
 
@@ -289,6 +316,24 @@ def teams_on_bye(season: int, week: int) -> frozenset[str]:
         return frozenset()
     first = config.first_team_on_bye + 4 * (week - config.bye_weeks.start)
     return frozenset(TEAMS[(first + offset) % len(TEAMS)] for offset in range(4))
+
+
+def _postseason(season: int, config: Season) -> list[Game]:
+    playing = list(POSTSEASON_TEAMS) if config.postseason_rounds else []
+    games: list[Game] = []
+    for week in range(config.weeks + 1, config.last_week + 1):
+        round_games = [
+            Game(season, week, home, away, slot)
+            for home, away, slot in zip(playing[0::2], playing[1::2], POSTSEASON_SLOTS, strict=False)
+        ]
+        games += round_games
+        playing = [_winner(game) for game in round_games]
+    return games
+
+
+def _winner(game: Game) -> str:
+    home_points, away_points = team_game(game, game.home).points, team_game(game, game.away).points
+    return game.home if home_points > away_points else game.away
 
 
 @functools.cache
@@ -309,6 +354,7 @@ def schedule() -> tuple[Game, ...]:
             for index in range(0, len(free), 2):
                 slot = open_slots.pop(0) if open_slots else "early"
                 games.append(Game(season, week, free[index], free[index + 1], slot))
+        games += _postseason(season, config)
     return tuple(sorted(games, key=lambda game: (game.kickoff_utc, game.game_id)))
 
 
@@ -903,7 +949,7 @@ def _schedule_frame() -> pl.DataFrame:
         row = {
             "game_id": game.game_id,
             "season": game.season,
-            "game_type": "REG",
+            "game_type": game.game_type,
             "week": game.week,
             "gameday": game.gameday.isoformat(),
             "weekday": game.gameday.strftime("%A"),
@@ -991,7 +1037,7 @@ def _player_stats_frame(sides: list[TeamGame]) -> pl.DataFrame:
                     "player_id": gsis_id,
                     "season": side.game.season,
                     "week": side.game.week,
-                    "season_type": "REG",
+                    "season_type": side.game.season_type,
                     "team": side.team,
                     "opponent_team": side.opponent,
                     "position": player.position_today,
@@ -1019,7 +1065,7 @@ def _team_stats_frame(sides: list[TeamGame]) -> pl.DataFrame:
                 "opponent_team": side.opponent,
                 "season": side.game.season,
                 "week": side.game.week,
-                "season_type": "REG",
+                "season_type": side.game.season_type,
                 **totals,
                 "fg_made": side.field_goals,
                 "fg_att": side.field_goals,
@@ -1039,7 +1085,7 @@ def _snap_frame(sides: list[TeamGame]) -> pl.DataFrame:
         {
             "game_id": side.game.game_id,
             "season": side.game.season,
-            "game_type": "REG",
+            "game_type": side.game.game_type,
             "week": side.game.week,
             "team": side.team,
             "opponent": side.opponent,
@@ -1078,7 +1124,7 @@ def _roster_frame(season: int, config: Season) -> pl.DataFrame:
                     {
                         "season": season,
                         "week": week,
-                        "game_type": "REG",
+                        "game_type": games_by_team_week()[(season, week, team)].game_type,
                         "team": team,
                         "gsis_id": gsis_id,
                         "espn_id": player.espn_id,
@@ -1115,7 +1161,7 @@ def _injury_frame(season: int, config: Season) -> pl.DataFrame:
                     {
                         "season": season,
                         "week": week,
-                        "game_type": "REG",
+                        "game_type": game.game_type,
                         "team": team,
                         "gsis_id": gsis_id,
                         "position": player.position,
@@ -1133,9 +1179,13 @@ def _injury_frame(season: int, config: Season) -> pl.DataFrame:
 
 
 def _weekly_chart_frame(season: int) -> pl.DataFrame:
+    config = SEASONS[season]
     rows = []
-    for week in range(1, SEASONS[season].weeks + 1):
+    for week in range(1, config.last_week + 1):
         for team in TEAMS:
+            game = games_by_team_week().get((season, week, team))
+            if week > config.weeks and game is None:
+                continue
             order = depth_order(season, week, team)
             slots = [("QB", order["QB"]), ("RB", order["RB"]), ("TE", order["TE"])]
             slots += [("LWR", order["WR"][0::2]), ("RWR", order["WR"][1::2]), ("FB", order.get("FB", []))]
@@ -1147,7 +1197,7 @@ def _weekly_chart_frame(season: int) -> pl.DataFrame:
                             "season": season,
                             "club_code": team,
                             "week": week,
-                            "game_type": "REG",
+                            "game_type": game.game_type if game else "REG",
                             "depth_team": str(depth),
                             "formation": "Offense",
                             "depth_position": depth_position,
@@ -1298,7 +1348,8 @@ def _next_gen_stats_frame(sides: list[TeamGame], kind: str) -> pl.DataFrame:
         gsis_id = side.roles[NEXT_GEN_STAT_ROLES[kind]]
         attempts = side.lines[gsis_id]["attempts"]
         rows.append(
-            {"season": side.game.season, "season_type": "REG", "week": side.game.week, "player_gsis_id": gsis_id}
+            {"season": side.game.season, "season_type": side.game.season_type, "week": side.game.week}
+            | {"player_gsis_id": gsis_id}
             | {"attempts": attempts, "aggressiveness": 15.3, "expected_completion_percentage": 64.2}
             | {"percent_attempts_gte_eight_defenders": 21.4, "percent_share_of_intended_air_yards": 31.6}
         )
