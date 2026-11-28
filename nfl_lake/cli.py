@@ -322,12 +322,18 @@ def _cmd_status(args: argparse.Namespace) -> None:
             print(f"  note: {note}")
         for error_message in last_run["errors"]:
             print(f"  ERROR {error_message}")
-    core_state = lake.load_core_state()
+    try:
+        core_state = lake.load_core_state()
+    except ValueError:
+        core_state = None
+    core_damage = find_core_damage(lake)
     if core_state is not None:
         _print_layer_tables("core", "core table", CORE_TABLE_NAMES, core_state)
-        core_damage = find_core_damage(lake)
-        if core_damage is not None:
-            print(f"core needs repair: {core_damage}; run build-core")
+    elif core_damage is not None:
+        print()
+    if core_damage is not None:
+        print(f"core needs repair: {core_damage}; run build-core")
+    if core_state is not None:
         changed_inputs = list_changed_clean_inputs(lake, core_state)
         if changed_inputs:
             print(
@@ -339,7 +345,10 @@ def _cmd_status(args: argparse.Namespace) -> None:
         _print_layer_quality(
             "core", core_state.run_id, lake.load_quality_report, lake.manifest_dir / "quality_report.json"
         )
-    features_state = lake.load_features_state()
+    try:
+        features_state = lake.load_features_state()
+    except ValueError:
+        features_state = None
     features_damage = find_features_damage(lake)
     if features_state is not None:
         _print_layer_tables("features", "feature table", FEATURE_TABLE_NAMES, features_state)
