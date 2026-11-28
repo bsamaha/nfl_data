@@ -1517,7 +1517,14 @@ def _differences_from_rebuilds_sql(
                         f"'built_value': CAST({built_value} AS VARCHAR), "
                         f"'rebuilt_value': CAST({rebuilt_value} AS VARCHAR)}} END"
                     )
-                which = f"'{rebuilt.week_label}' AS rebuilt_before, '{spec.name}' AS table_name, '{games}' AS games"
+                rows_compared = (
+                    f"(SELECT count(*) FROM (SELECT {key_list} FROM {built} WHERE {rows}) "
+                    f"JOIN (SELECT {key_list} FROM {rebuilt_table} WHERE {rows}) USING ({key_list}))"
+                )
+                which = (
+                    f"'{rebuilt.week_label}' AS rebuilt_before, '{spec.name}' AS table_name, '{games}' AS games, "
+                    f"{rows_compared} AS rows_compared"
+                )
                 parts.append(
                     f"""
                     SELECT {which}, cell.column_name, count(*) AS differing_rows, min(row_key) AS first_row,
@@ -1548,7 +1555,7 @@ def _differences_from_rebuilds_sql(
         if column not in emptied_by_the_rebuilds:
             parts.append(
                 f"""
-                SELECT NULL, 'core.game', 'not yet played', '{column}', count(*), min(game_id), NULL, NULL
+                SELECT NULL, 'core.game', 'not yet played', count(*), '{column}', count(*), min(game_id), NULL, NULL
                 FROM {games}
                 WHERE home_score IS NULL
                 HAVING count(*) > 0 AND count({quote_name(column)}) = 0"""
@@ -1943,7 +1950,8 @@ def build_feature_validation_checks(
                     "to another of its values), both tables equal this build exactly, on every column of the rows of "
                     "games before that week and on every column but the outcomes of that week's rows; and every "
                     "core.game column that is empty on all games not yet played is one the rebuilds hide. Rows are "
-                    "the columns that differ, the rows in one build only, and such core.game columns"
+                    "the columns that differ, the rows in one build only, and such core.game columns, each with the "
+                    "number of rows the two builds compared (for a core.game column, the games not yet played)"
                 ),
                 query=_differences_from_rebuilds_sql(connection, features_dir, core_dir, rebuilt_before_kickoff),
             )
