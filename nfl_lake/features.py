@@ -17,6 +17,7 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 import duckdb
 
@@ -132,6 +133,159 @@ def _recent_games_weighted_average_sql(value: str) -> str:
         f"sum({value} * {weight_halving_every_four_games_back}) OVER w16"
         f" / NULLIF(sum({weight_halving_every_four_games_back}) OVER w16, 0)"
     )
+
+
+_ROLLING_WINDOWS = {"l3": "w3", "l8": "w8", "l16": "w16"}
+
+
+class _WindowedStat(NamedTuple):
+    stem: str
+    value: str
+    windows: tuple[str, ...]
+    per: str | None = None
+    aggregate: str = "avg"
+
+
+def _over_window(aggregate: str, value: str, window: str) -> str:
+    if window == "season":
+        # DuckDB adds up a window frame of over 16 rows in an order that changes with the thread count and other rows,
+        # so a season window aggregates a list of its frame in game order (docs/DATA_VERIFICATION.md 3.4).
+        return f"list_{aggregate}(list({value} ORDER BY kickoff_utc, game_id) OVER ws)"
+    return f"{aggregate}({value}) OVER {_ROLLING_WINDOWS[window]}"
+
+
+def _windowed_stat_sql(stat: _WindowedStat, window: str) -> str:
+    if stat.per is not None:
+        per_where_value_known = f"CASE WHEN {stat.value} IS NOT NULL THEN {stat.per} ELSE 0 END"
+        return (
+            f"{_over_window('sum', stat.value, window)}"
+            f" / NULLIF({_over_window('sum', per_where_value_known, window)}, 0)"
+        )
+    if window == "l1":
+        return stat.value
+    if window == "ewma":
+        return _recent_games_weighted_average_sql(stat.value)
+    windowed = _over_window(stat.aggregate, stat.value, window)
+    return f"CAST({windowed} AS INTEGER)" if stat.aggregate == "count" else windowed
+
+
+def _rolling_window_selects(stats: tuple[_WindowedStat, ...]) -> str:
+    return ",\n                ".join(
+        f"{_windowed_stat_sql(stat, window)} AS {stat.stem}_{window}"
+        for stat in stats
+        for window in stat.windows
+        if window != "season"
+    )
+
+
+def _season_window_selects(stats: tuple[_WindowedStat, ...]) -> str:
+    return ",\n                ".join(
+        f"{_windowed_stat_sql(stat, 'season')} AS {stat.stem}_season" for stat in stats if "season" in stat.windows
+    )
+
+
+def _window_columns(stats: tuple[_WindowedStat, ...], *, rolling: str, season: str) -> str:
+    columns = []
+    for stat in stats:
+        for window in stat.windows:
+            column = f"{season if window == 'season' else rolling}.{stat.stem}_{window}"
+            columns.append(f"coalesce({column}, 0) AS {stat.stem}_{window}" if stat.aggregate == "count" else column)
+    return ",\n                ".join(columns)
+
+
+_TEAM_WINDOWED_STATS = (
+    _WindowedStat("off_plays_per_game", "off_plays", ("l3", "l8", "season")),
+    _WindowedStat("off_neutral_pass_rate", "neutral_pass_plays", ("l3", "l8", "season"), per="neutral_scrimmage_plays"),
+    _WindowedStat("off_pass_rate_over_expected", "pass_oe_avg", ("l8",)),
+    _WindowedStat("off_dropbacks_per_game", "off_dropbacks", ("l3", "l8", "season")),
+    _WindowedStat("off_carries_per_game", "off_carries", ("l3", "l8", "season")),
+    _WindowedStat("off_redzone_plays_per_game", "off_rz20_plays", ("l8",)),
+    _WindowedStat("off_goalline_plays_per_game", "off_gl5_plays", ("l8",)),
+    _WindowedStat("off_epa_per_play", "off_epa_per_play", ("l3", "l8", "season")),
+    _WindowedStat("off_pass_epa_per_dropback", "off_pass_epa_sum", ("l8",), per="off_dropbacks"),
+    _WindowedStat("off_rush_epa_per_carry", "off_rush_epa_sum", ("l8",), per="off_carries"),
+    _WindowedStat("off_points_per_game", "off_points", ("l3", "l8", "season")),
+    _WindowedStat("off_sack_rate_suffered", "off_sacks_suffered", ("l3", "l8", "season"), per="off_dropbacks"),
+    _WindowedStat("off_pressure_rate_allowed", "off_pressured_passes", ("l8",), per="off_charted_pressure_passes"),
+    _WindowedStat("off_interception_rate_thrown", "off_interceptions", ("l8",), per="off_attempts"),
+    _WindowedStat("off_turnovers_per_game", "off_turnovers", ("l8",)),
+    _WindowedStat("def_draftkings_dst_points_per_game", "def_dk_dst_points", ("l3", "l8", "season")),
+    _WindowedStat("def_points_allowed_excluding_offense_per_game", "def_pa_excl_off", ("l3", "l8", "season")),
+    _WindowedStat("def_sacks_per_game", "def_sacks", ("l3", "l8", "season")),
+    _WindowedStat("def_sack_rate_forced", "def_sacks", ("l8", "season"), per="opp_dropbacks_faced"),
+    _WindowedStat("def_pressure_rate_forced", "def_pressures_forced", ("l8",), per="def_charted_pressure_passes"),
+    _WindowedStat("def_interceptions_per_game", "def_interceptions", ("l8",)),
+    _WindowedStat("def_fumble_recoveries_per_game", "def_fumble_recoveries", ("l8",)),
+    _WindowedStat("def_takeaways_per_game", "def_takeaways", ("l3", "l8", "season")),
+    _WindowedStat("def_td_and_safety_events_per_game", "def_td_and_safety_events", ("l16",)),
+    _WindowedStat("def_epa_per_play_allowed", "def_epa_per_play_allowed", ("l3", "l8", "season")),
+    _WindowedStat("def_pass_epa_allowed", "def_pass_epa_allowed_sum", ("l8",), per="opp_dropbacks_faced"),
+    _WindowedStat("def_rush_epa_allowed", "def_rush_epa_allowed_sum", ("l8",), per="opp_carries_faced"),
+    _WindowedStat("def_redzone_td_rate_allowed", "def_rz20_tds_allowed", ("l8",), per="def_rz20_plays_faced"),
+    _WindowedStat("def_qb_draftkings_points_allowed_per_game", "def_qb_dk_allowed", ("l8", "season")),
+    _WindowedStat("def_rb_draftkings_points_allowed_per_game", "def_rb_dk_allowed", ("l8", "season")),
+    _WindowedStat("def_rb_rushing_yards_allowed_per_game", "def_rb_rush_yds_allowed", ("l8",)),
+    _WindowedStat("def_rb_targets_allowed_per_game", "def_rb_targets_allowed", ("l8",)),
+    _WindowedStat("def_wr_draftkings_points_allowed_per_game", "def_wr_dk_allowed", ("l8", "season")),
+    _WindowedStat("def_wr_targets_allowed_per_game", "def_wr_targets_allowed", ("l8",)),
+    _WindowedStat("def_te_draftkings_points_allowed_per_game", "def_te_dk_allowed", ("l8", "season")),
+    _WindowedStat("def_te_targets_allowed_per_game", "def_te_targets_allowed", ("l8",)),
+)
+_PLAYER_WINDOWED_STATS = (
+    _WindowedStat("offense_snaps", "offense_snaps", ("l1", "l3", "l8", "season")),
+    _WindowedStat("offense_pct", "offense_pct", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("pass_attempts", "pass_attempts", ("l1", "l3", "l8", "season")),
+    _WindowedStat("completions", "completions", ("l8",)),
+    _WindowedStat("completion_pct", "completions", ("l8",), per="pass_attempts"),
+    _WindowedStat("passing_yards", "passing_yards", ("l3", "l8", "season")),
+    _WindowedStat("yards_per_attempt", "passing_yards", ("l8",), per="pass_attempts"),
+    _WindowedStat("passing_tds", "passing_tds", ("l8",)),
+    _WindowedStat("passing_interceptions", "passing_interceptions", ("l8",)),
+    _WindowedStat("passing_air_yards", "passing_air_yards", ("l8",)),
+    _WindowedStat("passing_epa_per_dropback", "passing_epa", ("l8",), per="dropbacks"),
+    _WindowedStat("passing_cpoe", "passing_cpoe * pass_attempts", ("l8",), per="pass_attempts"),
+    _WindowedStat("carries", "carries", ("l1", "l3", "l8", "season")),
+    _WindowedStat("team_carry_share", "coalesce(team_carry_share, 0.0)", ("l3", "l8", "season")),
+    _WindowedStat("rushing_yards", "rushing_yards", ("l3", "l8", "season")),
+    _WindowedStat("yards_per_carry", "rushing_yards", ("l8",), per="carries"),
+    _WindowedStat("rushing_tds", "rushing_tds", ("l8",)),
+    _WindowedStat("rushing_epa_per_carry", "rushing_epa", ("l8",), per="carries"),
+    _WindowedStat("targets", "targets", ("l1", "l3", "l8", "season")),
+    _WindowedStat("receiving_target_share", "coalesce(target_share, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("receptions", "receptions", ("l3", "l8", "season")),
+    _WindowedStat("catch_rate", "receptions", ("l8",), per="targets"),
+    _WindowedStat("receiving_yards", "receiving_yards", ("l3", "l8", "season")),
+    _WindowedStat("yards_per_target", "receiving_yards", ("l8",), per="targets"),
+    _WindowedStat("air_yards_share", "coalesce(air_yards_share, 0.0)", ("l8",)),
+    _WindowedStat("wopr", "coalesce(wopr, 0.0)", ("l8",)),
+    _WindowedStat("receiving_tds", "receiving_tds", ("l8",)),
+    _WindowedStat("receiving_epa_per_target", "receiving_epa", ("l8",), per="targets"),
+    _WindowedStat("rz20_pass_attempts", "rz20_pass_att", ("l8",)),
+    _WindowedStat("rz10_pass_attempts", "rz10_pass_att", ("l8",)),
+    _WindowedStat("rz20_carries", "rz20_carries", ("l8",)),
+    _WindowedStat("rz5_carries", "rz5_carries", ("l8",)),
+    _WindowedStat("rz20_targets", "rz20_targets", ("l8",)),
+    _WindowedStat("rz10_targets", "rz10_targets", ("l8",)),
+    _WindowedStat("team_rz20_opportunity_share", "rz20_skill_opps", ("l8",), per="team_rz20_opps"),
+    _WindowedStat("prior_exp_fp_games", "expected_total_fp", ("l8",), aggregate="count"),
+    _WindowedStat("expected_total_fantasy_points", "expected_total_fp", ("l3", "l8")),
+    _WindowedStat("expected_receptions", "expected_receptions", ("l8",)),
+    _WindowedStat("expected_total_touchdowns", "expected_total_td", ("l8",)),
+    _WindowedStat("fantasy_points_over_expected", "fp_over_expected", ("l8",)),
+    _WindowedStat("ngs_pass_aggressiveness", "ngs_pass_aggressiveness", ("l8",)),
+    _WindowedStat("ngs_rush_ryoe_per_att", "ngs_rush_ryoe_per_att", ("l8",)),
+    _WindowedStat("ngs_rec_avg_separation", "ngs_rec_avg_separation", ("l8",)),
+    _WindowedStat("ngs_rec_yac_above_expectation", "ngs_rec_yac_above_expectation", ("l8",)),
+    _WindowedStat("pfr_pass_pressured_pct", "pfr_pass_pressured_pct", ("l8",)),
+    _WindowedStat("pfr_rush_yac_per_att", "pfr_rush_yac_per_att", ("l8",)),
+    _WindowedStat("pfr_rec_drop_pct", "pfr_rec_drop_pct", ("l8",)),
+    _WindowedStat("draftkings_offense_points", "dk_offense_points", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("draftkings_offense_points_std", "dk_offense_points", ("l8",), aggregate="stddev_samp"),
+    _WindowedStat("draftkings_offense_points_max", "dk_offense_points", ("l8",), aggregate="max"),
+    _WindowedStat("hit_300_pass_yd_rate", "hit_300_pass", ("l16",)),
+    _WindowedStat("hit_100_rush_yd_rate", "hit_100_rush", ("l16",)),
+    _WindowedStat("hit_100_rec_yd_rate", "hit_100_rec", ("l16",)),
+)
 
 
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
@@ -373,58 +527,7 @@ def _build_team_game_features_table(
                 played_actual_qb_id AS last_played_qb_id,
                 CAST(count(*) OVER w3 AS INTEGER) AS off_prior_games_l3,
                 CAST(count(*) OVER w8 AS INTEGER) AS off_prior_games_l8,
-                avg(off_plays) OVER w3 AS off_plays_per_game_l3,
-                avg(off_plays) OVER w8 AS off_plays_per_game_l8,
-                sum(neutral_pass_plays) OVER w3 / NULLIF(sum(neutral_scrimmage_plays) OVER w3, 0) AS off_neutral_pass_rate_l3,
-                sum(neutral_pass_plays) OVER w8 / NULLIF(sum(neutral_scrimmage_plays) OVER w8, 0) AS off_neutral_pass_rate_l8,
-                avg(pass_oe_avg) OVER w8 AS off_pass_rate_over_expected_l8,
-                avg(off_dropbacks) OVER w3 AS off_dropbacks_per_game_l3,
-                avg(off_dropbacks) OVER w8 AS off_dropbacks_per_game_l8,
-                avg(off_carries) OVER w3 AS off_carries_per_game_l3,
-                avg(off_carries) OVER w8 AS off_carries_per_game_l8,
-                avg(off_rz20_plays) OVER w8 AS off_redzone_plays_per_game_l8,
-                avg(off_gl5_plays) OVER w8 AS off_goalline_plays_per_game_l8,
-                avg(off_epa_per_play) OVER w3 AS off_epa_per_play_l3,
-                avg(off_epa_per_play) OVER w8 AS off_epa_per_play_l8,
-                sum(off_pass_epa_sum) OVER w8 / NULLIF(sum(CASE WHEN off_pass_epa_sum IS NOT NULL THEN off_dropbacks ELSE 0 END) OVER w8, 0)
-                    AS off_pass_epa_per_dropback_l8,
-                sum(off_rush_epa_sum) OVER w8 / NULLIF(sum(CASE WHEN off_rush_epa_sum IS NOT NULL THEN off_carries ELSE 0 END) OVER w8, 0)
-                    AS off_rush_epa_per_carry_l8,
-                avg(off_points) OVER w3 AS off_points_per_game_l3,
-                avg(off_points) OVER w8 AS off_points_per_game_l8,
-                sum(off_sacks_suffered) OVER w3 / NULLIF(sum(off_dropbacks) OVER w3, 0) AS off_sack_rate_suffered_l3,
-                sum(off_sacks_suffered) OVER w8 / NULLIF(sum(off_dropbacks) OVER w8, 0) AS off_sack_rate_suffered_l8,
-                sum(off_pressured_passes) OVER w8 / NULLIF(sum(off_charted_pressure_passes) OVER w8, 0) AS off_pressure_rate_allowed_l8,
-                sum(off_interceptions) OVER w8 / NULLIF(sum(off_attempts) OVER w8, 0) AS off_interception_rate_thrown_l8,
-                avg(off_turnovers) OVER w8 AS off_turnovers_per_game_l8,
-                avg(def_dk_dst_points) OVER w3 AS def_draftkings_dst_points_per_game_l3,
-                avg(def_dk_dst_points) OVER w8 AS def_draftkings_dst_points_per_game_l8,
-                avg(def_pa_excl_off) OVER w3 AS def_points_allowed_excluding_offense_per_game_l3,
-                avg(def_pa_excl_off) OVER w8 AS def_points_allowed_excluding_offense_per_game_l8,
-                avg(def_sacks) OVER w3 AS def_sacks_per_game_l3,
-                avg(def_sacks) OVER w8 AS def_sacks_per_game_l8,
-                sum(def_sacks) OVER w8 / NULLIF(sum(opp_dropbacks_faced) OVER w8, 0) AS def_sack_rate_forced_l8,
-                sum(def_pressures_forced) OVER w8 / NULLIF(sum(def_charted_pressure_passes) OVER w8, 0) AS def_pressure_rate_forced_l8,
-                avg(def_interceptions) OVER w8 AS def_interceptions_per_game_l8,
-                avg(def_fumble_recoveries) OVER w8 AS def_fumble_recoveries_per_game_l8,
-                avg(def_takeaways) OVER w3 AS def_takeaways_per_game_l3,
-                avg(def_takeaways) OVER w8 AS def_takeaways_per_game_l8,
-                avg(def_td_and_safety_events) OVER w16 AS def_td_and_safety_events_per_game_l16,
-                avg(def_epa_per_play_allowed) OVER w3 AS def_epa_per_play_allowed_l3,
-                avg(def_epa_per_play_allowed) OVER w8 AS def_epa_per_play_allowed_l8,
-                sum(def_pass_epa_allowed_sum) OVER w8 / NULLIF(sum(CASE WHEN def_pass_epa_allowed_sum IS NOT NULL THEN opp_dropbacks_faced ELSE 0 END) OVER w8, 0)
-                    AS def_pass_epa_allowed_l8,
-                sum(def_rush_epa_allowed_sum) OVER w8 / NULLIF(sum(CASE WHEN def_rush_epa_allowed_sum IS NOT NULL THEN opp_carries_faced ELSE 0 END) OVER w8, 0)
-                    AS def_rush_epa_allowed_l8,
-                sum(def_rz20_tds_allowed) OVER w8 / NULLIF(sum(def_rz20_plays_faced) OVER w8, 0) AS def_redzone_td_rate_allowed_l8,
-                avg(def_qb_dk_allowed) OVER w8 AS def_qb_draftkings_points_allowed_per_game_l8,
-                avg(def_rb_dk_allowed) OVER w8 AS def_rb_draftkings_points_allowed_per_game_l8,
-                avg(def_rb_rush_yds_allowed) OVER w8 AS def_rb_rushing_yards_allowed_per_game_l8,
-                avg(def_rb_targets_allowed) OVER w8 AS def_rb_targets_allowed_per_game_l8,
-                avg(def_wr_dk_allowed) OVER w8 AS def_wr_draftkings_points_allowed_per_game_l8,
-                avg(def_wr_targets_allowed) OVER w8 AS def_wr_targets_allowed_per_game_l8,
-                avg(def_te_dk_allowed) OVER w8 AS def_te_draftkings_points_allowed_per_game_l8,
-                avg(def_te_targets_allowed) OVER w8 AS def_te_targets_allowed_per_game_l8
+                {_rolling_window_selects(_TEAM_WINDOWED_STATS)}
             FROM played_team_stats
             WINDOW
                 w3 AS (PARTITION BY team ORDER BY kickoff_utc, game_id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),
@@ -432,30 +535,12 @@ def _build_team_game_features_table(
                 w16 AS (PARTITION BY team ORDER BY kickoff_utc, game_id ROWS BETWEEN 15 PRECEDING AND CURRENT ROW)
         ),
         team_rolling_season AS (
-            -- DuckDB's avg() OVER, ORDER BY inside or not, adds a frame of over 16 rows in an order that changes with
-            -- the thread count and other rows, so these average a list in game order (docs/DATA_VERIFICATION.md 3.4).
             SELECT
                 team,
                 season,
                 kickoff_utc,
                 CAST(count(*) OVER ws AS INTEGER) AS off_prior_games_season,
-                list_avg(list(off_plays ORDER BY kickoff_utc, game_id) OVER ws) AS off_plays_per_game_season,
-                sum(neutral_pass_plays) OVER ws / NULLIF(sum(neutral_scrimmage_plays) OVER ws, 0) AS off_neutral_pass_rate_season,
-                list_avg(list(off_dropbacks ORDER BY kickoff_utc, game_id) OVER ws) AS off_dropbacks_per_game_season,
-                list_avg(list(off_carries ORDER BY kickoff_utc, game_id) OVER ws) AS off_carries_per_game_season,
-                list_avg(list(off_epa_per_play ORDER BY kickoff_utc, game_id) OVER ws) AS off_epa_per_play_season,
-                list_avg(list(off_points ORDER BY kickoff_utc, game_id) OVER ws) AS off_points_per_game_season,
-                sum(off_sacks_suffered) OVER ws / NULLIF(sum(off_dropbacks) OVER ws, 0) AS off_sack_rate_suffered_season,
-                list_avg(list(def_dk_dst_points ORDER BY kickoff_utc, game_id) OVER ws) AS def_draftkings_dst_points_per_game_season,
-                list_avg(list(def_pa_excl_off ORDER BY kickoff_utc, game_id) OVER ws) AS def_points_allowed_excluding_offense_per_game_season,
-                list_avg(list(def_sacks ORDER BY kickoff_utc, game_id) OVER ws) AS def_sacks_per_game_season,
-                sum(def_sacks) OVER ws / NULLIF(sum(opp_dropbacks_faced) OVER ws, 0) AS def_sack_rate_forced_season,
-                list_avg(list(def_takeaways ORDER BY kickoff_utc, game_id) OVER ws) AS def_takeaways_per_game_season,
-                list_avg(list(def_epa_per_play_allowed ORDER BY kickoff_utc, game_id) OVER ws) AS def_epa_per_play_allowed_season,
-                list_avg(list(def_qb_dk_allowed ORDER BY kickoff_utc, game_id) OVER ws) AS def_qb_draftkings_points_allowed_per_game_season,
-                list_avg(list(def_rb_dk_allowed ORDER BY kickoff_utc, game_id) OVER ws) AS def_rb_draftkings_points_allowed_per_game_season,
-                list_avg(list(def_wr_dk_allowed ORDER BY kickoff_utc, game_id) OVER ws) AS def_wr_draftkings_points_allowed_per_game_season,
-                list_avg(list(def_te_dk_allowed ORDER BY kickoff_utc, game_id) OVER ws) AS def_te_draftkings_points_allowed_per_game_season
+                {_season_window_selects(_TEAM_WINDOWED_STATS)}
             FROM played_team_stats
             WINDOW ws AS (PARTITION BY team, season ORDER BY kickoff_utc, game_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
         ),
@@ -497,71 +582,7 @@ def _build_team_game_features_table(
                 coalesce(tc.off_prior_games_l3, 0) AS off_prior_games_l3,
                 coalesce(tc.off_prior_games_l8, 0) AS off_prior_games_l8,
                 coalesce(ts.off_prior_games_season, 0) AS off_prior_games_season,
-                tc.off_plays_per_game_l3,
-                tc.off_plays_per_game_l8,
-                ts.off_plays_per_game_season,
-                tc.off_neutral_pass_rate_l3,
-                tc.off_neutral_pass_rate_l8,
-                ts.off_neutral_pass_rate_season,
-                tc.off_pass_rate_over_expected_l8,
-                tc.off_dropbacks_per_game_l3,
-                tc.off_dropbacks_per_game_l8,
-                ts.off_dropbacks_per_game_season,
-                tc.off_carries_per_game_l3,
-                tc.off_carries_per_game_l8,
-                ts.off_carries_per_game_season,
-                tc.off_redzone_plays_per_game_l8,
-                tc.off_goalline_plays_per_game_l8,
-                tc.off_epa_per_play_l3,
-                tc.off_epa_per_play_l8,
-                ts.off_epa_per_play_season,
-                tc.off_pass_epa_per_dropback_l8,
-                tc.off_rush_epa_per_carry_l8,
-                tc.off_points_per_game_l3,
-                tc.off_points_per_game_l8,
-                ts.off_points_per_game_season,
-                tc.off_sack_rate_suffered_l3,
-                tc.off_sack_rate_suffered_l8,
-                ts.off_sack_rate_suffered_season,
-                tc.off_pressure_rate_allowed_l8,
-                tc.off_interception_rate_thrown_l8,
-                tc.off_turnovers_per_game_l8,
-                tc.def_draftkings_dst_points_per_game_l3,
-                tc.def_draftkings_dst_points_per_game_l8,
-                ts.def_draftkings_dst_points_per_game_season,
-                tc.def_points_allowed_excluding_offense_per_game_l3,
-                tc.def_points_allowed_excluding_offense_per_game_l8,
-                ts.def_points_allowed_excluding_offense_per_game_season,
-                tc.def_sacks_per_game_l3,
-                tc.def_sacks_per_game_l8,
-                ts.def_sacks_per_game_season,
-                tc.def_sack_rate_forced_l8,
-                ts.def_sack_rate_forced_season,
-                tc.def_pressure_rate_forced_l8,
-                tc.def_interceptions_per_game_l8,
-                tc.def_fumble_recoveries_per_game_l8,
-                tc.def_takeaways_per_game_l3,
-                tc.def_takeaways_per_game_l8,
-                ts.def_takeaways_per_game_season,
-                tc.def_td_and_safety_events_per_game_l16,
-                tc.def_epa_per_play_allowed_l3,
-                tc.def_epa_per_play_allowed_l8,
-                ts.def_epa_per_play_allowed_season,
-                tc.def_pass_epa_allowed_l8,
-                tc.def_rush_epa_allowed_l8,
-                tc.def_redzone_td_rate_allowed_l8,
-                tc.def_qb_draftkings_points_allowed_per_game_l8,
-                ts.def_qb_draftkings_points_allowed_per_game_season,
-                tc.def_rb_draftkings_points_allowed_per_game_l8,
-                ts.def_rb_draftkings_points_allowed_per_game_season,
-                tc.def_rb_rushing_yards_allowed_per_game_l8,
-                tc.def_rb_targets_allowed_per_game_l8,
-                tc.def_wr_draftkings_points_allowed_per_game_l8,
-                ts.def_wr_draftkings_points_allowed_per_game_season,
-                tc.def_wr_targets_allowed_per_game_l8,
-                tc.def_te_draftkings_points_allowed_per_game_l8,
-                ts.def_te_draftkings_points_allowed_per_game_season,
-                tc.def_te_targets_allowed_per_game_l8
+                {_window_columns(_TEAM_WINDOWED_STATS, rolling="tc", season="ts")}
             FROM team_games st
             LEFT JOIN expected_qb_by_game eqb ON eqb.game_id = st.game_id AND eqb.team = st.team
             ASOF LEFT JOIN team_rolling_cross tc
@@ -841,87 +862,7 @@ def _build_player_game_features_table(
                 team_played_seq AS last_played_team_seq,
                 CAST(count(*) OVER w3 AS INTEGER) AS prior_played_games_l3,
                 CAST(count(*) OVER w8 AS INTEGER) AS prior_played_games_l8,
-                offense_snaps AS offense_snaps_l1,
-                avg(offense_snaps) OVER w3 AS offense_snaps_l3,
-                avg(offense_snaps) OVER w8 AS offense_snaps_l8,
-                offense_pct AS offense_pct_l1,
-                avg(offense_pct) OVER w3 AS offense_pct_l3,
-                avg(offense_pct) OVER w8 AS offense_pct_l8,
-                {_recent_games_weighted_average_sql("offense_pct")} AS offense_pct_ewma,
-                pass_attempts AS pass_attempts_l1,
-                avg(pass_attempts) OVER w3 AS pass_attempts_l3,
-                avg(pass_attempts) OVER w8 AS pass_attempts_l8,
-                avg(completions) OVER w8 AS completions_l8,
-                sum(completions) OVER w8 / NULLIF(sum(pass_attempts) OVER w8, 0) AS completion_pct_l8,
-                avg(passing_yards) OVER w3 AS passing_yards_l3,
-                avg(passing_yards) OVER w8 AS passing_yards_l8,
-                sum(passing_yards) OVER w8 / NULLIF(sum(pass_attempts) OVER w8, 0) AS yards_per_attempt_l8,
-                avg(passing_tds) OVER w8 AS passing_tds_l8,
-                avg(passing_interceptions) OVER w8 AS passing_interceptions_l8,
-                avg(passing_air_yards) OVER w8 AS passing_air_yards_l8,
-                sum(passing_epa) OVER w8 / NULLIF(sum(CASE WHEN passing_epa IS NOT NULL THEN dropbacks ELSE 0 END) OVER w8, 0)
-                    AS passing_epa_per_dropback_l8,
-                sum(passing_cpoe * pass_attempts) OVER w8
-                    / NULLIF(sum(CASE WHEN passing_cpoe IS NOT NULL THEN pass_attempts ELSE 0 END) OVER w8, 0)
-                    AS passing_cpoe_l8,
-                carries AS carries_l1,
-                avg(carries) OVER w3 AS carries_l3,
-                avg(carries) OVER w8 AS carries_l8,
-                avg(coalesce(team_carry_share, 0.0)) OVER w3 AS team_carry_share_l3,
-                avg(coalesce(team_carry_share, 0.0)) OVER w8 AS team_carry_share_l8,
-                avg(rushing_yards) OVER w3 AS rushing_yards_l3,
-                avg(rushing_yards) OVER w8 AS rushing_yards_l8,
-                sum(rushing_yards) OVER w8 / NULLIF(sum(carries) OVER w8, 0) AS yards_per_carry_l8,
-                avg(rushing_tds) OVER w8 AS rushing_tds_l8,
-                sum(rushing_epa) OVER w8 / NULLIF(sum(CASE WHEN rushing_epa IS NOT NULL THEN carries ELSE 0 END) OVER w8, 0)
-                    AS rushing_epa_per_carry_l8,
-                targets AS targets_l1,
-                avg(targets) OVER w3 AS targets_l3,
-                avg(targets) OVER w8 AS targets_l8,
-                coalesce(target_share, 0.0) AS receiving_target_share_l1,
-                avg(coalesce(target_share, 0.0)) OVER w3 AS receiving_target_share_l3,
-                avg(coalesce(target_share, 0.0)) OVER w8 AS receiving_target_share_l8,
-                {_recent_games_weighted_average_sql("coalesce(target_share, 0.0)")} AS receiving_target_share_ewma,
-                avg(receptions) OVER w3 AS receptions_l3,
-                avg(receptions) OVER w8 AS receptions_l8,
-                sum(receptions) OVER w8 / NULLIF(sum(targets) OVER w8, 0) AS catch_rate_l8,
-                avg(receiving_yards) OVER w3 AS receiving_yards_l3,
-                avg(receiving_yards) OVER w8 AS receiving_yards_l8,
-                sum(receiving_yards) OVER w8 / NULLIF(sum(targets) OVER w8, 0) AS yards_per_target_l8,
-                avg(coalesce(air_yards_share, 0.0)) OVER w8 AS air_yards_share_l8,
-                avg(coalesce(wopr, 0.0)) OVER w8 AS wopr_l8,
-                avg(receiving_tds) OVER w8 AS receiving_tds_l8,
-                sum(receiving_epa) OVER w8 / NULLIF(sum(CASE WHEN receiving_epa IS NOT NULL THEN targets ELSE 0 END) OVER w8, 0)
-                    AS receiving_epa_per_target_l8,
-                avg(rz20_pass_att) OVER w8 AS rz20_pass_attempts_l8,
-                avg(rz10_pass_att) OVER w8 AS rz10_pass_attempts_l8,
-                avg(rz20_carries) OVER w8 AS rz20_carries_l8,
-                avg(rz5_carries) OVER w8 AS rz5_carries_l8,
-                avg(rz20_targets) OVER w8 AS rz20_targets_l8,
-                avg(rz10_targets) OVER w8 AS rz10_targets_l8,
-                sum(rz20_skill_opps) OVER w8 / NULLIF(sum(team_rz20_opps) OVER w8, 0) AS team_rz20_opportunity_share_l8,
-                CAST(count(expected_total_fp) OVER w8 AS INTEGER) AS prior_exp_fp_games_l8,
-                avg(expected_total_fp) OVER w3 AS expected_total_fantasy_points_l3,
-                avg(expected_total_fp) OVER w8 AS expected_total_fantasy_points_l8,
-                avg(expected_receptions) OVER w8 AS expected_receptions_l8,
-                avg(expected_total_td) OVER w8 AS expected_total_touchdowns_l8,
-                avg(fp_over_expected) OVER w8 AS fantasy_points_over_expected_l8,
-                avg(ngs_pass_aggressiveness) OVER w8 AS ngs_pass_aggressiveness_l8,
-                avg(ngs_rush_ryoe_per_att) OVER w8 AS ngs_rush_ryoe_per_att_l8,
-                avg(ngs_rec_avg_separation) OVER w8 AS ngs_rec_avg_separation_l8,
-                avg(ngs_rec_yac_above_expectation) OVER w8 AS ngs_rec_yac_above_expectation_l8,
-                avg(pfr_pass_pressured_pct) OVER w8 AS pfr_pass_pressured_pct_l8,
-                avg(pfr_rush_yac_per_att) OVER w8 AS pfr_rush_yac_per_att_l8,
-                avg(pfr_rec_drop_pct) OVER w8 AS pfr_rec_drop_pct_l8,
-                dk_offense_points AS draftkings_offense_points_l1,
-                avg(dk_offense_points) OVER w3 AS draftkings_offense_points_l3,
-                avg(dk_offense_points) OVER w8 AS draftkings_offense_points_l8,
-                {_recent_games_weighted_average_sql("dk_offense_points")} AS draftkings_offense_points_ewma,
-                stddev_samp(dk_offense_points) OVER w8 AS draftkings_offense_points_std_l8,
-                max(dk_offense_points) OVER w8 AS draftkings_offense_points_max_l8,
-                avg(hit_300_pass) OVER w16 AS hit_300_pass_yd_rate_l16,
-                avg(hit_100_rush) OVER w16 AS hit_100_rush_yd_rate_l16,
-                avg(hit_100_rec) OVER w16 AS hit_100_rec_yd_rate_l16
+                {_rolling_window_selects(_PLAYER_WINDOWED_STATS)}
             FROM player_played_stats
             WINDOW
                 w3 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),
@@ -971,25 +912,12 @@ def _build_player_game_features_table(
             FROM candidate_played_outcomes
         ),
         player_rolling_season AS (
-            -- DuckDB's avg() OVER, ORDER BY inside or not, adds a frame of over 16 rows in an order that changes with
-            -- the thread count and other rows, so these average a list in game order (docs/DATA_VERIFICATION.md 3.4).
             SELECT
                 gsis_id,
                 season,
                 kickoff_utc,
                 CAST(count(*) OVER ws AS INTEGER) AS prior_played_games_season,
-                list_avg(list(offense_snaps ORDER BY kickoff_utc, game_id) OVER ws) AS offense_snaps_season,
-                list_avg(list(offense_pct ORDER BY kickoff_utc, game_id) OVER ws) AS offense_pct_season,
-                list_avg(list(pass_attempts ORDER BY kickoff_utc, game_id) OVER ws) AS pass_attempts_season,
-                list_avg(list(passing_yards ORDER BY kickoff_utc, game_id) OVER ws) AS passing_yards_season,
-                list_avg(list(carries ORDER BY kickoff_utc, game_id) OVER ws) AS carries_season,
-                list_avg(list(coalesce(team_carry_share, 0.0) ORDER BY kickoff_utc, game_id) OVER ws) AS team_carry_share_season,
-                list_avg(list(rushing_yards ORDER BY kickoff_utc, game_id) OVER ws) AS rushing_yards_season,
-                list_avg(list(targets ORDER BY kickoff_utc, game_id) OVER ws) AS targets_season,
-                list_avg(list(coalesce(target_share, 0.0) ORDER BY kickoff_utc, game_id) OVER ws) AS receiving_target_share_season,
-                list_avg(list(receptions ORDER BY kickoff_utc, game_id) OVER ws) AS receptions_season,
-                list_avg(list(receiving_yards ORDER BY kickoff_utc, game_id) OVER ws) AS receiving_yards_season,
-                list_avg(list(dk_offense_points ORDER BY kickoff_utc, game_id) OVER ws) AS draftkings_offense_points_season
+                {_season_window_selects(_PLAYER_WINDOWED_STATS)}
             FROM player_played_stats
             WINDOW ws AS (PARTITION BY gsis_id, season ORDER BY kickoff_utc, game_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
         ),
@@ -1100,94 +1028,7 @@ def _build_player_game_features_table(
             coalesce(prc.prior_played_games_l8, 0) AS prior_played_games_l8,
             coalesce(prs.prior_played_games_season, 0) AS prior_played_games_season,
             car.prior_candidate_active_rate_l8,
-            prc.offense_snaps_l1,
-            prc.offense_snaps_l3,
-            prc.offense_snaps_l8,
-            prs.offense_snaps_season,
-            prc.offense_pct_l1,
-            prc.offense_pct_l3,
-            prc.offense_pct_l8,
-            prs.offense_pct_season,
-            prc.offense_pct_ewma,
-            prc.pass_attempts_l1,
-            prc.pass_attempts_l3,
-            prc.pass_attempts_l8,
-            prs.pass_attempts_season,
-            prc.completions_l8,
-            prc.completion_pct_l8,
-            prc.passing_yards_l3,
-            prc.passing_yards_l8,
-            prs.passing_yards_season,
-            prc.yards_per_attempt_l8,
-            prc.passing_tds_l8,
-            prc.passing_interceptions_l8,
-            prc.passing_air_yards_l8,
-            prc.passing_epa_per_dropback_l8,
-            prc.passing_cpoe_l8,
-            prc.carries_l1,
-            prc.carries_l3,
-            prc.carries_l8,
-            prs.carries_season,
-            prc.team_carry_share_l3,
-            prc.team_carry_share_l8,
-            prs.team_carry_share_season,
-            prc.rushing_yards_l3,
-            prc.rushing_yards_l8,
-            prs.rushing_yards_season,
-            prc.yards_per_carry_l8,
-            prc.rushing_tds_l8,
-            prc.rushing_epa_per_carry_l8,
-            prc.targets_l1,
-            prc.targets_l3,
-            prc.targets_l8,
-            prs.targets_season,
-            prc.receiving_target_share_l1,
-            prc.receiving_target_share_l3,
-            prc.receiving_target_share_l8,
-            prs.receiving_target_share_season,
-            prc.receiving_target_share_ewma,
-            prc.receptions_l3,
-            prc.receptions_l8,
-            prs.receptions_season,
-            prc.catch_rate_l8,
-            prc.receiving_yards_l3,
-            prc.receiving_yards_l8,
-            prs.receiving_yards_season,
-            prc.yards_per_target_l8,
-            prc.air_yards_share_l8,
-            prc.wopr_l8,
-            prc.receiving_tds_l8,
-            prc.receiving_epa_per_target_l8,
-            prc.rz20_pass_attempts_l8,
-            prc.rz10_pass_attempts_l8,
-            prc.rz20_carries_l8,
-            prc.rz5_carries_l8,
-            prc.rz20_targets_l8,
-            prc.rz10_targets_l8,
-            prc.team_rz20_opportunity_share_l8,
-            coalesce(prc.prior_exp_fp_games_l8, 0) AS prior_exp_fp_games_l8,
-            prc.expected_total_fantasy_points_l3,
-            prc.expected_total_fantasy_points_l8,
-            prc.expected_receptions_l8,
-            prc.expected_total_touchdowns_l8,
-            prc.fantasy_points_over_expected_l8,
-            prc.ngs_pass_aggressiveness_l8,
-            prc.ngs_rush_ryoe_per_att_l8,
-            prc.ngs_rec_avg_separation_l8,
-            prc.ngs_rec_yac_above_expectation_l8,
-            prc.pfr_pass_pressured_pct_l8,
-            prc.pfr_rush_yac_per_att_l8,
-            prc.pfr_rec_drop_pct_l8,
-            prc.draftkings_offense_points_l1,
-            prc.draftkings_offense_points_l3,
-            prc.draftkings_offense_points_l8,
-            prs.draftkings_offense_points_season,
-            prc.draftkings_offense_points_ewma,
-            prc.draftkings_offense_points_std_l8,
-            prc.draftkings_offense_points_max_l8,
-            prc.hit_300_pass_yd_rate_l16,
-            prc.hit_100_rush_yd_rate_l16,
-            prc.hit_100_rec_yd_rate_l16,
+            {_window_columns(_PLAYER_WINDOWED_STATS, rolling="prc", season="prs")},
             tf.is_designated_home,
             tf.location,
             tf.div_game,
