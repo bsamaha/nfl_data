@@ -27,9 +27,9 @@ from nfl_lake.core import (
     CORE_TABLE_KEYS,
     CORE_TABLE_NAMES,
     CORE_TABLE_SPECS,
+    BuildSummary,
     CoreBuildDeferred,
     CoreBuildFailed,
-    CoreBuildSummary,
     build_core_tables,
     core_needs_rebuild,
     core_was_built_by_this_code,
@@ -560,7 +560,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
 @dataclass(frozen=True)
 class BaselineBuild:
     lake_root: Path
-    summary: CoreBuildSummary
+    summary: BuildSummary
 
 
 @pytest.fixture(scope="module")

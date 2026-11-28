@@ -79,11 +79,11 @@ Do not raise these again in a review:
 - `nfl_lake/`:
   - `cli.py`: the commands.
   - `ingest.py`: update, verify, status.
-  - `core.py`: builds and verifies the core tables.
+  - `core.py`: builds and verifies the core tables, with the build, publish and verify steps the feature layer reuses.
   - `features.py`: builds, checks and verifies the point-in-time DraftKings Classic feature and target tables.
   - `checks.py`: the DuckDB check runner and the clean-layer and core checks.
   - `changes.py`: what a core or feature build changes against the published tables.
-  - `sql.py`: shared DuckDB SQL helpers and constants used by `core`, `features`, `checks`, and `changes`.
+  - `sql.py`: shared DuckDB SQL helpers and constants, the UTC connection and the table writer, used by `core`, `features`, `checks`, `changes` and `query`.
   - `query.py`: read-only UTC DuckDB view catalog (`core`, `features`, `clean`, `set_aside`), `query`, and `profile`.
   - `draftkings.py`: DraftKings scoring weights loader and DuckDB SQL expressions read from `catalog/draftkings.yml`.
   - `contract.py`: key rules.

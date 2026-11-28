@@ -661,6 +661,11 @@ def recovery_restores_recorded_features(lake: LakeStore) -> bool:
     return not lake.features_dir.exists() or not _holds_recorded_features(lake, lake.features_dir)
 
 
+def list_changed_files(current: dict[str, str], recorded: dict[str, str]) -> list[str]:
+    """The paths whose checksum in `current` is not the one in `recorded`, a path in only one of them included."""
+    return sorted(path for path in current.keys() | recorded.keys() if current.get(path) != recorded.get(path))
+
+
 def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> list[str]:
     """The core files whose checksum in `core_state.json` is not the one `features_state.json` records, sorted.
 
@@ -679,11 +684,7 @@ def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> 
         for table_record in core_state.tables.values():
             if table_record.files.keys() & features_state.core_inputs.keys():
                 published.update(table_record.files)
-    return sorted(
-        rel_path
-        for rel_path in published.keys() | features_state.core_inputs.keys()
-        if published.get(rel_path) != features_state.core_inputs.get(rel_path)
-    )
+    return list_changed_files(published, features_state.core_inputs)
 
 
 def _is_reparse_link(path: Path) -> bool:
@@ -891,11 +892,7 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
 
         actual_clean_hashes, clean_files = _validate_ingest_layer(lake.clean_dir, expected_clean, lake)
         _, set_aside_files = _validate_ingest_layer(lake.set_aside_dir, expected_set_aside, lake)
-        stale_clean_inputs = sorted(
-            rel_path
-            for rel_path in actual_clean_hashes.keys() | core_state.clean_inputs.keys()
-            if actual_clean_hashes.get(rel_path) != core_state.clean_inputs.get(rel_path)
-        )
+        stale_clean_inputs = list_changed_files(actual_clean_hashes, core_state.clean_inputs)
         if stale_clean_inputs:
             raise ValueError(
                 f"cannot create snapshot: core/ is behind clean/ ({', '.join(stale_clean_inputs)}); run build-core first"

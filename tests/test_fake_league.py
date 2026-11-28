@@ -17,8 +17,8 @@ import yaml
 
 from nfl_lake.catalog import Catalog
 from nfl_lake.checks import CheckReport
-from nfl_lake.core import CoreBuildSummary, build_core_tables
-from nfl_lake.features import FeaturesBuildSummary, build_feature_tables
+from nfl_lake.core import BuildSummary, build_core_tables
+from nfl_lake.features import build_feature_tables
 from nfl_lake.ingest import run_update
 from nfl_lake.source import LocalFolderSource
 from nfl_lake.store import LakeStore
@@ -29,8 +29,8 @@ REPO_CATALOG = Path(__file__).parents[1] / "catalog" / "datasets.yml"
 @dataclass(frozen=True)
 class LeagueBuild:
     lake: LakeStore
-    core: CoreBuildSummary
-    features: FeaturesBuildSummary
+    core: BuildSummary
+    features: BuildSummary
 
 
 @pytest.fixture(scope="module")

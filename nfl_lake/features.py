@@ -13,19 +13,31 @@ DraftKings rule file, and in `manifest/features_quality_report.json`.
 from __future__ import annotations
 
 import logging
-import math
 import shutil
 import time
 import uuid
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
 
-from .changes import SAME_FLOAT_TOLERANCE, TableChange, compare_table, format_table_change
-from .checks import CheckReport, DataCheck, format_check_outcome, run_checks
-from .core import CORE_TABLE_SPECS, find_core_damage
+from .changes import SAME_FLOAT_TOLERANCE, format_table_change
+from .checks import DataCheck, format_check_outcome, run_checks
+from .core import (
+    CORE_TABLE_SPECS,
+    BuildFailed,
+    BuildSummary,
+    TableSpec,
+    assemble_quality_report,
+    build_tables,
+    compare_with_published,
+    find_core_damage,
+    find_layer_damage,
+    profile_tables,
+    publish_staged_tables,
+    record_tables,
+    verify_layer_files,
+    verify_layer_rows,
+)
 from .draftkings import (
     DEFAULT_DRAFTKINGS_PATH,
     dst_points_sql,
@@ -33,22 +45,16 @@ from .draftkings import (
     load_draftkings_rules,
     offense_points_sql,
 )
-from .sql import STRICT_MIN_SEASON, clean_text_sql, skill_position_sql, sql_path
+from .sql import STRICT_MIN_SEASON, open_utc_duckdb, skill_position_sql, sql_path, write_cleaned_text_parquet
 from .store import (
-    CheckResultRecord,
-    CoreTableRecord,
     FeaturesState,
     LakeStore,
-    QualityReport,
-    TableChangeRecord,
-    TableQualityRecord,
     compute_file_sha256,
     format_utc_iso,
     hash_features_code,
     list_changed_core_inputs,
     recover_interrupted_features_publish,
     recovery_restores_recorded_features,
-    replace_with_retry,
     utc_now,
 )
 
@@ -66,45 +72,8 @@ _CORE_TABLES_READ = (
 )
 
 
-class FeaturesBuildFailed(Exception):
-    def __init__(self, errors: list[str], report: CheckReport | None = None):
-        super().__init__("; ".join(errors))
-        self.errors = errors
-        self.report = report
-
-
-@dataclass(frozen=True)
-class FeaturesBuildSummary:
-    run_id: str
-    row_counts_by_table: dict[str, int]
-    report: CheckReport
-    published: bool
-    changes: list[TableChange] | None
-
-
-@dataclass(frozen=True)
-class FeatureTableSpec:
-    name: str
-    key_columns: tuple[str, ...]
-    build: Callable[[duckdb.DuckDBPyConnection, Path, Path], int]
-    null_rate_columns: tuple[str, ...]
-
-    def parquet_path(self, features_dir: Path) -> Path:
-        return features_dir / f"{self.name}.parquet"
-
-    def list_files(self, features_dir: Path) -> list[Path]:
-        path = self.parquet_path(features_dir)
-        return [path] if path.exists() else []
-
-
-def _open_utc_duckdb() -> duckdb.DuckDBPyConnection:
-    connection = duckdb.connect()
-    connection.execute("SET TimeZone = 'UTC'")
-    return connection
-
-
-def _quote_name(column_name: str) -> str:
-    return '"' + column_name.replace('"', '""') + '"'
+class FeaturesBuildFailed(BuildFailed):
+    layer = "features"
 
 
 def _depth_chart_listing_is_candidate_sql(*, listing: str, season: str, week: str) -> str:
@@ -166,24 +135,9 @@ def _recent_games_weighted_average_sql(value: str) -> str:
 
 
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
     # DuckDB adds up a window's floats in an order that depends on its thread count (docs/DATA_VERIFICATION.md 3.4).
     connection.execute("SET threads = 1")
-    relation = connection.sql(query)
-    selects: list[str] = []
-    for column_name, column_type in zip(relation.columns, relation.types, strict=True):
-        quoted = _quote_name(column_name)
-        type_str = str(column_type)
-        if type_str == "VARCHAR":
-            selects.append(f"{clean_text_sql(quoted)} AS {quoted}")
-        elif type_str in ("FLOAT", "DOUBLE", "REAL"):
-            selects.append(f"CASE WHEN isfinite({quoted}) THEN {quoted} END AS {quoted}")
-        else:
-            selects.append(quoted)
-    connection.execute(
-        f"COPY (SELECT {', '.join(selects)} FROM ({query})) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
-    )
-    return int(connection.sql(f"SELECT count(*) FROM read_parquet('{sql_path(dest_path)}')").fetchall()[0][0])
+    return write_cleaned_text_parquet(connection, query, dest_path)
 
 
 def _require_core_inputs(lake: LakeStore) -> None:
@@ -1695,8 +1649,8 @@ def build_feature_validation_checks(
     ]
 
 
-FEATURE_TABLE_SPECS: tuple[FeatureTableSpec, ...] = (
-    FeatureTableSpec(
+FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
+    TableSpec(
         name="team_game_features",
         key_columns=("game_id", "team"),
         build=_build_team_game_features_table,
@@ -1708,7 +1662,7 @@ FEATURE_TABLE_SPECS: tuple[FeatureTableSpec, ...] = (
             "target_draftkings_dst_points",
         ),
     ),
-    FeatureTableSpec(
+    TableSpec(
         name="player_game_features",
         key_columns=("game_id", "gsis_id"),
         build=_build_player_game_features_table,
@@ -1724,166 +1678,7 @@ FEATURE_TABLE_SPECS: tuple[FeatureTableSpec, ...] = (
 FEATURE_TABLE_NAMES = tuple(spec.name for spec in FEATURE_TABLE_SPECS)
 
 
-def _json_scalar(value: object) -> bool | int | float | str | None:
-    if value is None or isinstance(value, bool | int | str):
-        return value
-    if isinstance(value, float) and math.isfinite(value):
-        return value
-    return str(value)
-
-
-def _aggregate_null_rates(null_rate_columns: tuple[str, ...], rows: Sequence[tuple]) -> dict[str, float]:
-    total_rows = sum(int(row[1]) for row in rows)
-    if total_rows <= 0:
-        return {}
-    return {
-        col: round(sum(int(row[2 + index]) for row in rows) / total_rows, 6)
-        for index, col in enumerate(null_rate_columns)
-    }
-
-
-def _profile_feature_tables(connection: duckdb.DuckDBPyConnection, features_dir: Path) -> dict[str, TableQualityRecord]:
-    profiles: dict[str, TableQualityRecord] = {}
-    for spec in FEATURE_TABLE_SPECS:
-        table_sql = f"read_parquet('{sql_path(spec.parquet_path(features_dir))}')"
-        columns = [row[0] for row in connection.sql(f"DESCRIBE SELECT * FROM {table_sql}").fetchall()]
-        missing_columns = [col for col in spec.null_rate_columns if col not in columns]
-        if missing_columns:
-            raise FeaturesBuildFailed(
-                [f"features/{spec.name} is missing profiled column(s): {', '.join(missing_columns)}"]
-            )
-        null_count_exprs = "".join(
-            f', sum(CASE WHEN "{col}" IS NULL THEN 1 ELSE 0 END)' for col in spec.null_rate_columns
-        )
-        season_rows = connection.sql(
-            f"SELECT season, count(*) AS row_count{null_count_exprs} FROM {table_sql} GROUP BY season"
-        ).fetchall()
-        seasons = [int(row[0]) for row in season_rows if row[0] is not None]
-        season_min = min(seasons) if seasons else None
-        season_max = max(seasons) if seasons else None
-        latest_season = season_max
-        since_2016_rows = [row for row in season_rows if row[0] is not None and int(row[0]) >= STRICT_MIN_SEASON]
-        latest_rows = (
-            [row for row in season_rows if row[0] is not None and int(row[0]) == latest_season]
-            if latest_season is not None
-            else []
-        )
-        profiles[spec.name] = TableQualityRecord(
-            season_min=season_min,
-            season_max=season_max,
-            null_rates=_aggregate_null_rates(spec.null_rate_columns, season_rows),
-            null_rates_since_2016=_aggregate_null_rates(spec.null_rate_columns, since_2016_rows),
-            latest_season=latest_season,
-            null_rates_latest_season=_aggregate_null_rates(spec.null_rate_columns, latest_rows),
-        )
-    return profiles
-
-
-def _assemble_quality_report(
-    run_id: str,
-    report: CheckReport,
-    table_profiles: dict[str, TableQualityRecord],
-    table_changes: list[TableChange] | None,
-) -> QualityReport:
-    checks = [
-        CheckResultRecord(
-            name=outcome.name,
-            severity=outcome.severity,
-            description=outcome.description,
-            failure_count=outcome.failure_count,
-            sample_rows=[
-                {col: _json_scalar(val) for col, val in zip(outcome.columns, row, strict=True)}
-                for row in outcome.sample_rows
-            ],
-        )
-        for outcome in report.outcomes
-    ]
-    changes_record = (
-        {
-            change.table_name: TableChangeRecord(
-                rows_before=int(change.rows_before),
-                rows_after=int(change.rows_after),
-                added_rows=int(change.added_rows),
-                removed_rows=int(change.removed_rows),
-                changed_rows=int(change.changed_rows),
-                changed_columns={col: int(count) for col, count in change.changed_columns.items()},
-                added_columns=list(change.added_columns),
-                removed_columns=list(change.removed_columns),
-                retyped_columns=list(change.retyped_columns),
-                not_compared=change.not_compared,
-            )
-            for change in table_changes
-        }
-        if table_changes is not None
-        else None
-    )
-    return QualityReport(run_id=run_id, checks=checks, table_profiles=table_profiles, table_changes=changes_record)
-
-
-def _compare_with_published(
-    connection: duckdb.DuckDBPyConnection, lake: LakeStore, staged_features_dir: Path, *, float_tolerance: float
-) -> list[TableChange] | None:
-    if not lake.features_dir.exists():
-        return None
-    table_changes: list[TableChange] = []
-    for spec in FEATURE_TABLE_SPECS:
-        try:
-            table_change = compare_table(
-                connection,
-                spec.name,
-                spec.key_columns,
-                spec.list_files(lake.features_dir),
-                spec.list_files(staged_features_dir),
-                float_tolerance=float_tolerance,
-            )
-        except duckdb.Error as error:
-            table_change = TableChange(spec.name, not_compared=str(error).partition("\n")[0])
-        table_changes.append(table_change)
-    return table_changes
-
-
-def _publish_staged_features(
-    lake: LakeStore,
-    staged_features_dir: Path,
-    features_state: FeaturesState,
-    quality_report: QualityReport,
-) -> None:
-    backup_dir = lake.features_backup_dir
-    shutil.rmtree(backup_dir, ignore_errors=True)
-    try:
-        if lake.features_dir.exists():
-            replace_with_retry(lake.features_dir, backup_dir)
-        try:
-            replace_with_retry(staged_features_dir, lake.features_dir)
-        except OSError:
-            if backup_dir.exists():
-                replace_with_retry(backup_dir, lake.features_dir)
-            raise
-    except OSError as error:
-        reason = error.strerror or error
-        raise FeaturesBuildFailed(
-            [
-                f"{lake.features_dir} could not be replaced ({reason}); close any program using a feature file and try again"
-            ]
-        ) from error
-    try:
-        lake.save_features_state(features_state)
-    except OSError as error:
-        replace_with_retry(lake.features_dir, staged_features_dir)
-        if backup_dir.exists():
-            replace_with_retry(backup_dir, lake.features_dir)
-        reason = error.strerror or error
-        raise FeaturesBuildFailed(
-            [f"manifest/features_state.json could not be written ({reason}); close any program using it and try again"]
-        ) from error
-    try:
-        lake.save_features_quality_report(quality_report)
-    except OSError as error:
-        logger.warning("manifest/features_quality_report.json could not be written (%s)", error.strerror or error)
-    shutil.rmtree(backup_dir, ignore_errors=True)
-
-
-def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> FeaturesBuildSummary:
+def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> BuildSummary:
     """Build every Classic feature table into staging, run checks, and publish only if all errors pass."""
     build_started = time.monotonic()
     started_at = utc_now()
@@ -1913,24 +1708,11 @@ def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> FeaturesB
                 published_state.draftkings_sha256,
                 published_state.duckdb_version,
             ) == (core_inputs, code_sha256, draftkings_sha256, duckdb.__version__)
-            connection = _open_utc_duckdb()
+            connection = open_utc_duckdb()
             try:
-                row_counts: dict[str, int] = {}
-                for index, spec in enumerate(FEATURE_TABLE_SPECS, start=1):
-                    logger.info("building features/%s (%d/%d)", spec.name, index, len(FEATURE_TABLE_SPECS))
-                    table_started = time.monotonic()
-                    try:
-                        row_counts[spec.name] = spec.build(connection, lake.core_dir, staged_features_dir)
-                    except duckdb.Error as error:
-                        reason = str(error).partition("\n")[0]
-                        raise FeaturesBuildFailed([f"features/{spec.name} could not be built: {reason}"]) from error
-                    logger.info(
-                        "staged features/%s (%d rows, %.1fs)",
-                        spec.name,
-                        row_counts[spec.name],
-                        time.monotonic() - table_started,
-                    )
-
+                row_counts = build_tables(
+                    connection, FEATURE_TABLE_SPECS, lake.core_dir, staged_features_dir, FeaturesBuildFailed
+                )
                 feature_checks = build_feature_validation_checks(staged_features_dir, lake.core_dir, connection)
                 logger.info("running %d feature check(s)", len(feature_checks))
                 checks_started = time.monotonic()
@@ -1942,16 +1724,21 @@ def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> FeaturesB
                     len(report.warnings),
                 )
                 table_changes = (
-                    _compare_with_published(
+                    compare_with_published(
                         connection,
-                        lake,
+                        FEATURE_TABLE_SPECS,
+                        lake.features_dir,
                         staged_features_dir,
                         float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
                     )
                     if report.passed
                     else None
                 )
-                table_profiles = _profile_feature_tables(connection, staged_features_dir) if report.passed else None
+                table_profiles = (
+                    profile_tables(connection, FEATURE_TABLE_SPECS, staged_features_dir, FeaturesBuildFailed)
+                    if report.passed
+                    else None
+                )
             finally:
                 connection.close()
 
@@ -1970,7 +1757,7 @@ def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> FeaturesB
                 )
             if dry_run:
                 logger.info("%s dry run finished in %.1fs", run_id, time.monotonic() - build_started)
-                return FeaturesBuildSummary(run_id, row_counts, report, published=False, changes=table_changes)
+                return BuildSummary(run_id, row_counts, report, published=False, changes=table_changes)
 
             features_state = FeaturesState(
                 run_id=run_id,
@@ -1978,61 +1765,41 @@ def build_feature_tables(lake: LakeStore, *, dry_run: bool = False) -> FeaturesB
                 core_run_id=core_run_id,
                 core_inputs=core_inputs,
                 draftkings_sha256=draftkings_sha256,
-                tables={
-                    spec.name: CoreTableRecord(
-                        rows=row_counts[spec.name],
-                        files={
-                            lake.relative_posix_path(
-                                lake.features_dir / staged_path.relative_to(staged_features_dir)
-                            ): compute_file_sha256(staged_path)
-                            for staged_path in spec.list_files(staged_features_dir)
-                        },
-                    )
-                    for spec in FEATURE_TABLE_SPECS
-                },
+                tables=record_tables(lake, FEATURE_TABLE_SPECS, staged_features_dir, lake.features_dir, row_counts),
                 code_sha256=code_sha256,
                 duckdb_version=duckdb.__version__,
             )
-            quality_report = _assemble_quality_report(run_id, report, table_profiles or {}, table_changes)
-            _publish_staged_features(lake, staged_features_dir, features_state, quality_report)
+            quality_report = assemble_quality_report(run_id, report, table_profiles or {}, table_changes)
+            publish_staged_tables(
+                staged_features_dir,
+                lake.features_dir,
+                lake.features_backup_dir,
+                lambda: lake.save_features_state(features_state),
+                lambda: lake.save_features_quality_report(quality_report),
+                FeaturesBuildFailed,
+            )
             logger.info("%s published feature tables in %.1fs", run_id, time.monotonic() - build_started)
-            return FeaturesBuildSummary(run_id, row_counts, report, published=True, changes=table_changes)
+            return BuildSummary(run_id, row_counts, report, published=True, changes=table_changes)
         finally:
             shutil.rmtree(lake.staging_dir, ignore_errors=True)
 
 
 def find_features_damage(lake: LakeStore) -> str | None:
-    """Return a short reason when `data/features/` does not match `features_state.json`, or None when intact."""
-    if not lake.features_dir.exists() and lake.features_backup_dir.exists():
-        return "an interrupted features swap needs recovery"
-    try:
-        features_state = lake.load_features_state()
-    except ValueError:
-        return "manifest/features_state.json is damaged"
-    if features_state is None:
-        if lake.features_dir.exists() and any(lake.features_dir.rglob("*.parquet")):
-            return "features/ holds files not recorded in manifest/features_state.json"
-        return None
-    expected_root_files = {
-        lake.relative_posix_path(spec.parquet_path(lake.features_dir)) for spec in FEATURE_TABLE_SPECS
-    }
-    if lake.features_dir.exists():
-        for root_parquet in sorted(lake.features_dir.glob("*.parquet")):
-            if lake.relative_posix_path(root_parquet) not in expected_root_files:
-                return f"untracked feature file {root_parquet.name}"
-    for spec in FEATURE_TABLE_SPECS:
-        table_record = features_state.tables.get(spec.name)
-        if table_record is None or not table_record.files:
-            return f"features/{spec.name} is missing from features_state.json"
-        for rel_path, expected_sha256 in sorted(table_record.files.items()):
-            file_path = lake.root_dir / rel_path
-            try:
-                actual_sha256 = compute_file_sha256(file_path)
-            except OSError:
-                return f"{rel_path} is missing or unreadable"
-            if actual_sha256 != expected_sha256:
-                return f"{rel_path} does not match its recorded checksum"
-    return None
+    """Return a short reason when `data/features/` does not match `features_state.json`, or None when intact.
+
+    Unlike a core folder, a features folder that holds feature files without a `features_state.json` is damaged.
+    """
+    damage = find_layer_damage(
+        lake, FEATURE_TABLE_SPECS, lake.features_dir, lake.features_backup_dir, lake.load_features_state
+    )
+    if (
+        damage is None
+        and lake.load_features_state() is None
+        and lake.features_dir.exists()
+        and any(lake.features_dir.rglob("*.parquet"))
+    ):
+        return "features/ holds files not recorded in manifest/features_state.json"
+    return damage
 
 
 def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
@@ -2058,64 +1825,15 @@ def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> 
 def verify_feature_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, list[str]]:
     """Verify published `data/features/` tables against `features_state.json`, `data/core/`, and feature checks."""
     features_state = lake.load_features_state()
-    if features_state is None:
-        if lake.features_dir.exists() and any(lake.features_dir.rglob("*.parquet")):
-            return 0, ["features/ holds files that manifest/features_state.json does not record; run build-features"]
-        return 0, []
-    errors: list[str] = []
-    checked_files = 0
-    expected_root_files = {
-        lake.relative_posix_path(spec.parquet_path(lake.features_dir)) for spec in FEATURE_TABLE_SPECS
-    }
-    if lake.features_dir.exists():
-        for root_parquet in sorted(lake.features_dir.glob("*.parquet")):
-            rel_root = lake.relative_posix_path(root_parquet)
-            if rel_root not in expected_root_files:
-                errors.append(f"{rel_root}: untracked feature file on disk; run build-features to clean up")
-    for spec in FEATURE_TABLE_SPECS:
-        table_record = features_state.tables.get(spec.name)
-        if table_record is None or not table_record.files:
-            errors.append(
-                f"features/{spec.name}: no files recorded in manifest/features_state.json; run build-features"
-            )
-            continue
-        for rel_path, expected_sha256 in sorted(table_record.files.items()):
-            checked_files += 1
-            file_path = lake.root_dir / rel_path
-            if not file_path.exists():
-                errors.append(f"{rel_path}: feature file is missing; run build-features to rebuild it")
-            elif deep:
-                try:
-                    actual_sha256 = compute_file_sha256(file_path)
-                except OSError as error:
-                    errors.append(
-                        f"{rel_path}: feature file cannot be read ({type(error).__name__}); run build-features"
-                    )
-                else:
-                    if actual_sha256 != expected_sha256:
-                        errors.append(
-                            f"{rel_path}: feature file no longer matches its recorded checksum; run build-features"
-                        )
-    if errors:
+    checked_files, errors = verify_layer_files(
+        lake, FEATURE_TABLE_SPECS, lake.features_dir, features_state, deep=deep, build_command="build-features"
+    )
+    if errors or features_state is None:
         return checked_files, errors
 
-    connection = _open_utc_duckdb()
+    connection = open_utc_duckdb()
     try:
-        for spec in FEATURE_TABLE_SPECS:
-            recorded_rows = features_state.tables[spec.name].rows
-            try:
-                actual_rows = int(
-                    connection.sql(
-                        f"SELECT count(*) FROM read_parquet('{sql_path(spec.parquet_path(lake.features_dir))}')"
-                    ).fetchall()[0][0]
-                )
-            except duckdb.Error as error:
-                errors.append(f"features/{spec.name}: feature parquet cannot be read ({error}); run build-features")
-                continue
-            if actual_rows != recorded_rows:
-                errors.append(
-                    f"features/{spec.name}: has {actual_rows} rows, recorded {recorded_rows}; run build-features"
-                )
+        errors = verify_layer_rows(connection, FEATURE_TABLE_SPECS, lake.features_dir, features_state, "build-features")
         if errors:
             return checked_files, errors
         changed_core = list_changed_core_inputs(lake, features_state)

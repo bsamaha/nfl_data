@@ -1,8 +1,10 @@
-"""Shared DuckDB SQL helpers and domain constants for building and checking the core tables."""
+"""Shared DuckDB helpers and domain constants for building, checking and querying the core and feature tables."""
 
 from __future__ import annotations
 
 from pathlib import Path
+
+import duckdb
 
 NFL_FRANCHISE_CODES = (
     "ARI",
@@ -57,6 +59,37 @@ def sql_path(path: Path) -> str:
 def clean_text_sql(column_expr: str) -> str:
     """The text without the spaces, tabs and line breaks around it, and NULL where nothing is left."""
     return f"NULLIF(trim({column_expr}, ' ' || chr(9) || chr(10) || chr(13)), '')"
+
+
+def open_utc_duckdb() -> duckdb.DuckDBPyConnection:
+    """An in-memory DuckDB connection that shows and compares timestamps in UTC."""
+    connection = duckdb.connect()
+    connection.execute("SET TimeZone = 'UTC'")
+    return connection
+
+
+def quote_name(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def write_cleaned_text_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
+    """Write the rows of `query` to `dest_path` with every text column cleaned by `clean_text_sql`.
+
+    Upstream pads a few values (`'grass '`, a line break as a practice status) and writes `''` for some empty ones,
+    and either splits one value into two groups, so no core or feature table holds them.
+    """
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    relation = connection.sql(query)
+    selects = ", ".join(
+        f"{clean_text_sql(quote_name(column_name))} AS {quote_name(column_name)}"
+        if str(column_type) == "VARCHAR"
+        else quote_name(column_name)
+        for column_name, column_type in zip(relation.columns, relation.types, strict=True)
+    )
+    connection.execute(
+        f"COPY (SELECT {selects} FROM ({query})) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+    )
+    return int(connection.sql(f"SELECT count(*) FROM read_parquet('{sql_path(dest_path)}')").fetchall()[0][0])
 
 
 def depth_chart_slot_sql(depth_position_expr: str, position_expr: str) -> str:
