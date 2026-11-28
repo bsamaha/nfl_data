@@ -404,17 +404,17 @@ def _build_baseline_lake(lake: LakeStore) -> None:
         "ftn_charting_2025.parquet",
         pl.DataFrame(
             {
-                "nflverse_game_id": [GAME_1, GAME_2],
-                "nflverse_play_id": [1, 1],
-                "is_play_action": [True, False],
-                **filler("starting_hash qb_location read_thrown", "x", 2),
-                **filler("n_offense_backfield n_defense_box n_blitzers n_pass_rushers", 1, 2),
+                "nflverse_game_id": [GAME_1] * 3 + [GAME_2] * 2,
+                "nflverse_play_id": [1, 2, 3, 1, 2],
+                "is_play_action": [True, False, False, False, False],
+                **filler("starting_hash qb_location read_thrown", "x", 5),
+                **filler("n_offense_backfield n_defense_box n_blitzers n_pass_rushers", 1, 5),
                 **filler(
                     "is_no_huddle is_motion is_screen_pass is_rpo is_trick_play is_qb_out_of_pocket "
                     "is_interception_worthy is_throw_away is_catchable_ball is_contested_ball is_created_reception "
                     "is_drop is_qb_sneak is_qb_fault_sack",
                     False,
-                    2,
+                    5,
                 ),
             }
         ),
@@ -683,19 +683,19 @@ def test_play_ftn_coverage_since_2023_flags_missing_play_types_in_charted_games(
     assert _run_core_checks(lake)["core_play_ftn_coverage_since_2023"].failure_count == 1
 
     expanded.with_columns(
-        pl.when(pl.col("game_id") == GAME_1)
+        pl.when(pl.col("game_id") == GAME_2)
         .then(pl.lit(None, dtype=base_plays.schema["ftn_is_play_action"]))
         .otherwise(pl.col("ftn_is_play_action"))
         .alias("ftn_is_play_action"),
-        pl.when(pl.col("game_id") == GAME_1)
+        pl.when(pl.col("game_id") == GAME_2)
         .then(pl.lit(None, dtype=pl.String))
         .otherwise(pl.col("ftn_starting_hash"))
         .alias("ftn_starting_hash"),
-        pl.when(pl.col("game_id") == GAME_1)
+        pl.when(pl.col("game_id") == GAME_2)
         .then(pl.lit(None, dtype=pl.String))
         .otherwise(pl.col("ftn_qb_location"))
         .alias("ftn_qb_location"),
-        pl.when(pl.col("game_id") == GAME_1)
+        pl.when(pl.col("game_id") == GAME_2)
         .then(pl.lit(None, dtype=base_plays.schema["ftn_read_thrown"]))
         .otherwise(pl.col("ftn_read_thrown"))
         .alias("ftn_read_thrown"),

@@ -395,27 +395,7 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
         ),
     )
 
-    write_clean(
-        lake,
-        "ftn_charting",
-        "ftn_charting_2025.parquet",
-        pl.DataFrame(
-            {
-                "nflverse_game_id": [GAME_1, GAME_2],
-                "nflverse_play_id": [1, 1],
-                "is_play_action": [True, False],
-                **filler("starting_hash qb_location read_thrown", "x", 2),
-                **filler("n_offense_backfield n_defense_box n_blitzers n_pass_rushers", 1, 2),
-                **filler(
-                    """is_no_huddle is_motion is_screen_pass is_rpo is_trick_play is_qb_out_of_pocket
-                    is_interception_worthy is_throw_away is_catchable_ball is_contested_ball is_created_reception
-                    is_drop is_qb_sneak is_qb_fault_sack""",
-                    False,
-                    2,
-                ),
-            }
-        ),
-    )
+    _write_ftn_charting_of_every_play(lake)
 
     write_clean(
         lake,
@@ -602,6 +582,31 @@ def _add_unplayed_game(lake: LakeStore, game_id: str) -> None:
 
 def _hash_core_files(lake: LakeStore) -> dict[Path, str]:
     return {path: compute_file_sha256(path) for path in sorted(lake.core_dir.rglob("*.parquet"))}
+
+
+def _write_ftn_charting_of_every_play(lake: LakeStore) -> None:
+    plays = pl.read_parquet(lake.clean_file_path("pbp", "play_by_play_2025.parquet"))
+    write_clean(
+        lake,
+        "ftn_charting",
+        "ftn_charting_2025.parquet",
+        pl.DataFrame(
+            {
+                "nflverse_game_id": plays["game_id"],
+                "nflverse_play_id": plays["play_id"].cast(pl.Int64),
+                "is_play_action": plays["play_type"] == "pass",
+                **filler("starting_hash qb_location read_thrown", "x", plays.height),
+                **filler("n_offense_backfield n_defense_box n_blitzers n_pass_rushers", 1, plays.height),
+                **filler(
+                    """is_no_huddle is_motion is_screen_pass is_rpo is_trick_play is_qb_out_of_pocket
+                    is_interception_worthy is_throw_away is_catchable_ball is_contested_ball is_created_reception
+                    is_drop is_qb_sneak is_qb_fault_sack""",
+                    False,
+                    plays.height,
+                ),
+            }
+        ),
+    )
 
 
 @pytest.mark.usefixtures("built_lake")
@@ -1592,6 +1597,7 @@ def test_fumble_recovery_td_split_and_points_allowed_excluding_offense(lake: Lak
         pl.Series("total_away_score", [27.0, 27.0, 27.0, 27.0]),
     )
     pl.concat([existing_pbp, extra_plays], how="vertical_relaxed").write_parquet(pbp_path)
+    _write_ftn_charting_of_every_play(lake)
 
     build_core_tables(lake)
 
@@ -1725,11 +1731,6 @@ def test_play_gates_was_pressure_and_ftn_read_thrown_and_cleans_injury_labels(la
     part = pl.read_parquet(part_path)
     run_part = part.with_columns(pl.lit(2.0).alias("play_id"), pl.lit(True).alias("was_pressure"))
     pl.concat([part, run_part]).write_parquet(part_path)
-
-    ftn_path = lake.clean_file_path("ftn_charting", "ftn_charting_2025.parquet")
-    ftn = pl.read_parquet(ftn_path)
-    run_ftn = ftn.head(1).with_columns(pl.lit(2).alias("nflverse_play_id"), pl.lit("1").alias("read_thrown"))
-    pl.concat([ftn, run_ftn], how="vertical_relaxed").write_parquet(ftn_path)
 
     inj_path = lake.clean_file_path("injuries", "injuries_2025.parquet")
     pl.read_parquet(inj_path).with_columns(
@@ -2503,6 +2504,7 @@ def test_core_participation_lists_eleven_per_side_warns(lake: LakeStore):
         pl.lit(0, dtype=pbp.schema["pass_touchdown"]).alias("pass_touchdown"),
     )
     pl.concat([pbp, extra_plays]).write_parquet(pbp_path)
+    _write_ftn_charting_of_every_play(lake)
 
     part_path = lake.clean_file_path("pbp_participation", "pbp_participation_2025.parquet")
     part = pl.read_parquet(part_path)
@@ -2584,6 +2586,7 @@ def test_the_quarterback_who_dropped_back_first_started_and_qb_names_come_from_p
         pl.lit(0, dtype=pbp.schema["pass_touchdown"]).alias("pass_touchdown"),
     )
     pl.concat([pbp, backup_play]).write_parquet(pbp_path)
+    _write_ftn_charting_of_every_play(lake)
 
     sched_path = lake.clean_file_path("schedules", "games.parquet")
     pl.read_parquet(sched_path).with_columns(
@@ -2639,6 +2642,7 @@ def test_team_def_sacks_and_cut_roster_exclusion_and_play_personnel_int32(lake: 
         pl.lit(0, dtype=pbp.schema["rush_touchdown"]).alias("rush_touchdown"),
     )
     pl.concat([pbp, sack_plays]).write_parquet(pbp_path)
+    _write_ftn_charting_of_every_play(lake)
 
     _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2025)
     rosters_path = lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")

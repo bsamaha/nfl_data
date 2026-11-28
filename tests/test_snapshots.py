@@ -426,17 +426,17 @@ def build_upstream_mirror(upstream_dir: Path, catalog_path: Path) -> None:
         "ftn_charting_2025.parquet",
         pl.DataFrame(
             {
-                "nflverse_game_id": [GAME_1, GAME_2],
-                "nflverse_play_id": [1, 1],
-                "is_play_action": [True, False],
-                **filler("starting_hash qb_location read_thrown", "x", 2),
-                **filler("n_offense_backfield n_defense_box n_blitzers n_pass_rushers", 1, 2),
+                "nflverse_game_id": [GAME_1] * 4 + [GAME_2] * 2,
+                "nflverse_play_id": [1, 2, 3, 4, 1, 2],
+                "is_play_action": [True, False, False, False, False, False],
+                **filler("starting_hash qb_location read_thrown", "x", 6),
+                **filler("n_offense_backfield n_defense_box n_blitzers n_pass_rushers", 1, 6),
                 **filler(
                     """is_no_huddle is_motion is_screen_pass is_rpo is_trick_play is_qb_out_of_pocket
                     is_interception_worthy is_throw_away is_catchable_ball is_contested_ball is_created_reception
                     is_drop is_qb_sneak is_qb_fault_sack""",
                     False,
-                    2,
+                    6,
                 ),
             }
         ),
