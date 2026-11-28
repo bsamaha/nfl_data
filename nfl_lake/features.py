@@ -146,6 +146,8 @@ _GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL = """
             ) roster_team_week USING (season, week, team)
             GROUP BY team_game.game_id
             HAVING count(*) = 2"""
+# Upstream pulled most 2016 week-1 weekly rosters before the cut to 53 (docs/DATA_VERIFICATION.md 3.4).
+_PRESEASON_ACTIVE_ROSTER_SIZE = 64
 
 
 def _recent_games_weighted_average_sql(value: str) -> str:
@@ -701,12 +703,20 @@ def _build_player_game_features_table(
                 ORDER BY gdc.depth_rank, gdc.pos_slot, gdc.depth_position
             ) = 1
         ),
+        weekly_roster_sizes AS (
+            SELECT season, week, team, count(*) FILTER (WHERE roster_status IN ('ACT', 'INA')) AS active_roster_size
+            FROM core.player_week_availability
+            GROUP BY season, week, team
+        ),
         candidate_keys AS (
             SELECT tg.game_id, tg.team, pwa.gsis_id
             FROM rostered_team_games tg
+            JOIN weekly_roster_sizes roster_size
+              ON roster_size.season = tg.season AND roster_size.week = tg.week AND roster_size.team = tg.team
             JOIN core.player_week_availability pwa
               ON pwa.season = tg.season AND pwa.week = tg.week AND pwa.team = tg.team
-            WHERE pwa.roster_position IN ('QB', 'RB', 'WR', 'TE')
+            WHERE roster_size.active_roster_size < {_PRESEASON_ACTIVE_ROSTER_SIZE}
+              AND pwa.roster_position IN ('QB', 'RB', 'WR', 'TE')
               AND pwa.roster_status IN ('ACT', 'INA')
             UNION
             SELECT tg.game_id, tg.team, dc.gsis_id
@@ -1651,7 +1661,10 @@ def build_feature_validation_checks(
         DataCheck(
             name="features_offensive_snap_takers_on_active_roster",
             severity="error",
-            description="In each season with >= 200 played player_game_features rows, at most 0.5% of them have on_active_roster false and an offensive snap (core.player_game.offense_snaps > 0)",
+            description=(
+                "In each season with >= 600 played player_game_features rows, more than a week's, at most 0.5% of "
+                "them have on_active_roster false and an offensive snap (core.player_game.offense_snaps > 0)"
+            ),
             query=f"""
                 SELECT pf.season, count(*) AS played_rows,
                        count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false))
@@ -1660,7 +1673,7 @@ def build_feature_validation_checks(
                 LEFT JOIN core.player_game pg USING (game_id, gsis_id)
                 WHERE pf.is_played
                 GROUP BY pf.season
-                HAVING count(*) >= 200
+                HAVING count(*) >= 600
                    AND count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false)) > 0.005 * count(*)
             """,
         ),
@@ -1781,6 +1794,55 @@ def build_feature_validation_checks(
                 LEFT JOIN player_rows USING (game_id, team)
                 WHERE team_rows IS NULL OR player_rows IS NULL
                 ORDER BY game_id, team
+            """,
+        ),
+        DataCheck(
+            name="features_candidates_per_team_game_in_range",
+            severity="error",
+            description=(
+                "Every played team-game of team_game_features, and each team's next game (its earliest row with "
+                "is_played false), has 0.6 to 1.5 times the median number of player_game_features rows of those "
+                "team-games, and every (season, week) with 20 or more of them averages 14 to 18 rows a team-game, "
+                "about the 16 skill players a team carries, so candidates taken from a roster pulled before the cut "
+                "to 53, as upstream's 2016 week-1 rosters were, fail (docs/DATA_VERIFICATION.md 3.4). Rows are the "
+                "team-games outside that range and the weeks outside that average, with their counts"
+            ),
+            query=f"""
+                WITH team_games AS (
+                    SELECT game_id, team, season, week, kickoff_utc, is_played
+                    FROM read_parquet('{team_features}')
+                ),
+                next_games AS (
+                    SELECT game_id, team, season, week
+                    FROM team_games
+                    WHERE NOT is_played
+                    QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1
+                ),
+                checked_team_games AS (
+                    SELECT game_id, team, season, week FROM team_games WHERE is_played
+                    UNION ALL
+                    SELECT game_id, team, season, week FROM next_games
+                ),
+                candidate_counts AS (
+                    SELECT team_game.season, team_game.week, team_game.game_id, team_game.team,
+                           count(player_row.gsis_id) AS candidates
+                    FROM checked_team_games team_game
+                    LEFT JOIN read_parquet('{player_features}') player_row
+                      ON player_row.game_id = team_game.game_id AND player_row.team = team_game.team
+                    GROUP BY ALL
+                ),
+                median_count AS (SELECT median(candidates) AS median_candidates FROM candidate_counts)
+                SELECT 'team-game' AS scope, season, week, game_id, team, 1 AS team_games,
+                       CAST(candidates AS DOUBLE) AS candidates_per_team_game, median_candidates
+                FROM candidate_counts, median_count
+                WHERE candidates NOT BETWEEN 0.6 * median_candidates AND 1.5 * median_candidates
+                UNION ALL
+                SELECT 'week average', season, week, NULL, NULL, count(*), round(avg(candidates), 3),
+                       any_value(median_candidates)
+                FROM candidate_counts, median_count
+                GROUP BY season, week
+                HAVING count(*) >= 20 AND avg(candidates) NOT BETWEEN 14 AND 18
+                ORDER BY scope, season, week, game_id, team
             """,
         ),
         DataCheck(

@@ -1397,6 +1397,28 @@ def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and
     )
 
 
+def test_a_weekly_roster_pulled_before_the_cut_to_53_gives_candidates_from_the_depth_chart_only(
+    league_build: LeagueBuild,
+):
+    """README: a weekly roster listing 64 or more players ACT or INA is a preseason roster, as most of upstream's
+    2016 week-1 rosters are, and its team-week's candidates are the players on the game's depth chart, so the skill
+    players cut before week 2 have no rows."""
+    case = fake_league.PRESEASON_CUTS
+    week_rows = read_features(league_build.lake, "player_game_features").filter(
+        (pl.col("season") == case["season"]) & (pl.col("week") == case["week"])
+    )
+    charted = {
+        (team, gsis_id)
+        for team in fake_league.TEAMS
+        for gsis_id in fake_league.skill_players(case["season"], case["week"], team)
+    }
+    assert set(week_rows.select("team", "gsis_id").iter_rows()) == charted
+
+    cut_players = [fake_league.player_id(team, role) for team in fake_league.TEAMS for role in case["skill_roles"]]
+    cut_rows = read_features(league_build.lake, "player_game_features").filter(pl.col("gsis_id").is_in(cut_players))
+    assert cut_rows.height == 0
+
+
 def test_a_game_day_inactive_is_on_the_active_roster_and_scores_nothing(league_build: LeagueBuild):
     inactive_ids = [fake_league.player_id(team, fake_league.GAME_DAY_INACTIVE) for team in fake_league.TEAMS]
     played_team_games_with_rosters = sum(
