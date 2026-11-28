@@ -1257,10 +1257,10 @@ def _labels_rotated_sql(source_sql: str, columns: Sequence[str]) -> str:
 def _write_core_as_it_stood_before(
     connection: duckdb.DuckDBPyConnection, core_dir: Path, dest_dir: Path, rebuilt: FeaturesRebuiltBeforeKickoff
 ) -> None:
-    """Copy the core tables the feature build reads into `dest_dir` as upstream had them before
-    `rebuilt.first_kickoff` (docs/DATA_VERIFICATION.md 3.4): the schedule lists a game not yet played with no score,
-    weather, referee or quarterbacks and a retractable roof empty, and a week's rosters list its game-day inactives
-    `ACT` until the inactive list is announced. Each table is written in the order of its key, as the core writes it.
+    """Copy the core tables the feature build reads into `dest_dir` as they stood before `rebuilt.first_kickoff`
+    (docs/DATA_VERIFICATION.md 3.4): the schedule lists a game not yet played with no score, weather or referee and a
+    retractable roof empty, and a week's rosters list its game-day inactives `ACT` until the inactive list is
+    announced. Each table is written in the order of its key, as the core writes it.
     """
     season, week, kickoff = rebuilt.season, rebuilt.week, rebuilt.first_kickoff_sql
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
