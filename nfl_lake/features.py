@@ -1088,11 +1088,11 @@ def _build_player_game_features_table(
                 WHEN 'TE' THEN opp_tf.def_te_draftkings_points_allowed_per_game_l8
             END AS opp_def_same_position_draftkings_points_allowed_per_game_l8,
             CASE c.classic_position
-                WHEN 'QB' THEN opp_tf.def_pass_epa_allowed_per_dropback_l8
-                WHEN 'RB' THEN opp_tf.def_rb_rushing_yards_allowed_per_game_l8
+                WHEN 'RB' THEN opp_tf.def_rb_targets_allowed_per_game_l8
                 WHEN 'WR' THEN opp_tf.def_wr_targets_allowed_per_game_l8
                 WHEN 'TE' THEN opp_tf.def_te_targets_allowed_per_game_l8
-            END AS opp_def_positional_volume_or_epa_allowed_l8,
+            END AS opp_def_same_position_targets_allowed_per_game_l8,
+            opp_tf.def_rb_rushing_yards_allowed_per_game_l8 AS opp_def_rb_rushing_yards_allowed_per_game_l8,
             CASE WHEN c.is_played THEN (pg.gsis_id IS NOT NULL) END AS in_player_game,
             CASE WHEN c.is_played THEN (coalesce(pg.offense_snaps, 0) > 0) END AS target_played_offense_snap,
             CASE WHEN c.is_played THEN CAST(coalesce(pg.offense_snaps, 0) AS DOUBLE) END AS target_offense_snaps,

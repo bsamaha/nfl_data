@@ -1515,6 +1515,39 @@ def test_the_2015_lookback_counts_receivers_by_the_position_they_played_that_sea
     )
 
 
+def test_each_opponent_column_of_a_player_row_holds_one_unit(league_build: LeagueBuild):
+    """One column gave a quarterback his opponent's EPA allowed per dropback, a running back its rushing yards allowed a
+    game and a receiver or tight end its targets allowed a game. Now the targets allowed at the player's position have
+    a column, empty for a quarterback, and the running backs' rushing yards allowed one of their own."""
+    opponent_rows = read_features(league_build.lake, "team_game_features").select(
+        "game_id",
+        pl.col("team").alias("opponent"),
+        pl.col("def_rb_targets_allowed_per_game_l8").alias("RB"),
+        pl.col("def_wr_targets_allowed_per_game_l8").alias("WR"),
+        pl.col("def_te_targets_allowed_per_game_l8").alias("TE"),
+        pl.col("def_rb_rushing_yards_allowed_per_game_l8").alias("rushing_yards_allowed"),
+    )
+    player_rows = read_features(league_build.lake, "player_game_features")
+    rows = player_rows.join(opponent_rows, on=["game_id", "opponent"])
+    position = pl.col("classic_position")
+    targets_allowed_at_the_position = (
+        pl.when(position == "RB")
+        .then(pl.col("RB"))
+        .when(position == "WR")
+        .then(pl.col("WR"))
+        .when(position == "TE")
+        .then(pl.col("TE"))
+    )
+    mismatched = rows.filter(
+        ~pl.col("opp_def_same_position_targets_allowed_per_game_l8").eq_missing(targets_allowed_at_the_position)
+        | ~pl.col("opp_def_rb_rushing_yards_allowed_per_game_l8").eq_missing(pl.col("rushing_yards_allowed"))
+    )
+    assert (rows.height, mismatched.select("game_id", "gsis_id").rows()) == (player_rows.height, [])
+    targets_filled = rows.group_by(position).agg(pl.col("opp_def_same_position_targets_allowed_per_game_l8").count())
+    filled = dict(targets_filled.rows())
+    assert filled["QB"] == 0 and min(filled["RB"], filled["WR"], filled["TE"]) > 0
+
+
 def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiweek_build: LakeStore):
     pf = read_features(multiweek_build, "player_game_features")
     kc_rb2_wk2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-KCRB2")).row(

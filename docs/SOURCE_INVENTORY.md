@@ -457,7 +457,8 @@ Terms the meanings use:
 | `opp_def_rush_epa_allowed_per_carry` | l8 | The opponent's `def_rush_epa_allowed_per_carry_l8` |
 | `opp_def_sack_rate_forced` | l8 | The opponent's `def_sack_rate_forced_l8` |
 | `opp_def_same_position_draftkings_points_allowed_per_game` | l8 | The opponent's DraftKings points allowed a game at his `classic_position`: its `def_qb_draftkings_points_allowed_per_game_l8` for a quarterback, and so on |
-| `opp_def_positional_volume_or_epa_allowed` | l8 | By his `classic_position`, the opponent's `def_pass_epa_allowed_per_dropback_l8` (`QB`), `def_rb_rushing_yards_allowed_per_game_l8` (`RB`), `def_wr_targets_allowed_per_game_l8` (`WR`) or `def_te_targets_allowed_per_game_l8` (`TE`) |
+| `opp_def_same_position_targets_allowed_per_game` | l8 | The opponent's targets allowed a game at his `classic_position`: its `def_rb_targets_allowed_per_game_l8` for a running back, `def_wr_targets_allowed_per_game_l8` for a receiver and `def_te_targets_allowed_per_game_l8` for a tight end; empty for a quarterback, whose matchup `opp_def_pass_epa_allowed_per_dropback_l8` gives |
+| `opp_def_rb_rushing_yards_allowed_per_game` | l8 | The opponent's `def_rb_rushing_yards_allowed_per_game_l8`, at every position |
 | `in_player_game` | - | He has a `player_game` row in the game: a stat line or a snap |
 | `target_played_offense_snap` | - | He took an offensive snap |
 | `target_offense_snaps` | - | Offensive snaps |
