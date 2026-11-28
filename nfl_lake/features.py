@@ -105,14 +105,14 @@ _TEAM_GAMES_SQL = "\n            UNION ALL".join(
                 (g.home_score IS NOT NULL) AS is_played,
                 {is_home} AS is_designated_home,
                 g.location,
-                CAST(coalesce(g.div_game, 0) AS INTEGER) AS div_game,
+                (coalesce(g.div_game, 0) = 1) AS is_division_game,
                 g.roof,
                 CASE WHEN g.roof IN ('dome', 'closed') THEN true
                      WHEN g.roof IS NOT NULL THEN false END AS is_indoors,
-                g.surface AS pregame_surface,
-                CAST(g.{own}_rest AS INTEGER) AS team_rest,
-                CAST(g.{other}_rest AS INTEGER) AS opponent_rest,
-                CAST(g.{own}_rest - g.{other}_rest AS INTEGER) AS rest_advantage,
+                g.surface,
+                CAST(g.{own}_rest AS INTEGER) AS team_rest_days,
+                CAST(g.{other}_rest AS INTEGER) AS opponent_rest_days,
+                CAST(g.{own}_rest - g.{other}_rest AS INTEGER) AS rest_days_advantage,
                 CASE WHEN g.{own}_rest IS NOT NULL THEN g.{own}_rest <= 5 END AS is_short_week,
                 CASE WHEN g.{own}_rest IS NOT NULL THEN g.{own}_rest >= 13 END AS is_post_bye,
                 CAST({spread_sign}g.spread_line AS DOUBLE) AS favored_by,
@@ -221,8 +221,8 @@ _TEAM_WINDOWED_STATS = (
     _WindowedStat("def_takeaways_per_game", "def_takeaways", ("l3", "l8", "season")),
     _WindowedStat("def_td_and_safety_events_per_game", "def_td_and_safety_events", ("l16",)),
     _WindowedStat("def_epa_per_play_allowed", "def_epa_per_play_allowed", ("l3", "l8", "season")),
-    _WindowedStat("def_pass_epa_allowed", "def_pass_epa_allowed_sum", ("l8",), per="opp_dropbacks_faced"),
-    _WindowedStat("def_rush_epa_allowed", "def_rush_epa_allowed_sum", ("l8",), per="opp_carries_faced"),
+    _WindowedStat("def_pass_epa_allowed_per_dropback", "def_pass_epa_allowed_sum", ("l8",), per="opp_dropbacks_faced"),
+    _WindowedStat("def_rush_epa_allowed_per_carry", "def_rush_epa_allowed_sum", ("l8",), per="opp_carries_faced"),
     _WindowedStat("def_redzone_td_rate_allowed", "def_redzone_tds_allowed", ("l8",), per="def_redzone_plays_faced"),
     _WindowedStat("def_qb_draftkings_points_allowed_per_game", "def_qb_draftkings_points_allowed", ("l8", "season")),
     _WindowedStat("def_rb_draftkings_points_allowed_per_game", "def_rb_draftkings_points_allowed", ("l8", "season")),
@@ -235,10 +235,10 @@ _TEAM_WINDOWED_STATS = (
 )
 _PLAYER_WINDOWED_STATS = (
     _WindowedStat("offense_snaps", "offense_snaps", ("l1", "l3", "l8", "season")),
-    _WindowedStat("offense_pct", "offense_snap_share", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("offense_snap_share", "offense_snap_share", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("pass_attempts", "pass_attempts", ("l1", "l3", "l8", "season")),
     _WindowedStat("completions", "completions", ("l8",)),
-    _WindowedStat("completion_pct", "completions", ("l8",), per="pass_attempts"),
+    _WindowedStat("completion_rate", "completions", ("l8",), per="pass_attempts"),
     _WindowedStat("passing_yards", "passing_yards", ("l3", "l8", "season")),
     _WindowedStat("yards_per_attempt", "passing_yards", ("l8",), per="pass_attempts"),
     _WindowedStat("passing_tds", "passing_tds", ("l8",)),
@@ -259,34 +259,38 @@ _PLAYER_WINDOWED_STATS = (
     _WindowedStat("receiving_yards", "receiving_yards", ("l3", "l8", "season")),
     _WindowedStat("yards_per_target", "receiving_yards", ("l8",), per="targets"),
     _WindowedStat("air_yards_share", "coalesce(air_yards_share, 0.0)", ("l8",)),
-    _WindowedStat("wopr", "coalesce(wopr, 0.0)", ("l8",)),
+    _WindowedStat("weighted_opportunity_rating", "coalesce(wopr, 0.0)", ("l8",)),
     _WindowedStat("receiving_tds", "receiving_tds", ("l8",)),
     _WindowedStat("receiving_epa_per_target", "receiving_epa", ("l8",), per="targets"),
-    _WindowedStat("rz20_pass_attempts", "redzone_pass_attempts", ("l8",)),
-    _WindowedStat("rz10_pass_attempts", "inside_10_pass_attempts", ("l8",)),
-    _WindowedStat("rz20_carries", "redzone_carries", ("l8",)),
-    _WindowedStat("rz5_carries", "goalline_carries", ("l8",)),
-    _WindowedStat("rz20_targets", "redzone_targets", ("l8",)),
-    _WindowedStat("rz10_targets", "inside_10_targets", ("l8",)),
-    _WindowedStat("team_rz20_opportunity_share", "redzone_opportunities", ("l8",), per="team_redzone_opportunities"),
-    _WindowedStat("prior_exp_fp_games", "expected_total_fantasy_points", ("l8",), aggregate="count"),
+    _WindowedStat("redzone_pass_attempts", "redzone_pass_attempts", ("l8",)),
+    _WindowedStat("inside_10_pass_attempts", "inside_10_pass_attempts", ("l8",)),
+    _WindowedStat("redzone_carries", "redzone_carries", ("l8",)),
+    _WindowedStat("goalline_carries", "goalline_carries", ("l8",)),
+    _WindowedStat("redzone_targets", "redzone_targets", ("l8",)),
+    _WindowedStat("inside_10_targets", "inside_10_targets", ("l8",)),
+    _WindowedStat("team_redzone_opportunity_share", "redzone_opportunities", ("l8",), per="team_redzone_opportunities"),
+    _WindowedStat(
+        "prior_games_with_expected_fantasy_points", "expected_total_fantasy_points", ("l8",), aggregate="count"
+    ),
     _WindowedStat("expected_total_fantasy_points", "expected_total_fantasy_points", ("l3", "l8")),
     _WindowedStat("expected_receptions", "expected_receptions", ("l8",)),
     _WindowedStat("expected_total_touchdowns", "expected_total_touchdowns", ("l8",)),
     _WindowedStat("fantasy_points_over_expected", "fantasy_points_over_expected", ("l8",)),
-    _WindowedStat("ngs_pass_aggressiveness", "ngs_passing_aggressiveness", ("l8",)),
-    _WindowedStat("ngs_rush_ryoe_per_att", "ngs_rushing_yards_over_expected_per_carry", ("l8",)),
-    _WindowedStat("ngs_rec_avg_separation", "ngs_receiving_separation_yards", ("l8",)),
-    _WindowedStat("ngs_rec_yac_above_expectation", "ngs_yards_after_catch_over_expected", ("l8",)),
-    _WindowedStat("pfr_pass_pressured_pct", "pfr_passing_pressure_rate", ("l8",)),
-    _WindowedStat("pfr_rush_yac_per_att", "pfr_rushing_yards_after_contact_per_carry", ("l8",)),
-    _WindowedStat("pfr_rec_drop_pct", "pfr_receiving_drop_rate", ("l8",)),
+    _WindowedStat("ngs_passing_aggressiveness", "ngs_passing_aggressiveness", ("l8",)),
+    _WindowedStat("ngs_rushing_yards_over_expected_per_carry", "ngs_rushing_yards_over_expected_per_carry", ("l8",)),
+    _WindowedStat("ngs_receiving_separation_yards", "ngs_receiving_separation_yards", ("l8",)),
+    _WindowedStat("ngs_yards_after_catch_over_expected", "ngs_yards_after_catch_over_expected", ("l8",)),
+    _WindowedStat("pfr_passing_pressure_rate", "pfr_passing_pressure_rate", ("l8",)),
+    _WindowedStat("pfr_rushing_yards_after_contact_per_carry", "pfr_rushing_yards_after_contact_per_carry", ("l8",)),
+    _WindowedStat("pfr_receiving_drop_rate", "pfr_receiving_drop_rate", ("l8",)),
     _WindowedStat("draftkings_offense_points", "draftkings_offense_points", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("draftkings_offense_points_std", "draftkings_offense_points", ("l8",), aggregate="stddev_samp"),
+    _WindowedStat(
+        "draftkings_offense_points_standard_deviation", "draftkings_offense_points", ("l8",), aggregate="stddev_samp"
+    ),
     _WindowedStat("draftkings_offense_points_max", "draftkings_offense_points", ("l8",), aggregate="max"),
-    _WindowedStat("hit_300_pass_yd_rate", "hit_300_passing_yards", ("l16",)),
-    _WindowedStat("hit_100_rush_yd_rate", "hit_100_rushing_yards", ("l16",)),
-    _WindowedStat("hit_100_rec_yd_rate", "hit_100_receiving_yards", ("l16",)),
+    _WindowedStat("hit_300_passing_yards_rate", "hit_300_passing_yards", ("l16",)),
+    _WindowedStat("hit_100_rushing_yards_rate", "hit_100_rushing_yards", ("l16",)),
+    _WindowedStat("hit_100_receiving_yards_rate", "hit_100_receiving_yards", ("l16",)),
 )
 
 
@@ -559,13 +563,13 @@ def _build_team_game_features_table(
                 sched.is_played,
                 sched.is_designated_home,
                 sched.location,
-                sched.div_game,
+                sched.is_division_game,
                 sched.roof,
                 sched.is_indoors,
-                sched.pregame_surface,
-                sched.team_rest,
-                sched.opponent_rest,
-                sched.rest_advantage,
+                sched.surface,
+                sched.team_rest_days,
+                sched.opponent_rest_days,
+                sched.rest_days_advantage,
                 sched.is_short_week,
                 sched.is_post_bye,
                 sched.favored_by,
@@ -873,7 +877,7 @@ def _build_player_game_features_table(
                 w16 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 15 PRECEDING AND CURRENT ROW)
         ),
         candidates_one_per_game AS (
-            SELECT c.*, prc.offense_pct_l8 AS prior_offense_snap_share_l8
+            SELECT c.*, prc.offense_snap_share_l8 AS prior_offense_snap_share_l8
             FROM candidates_raw c
             ASOF LEFT JOIN player_rolling_cross prc
               ON prc.gsis_id = c.gsis_id AND prc.kickoff_utc < c.kickoff_utc
@@ -1034,11 +1038,11 @@ def _build_player_game_features_table(
             {_window_columns(_PLAYER_WINDOWED_STATS, rolling="prc", season="prs")},
             tf.is_designated_home,
             tf.location,
-            tf.div_game,
+            tf.is_division_game,
             tf.is_indoors,
-            tf.pregame_surface,
-            tf.team_rest,
-            tf.rest_advantage,
+            tf.surface,
+            tf.team_rest_days,
+            tf.rest_days_advantage,
             tf.favored_by,
             tf.total_line,
             tf.team_implied_total,
@@ -1050,17 +1054,17 @@ def _build_player_game_features_table(
             tf.off_neutral_pass_rate_l8 AS team_off_neutral_pass_rate_l8,
             tf.off_pass_epa_per_dropback_l8 AS team_off_pass_epa_per_dropback_l8,
             opp_tf.def_epa_per_play_allowed_l8 AS opp_def_epa_per_play_allowed_l8,
-            opp_tf.def_pass_epa_allowed_l8 AS opp_def_pass_epa_allowed_l8,
-            opp_tf.def_rush_epa_allowed_l8 AS opp_def_rush_epa_allowed_l8,
+            opp_tf.def_pass_epa_allowed_per_dropback_l8 AS opp_def_pass_epa_allowed_per_dropback_l8,
+            opp_tf.def_rush_epa_allowed_per_carry_l8 AS opp_def_rush_epa_allowed_per_carry_l8,
             opp_tf.def_sack_rate_forced_l8 AS opp_def_sack_rate_forced_l8,
             CASE c.classic_position
                 WHEN 'QB' THEN opp_tf.def_qb_draftkings_points_allowed_per_game_l8
                 WHEN 'RB' THEN opp_tf.def_rb_draftkings_points_allowed_per_game_l8
                 WHEN 'WR' THEN opp_tf.def_wr_draftkings_points_allowed_per_game_l8
                 WHEN 'TE' THEN opp_tf.def_te_draftkings_points_allowed_per_game_l8
-            END AS opp_def_positional_dk_points_allowed_l8,
+            END AS opp_def_same_position_draftkings_points_allowed_per_game_l8,
             CASE c.classic_position
-                WHEN 'QB' THEN opp_tf.def_pass_epa_allowed_l8
+                WHEN 'QB' THEN opp_tf.def_pass_epa_allowed_per_dropback_l8
                 WHEN 'RB' THEN opp_tf.def_rb_rushing_yards_allowed_per_game_l8
                 WHEN 'WR' THEN opp_tf.def_wr_targets_allowed_per_game_l8
                 WHEN 'TE' THEN opp_tf.def_te_targets_allowed_per_game_l8
@@ -1068,7 +1072,7 @@ def _build_player_game_features_table(
             CASE WHEN c.is_played THEN (pg.gsis_id IS NOT NULL) END AS in_player_game,
             CASE WHEN c.is_played THEN (coalesce(pg.offense_snaps, 0) > 0) END AS target_played_offense_snap,
             CASE WHEN c.is_played THEN CAST(coalesce(pg.offense_snaps, 0) AS DOUBLE) END AS target_offense_snaps,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.offense_pct, 0.0) AS DOUBLE) END AS target_offense_pct,
+            CASE WHEN c.is_played THEN CAST(coalesce(pg.offense_pct, 0.0) AS DOUBLE) END AS target_offense_snap_share,
             CASE WHEN c.is_played THEN CAST(coalesce(pg.attempts, 0) AS DOUBLE) END AS target_pass_attempts,
             CASE WHEN c.is_played THEN CAST(coalesce(pg.completions, 0) AS DOUBLE) END AS target_completions,
             CASE WHEN c.is_played THEN CAST(coalesce(pg.passing_yards, 0) AS DOUBLE) END AS target_passing_yards,
@@ -1091,7 +1095,7 @@ def _build_player_game_features_table(
             CASE WHEN c.is_played THEN CAST(
                 coalesce(pg.special_teams_tds, 0) + coalesce(pg.offensive_fumble_recovery_tds, 0)
                 AS DOUBLE
-            ) END AS target_return_and_offensive_fumble_rec_tds,
+            ) END AS target_return_and_offensive_fumble_recovery_tds,
             CASE WHEN c.is_played THEN coalesce(pg.passing_yards, 0) >= {pass_bonus_threshold} END
                 AS target_hit_300_passing_yards,
             CASE WHEN c.is_played THEN coalesce(pg.rushing_yards, 0) >= {rush_bonus_threshold} END
@@ -1330,9 +1334,9 @@ def build_feature_validation_checks(
                 SELECT 'player_bounds', game_id, gsis_id
                 FROM read_parquet('{player_features}')
                 WHERE (prior_candidate_active_rate_l8 IS NOT NULL AND prior_candidate_active_rate_l8 NOT BETWEEN 0.0 AND 1.0)
-                   OR (offense_pct_l8 IS NOT NULL AND offense_pct_l8 NOT BETWEEN 0.0 AND 1.000001)
-                   OR (offense_pct_ewma IS NOT NULL AND offense_pct_ewma NOT BETWEEN 0.0 AND 1.000001)
-                   OR (completion_pct_l8 IS NOT NULL AND completion_pct_l8 NOT BETWEEN 0.0 AND 1.0)
+                   OR (offense_snap_share_l8 IS NOT NULL AND offense_snap_share_l8 NOT BETWEEN 0.0 AND 1.000001)
+                   OR (offense_snap_share_ewma IS NOT NULL AND offense_snap_share_ewma NOT BETWEEN 0.0 AND 1.000001)
+                   OR (completion_rate_l8 IS NOT NULL AND completion_rate_l8 NOT BETWEEN 0.0 AND 1.0)
                    OR (catch_rate_l8 IS NOT NULL AND catch_rate_l8 NOT BETWEEN 0.0 AND 1.000001)
                    OR (team_carry_share_l8 IS NOT NULL AND team_carry_share_l8 NOT BETWEEN 0.0 AND 1.000001)
             """,
@@ -1343,8 +1347,9 @@ def build_feature_validation_checks(
             description=(
                 "In every season with 200+ played team_game_features rows from week 5, off_plays_per_game_l8 and "
                 "def_draftkings_dst_points_per_game_l8 are filled on all of them, and in every season with 200+ played "
-                "player_game_features rows from week 5 of listed starters on the active roster not ruled Out or "
-                "Doubtful, offense_pct_l8 and draftkings_offense_points_l8 are both filled on at least 90% of them"
+                "player_game_features rows from week 5 of listed starters on the active roster not ruled Out "
+                "or Doubtful, offense_snap_share_l8 and draftkings_offense_points_l8 are both filled on at least 90% "
+                "of them"
             ),
             query=f"""
                 SELECT 'team_wk5_nulls' AS scope, season, count(*) AS rows_checked,
@@ -1357,13 +1362,13 @@ def build_feature_validation_checks(
                 HAVING count(*) >= 200 AND missing_rows > 0
                 UNION ALL
                 SELECT 'starter_wk5_nulls', season, count(*),
-                       count(*) FILTER (WHERE offense_pct_l8 IS NULL OR draftkings_offense_points_l8 IS NULL)
+                       count(*) FILTER (WHERE offense_snap_share_l8 IS NULL OR draftkings_offense_points_l8 IS NULL)
                 FROM read_parquet('{player_features}')
                 WHERE week >= 5 AND is_played AND is_listed_starter AND on_active_roster
                   AND coalesce(report_status, '') NOT IN ('Out', 'Doubtful')
                 GROUP BY season
                 HAVING count(*) >= 200
-                   AND count(*) FILTER (WHERE offense_pct_l8 IS NULL OR draftkings_offense_points_l8 IS NULL) > 0.10 * count(*)
+                   AND count(*) FILTER (WHERE offense_snap_share_l8 IS NULL OR draftkings_offense_points_l8 IS NULL) > 0.10 * count(*)
             """,
         ),
         DataCheck(
@@ -1512,7 +1517,7 @@ FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
         build=_build_player_game_features_table,
         null_rate_columns=(
             "slot_depth_rank",
-            "offense_pct_l8",
+            "offense_snap_share_l8",
             "receiving_target_share_l8",
             "expected_total_fantasy_points_l8",
             "target_draftkings_offense_points",
