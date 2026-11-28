@@ -11,9 +11,13 @@ from pathlib import Path
 import polars as pl
 import pytest
 import yaml
-from conftest import filler, words
+from conftest import IngestedLake, filler, words
 
+from nfl_lake.catalog import load_catalog
+from nfl_lake.core import build_core_tables
+from nfl_lake.ingest import run_update
 from nfl_lake.query import connect_lake, run_read_only_query
+from nfl_lake.source import LocalFolderSource
 from nfl_lake.store import (
     LakeStore,
     SnapshotRecord,
@@ -656,26 +660,34 @@ def mutate_upstream_mirror(upstream_dir: Path) -> None:
     pl.concat([ep_existing, extra_ep]).write_parquet(ep_path)
 
 
+@pytest.fixture(scope="module")
+def mirror_build(tmp_path_factory: pytest.TempPathFactory) -> IngestedLake:
+    root = tmp_path_factory.mktemp("mirror")
+    build = IngestedLake(LakeStore(root / "lake"), root / "upstream", root / "datasets.yml")
+    build_upstream_mirror(build.upstream_dir, build.catalog_path)
+    run_update(load_catalog(build.catalog_path), LocalFolderSource(build.upstream_dir), build.lake)
+    assert build_core_tables(build.lake).published
+    return build
+
+
+@pytest.fixture
+def mirrored_lake(tmp_path: Path, mirror_build: IngestedLake) -> IngestedLake:
+    return mirror_build.copy_to(tmp_path)
+
+
 def assert_snapshot_files_writable(snap_dir: Path) -> None:
     for path in snap_dir.rglob("*"):
         if path.is_file():
             assert path.stat().st_mode & stat.S_IWRITE
 
 
-def test_snapshot_two_cycle_isolation_across_update_and_build_core(tmp_path: Path, run_cli):
-    lake_root = tmp_path / "lake"
-    upstream_dir = tmp_path / "upstream"
-    catalog_path = tmp_path / "datasets.yml"
-    build_upstream_mirror(upstream_dir, catalog_path)
+def test_snapshot_two_cycle_isolation_across_update_and_build_core(mirrored_lake: IngestedLake, run_cli):
+    lake_root = mirrored_lake.lake.root_dir
+    upstream_dir, catalog_path = mirrored_lake.upstream_dir, mirrored_lake.catalog_path
 
     code, out, err = run_cli(lake_root, "snapshot", "list")
     assert code == 0 and err == ""
     assert out.strip() == "no snapshots"
-
-    code, _, err = run_cli(lake_root, "update", "--catalog", str(catalog_path), source_dir=upstream_dir)
-    assert code == 0, err
-    code, _, err = run_cli(lake_root, "build-core")
-    assert code == 0, err
 
     code, out, err = run_cli(lake_root, "snapshot", "create", "--name", "baseline", "--note", "pre-mutation baseline")
     assert code == 0 and err == "", err
@@ -775,19 +787,12 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(tmp_path: Pat
         assert code == 0, v_err
 
 
-def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_bad_manifests(tmp_path: Path, run_cli):
-    lake_root = tmp_path / "lake"
-    upstream_dir = tmp_path / "upstream"
-    catalog_path = tmp_path / "datasets.yml"
-    build_upstream_mirror(upstream_dir, catalog_path)
-
-    for args in (
-        ("update", "--catalog", str(catalog_path)),
-        ("build-core",),
-        ("snapshot", "create", "--name", "target"),
-    ):
-        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
-        assert code == 0, err
+def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_bad_manifests(
+    mirrored_lake: IngestedLake, run_cli
+):
+    lake_root, catalog_path = mirrored_lake.lake.root_dir, mirrored_lake.catalog_path
+    code, _, err = run_cli(lake_root, "snapshot", "create", "--name", "target")
+    assert code == 0, err
 
     lake = LakeStore(lake_root)
     snap_dir = lake.snapshot_dir("target")
@@ -917,19 +922,10 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
     assert verify_snapshot(lake, "target").valid
 
 
-def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_one(tmp_path: Path, run_cli):
-    lake_root = tmp_path / "lake"
-    upstream_dir = tmp_path / "upstream"
-    catalog_path = tmp_path / "datasets.yml"
-    build_upstream_mirror(upstream_dir, catalog_path)
-
-    for args in (
-        ("update", "--catalog", str(catalog_path)),
-        ("build-core",),
-        ("snapshot", "create", "--name", "first"),
-        ("snapshot", "create", "--name", "second"),
-    ):
-        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
+def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_one(mirrored_lake: IngestedLake, run_cli):
+    lake_root = mirrored_lake.lake.root_dir
+    for snapshot_name in ("first", "second"):
+        code, _, err = run_cli(lake_root, "snapshot", "create", "--name", snapshot_name)
         assert code == 0, err
 
     lake = LakeStore(lake_root)
@@ -961,19 +957,10 @@ def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_on
     assert [line.split()[0] for line in out.strip().splitlines()[1:]] == ["first", "second"]
 
 
-def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(tmp_path: Path, run_cli):
-    lake_root = tmp_path / "lake"
-    upstream_dir = tmp_path / "upstream"
-    catalog_path = tmp_path / "datasets.yml"
-    build_upstream_mirror(upstream_dir, catalog_path)
-
-    for args in (
-        ("update", "--catalog", str(catalog_path)),
-        ("build-core",),
-        ("snapshot", "create", "--name", "target"),
-    ):
-        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
-        assert code == 0, err
+def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(mirrored_lake: IngestedLake, run_cli):
+    lake_root = mirrored_lake.lake.root_dir
+    code, _, err = run_cli(lake_root, "snapshot", "create", "--name", "target")
+    assert code == 0, err
 
     lake = LakeStore(lake_root)
     with connect_lake(lake_root, snapshot="target") as conn:
@@ -1001,18 +988,8 @@ def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(t
         assert code == 1 and "ERROR" in err and "Traceback" not in err
 
 
-def test_create_snapshot_rejects_damaged_or_colliding_core_without_backup(tmp_path: Path, run_cli):
-    lake_root = tmp_path / "lake"
-    upstream_dir = tmp_path / "upstream"
-    catalog_path = tmp_path / "datasets.yml"
-    build_upstream_mirror(upstream_dir, catalog_path)
-
-    for args in (
-        ("update", "--catalog", str(catalog_path)),
-        ("build-core",),
-    ):
-        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
-        assert code == 0, err
+def test_create_snapshot_rejects_damaged_or_colliding_core_without_backup(mirrored_lake: IngestedLake, run_cli):
+    lake_root = mirrored_lake.lake.root_dir
 
     lake = LakeStore(lake_root)
     assert not lake.core_backup_dir.exists()
@@ -1055,7 +1032,9 @@ def test_create_snapshot_rejects_damaged_or_colliding_core_without_backup(tmp_pa
     assert verify_snapshot(lake, "intact_after_restore").valid
 
 
-def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(tmp_path: Path, run_cli):
+def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
+    tmp_path: Path, mirrored_lake: IngestedLake, run_cli
+):
     empty_lake = LakeStore(tmp_path / "empty_lake")
     empty_lake.root_dir.mkdir(parents=True, exist_ok=True)
     with pytest.raises(ValueError):
@@ -1068,17 +1047,9 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(tmp_pat
     with pytest.raises(ValueError):
         create_snapshot(empty_lake, name="missing_state")
 
-    lake_root = tmp_path / "lake"
-    upstream_dir = tmp_path / "upstream"
-    catalog_path = tmp_path / "datasets.yml"
-    build_upstream_mirror(upstream_dir, catalog_path)
-    for args in (
-        ("update", "--catalog", str(catalog_path)),
-        ("build-core",),
-        ("snapshot", "create", "--name", "Alpha"),
-    ):
-        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
-        assert code == 0, err
+    lake_root, catalog_path = mirrored_lake.lake.root_dir, mirrored_lake.catalog_path
+    code, _, err = run_cli(lake_root, "snapshot", "create", "--name", "Alpha")
+    assert code == 0, err
 
     lake = LakeStore(lake_root)
     for duplicate_name in ("Alpha", "alpha"):
@@ -1160,19 +1131,9 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(tmp_pat
 
 
 def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_and_formats_run_width(
-    tmp_path: Path, run_cli
+    mirrored_lake: IngestedLake, run_cli
 ):
-    lake_root = tmp_path / "lake"
-    upstream_dir = tmp_path / "upstream"
-    catalog_path = tmp_path / "datasets.yml"
-    build_upstream_mirror(upstream_dir, catalog_path)
-
-    for args in (
-        ("update", "--catalog", str(catalog_path)),
-        ("build-core",),
-    ):
-        code, _, err = run_cli(lake_root, *args, source_dir=upstream_dir)
-        assert code == 0, err
+    lake_root = mirrored_lake.lake.root_dir
 
     lake = LakeStore(lake_root)
     original_core_state = lake.load_core_state()
