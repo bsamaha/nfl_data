@@ -1226,6 +1226,21 @@ def test_build_features_publishes_before_a_season_starts_and_after_its_first_gam
             assert games_to_come.height > 0
 
 
+def test_games_added_to_the_core_leave_the_rows_of_the_games_before_them_identical(
+    league_build: LeagueBuild, latest_season_start: list[LeagueAsItStood]
+):
+    before_the_season = latest_season_start[0]
+    earlier_games = pl.col("kickoff_utc") < before_the_season.kickoff_utc
+    for table_name, key_columns in (
+        ("team_game_features", ["game_id", "team"]),
+        ("player_game_features", ["game_id", "gsis_id"]),
+    ):
+        with_the_season = read_features(league_build.lake, table_name).filter(earlier_games).sort(key_columns)
+        before_it = read_features(before_the_season.lake, table_name).filter(earlier_games).sort(key_columns)
+        assert before_it.height == with_the_season.height > 0
+        assert [name for name in with_the_season.columns if not before_it[name].equals(with_the_season[name])] == []
+
+
 def test_row_order_invariance(league_build: LeagueBuild, tmp_path: Path):
     reversed_lake = LakeStore(tmp_path / "reversed_lake")
     for core_path in sorted(league_build.lake.core_dir.rglob("*.parquet")):
