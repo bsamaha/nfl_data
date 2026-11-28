@@ -205,69 +205,78 @@ def _window_columns(stats: tuple[_WindowedStat, ...], *, rolling: str, season: s
 _TEAM_WINDOWED_STATS = (
     _WindowedStat("off_plays_per_game", "off_plays", ("l3", "l8", "season")),
     _WindowedStat("off_neutral_pass_rate", "neutral_pass_plays", ("l3", "l8", "season"), per="neutral_scrimmage_plays"),
-    _WindowedStat("off_pass_rate_over_expected", "pass_oe_avg", ("l8",)),
+    _WindowedStat("off_pass_rate_over_expected", "pass_oe_avg", ("l3", "l8", "season")),
     _WindowedStat("off_dropbacks_per_game", "off_dropbacks", ("l3", "l8", "season")),
     _WindowedStat("off_carries_per_game", "off_carries", ("l3", "l8", "season")),
-    _WindowedStat("off_redzone_plays_per_game", "off_redzone_plays", ("l8",)),
-    _WindowedStat("off_goalline_plays_per_game", "off_goalline_plays", ("l8",)),
+    _WindowedStat("off_redzone_plays_per_game", "off_redzone_plays", ("l3", "l8", "season")),
+    _WindowedStat("off_goalline_plays_per_game", "off_goalline_plays", ("l3", "l8", "season")),
     _WindowedStat("off_epa_per_play", "off_epa_per_play", ("l3", "l8", "season")),
-    _WindowedStat("off_pass_epa_per_dropback", "off_pass_epa_sum", ("l8",), per="off_dropbacks"),
-    _WindowedStat("off_rush_epa_per_carry", "off_rush_epa_sum", ("l8",), per="off_carries"),
+    _WindowedStat("off_pass_epa_per_dropback", "off_pass_epa_sum", ("l3", "l8", "season"), per="off_dropbacks"),
+    _WindowedStat("off_rush_epa_per_carry", "off_rush_epa_sum", ("l3", "l8", "season"), per="off_carries"),
     _WindowedStat("off_points_per_game", "off_points", ("l3", "l8", "season")),
     _WindowedStat("off_sack_rate_suffered", "off_sacks_suffered", ("l3", "l8", "season"), per="off_dropbacks"),
-    _WindowedStat("off_interception_rate_thrown", "off_interceptions", ("l8",), per="off_attempts"),
-    _WindowedStat("off_turnovers_per_game", "off_turnovers", ("l8",)),
+    _WindowedStat("off_interception_rate_thrown", "off_interceptions", ("l3", "l8", "season"), per="off_attempts"),
+    _WindowedStat("off_turnovers_per_game", "off_turnovers", ("l3", "l8", "season")),
     _WindowedStat("def_draftkings_dst_points_per_game", "def_draftkings_dst_points", ("l3", "l8", "season")),
     _WindowedStat(
         "def_points_allowed_excluding_offense_per_game", "def_points_allowed_excluding_offense", ("l3", "l8", "season")
     ),
     _WindowedStat("def_sacks_per_game", "def_sacks", ("l3", "l8", "season")),
-    _WindowedStat("def_sack_rate_forced", "def_sacks", ("l8", "season"), per="opp_dropbacks_faced"),
-    _WindowedStat("def_interceptions_per_game", "def_interceptions", ("l8",)),
-    _WindowedStat("def_fumble_recoveries_per_game", "def_fumble_recoveries", ("l8",)),
+    _WindowedStat("def_sack_rate_forced", "def_sacks", ("l3", "l8", "season"), per="opp_dropbacks_faced"),
+    _WindowedStat("def_interceptions_per_game", "def_interceptions", ("l3", "l8", "season")),
+    _WindowedStat("def_fumble_recoveries_per_game", "def_fumble_recoveries", ("l3", "l8", "season")),
     _WindowedStat("def_takeaways_per_game", "def_takeaways", ("l3", "l8", "season")),
     _WindowedStat("def_td_and_safety_events_per_game", "def_td_and_safety_events", ("l16",)),
     _WindowedStat("def_epa_per_play_allowed", "def_epa_per_play_allowed", ("l3", "l8", "season")),
-    _WindowedStat("def_pass_epa_allowed_per_dropback", "def_pass_epa_allowed_sum", ("l8",), per="opp_dropbacks_faced"),
-    _WindowedStat("def_rush_epa_allowed_per_carry", "def_rush_epa_allowed_sum", ("l8",), per="opp_carries_faced"),
-    _WindowedStat("def_redzone_td_rate_allowed", "def_redzone_tds_allowed", ("l8",), per="def_redzone_plays_faced"),
+    _WindowedStat(
+        "def_pass_epa_allowed_per_dropback",
+        "def_pass_epa_allowed_sum",
+        ("l3", "l8", "season"),
+        per="opp_dropbacks_faced",
+    ),
+    _WindowedStat(
+        "def_rush_epa_allowed_per_carry", "def_rush_epa_allowed_sum", ("l3", "l8", "season"), per="opp_carries_faced"
+    ),
+    _WindowedStat(
+        "def_redzone_td_rate_allowed", "def_redzone_tds_allowed", ("l3", "l8", "season"), per="def_redzone_plays_faced"
+    ),
     _WindowedStat("def_qb_draftkings_points_allowed_per_game", "def_qb_draftkings_points_allowed", ("l8", "season")),
     _WindowedStat("def_rb_draftkings_points_allowed_per_game", "def_rb_draftkings_points_allowed", ("l8", "season")),
-    _WindowedStat("def_rb_rushing_yards_allowed_per_game", "def_rb_rushing_yards_allowed", ("l8",)),
-    _WindowedStat("def_rb_targets_allowed_per_game", "def_rb_targets_allowed", ("l8",)),
+    _WindowedStat("def_rb_rushing_yards_allowed_per_game", "def_rb_rushing_yards_allowed", ("l8", "season")),
+    _WindowedStat("def_rb_targets_allowed_per_game", "def_rb_targets_allowed", ("l8", "season")),
     _WindowedStat("def_wr_draftkings_points_allowed_per_game", "def_wr_draftkings_points_allowed", ("l8", "season")),
-    _WindowedStat("def_wr_targets_allowed_per_game", "def_wr_targets_allowed", ("l8",)),
+    _WindowedStat("def_wr_targets_allowed_per_game", "def_wr_targets_allowed", ("l8", "season")),
     _WindowedStat("def_te_draftkings_points_allowed_per_game", "def_te_draftkings_points_allowed", ("l8", "season")),
-    _WindowedStat("def_te_targets_allowed_per_game", "def_te_targets_allowed", ("l8",)),
+    _WindowedStat("def_te_targets_allowed_per_game", "def_te_targets_allowed", ("l8", "season")),
 )
 _PLAYER_WINDOWED_STATS = (
-    _WindowedStat("offense_snaps", "offense_snaps", ("l1", "l3", "l8", "season")),
+    _WindowedStat("offense_snaps", "offense_snaps", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("offense_snap_share", "offense_snap_share", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("pass_attempts", "pass_attempts", ("l1", "l3", "l8", "season")),
-    _WindowedStat("completions", "completions", ("l8",)),
+    _WindowedStat("pass_attempts", "pass_attempts", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("completions", "completions", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("completion_rate", "completions", ("l8",), per="pass_attempts"),
-    _WindowedStat("passing_yards", "passing_yards", ("l3", "l8", "season")),
+    _WindowedStat("passing_yards", "passing_yards", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("yards_per_attempt", "passing_yards", ("l8",), per="pass_attempts"),
-    _WindowedStat("passing_tds", "passing_tds", ("l8",)),
-    _WindowedStat("passing_interceptions", "passing_interceptions", ("l8",)),
-    _WindowedStat("passing_air_yards", "passing_air_yards", ("l8",)),
+    _WindowedStat("passing_tds", "passing_tds", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("passing_interceptions", "passing_interceptions", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("passing_air_yards", "passing_air_yards", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("passing_epa_per_dropback", "passing_epa", ("l8",), per="dropbacks"),
     _WindowedStat("passing_cpoe", "passing_cpoe * pass_attempts", ("l8",), per="pass_attempts"),
-    _WindowedStat("carries", "carries", ("l1", "l3", "l8", "season")),
-    _WindowedStat("team_carry_share", "coalesce(team_carry_share, 0.0)", ("l3", "l8", "season")),
-    _WindowedStat("rushing_yards", "rushing_yards", ("l3", "l8", "season")),
+    _WindowedStat("carries", "carries", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("team_carry_share", "coalesce(team_carry_share, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("rushing_yards", "rushing_yards", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("yards_per_carry", "rushing_yards", ("l8",), per="carries"),
-    _WindowedStat("rushing_tds", "rushing_tds", ("l8",)),
+    _WindowedStat("rushing_tds", "rushing_tds", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("rushing_epa_per_carry", "rushing_epa", ("l8",), per="carries"),
-    _WindowedStat("targets", "targets", ("l1", "l3", "l8", "season")),
+    _WindowedStat("targets", "targets", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("receiving_target_share", "coalesce(target_share, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("receptions", "receptions", ("l3", "l8", "season")),
+    _WindowedStat("receptions", "receptions", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("catch_rate", "receptions", ("l8",), per="targets"),
-    _WindowedStat("receiving_yards", "receiving_yards", ("l3", "l8", "season")),
+    _WindowedStat("receiving_yards", "receiving_yards", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("yards_per_target", "receiving_yards", ("l8",), per="targets"),
-    _WindowedStat("air_yards_share", "coalesce(air_yards_share, 0.0)", ("l8",)),
-    _WindowedStat("weighted_opportunity_rating", "coalesce(wopr, 0.0)", ("l8",)),
-    _WindowedStat("receiving_tds", "receiving_tds", ("l8",)),
+    _WindowedStat("air_yards_share", "coalesce(air_yards_share, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("weighted_opportunity_rating", "coalesce(wopr, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat("receiving_tds", "receiving_tds", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("receiving_epa_per_target", "receiving_epa", ("l8",), per="targets"),
     _WindowedStat("redzone_pass_attempts", "redzone_pass_attempts", ("l8",)),
     _WindowedStat("inside_10_pass_attempts", "inside_10_pass_attempts", ("l8",)),
@@ -1180,15 +1189,24 @@ _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
         "def_draftkings_dst_points_per_game_l3",
         "def_draftkings_dst_points_per_game_l8",
         "def_draftkings_dst_points_per_game_season",
+        "def_fumble_recoveries_per_game_l3",
         "def_fumble_recoveries_per_game_l8",
+        "def_fumble_recoveries_per_game_season",
+        "def_interceptions_per_game_l3",
         "def_interceptions_per_game_l8",
+        "def_interceptions_per_game_season",
         "def_sacks_per_game_l3",
         "def_sacks_per_game_season",
         "def_takeaways_per_game_l3",
         "def_takeaways_per_game_season",
         "def_td_and_safety_events_per_game_l16",
         "def_te_draftkings_points_allowed_per_game_season",
+        "off_goalline_plays_per_game_l3",
         "off_goalline_plays_per_game_l8",
+        "off_goalline_plays_per_game_season",
+        "off_redzone_plays_per_game_season",
+        "off_turnovers_per_game_l3",
+        "off_turnovers_per_game_season",
     }
 )
 _LEAGUE_MEAN_BAND_FLOOR = 0.75
@@ -1279,6 +1297,73 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
         WHERE (reference_fill >= 0.5 AND next_game_fill < reference_fill - 0.10)
            OR (reference_fill >= 0.05 AND reference_fill < 0.5 AND next_game_fill < 0.5 * reference_fill)
         ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name"""
+
+
+def _stems_published_at_both(columns: Sequence[str], window: str, twin: str) -> list[str]:
+    return [
+        column.removesuffix(window)
+        for column in columns
+        if column.endswith(window) and f"{column.removesuffix(window)}{twin}" in columns
+    ]
+
+
+def _windows_holding_the_same_games_differ_sql(
+    team_features: str, team_columns: Sequence[str], player_features: str, player_columns: Sequence[str]
+) -> str:
+    team = ("team_game_features", team_features, "team")
+    player = ("player_game_features", player_features, "gsis_id")
+    later_game_weight = "pow(2, 1 / 4)"
+
+    def two_game_ewma(stem: str) -> str:
+        earlier_game, later_game = f"(2 * {stem}_l3 - {stem}_l1)", f"{stem}_l1"
+        return f"({earlier_game} + {later_game_weight} * {later_game}) / (1 + {later_game_weight})"
+
+    usage_stems = _stems_published_at_both(player_columns, "_l1", "_ewma")
+    rules = [
+        (
+            table,
+            f"{games_this_season} = {games}",
+            f"{window} is _season after {games} games that season",
+            [(f"{stem}{window}", f"{stem}_season") for stem in _stems_published_at_both(columns, window, "_season")],
+        )
+        for window, games in (("_l3", 3), ("_l8", 8))
+        for table, columns, games_this_season in (
+            (team, team_columns, "off_prior_games_season"),
+            (player, player_columns, "prior_played_games_season"),
+        )
+    ]
+    rules.append(
+        (
+            player,
+            "prior_played_games_l8 = 1",
+            "_l3, _l8 and _ewma are _l1 after 1 game",
+            [(f"{stem}{window}", f"{stem}_l1") for stem in usage_stems for window in ("_l3", "_l8", "_ewma")],
+        )
+    )
+    rules.append(
+        (
+            player,
+            "prior_played_games_l8 = 2",
+            "_ewma weighs the later of 2 games 2^(1/4) times the earlier",
+            [(f"{stem}_ewma", two_game_ewma(stem)) for stem in usage_stems],
+        )
+    )
+    parts = []
+    for (table_name, table, row_key), rows, rule, pairs in rules:
+        differing = ", ".join(
+            f"CASE WHEN {floats_differ_sql(expected, column)} THEN '{column}' END" for column, expected in pairs
+        )
+        parts.append(
+            f"""
+            SELECT '{table_name}' AS table_name, '{rule}' AS rule, game_id, {row_key} AS team_or_gsis_id,
+                   list_filter([{differing}], lambda column_name: column_name IS NOT NULL) AS columns_that_differ
+            FROM read_parquet('{table}')
+            WHERE {rows}"""
+        )
+    return f"""
+        SELECT * FROM ({" UNION ALL ".join(parts)})
+        WHERE len(columns_that_differ) > 0
+        ORDER BY table_name DESC, rule, game_id, team_or_gsis_id"""
 
 
 class FeaturesRebuiltBeforeKickoff(NamedTuple):
@@ -1773,6 +1858,24 @@ def build_feature_validation_checks(
                 HAVING count(*) >= 200
                    AND count(*) FILTER (WHERE offense_snap_share_l8 IS NULL OR draftkings_offense_points_l8 IS NULL) > 0.10 * count(*)
             """,
+        ),
+        DataCheck(
+            name="features_windows_hold_their_games",
+            severity="error",
+            description=(
+                "Two windows that hold the same games hold the same value (empty alike, and floats within "
+                f"{SAME_FLOAT_TOLERANCE} times the larger of 1 and their size), for every stem published at both: "
+                "on a team_game_features row whose team played 3 (8) games earlier that season "
+                "(off_prior_games_season), each _l3 (_l8) column is its _season column; the same on a "
+                "player_game_features row with 3 (8) prior_played_games_season; and on a player row whose windows "
+                "hold one game (prior_played_games_l8 = 1), each _l3, _l8 and _ewma column of a stem published at "
+                "_l1 and _ewma is its _l1, and with two games, its _ewma weighs the later game 2^(1/4) times the "
+                "earlier, a half-life of 4 games. The stems are read from the tables' own columns. Rows are the rows "
+                "that fail, with their columns that differ"
+            ),
+            query=_windows_holding_the_same_games_differ_sql(
+                team_features, list(tf_cols), player_features, list(pf_cols)
+            ),
         ),
         DataCheck(
             name="features_per_game_league_means_near_their_median",

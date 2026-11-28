@@ -297,38 +297,38 @@ Terms the meanings use:
 | `off_prior_games` | l3 l8 season | The games the team's windows hold: up to 3, up to 8, and its played games of the season |
 | `off_plays_per_game` | l3 l8 season | Plays a game (for a game without play-by-play, its `team_game` attempts, sacks and carries) |
 | `off_neutral_pass_rate` | l3 l8 season | Passes over plays, in neutral game script |
-| `off_pass_rate_over_expected` | l8 | Play-by-play's `pass_oe` (on a play, `pass` minus `xpass`, times 100) averaged over the plays of a game, then over the games |
+| `off_pass_rate_over_expected` | l3 l8 season | Play-by-play's `pass_oe` (on a play, `pass` minus `xpass`, times 100) averaged over the plays of a game, then over the games |
 | `off_dropbacks_per_game` | l3 l8 season | Dropbacks a game |
 | `off_carries_per_game` | l3 l8 season | Carries a game |
-| `off_redzone_plays_per_game` | l8 | Plays in the red zone a game |
-| `off_goalline_plays_per_game` | l8 | Plays at the goal line a game |
+| `off_redzone_plays_per_game` | l3 l8 season | Plays in the red zone a game |
+| `off_goalline_plays_per_game` | l3 l8 season | Plays at the goal line a game |
 | `off_epa_per_play` | l3 l8 season | EPA per play: each game's average, averaged over the games |
-| `off_pass_epa_per_dropback` | l8 | Passing EPA (`team_game.passing_epa`) over dropbacks |
-| `off_rush_epa_per_carry` | l8 | Rushing EPA (`team_game.rushing_epa`) over carries |
+| `off_pass_epa_per_dropback` | l3 l8 season | Passing EPA (`team_game.passing_epa`) over dropbacks |
+| `off_rush_epa_per_carry` | l3 l8 season | Rushing EPA (`team_game.rushing_epa`) over carries |
 | `off_points_per_game` | l3 l8 season | Points scored a game, by offense, defense and special teams |
 | `off_sack_rate_suffered` | l3 l8 season | Sacks suffered over dropbacks |
-| `off_interception_rate_thrown` | l8 | Interceptions thrown over pass attempts |
-| `off_turnovers_per_game` | l8 | Turnovers a game |
+| `off_interception_rate_thrown` | l3 l8 season | Interceptions thrown over pass attempts |
+| `off_turnovers_per_game` | l3 l8 season | Turnovers a game |
 | `def_draftkings_dst_points_per_game` | l3 l8 season | DraftKings DST points a game |
 | `def_points_allowed_excluding_offense_per_game` | l3 l8 season | Points allowed a game, as DraftKings counts them against a defense (`team_game.points_allowed_excluding_offense`) |
 | `def_sacks_per_game` | l3 l8 season | Sacks a game (`team_game.team_def_sacks`, team sacks included) |
-| `def_sack_rate_forced` | l8 season | Sacks over the opponent's dropbacks |
-| `def_interceptions_per_game` | l8 | Interceptions a game |
-| `def_fumble_recoveries_per_game` | l8 | Opponent fumbles recovered a game (`team_game.fumble_recovery_opp`) |
-| `def_takeaways_per_game` | l3 l8 season | Interceptions plus opponent fumbles recovered, a game |
+| `def_sack_rate_forced` | l3 l8 season | Sacks over the opponent's dropbacks |
+| `def_interceptions_per_game` | l3 l8 season | Interceptions a game |
+| `def_fumble_recoveries_per_game` | l3 l8 season | Opponent fumbles recovered a game (`team_game.fumble_recovery_opp`) |
+| `def_takeaways_per_game` | l3 l8 season | Interceptions plus opponent fumbles recovered, a game, so at each window `def_interceptions_per_game` plus `def_fumble_recoveries_per_game` of that window |
 | `def_td_and_safety_events_per_game` | l16 | Touchdowns a DraftKings DST scores (defensive, fumble-return, and kick or punt return) plus safeties, a game |
 | `def_epa_per_play_allowed` | l3 l8 season | The opponent's EPA per play: each game's average, averaged over the games |
-| `def_pass_epa_allowed_per_dropback` | l8 | The opponent's passing EPA over its dropbacks |
-| `def_rush_epa_allowed_per_carry` | l8 | The opponent's rushing EPA over its carries |
-| `def_redzone_td_rate_allowed` | l8 | The opponent's plays in the red zone with a touchdown over its plays in the red zone |
+| `def_pass_epa_allowed_per_dropback` | l3 l8 season | The opponent's passing EPA over its dropbacks |
+| `def_rush_epa_allowed_per_carry` | l3 l8 season | The opponent's rushing EPA over its carries |
+| `def_redzone_td_rate_allowed` | l3 l8 season | The opponent's plays in the red zone with a touchdown over its plays in the red zone |
 | `def_qb_draftkings_points_allowed_per_game` | l8 season | DraftKings points of the opposing quarterbacks a game. In every `def_qb_`, `def_rb_`, `def_wr_` and `def_te_` row, an opposing player is classed by his `roster_position`, or by his `snap_count_position` where that is empty, as in 2015 |
 | `def_rb_draftkings_points_allowed_per_game` | l8 season | DraftKings points of the opposing running backs a game |
-| `def_rb_rushing_yards_allowed_per_game` | l8 | Rushing yards of the opposing running backs a game |
-| `def_rb_targets_allowed_per_game` | l8 | Targets of the opposing running backs a game |
+| `def_rb_rushing_yards_allowed_per_game` | l8 season | Rushing yards of the opposing running backs a game |
+| `def_rb_targets_allowed_per_game` | l8 season | Targets of the opposing running backs a game |
 | `def_wr_draftkings_points_allowed_per_game` | l8 season | DraftKings points of the opposing wide receivers a game |
-| `def_wr_targets_allowed_per_game` | l8 | Targets of the opposing wide receivers a game |
+| `def_wr_targets_allowed_per_game` | l8 season | Targets of the opposing wide receivers a game |
 | `def_te_draftkings_points_allowed_per_game` | l8 season | DraftKings points of the opposing tight ends a game |
-| `def_te_targets_allowed_per_game` | l8 | Targets of the opposing tight ends a game |
+| `def_te_targets_allowed_per_game` | l8 season | Targets of the opposing tight ends a game |
 | `opp_off_dropbacks_per_game` | l8 | The opponent's `off_dropbacks_per_game_l8` |
 | `opp_off_sack_rate_suffered` | l8 | The opponent's `off_sack_rate_suffered_l8` |
 | `opp_off_interception_rate_thrown` | l8 | The opponent's `off_interception_rate_thrown_l8` |
@@ -382,33 +382,33 @@ Terms the meanings use:
 | `same_position_vacated_snap_share` | l4 | The same with their shares of the team's offensive snaps, counting only the absent teammates at his `classic_position`, each classed in those games by his `roster_position` where it is one of the four, else by his slot on the game's offensive depth chart, else by his `snap_count_position` |
 | `prior_played_games` | l3 l8 season | The games his windows hold: up to 3, up to 8, and his games of the season |
 | `prior_candidate_active_rate` | l8 | Of his last 8 played games as a candidate in this table, the share in which he took an offensive snap or had a stat line |
-| `offense_snaps` | l1 l3 l8 season | Offensive snaps a game |
+| `offense_snaps` | l1 l3 l8 season ewma | Offensive snaps a game |
 | `offense_snap_share` | l1 l3 l8 season ewma | His share of his team's offensive snaps a game (`player_game.offense_pct`) |
-| `pass_attempts` | l1 l3 l8 season | Pass attempts a game |
-| `completions` | l8 | Completions a game |
+| `pass_attempts` | l1 l3 l8 season ewma | Pass attempts a game |
+| `completions` | l1 l3 l8 season ewma | Completions a game |
 | `completion_rate` | l8 | Completions over pass attempts |
-| `passing_yards` | l3 l8 season | Passing yards a game |
+| `passing_yards` | l1 l3 l8 season ewma | Passing yards a game |
 | `yards_per_attempt` | l8 | Passing yards over pass attempts |
-| `passing_tds` | l8 | Passing touchdowns a game |
-| `passing_interceptions` | l8 | Interceptions thrown a game |
-| `passing_air_yards` | l8 | Air yards of his pass attempts a game |
+| `passing_tds` | l1 l3 l8 season ewma | Passing touchdowns a game |
+| `passing_interceptions` | l1 l3 l8 season ewma | Interceptions thrown a game |
+| `passing_air_yards` | l1 l3 l8 season ewma | Air yards of his pass attempts a game |
 | `passing_epa_per_dropback` | l8 | Passing EPA over dropbacks |
 | `passing_cpoe` | l8 | Upstream's completion percentage over expected (`passing_cpoe`, in percentage points) times pass attempts, over pass attempts |
-| `carries` | l1 l3 l8 season | Carries a game |
-| `team_carry_share` | l3 l8 season | His share of his team's carries a game (0 when the team had none) |
-| `rushing_yards` | l3 l8 season | Rushing yards a game |
+| `carries` | l1 l3 l8 season ewma | Carries a game |
+| `team_carry_share` | l1 l3 l8 season ewma | His share of his team's carries a game (0 when the team had none) |
+| `rushing_yards` | l1 l3 l8 season ewma | Rushing yards a game |
 | `yards_per_carry` | l8 | Rushing yards over carries |
-| `rushing_tds` | l8 | Rushing touchdowns a game |
+| `rushing_tds` | l1 l3 l8 season ewma | Rushing touchdowns a game |
 | `rushing_epa_per_carry` | l8 | Rushing EPA over carries |
-| `targets` | l1 l3 l8 season | Targets a game |
+| `targets` | l1 l3 l8 season ewma | Targets a game |
 | `receiving_target_share` | l1 l3 l8 season ewma | His share of his team's targets a game (`player_game.target_share`, 0 when empty) |
-| `receptions` | l3 l8 season | Receptions a game |
+| `receptions` | l1 l3 l8 season ewma | Receptions a game |
 | `catch_rate` | l8 | Receptions over targets |
-| `receiving_yards` | l3 l8 season | Receiving yards a game |
+| `receiving_yards` | l1 l3 l8 season ewma | Receiving yards a game |
 | `yards_per_target` | l8 | Receiving yards over targets |
-| `air_yards_share` | l8 | His share of his team's air yards a game (`player_game.air_yards_share`, 0 when empty) |
-| `weighted_opportunity_rating` | l8 | Upstream's `wopr` a game, 1.5 times his target share plus 0.7 times his air-yards share (0 when empty) |
-| `receiving_tds` | l8 | Receiving touchdowns a game |
+| `air_yards_share` | l1 l3 l8 season ewma | His share of his team's air yards a game (`player_game.air_yards_share`, 0 when empty) |
+| `weighted_opportunity_rating` | l1 l3 l8 season ewma | Upstream's `wopr` a game, 1.5 times his target share plus 0.7 times his air-yards share (0 when empty), so at each window 1.5 times `receiving_target_share` plus 0.7 times `air_yards_share` of that window |
+| `receiving_tds` | l1 l3 l8 season ewma | Receiving touchdowns a game |
 | `receiving_epa_per_target` | l8 | Receiving EPA over targets |
 | `redzone_pass_attempts` | l8 | Pass attempts in the red zone a game |
 | `inside_10_pass_attempts` | l8 | Pass attempts from the opponent's 10 or closer a game |
