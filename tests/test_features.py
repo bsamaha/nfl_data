@@ -1273,6 +1273,21 @@ def test_build_features_publishes_before_a_season_starts_and_after_its_first_gam
             assert games_to_come.height > 0
 
 
+def test_build_features_publishes_when_every_game_to_come_is_at_a_retractable_stadium(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    """The schedule lists a retractable roof empty until the game is played, so before the last game of a round at
+    such a stadium, as before Super Bowl LVII, no game to come has a roof (docs/DATA_VERIFICATION.md 3.4)."""
+    last_game = max((game for game in fake_league.schedule() if game.season == 2016), key=lambda game: game.kickoff_utc)
+    assert last_game.home in fake_league.RETRACTABLE_ROOF
+    lake = LakeStore(tmp_path / "lake")
+    _write_core_as_it_stood_before(league_build.lake, lake, last_game.kickoff_utc, last_game.season, last_game.week)
+
+    build_feature_tables(lake)
+
+    assert set(lake.load_features_state().tables) == set(FEATURE_TABLE_NAMES)
+
+
 def test_games_added_to_the_core_leave_the_rows_of_the_games_before_them_identical(
     league_build: LeagueBuild, latest_season_start: list[LeagueAsItStood]
 ):

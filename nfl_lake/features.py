@@ -1332,6 +1332,13 @@ def _labels_rotated_sql(source_sql: str, columns: Sequence[str]) -> str:
         FROM source{joins}"""
 
 
+def _game_columns_emptied_before(rebuilt: FeaturesRebuiltBeforeKickoff) -> dict[str, str]:
+    from_that_kickoff = f"kickoff_utc >= {rebuilt.first_kickoff_sql}"
+    return dict.fromkeys(_GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF, from_that_kickoff) | {
+        "roof": f"{from_that_kickoff} AND roof IN ('open', 'closed')"
+    }
+
+
 def _write_core_as_it_stood_before(
     connection: duckdb.DuckDBPyConnection, core_dir: Path, dest_dir: Path, rebuilt: FeaturesRebuiltBeforeKickoff
 ) -> None:
@@ -1344,9 +1351,9 @@ def _write_core_as_it_stood_before(
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
     games_before = f"(SELECT game_id FROM {games} WHERE kickoff_utc < {kickoff})"
     through_that_week = f"(season < {season} OR (season = {season} AND week <= {week}))"
-    hidden_after_kickoff = ", ".join(
-        f"CASE WHEN kickoff_utc >= {kickoff} THEN NULL ELSE {quote_name(column)} END AS {quote_name(column)}"
-        for column in _GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF
+    game_columns_as_they_stood = ", ".join(
+        f"CASE WHEN {emptied_on} THEN NULL ELSE {quote_name(column)} END AS {quote_name(column)}"
+        for column, emptied_on in _game_columns_emptied_before(rebuilt).items()
     )
 
     def table(name: str) -> str:
@@ -1357,10 +1364,7 @@ def _write_core_as_it_stood_before(
 
     rows_as_they_stood = {
         "game": f"""
-            SELECT * REPLACE (
-                {hidden_after_kickoff},
-                CASE WHEN kickoff_utc >= {kickoff} AND roof IN ('open', 'closed') THEN NULL ELSE roof END AS roof
-            )
+            SELECT * REPLACE ({game_columns_as_they_stood})
             FROM {games}
             WHERE season < {season} OR (season = {season} AND (game_type = 'REG' OR week <= {week}))""",
         "team_game": f"SELECT * FROM {table('team_game')} WHERE game_id IN {games_before}",
@@ -1512,8 +1516,9 @@ def _differences_from_rebuilds_sql(
                         HAVING count(*) > 0"""
                     )
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
+    emptied_by_the_rebuilds = {column for rebuilt in rebuilds for column in _game_columns_emptied_before(rebuilt)}
     for column in _parquet_column_types(connection, sql_path(core_dir / "game.parquet")):
-        if column not in _GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF:
+        if column not in emptied_by_the_rebuilds:
             parts.append(
                 f"""
                 SELECT NULL, 'core.game', 'not yet played', '{column}', count(*), min(game_id), NULL, NULL
