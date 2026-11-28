@@ -1732,9 +1732,13 @@ def test_status_says_both_layers_need_repair_when_their_records_cannot_be_read(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
     lake = ingested_lake.lake
+    core_files = [lake.relative_posix_path(path) for path in lake.core_dir.rglob("*.parquet")]
     core_state_path = lake.manifest_dir / "core_state.json"
     core_record = json.loads(core_state_path.read_text(encoding="utf-8"))
     core_state_path.write_text(json.dumps(core_record | {"checks_as_of": "2026-11-27"}), encoding="utf-8")
+    status_with_damaged_core = run_cli(lake.root_dir, "status", *ingested_lake.catalog_option)
+    assert status_with_damaged_core.exit_code == 0
+    assert [core_file for core_file in core_files if core_file in status_with_damaged_core.stdout] == []
     (lake.manifest_dir / "features_state.json").write_text("{", encoding="utf-8")
     status = run_cli(lake.root_dir, "status", *ingested_lake.catalog_option)
     assert status.exit_code == 0

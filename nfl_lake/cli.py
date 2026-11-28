@@ -357,7 +357,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
     if features_damage is not None:
         print(f"features needs repair: {features_damage}; run build-features")
     if features_state is not None:
-        changed_core = list_changed_core_inputs(lake, features_state)
+        changed_core = list_changed_core_inputs(lake, features_state) if core_damage is None else []
         if changed_core:
             print(
                 f"features is behind core: {len(changed_core)} core file(s) changed since "
