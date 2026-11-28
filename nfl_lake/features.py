@@ -454,7 +454,7 @@ def _build_team_game_features_table(
                 sum(pl."pass" - pl.xpass ORDER BY pl.play_id) FILTER (
                     WHERE pl.play_type IN ('pass', 'run') AND coalesce(pl.two_point_attempt, 0) = 0
                 ) AS pass_over_expected,
-                CAST(count(pl.xpass) FILTER (
+                CAST(count(pl."pass" - pl.xpass) FILTER (
                     WHERE pl.play_type IN ('pass', 'run') AND coalesce(pl.two_point_attempt, 0) = 0
                 ) AS DOUBLE) AS pass_expected_plays,
                 CAST(count(*) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS DOUBLE) AS dropbacks,
