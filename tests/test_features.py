@@ -2352,6 +2352,7 @@ def test_status_says_both_layers_need_repair_when_their_records_cannot_be_read(
     status_with_damaged_core = run_cli(lake.root_dir, "status", *ingested_lake.catalog_option)
     assert status_with_damaged_core.exit_code == 0
     assert [core_file for core_file in core_files if core_file in status_with_damaged_core.stdout] == []
+    assert features_needs_rebuild(lake, after_recovery=True) is None
     (lake.manifest_dir / "features_state.json").write_text("{", encoding="utf-8")
     status = run_cli(lake.root_dir, "status", *ingested_lake.catalog_option)
     assert status.exit_code == 0
