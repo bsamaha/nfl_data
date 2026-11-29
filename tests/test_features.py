@@ -1356,10 +1356,26 @@ def test_a_team_row_holding_the_total_line_of_a_later_weeks_game_publishes_nothi
     assert ("team_game_features", "total_line") in _columns_named_by(errors["features_known_before_kickoff"])
 
 
+def _build_with_a_player_column_emptied(
+    league_build: LeagueBuild, lake_dir: Path, column: str, emptied: pl.Expr
+) -> BuildSummary:
+    team_spec, player_spec = FEATURE_TABLE_SPECS
+
+    def build_player_rows_with_the_column_emptied(connection, core_dir: Path, staged_dir: Path) -> int:
+        row_count = player_spec.build(connection, core_dir, staged_dir)
+        player_path = staged_dir / "player_game_features.parquet"
+        pl.read_parquet(player_path).with_columns(
+            pl.when(emptied).then(None).otherwise(pl.col(column)).alias(column)
+        ).write_parquet(player_path)
+        return row_count
+
+    misbehaving_specs = (team_spec, replace(player_spec, build=build_player_rows_with_the_column_emptied))
+    return build_feature_tables(_lake_with_the_league_core(league_build, lake_dir), table_specs=misbehaving_specs)
+
+
 def test_a_next_games_share_short_of_its_margin_publishes_only_while_within_two_standard_errors(
     league_build: LeagueBuild, tmp_path: Path
 ):
-    team_spec, player_spec = FEATURE_TABLE_SPECS
     season_in_progress, config = max(fake_league.SEASONS.items())
     week_to_come = pl.col("week") == config.played_weeks + 1
     next_games = (pl.col("season") == season_in_progress) & week_to_come
@@ -1377,17 +1393,7 @@ def test_a_next_games_share_short_of_its_margin_publishes_only_while_within_two_
     def build_with_filled_next_game_rows(filled_rows: int, lake_dir: Path) -> BuildSummary:
         rows_to_empty = next_game_rows[column].is_not_null().sum() - filled_rows
         emptied = filled_next_game_row & (filled_next_game_row.cum_sum() <= rows_to_empty)
-
-        def build_player_rows_with_fewer_filled_next_game_rows(connection, core_dir: Path, staged_dir: Path) -> int:
-            row_count = player_spec.build(connection, core_dir, staged_dir)
-            player_path = staged_dir / "player_game_features.parquet"
-            pl.read_parquet(player_path).with_columns(
-                pl.when(emptied).then(None).otherwise(pl.col(column)).alias(column)
-            ).write_parquet(player_path)
-            return row_count
-
-        misbehaving_specs = (team_spec, replace(player_spec, build=build_player_rows_with_fewer_filled_next_game_rows))
-        return build_feature_tables(_lake_with_the_league_core(league_build, lake_dir), table_specs=misbehaving_specs)
+        return _build_with_a_player_column_emptied(league_build, lake_dir, column, emptied)
 
     assert build_with_filled_next_game_rows(fewest_filled_rows_that_pass, tmp_path / "within_the_allowance").published
     with pytest.raises(FeaturesBuildFailed) as failure:
@@ -1395,6 +1401,47 @@ def test_a_next_games_share_short_of_its_margin_publishes_only_while_within_two_
     errors = {outcome.name: outcome for outcome in failure.value.report.errors}
     assert set(errors) == {"features_next_games_filled_like_past_games"}
     assert _columns_named_by(errors["features_next_games_filled_like_past_games"]) == {("player_game_features", column)}
+
+
+def test_a_positions_chart_share_on_the_next_games_publishes_only_while_at_least_half_its_earlier_share(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    season_in_progress, config = max(fake_league.SEASONS.items())
+    tight_ends_of_the_week_to_come = (pl.col("classic_position") == "TE") & (pl.col("week") == config.played_weeks + 1)
+    earlier_seasons = pl.col("season") < season_in_progress
+    next_games = tight_ends_of_the_week_to_come & ~earlier_seasons
+    column = "depth_source_kind"
+    published = read_features(league_build.lake, "player_game_features")
+    earlier_rows = published.filter(tight_ends_of_the_week_to_come & earlier_seasons & pl.col("is_played"))
+    next_game_rows = published.filter(next_games)
+    a_chart_listing_no_tight_end = (
+        tight_ends_of_the_week_to_come & earlier_seasons & (pl.col("team") == earlier_rows["team"].min())
+    )
+    earlier_share = earlier_rows.filter(~a_chart_listing_no_tight_end)[column].is_not_null().sum() / earlier_rows.height
+    half_the_earlier_share = 0.5 * earlier_share
+    two_standard_errors = 2 * math.sqrt(earlier_share * (1 - earlier_share) / next_game_rows.height)
+    fewest_filled_rows_that_pass = math.ceil(half_the_earlier_share * next_game_rows.height)
+    assert (fewest_filled_rows_that_pass - 1) / next_game_rows.height >= half_the_earlier_share - two_standard_errors
+    assert fewest_filled_rows_that_pass / next_game_rows.height < earlier_share - 0.10 - two_standard_errors
+    filled_next_game_row = next_games & pl.col(column).is_not_null()
+
+    def build_with_filled_next_game_rows(filled_rows: int, lake_dir: Path) -> BuildSummary:
+        rows_to_empty = next_game_rows[column].is_not_null().sum() - filled_rows
+        emptied = a_chart_listing_no_tight_end | (
+            filled_next_game_row & (filled_next_game_row.cum_sum() <= rows_to_empty)
+        )
+        return _build_with_a_player_column_emptied(league_build, lake_dir, column, emptied)
+
+    assert build_with_filled_next_game_rows(fewest_filled_rows_that_pass, tmp_path / "at_half").published
+    with pytest.raises(FeaturesBuildFailed) as failure:
+        build_with_filled_next_game_rows(fewest_filled_rows_that_pass - 1, tmp_path / "under_half")
+    errors = {outcome.name: outcome for outcome in failure.value.report.errors}
+    assert set(errors) == {"features_next_games_filled_like_past_games"}
+    outcome = errors["features_next_games_filled_like_past_games"]
+    rows = [dict(zip(outcome.columns, row, strict=True)) for row in outcome.sample_rows]
+    assert [(row["table_name"], row["column_name"], row["classic_position"]) for row in rows] == [
+        ("player_game_features", column, "TE")
+    ]
 
 
 class LeagueAsItStood(NamedTuple):
