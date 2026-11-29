@@ -1442,6 +1442,21 @@ def test_build_features_publishes_before_a_season_starts_whose_later_weeks_roste
     assert sorted(team_rows["week"].unique()) == list(range(1, config.roster_weeks + 1))
 
 
+def test_build_features_publishes_after_a_seasons_first_game_with_the_next_weeks_rosters_out(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    season = max(fake_league.SEASONS)
+    week_1_kickoffs = sorted(
+        {game.kickoff_utc for game in fake_league.schedule() if (game.season, game.week) == (season, 1)}
+    )
+    lake = LakeStore(tmp_path / "lake")
+    _write_core_as_it_stood_before(league_build.lake, lake, week_1_kickoffs[1], season, 2)
+
+    assert build_feature_tables(lake).published
+    unplayed = read_features(lake, "team_game_features").filter(~pl.col("is_played"))
+    assert sorted(unplayed["week"].unique()) == [1, 2]
+
+
 def test_build_features_publishes_when_every_game_to_come_is_at_a_retractable_stadium(
     league_build: LeagueBuild, tmp_path: Path
 ):
