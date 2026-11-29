@@ -1105,7 +1105,7 @@ def _play_the_game_again_a_week_later(lake: LakeStore, game_id: str, later_game_
 
 def test_snaps_under_a_namesakes_pfr_id_before_2016_reach_the_player_of_that_name_in_each_game(lake: LakeStore):
     _populate_valid_clean_lake(lake)
-    _move_the_valid_clean_lake_to_2015(lake)
+    _move_the_valid_clean_lake_to(lake, 2015)
     _play_the_game_again_a_week_later(lake, "2015_01_KC_OAK", "2015_02_KC_OAK")
     # As with Tony Washington in 2015: players gives a Jacksonville receiver's PFR id to a rookie linebacker of the
     # same name, no weekly roster lists either of them, and the receiver has a stat line in only some of his games.
@@ -1125,7 +1125,7 @@ def test_snaps_under_a_namesakes_pfr_id_before_2016_reach_the_player_of_that_nam
 
 def test_a_later_game_leaves_the_player_game_rows_of_an_earlier_game_unchanged(lake: LakeStore):
     _populate_valid_clean_lake(lake)
-    _move_the_valid_clean_lake_to_2015(lake)
+    _move_the_valid_clean_lake_to(lake, 2015)
     # As with Chris Williams in 2014: players gives the lineman no PFR id, no weekly roster lists him, and his first
     # stat line of the season comes in a game after his first snaps.
     _rewrite_clean(
@@ -1156,7 +1156,7 @@ def test_a_later_game_leaves_the_player_game_rows_of_an_earlier_game_unchanged(l
 
 def test_a_later_game_leaves_the_pfr_id_matches_of_an_earlier_game_unchanged(lake: LakeStore):
     _populate_valid_clean_lake(lake)
-    _move_the_valid_clean_lake_to_2015(lake)
+    _move_the_valid_clean_lake_to(lake, 2015)
     # As with Tony Washington in 2015: players gives the lineman's PFR id to a namesake, and no weekly roster lists
     # either of them.
     _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2015)
@@ -2598,31 +2598,30 @@ def test_quality_report_separates_all_era_since_2016_and_latest_season_null_rate
     assert player_profile.null_rates_latest_season == {}
 
 
-def _move_the_valid_clean_lake_to_2015(lake: LakeStore) -> None:
+def _move_the_valid_clean_lake_to(lake: LakeStore, season: int) -> None:
+    first_game, second_game = f"{season}_01_KC_OAK", f"{season}_22_LAR_BUF"
+    first_gameday, second_gameday = f"{season}-09-07", f"{season + 1}-02-07"
     sched_path = lake.clean_file_path("schedules", "games.parquet")
     pl.read_parquet(sched_path).with_columns(
-        pl.when(pl.col("game_id") == GAME_1)
-        .then(pl.lit("2015_01_KC_OAK"))
-        .otherwise(pl.lit("2015_22_LAR_BUF"))
-        .alias("game_id"),
-        pl.lit(2015).alias("season"),
-        pl.Series("gameday", ["2015-09-07", "2016-02-07"]),
+        pl.when(pl.col("game_id") == GAME_1).then(pl.lit(first_game)).otherwise(pl.lit(second_game)).alias("game_id"),
+        pl.lit(season).alias("season"),
+        pl.Series("gameday", [first_gameday, second_gameday]),
         pl.Series("temp", [None, 0]),
     ).write_parquet(sched_path)
 
-    for dataset, old_name, new_name in (
-        ("stats_team_week", "stats_team_week_2025.parquet", "stats_team_week_2015.parquet"),
-        ("stats_player_week", "stats_player_week_2025.parquet", "stats_player_week_2015.parquet"),
-        ("snap_counts", "snap_counts_2025.parquet", "snap_counts_2015.parquet"),
-        ("pbp", "play_by_play_2025.parquet", "play_by_play_2015.parquet"),
-        ("weekly_rosters", "roster_weekly_2025.parquet", "roster_weekly_2015.parquet"),
-        ("injuries", "injuries_2025.parquet", "injuries_2015.parquet"),
-        ("pbp_participation", "pbp_participation_2025.parquet", "pbp_participation_2015.parquet"),
-        ("ftn_charting", "ftn_charting_2025.parquet", "ftn_charting_2015.parquet"),
-        ("pfr_week_pass", "advstats_week_pass_2025.parquet", "advstats_week_pass_2015.parquet"),
-        ("pfr_week_rush", "advstats_week_rush_2025.parquet", "advstats_week_rush_2015.parquet"),
-        ("pfr_week_rec", "advstats_week_rec_2025.parquet", "advstats_week_rec_2015.parquet"),
-        ("pfr_week_def", "advstats_week_def_2025.parquet", "advstats_week_def_2015.parquet"),
+    for dataset, old_name in (
+        ("stats_team_week", "stats_team_week_2025.parquet"),
+        ("stats_player_week", "stats_player_week_2025.parquet"),
+        ("snap_counts", "snap_counts_2025.parquet"),
+        ("pbp", "play_by_play_2025.parquet"),
+        ("weekly_rosters", "roster_weekly_2025.parquet"),
+        ("injuries", "injuries_2025.parquet"),
+        ("pbp_participation", "pbp_participation_2025.parquet"),
+        ("ftn_charting", "ftn_charting_2025.parquet"),
+        ("pfr_week_pass", "advstats_week_pass_2025.parquet"),
+        ("pfr_week_rush", "advstats_week_rush_2025.parquet"),
+        ("pfr_week_rec", "advstats_week_rec_2025.parquet"),
+        ("pfr_week_def", "advstats_week_def_2025.parquet"),
     ):
         old_path = lake.clean_file_path(dataset, old_name)
         frame = pl.read_parquet(old_path)
@@ -2631,23 +2630,23 @@ def _move_the_valid_clean_lake_to_2015(lake: LakeStore) -> None:
             if gid_col in frame.columns:
                 updates.append(
                     pl.when(pl.col(gid_col) == GAME_1)
-                    .then(pl.lit("2015_01_KC_OAK"))
-                    .otherwise(pl.lit("2015_22_LAR_BUF"))
+                    .then(pl.lit(first_game))
+                    .otherwise(pl.lit(second_game))
                     .alias(gid_col)
                 )
         if "season" in frame.columns:
-            updates.append(pl.lit(2015, dtype=frame.schema["season"]).alias("season"))
+            updates.append(pl.lit(season, dtype=frame.schema["season"]).alias("season"))
         if "game_date" in frame.columns:
             updates.append(
                 pl.when(pl.col("game_id") == GAME_1)
-                .then(pl.lit("2015-09-07"))
-                .otherwise(pl.lit("2016-02-07"))
+                .then(pl.lit(first_gameday))
+                .otherwise(pl.lit(second_gameday))
                 .alias("game_date")
             )
         if updates:
             frame = frame.with_columns(updates)
         old_path.unlink()
-        write_clean(lake, dataset, new_name, frame)
+        write_clean(lake, dataset, old_name.replace("2025", str(season)), frame)
 
     dc_week_path = lake.clean_file_path("depth_charts_week", "depth_charts_2025.parquet")
     pl.read_parquet(dc_week_path).clear().write_parquet(dc_week_path)
@@ -2659,7 +2658,7 @@ def _move_the_valid_clean_lake_to_2015(lake: LakeStore) -> None:
 
 def test_quality_report_handles_pre_2016_lake_without_recent_rows(lake: LakeStore):
     _populate_valid_clean_lake(lake)
-    _move_the_valid_clean_lake_to_2015(lake)
+    _move_the_valid_clean_lake_to(lake, 2015)
 
     build_core_tables(lake)
     report = lake.load_quality_report()
@@ -2743,6 +2742,42 @@ def test_core_participation_lists_eleven_per_side_warns(lake: LakeStore):
     report = lake.load_quality_report()
     assert report is not None
     assert next(c for c in report.checks if c.name == "core_participation_lists_eleven_per_side").failure_count == 1
+
+
+def test_a_game_listed_as_one_whose_box_scores_do_not_add_up_warns_once_they_do_and_publishes(lake: LakeStore):
+    _populate_valid_clean_lake(lake)
+    listed_game = "2000_03_SD_KC"
+    season, week, away_team, home_team = listed_game.split("_")
+    _move_the_valid_clean_lake_to(lake, int(season))
+    teams_of_the_listed_game = {"OAK": home_team, "KC": away_team}
+    for dataset_name, filename, changes in (
+        (
+            "schedules",
+            "games.parquet",
+            {"gameday": pl.lit(f"{season}-09-21"), "home_team": pl.lit(home_team), "away_team": pl.lit(away_team)},
+        ),
+        (
+            "stats_team_week",
+            f"stats_team_week_{season}.parquet",
+            {
+                "team": pl.col("team").replace_strict(teams_of_the_listed_game),
+                "opponent_team": pl.col("opponent_team").replace_strict(teams_of_the_listed_game),
+            },
+        ),
+    ):
+        clean_path = lake.clean_file_path(dataset_name, filename)
+        frame = pl.read_parquet(clean_path)
+        listed = frame.filter(pl.col("game_id") == f"{season}_01_KC_OAK").with_columns(
+            value.cast(frame.schema[name]).alias(name)
+            for name, value in {"game_id": pl.lit(listed_game), "week": pl.lit(int(week)), **changes}.items()
+        )
+        pl.concat([frame, listed]).write_parquet(clean_path)
+
+    summary = build_core_tables(lake)
+
+    assert summary.published is True
+    warnings = {outcome.name: outcome for outcome in summary.report.warnings}
+    assert warnings["core_box_scores_of_known_games_still_do_not_add_up"].sample_rows == [(listed_game, int(season))]
 
 
 def test_the_quarterback_who_dropped_back_first_started_and_qb_names_come_from_player(lake: LakeStore):
