@@ -1292,8 +1292,10 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
             )
             .remove(kcs_next_game_but_its_quarterbacks)
         )
-        a_backups_row = broken_rows.filter(~pl.col("is_listed_starter") & ~pl.col("is_expected_starting_qb")).head(1)
-        with_a_row_twice = pl.concat([broken_rows, a_backups_row])
+        a_backups_row_whose_windows_hold_no_game = broken_rows.filter(
+            ~pl.col("is_listed_starter") & ~pl.col("is_expected_starting_qb") & (pl.col("prior_offense_games_l8") == 0)
+        ).head(1)
+        with_a_row_twice = pl.concat([broken_rows, a_backups_row_whose_windows_hold_no_game])
         with_a_row_twice.write_parquet(player_path)
         return with_a_row_twice.height
 
