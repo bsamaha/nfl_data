@@ -7,6 +7,7 @@ publishing; soft rules (`warn`) report anomalies without blocking the build. Rul
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -97,17 +98,29 @@ class CheckReport:
         return not self.errors
 
 
+def _orders_its_rows(connection: duckdb.DuckDBPyConnection, query: str) -> bool:
+    parsed = json.loads(connection.execute("SELECT json_serialize_sql(?)", [query]).fetchall()[0][0])
+    return not parsed["error"] and any(
+        modifier["type"] == "ORDER_MODIFIER" for modifier in parsed["statements"][0]["node"]["modifiers"]
+    )
+
+
 def run_checks(connection: duckdb.DuckDBPyConnection, checks: Sequence[DataCheck]) -> CheckReport:
     """Execute every check query and capture failing row counts plus a few sample rows.
 
-    A query that cannot be run (a file it reads is unreadable or has lost a column) is recorded on its outcome and
-    the remaining checks still run.
+    The sample rows are the first rows in the query's own order, or, for a query whose rows have none (no ORDER BY of
+    its own), in the order of all their columns, so the same tables always give the same sample. A query that cannot
+    be run (a file it reads is unreadable or has lost a column) is recorded on its outcome and the remaining checks
+    still run.
     """
     outcomes: list[CheckOutcome] = []
     for check in checks:
         check_started = time.monotonic()
         try:
+            orders_its_rows = _orders_its_rows(connection, check.query)
             relation = connection.sql(check.query)
+            if not orders_its_rows:
+                relation = relation.order("ALL")
             failing_rows = relation.fetchall()
             columns = list(relation.columns)
             query_error = None
