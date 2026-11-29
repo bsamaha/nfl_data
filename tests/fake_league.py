@@ -23,7 +23,8 @@ The cases, by the constant that names them:
 - STALE_SUSPENSION: a receiver the 2016 week-12 roster lists SUS while his chart lists him and he plays.
 - FULLBACK: a fullback listed at depth 1 beside the team's first running back, in both chart eras.
 - PRESEASON_CUTS: every 2016 week-1 roster lists 81 players ACT or INA, four skill players and 45 linemen of them cut
-  before week 2 and on no chart.
+  before week 2 and on no chart, but GB's, which lists 64 with 28 of those linemen, as upstream's GB roster of that
+  week does, the shortest of its rosters pulled before the cut (docs/DATA_VERIFICATION.md 3.4).
 - ON_RESERVE: a receiver on reserve from 2025 week 6, whom the snapshots keep listing.
 - NOT_IN_PLAYERS: a quarterback on every 2025 roster of his team and on no chart, the one rostered player whom
   players.parquet does not have.
@@ -124,6 +125,7 @@ PRESEASON_CUTS = {
     "week": 1,
     "skill_roles": ("CU1", "CU2", "CU3", "CU4"),
     "line_roles": tuple(f"CL{number:02d}" for number in range(1, 46)),
+    "fewest_listed": {"team": "GB", "players": 64},
 }
 ON_RESERVE = {"season": 2025, "from_week": 6, "team": "LA", "player": "00-LAWR1"}
 NOT_IN_PLAYERS = {"season": 2025, "team": "MIA", "player": "00-MIAQB4"}
@@ -345,7 +347,7 @@ def teams_on_bye(season: int, week: int) -> frozenset[str]:
 
 
 def _postseason(season: int, config: Season) -> list[Game]:
-    playing = list(POSTSEASON_TEAMS) if config.postseason_rounds else []
+    playing = list(POSTSEASON_TEAMS)
     games: list[Game] = []
     for week in range(config.weeks + 1, config.last_week + 1):
         round_games = [
@@ -443,6 +445,9 @@ def roster(season: int, week: int, team: str) -> dict[str, str]:
     statuses |= dict.fromkeys((player_id(team, role) for role in LINE_POSITIONS | DEFENSE_POSITIONS), "ACT")
     if (season, week) == (PRESEASON_CUTS["season"], PRESEASON_CUTS["week"]):
         cut_roles = PRESEASON_CUTS["skill_roles"] + PRESEASON_CUTS["line_roles"]
+        fewest_listed = PRESEASON_CUTS["fewest_listed"]
+        if team == fewest_listed["team"]:
+            cut_roles = cut_roles[: fewest_listed["players"] - len(statuses)]
         statuses |= dict.fromkeys((player_id(team, role) for role in cut_roles), "ACT")
     if (season, team) == (NOT_IN_PLAYERS["season"], NOT_IN_PLAYERS["team"]):
         statuses[NOT_IN_PLAYERS["player"]] = "ACT"
@@ -668,7 +673,6 @@ def _play(
         "qb_epa": epa,
         "pass": float(is_pass),
         "xpass": xpass,
-        "pass_oe": 100 * (float(is_pass) - xpass),
         "fumble": 0.0,
         "safety": 0.0,
         "defensive_two_point_conv": 0.0,
@@ -698,6 +702,7 @@ def plays_only_in_play_by_play(game: Game, team: str) -> tuple[dict[str, object]
                 "yardline_100": 2.0,
                 "wp": 0.55,
                 "qb_dropback": 1.0,
+                "pass": 1.0,
                 "pass_attempt": 1.0,
                 "two_point_attempt": 1.0,
                 "passer_player_id": roles["QB1"],
@@ -743,6 +748,7 @@ def plays_only_in_play_by_play(game: Game, team: str) -> tuple[dict[str, object]
                 "yardline_100": 30.0,
                 "wp": 0.45,
                 "qb_dropback": 1.0,
+                "pass": 1.0,
                 "rush_attempt": 1.0,
                 "qb_scramble": 1.0,
                 "rusher_player_id": roles["QB1"],
@@ -779,8 +785,8 @@ def _play_for_no_gain(game: Game, team: str, rng: random.Random) -> dict[str, ob
         "td_player_id": None,
         "epa": epa,
         "qb_epa": epa,
+        "pass": 0.0,
         "xpass": None,
-        "pass_oe": None,
         "fumble": 0.0,
         "safety": 0.0,
         "defensive_two_point_conv": 0.0,
@@ -965,7 +971,7 @@ PLAY_SCHEMA = (
     | _columns("qb_dropback pass_attempt rush_attempt sack interception touchdown pass_touchdown rush_touchdown", REAL)
     | _columns("two_point_attempt qb_kneel qb_spike qb_scramble", REAL)
     | _columns("passer_player_id passer_id receiver_player_id rusher_player_id td_team td_player_id", TEXT)
-    | _columns("passing_yards rushing_yards lateral_rushing_yards epa qb_epa xpass pass_oe", REAL)
+    | _columns("passing_yards rushing_yards lateral_rushing_yards epa qb_epa xpass", REAL)
     | _columns("pass", REAL)
     | _columns("total_home_score total_away_score posteam_score posteam_score_post", REAL)
     | _columns("weather stadium game_stadium stadium_id roof surface", TEXT)

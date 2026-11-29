@@ -30,6 +30,7 @@ from conftest import (
 )
 
 from nfl_lake.catalog import load_catalog
+from nfl_lake.checks import CheckOutcome
 from nfl_lake.core import build_core_tables
 from nfl_lake.features import (
     FEATURE_TABLE_NAMES,
@@ -1141,8 +1142,7 @@ def _write_core_as_it_stood_before(
 ) -> None:
     source_dir, dest_dir = league_lake.core_dir, lake.core_dir
     (dest_dir / "play").mkdir(parents=True)
-    for table_name in ("player", "depth_chart_snapshot", "depth_chart_week"):
-        shutil.copyfile(source_dir / f"{table_name}.parquet", dest_dir / f"{table_name}.parquet")
+    shutil.copyfile(source_dir / "player.parquet", dest_dir / "player.parquet")
 
     listed = (pl.col("season") < season) | ((pl.col("season") == season) & (pl.col("week") <= week))
     on_the_schedule = listed | ((pl.col("season") == season) & (pl.col("game_type") == "REG"))
@@ -1215,71 +1215,91 @@ def _points_of_each_teams_next_game(core_dir: Path) -> pl.DataFrame:
     )
 
 
+def _columns_named_by(outcome: CheckOutcome) -> set[tuple[str, str]]:
+    rows = [dict(zip(outcome.columns, row, strict=True)) for row in outcome.sample_rows]
+    return {(row["table_name"], row["column_name"]) for row in rows}
+
+
 def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(league_build: LeagueBuild, tmp_path: Path):
     lake = LakeStore(tmp_path / "lake")
     shutil.copytree(league_build.lake.core_dir, lake.core_dir)
     lake.save_core_state(league_build.lake.load_core_state())
     team_spec, player_spec = FEATURE_TABLE_SPECS
-    season_in_progress = max(fake_league.SEASONS)
+    season_in_progress, config = max(fake_league.SEASONS.items())
+    this_season = pl.col("season") == season_in_progress
+    at_detroits_stadium = pl.col("game_id").is_in(
+        [game.game_id for game in fake_league.schedule() if game.home == "DET"]
+    )
+    kcs_next_game = this_season & (pl.col("week") == config.played_weeks + 1) & (pl.col("team") == "KC")
 
-    def build_team_rows_without_a_roof_type_at_a_stadium_or_an_epa_this_season(
-        connection, core_dir: Path, staged_dir: Path
-    ) -> int:
+    def build_team_rows_that_break_rules(connection, core_dir: Path, staged_dir: Path) -> int:
         row_count = team_spec.build(connection, core_dir, staged_dir)
         team_path = staged_dir / "team_game_features.parquet"
-        team_rows = pl.read_parquet(team_path)
-        detroit_home_games = team_rows.filter((pl.col("team") == "DET") & pl.col("is_designated_home"))["game_id"]
-        team_rows.with_columns(
-            pl.when(pl.col("game_id").is_in(detroit_home_games.implode()))
-            .then(None)
-            .otherwise(pl.col("roof_type"))
-            .alias("roof_type"),
-            pl.when(pl.col("season") == season_in_progress)
-            .then(None)
-            .otherwise(pl.col("off_epa_per_play_l8"))
-            .alias("off_epa_per_play_l8"),
+        pl.read_parquet(team_path).with_columns(
+            roof_type=pl.when(at_detroits_stadium).then(None).otherwise(pl.col("roof_type")),
+            off_epa_per_play_l8=pl.when(this_season).then(None).otherwise(pl.col("off_epa_per_play_l8")),
+            team_vig_free_win_probability=pl.when(at_detroits_stadium)
+            .then(1.5)
+            .otherwise(pl.col("team_vig_free_win_probability")),
+            def_epa_per_play_allowed_l3=2 * pl.col("def_epa_per_play_allowed_l3"),
         ).write_parquet(team_path)
         return row_count
 
-    def build_player_rows_with_the_next_games_points_and_no_passing_ngs_this_season(
-        connection, core_dir: Path, staged_dir: Path
-    ) -> int:
-        row_count = player_spec.build(connection, core_dir, staged_dir)
+    def build_player_rows_that_break_rules(connection, core_dir: Path, staged_dir: Path) -> int:
+        player_spec.build(connection, core_dir, staged_dir)
         player_path = staged_dir / "player_game_features.parquet"
         player_rows = pl.read_parquet(player_path)
-        this_season = pl.col("season") == season_in_progress
-        player_rows.join(
-            _points_of_each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left"
-        ).with_columns(
-            pl.when(this_season)
-            .then(None)
-            .otherwise(pl.col("ngs_passing_aggressiveness_l8"))
-            .alias("ngs_passing_aggressiveness_l8"),
-            pl.when(this_season)
-            .then(pl.lit(0, dtype=player_rows.schema["prior_games_with_ngs_passing_l8"]))
-            .otherwise(pl.col("prior_games_with_ngs_passing_l8"))
-            .alias("prior_games_with_ngs_passing_l8"),
-        ).write_parquet(player_path)
-        return row_count
+        values_this_season = {
+            "ngs_passing_aggressiveness_l8": None,
+            "prior_games_with_ngs_passing_l8": 0,
+            "prior_games_with_expected_fantasy_points_l8": 0,
+        }
+        labels_of_today = pl.read_parquet(core_dir / "player.parquet").select(
+            "gsis_id", "latest_team", pl.col("career_position").alias("position_of_today")
+        )
+        kcs_next_game_but_its_quarterbacks = kcs_next_game & (pl.col("classic_position") != "QB")
+        broken_rows = (
+            player_rows.join(
+                _points_of_each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left"
+            )
+            .join(labels_of_today, on="gsis_id", how="left", maintain_order="left")
+            .with_columns(
+                pl.when(this_season)
+                .then(pl.lit(value, dtype=player_rows.schema[column]))
+                .otherwise(pl.col(column))
+                .alias(column)
+                for column, value in values_this_season.items()
+            )
+            .remove(kcs_next_game_but_its_quarterbacks)
+        )
+        broken_rows.write_parquet(player_path)
+        return broken_rows.height
 
     misbehaving_specs = (
-        replace(team_spec, build=build_team_rows_without_a_roof_type_at_a_stadium_or_an_epa_this_season),
-        replace(player_spec, build=build_player_rows_with_the_next_games_points_and_no_passing_ngs_this_season),
+        replace(team_spec, build=build_team_rows_that_break_rules),
+        replace(player_spec, build=build_player_rows_that_break_rules),
     )
     with pytest.raises(FeaturesBuildFailed) as failure:
         build_feature_tables(lake, table_specs=misbehaving_specs)
     errors = {outcome.name: outcome for outcome in failure.value.report.errors}
     assert set(errors) == {
-        "features_known_before_kickoff",
         "features_one_roof_type_per_venue",
         "features_next_games_filled_like_past_games",
+        "features_no_nonfinite_floats_and_valid_ranges",
+        "features_windows_hold_their_games",
+        "features_known_before_kickoff",
+        "features_no_post_kickoff_columns_exposed",
+        "features_source_counts_match_their_averages",
+        "features_candidates_per_team_game_in_range",
     }
-    assert {
-        (table_name, column_name)
-        for table_name, column_name, *_ in errors["features_next_games_filled_like_past_games"].sample_rows
-    } == {
+    assert [name for name, outcome in errors.items() if outcome.query_error is not None] == []
+    assert _columns_named_by(errors["features_next_games_filled_like_past_games"]) == {
         ("team_game_features", "off_epa_per_play_l8"),
         ("player_game_features", "ngs_passing_aggressiveness_l8"),
+    }
+    assert _columns_named_by(errors["features_known_before_kickoff"]) >= {
+        ("player_game_features", "next_game_points"),
+        ("player_game_features", "position_of_today"),
     }
 
 
@@ -1337,12 +1357,10 @@ def test_games_added_to_the_core_leave_the_rows_of_the_games_before_them_identic
 ):
     for fewer_games in latest_season_start:
         earlier_games = pl.col("kickoff_utc") < fewer_games.kickoff_utc
-        for table_name, key_columns in (
-            ("team_game_features", ["game_id", "team"]),
-            ("player_game_features", ["game_id", "gsis_id"]),
-        ):
-            with_more_games = read_features(league_build.lake, table_name).filter(earlier_games).sort(key_columns)
-            before_them = read_features(fewer_games.lake, table_name).filter(earlier_games).sort(key_columns)
+        for spec in FEATURE_TABLE_SPECS:
+            key_columns = list(spec.key_columns)
+            with_more_games = read_features(league_build.lake, spec.name).filter(earlier_games).sort(key_columns)
+            before_them = read_features(fewer_games.lake, spec.name).filter(earlier_games).sort(key_columns)
             assert before_them.height == with_more_games.height > 0
             assert [
                 name for name in with_more_games.columns if not before_them[name].equals(with_more_games[name])
@@ -1776,8 +1794,13 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
         counted_plays([played], played.opponent_of(opponent))[0]
         for played in _played_games_before(opponent, next_game_of(opponent), 8)
     ]
+    passes_faced = [play for game_plays in allowed for play in game_plays if play["play_type"] == "pass"]
+    expected_opponent = {
+        "def_pass_epa_allowed_per_dropback_l8": epa_per_dropback(allowed),
+        "def_sack_rate_forced_l8": sum(play["sack"] for play in passes_faced) / len(passes_faced),
+    }
     opponent_row = rows_of_next_game("team_game_features", opponent).row(0, named=True)
-    assert opponent_row["def_pass_epa_allowed_per_dropback_l8"] == pytest.approx(epa_per_dropback(allowed))
+    assert {column: opponent_row[column] for column in expected_opponent} == pytest.approx(expected_opponent)
 
     def opportunities(gsis_id: str, player_column: str, yardline: int) -> float:
         return a_game(
@@ -2085,6 +2108,17 @@ def test_a_dry_run_of_build_features_publishes_nothing(
     assert not lake.features_dir.exists()
 
 
+def test_sync_builds_no_features_until_build_features_has_run(
+    lake_before_features: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake = lake_before_features.lake
+    sync = run_cli(
+        lake.root_dir, "sync", *lake_before_features.catalog_option, source_dir=lake_before_features.upstream_dir
+    )
+    assert sync.exit_code == 0
+    assert not lake.features_dir.exists()
+
+
 def test_a_published_feature_build_verifies_and_can_be_queried(
     lake_before_features: IngestedLake, run_cli: Callable[..., CliResult]
 ):
@@ -2168,9 +2202,16 @@ def test_an_interrupted_feature_publish_is_put_back(ingested_lake: IngestedLake,
     assert any(lake.features_backup_dir.name in note for note in lake.load_run_records()[-1]["notes"])
 
 
-def test_sync_rebuilds_features_whose_record_is_damaged(ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]):
+@pytest.mark.parametrize("damage", ["unreadable", "missing"])
+def test_sync_rebuilds_features_whose_record_is_damaged(
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult], damage: str
+):
     lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
-    (lake.manifest_dir / "features_state.json").write_text("{", encoding="utf-8")
+    features_state_path = lake.manifest_dir / "features_state.json"
+    if damage == "missing":
+        features_state_path.unlink()
+    else:
+        features_state_path.write_text("{", encoding="utf-8")
     for dry_run in (("--dry-run",), ()):
         assert run_cli(lake.root_dir, "sync", *catalog_option, *dry_run, source_dir=upstream_dir).exit_code == 0
     assert run_cli(lake.root_dir, "verify", *catalog_option, "--deep").exit_code == 0
