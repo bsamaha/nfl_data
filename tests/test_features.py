@@ -1201,17 +1201,23 @@ def _write_core_as_it_stood_before(
     ).write_parquet(dest_dir / "game_depth_chart.parquet")
 
 
-def _points_of_each_teams_next_game(core_dir: Path) -> pl.DataFrame:
+def _each_teams_next_game(core_dir: Path) -> pl.DataFrame:
     games = pl.read_parquet(core_dir / "game.parquet")
     team_games = pl.concat(
         games.select(
-            "game_id", "kickoff_utc", pl.col(f"{side}_team").alias("team"), pl.col(f"{side}_score").alias("points")
+            "game_id",
+            "kickoff_utc",
+            "total_line",
+            pl.col(f"{side}_team").alias("team"),
+            pl.col(f"{side}_score").alias("points"),
         )
         for side in ("home", "away")
     )
-    next_game_points = pl.col("points").shift(-1).over("team").fill_null(0)
-    return team_games.sort("kickoff_utc", "game_id").select(
-        "game_id", "team", next_game_points.alias("next_game_points")
+    next_game = pl.col("points", "total_line").shift(-1).over("team").name.prefix("next_game_")
+    return (
+        team_games.sort("kickoff_utc", "game_id")
+        .select("game_id", "team", next_game)
+        .with_columns(pl.col("next_game_points").fill_null(0))
     )
 
 
@@ -1220,10 +1226,15 @@ def _columns_named_by(outcome: CheckOutcome) -> set[tuple[str, str]]:
     return {(row["table_name"], row["column_name"]) for row in rows}
 
 
-def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(league_build: LeagueBuild, tmp_path: Path):
+def _lake_with_the_league_core(league_build: LeagueBuild, tmp_path: Path) -> LakeStore:
     lake = LakeStore(tmp_path / "lake")
     shutil.copytree(league_build.lake.core_dir, lake.core_dir)
     lake.save_core_state(league_build.lake.load_core_state())
+    return lake
+
+
+def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(league_build: LeagueBuild, tmp_path: Path):
+    lake = _lake_with_the_league_core(league_build, tmp_path)
     team_spec, player_spec = FEATURE_TABLE_SPECS
     season_in_progress, config = max(fake_league.SEASONS.items())
     this_season = pl.col("season") == season_in_progress
@@ -1260,7 +1271,10 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
         kcs_next_game_but_its_quarterbacks = kcs_next_game & (pl.col("classic_position") != "QB")
         broken_rows = (
             player_rows.join(
-                _points_of_each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left"
+                _each_teams_next_game(core_dir).drop("next_game_total_line"),
+                on=["game_id", "team"],
+                how="left",
+                maintain_order="left",
             )
             .join(labels_of_today, on="gsis_id", how="left", maintain_order="left")
             .with_columns(
@@ -1301,6 +1315,33 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
         ("player_game_features", "next_game_points"),
         ("player_game_features", "position_of_today"),
     }
+
+
+def test_a_team_row_holding_the_total_line_of_a_later_weeks_game_publishes_nothing(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake = _lake_with_the_league_core(league_build, tmp_path)
+    team_spec, player_spec = FEATURE_TABLE_SPECS
+
+    def build_team_rows_holding_the_total_line_of_their_next_game(connection, core_dir: Path, staged_dir: Path) -> int:
+        row_count = team_spec.build(connection, core_dir, staged_dir)
+        team_path = staged_dir / "team_game_features.parquet"
+        pl.read_parquet(team_path).join(
+            _each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left"
+        ).with_columns(total_line=pl.col("next_game_total_line")).drop(
+            "next_game_points", "next_game_total_line"
+        ).write_parquet(team_path)
+        return row_count
+
+    misbehaving_specs = (
+        replace(team_spec, build=build_team_rows_holding_the_total_line_of_their_next_game),
+        player_spec,
+    )
+    with pytest.raises(FeaturesBuildFailed) as failure:
+        build_feature_tables(lake, table_specs=misbehaving_specs)
+    errors = {outcome.name: outcome for outcome in failure.value.report.errors}
+    assert set(errors) == {"features_known_before_kickoff"}
+    assert ("team_game_features", "total_line") in _columns_named_by(errors["features_known_before_kickoff"])
 
 
 class LeagueAsItStood(NamedTuple):
