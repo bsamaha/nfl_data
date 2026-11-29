@@ -790,9 +790,7 @@ def _validate_published_layer_matches_state(
 
     untracked_files = sorted(actual_files.keys() - recorded_files.keys())
     if untracked_files:
-        raise ValueError(
-            f"cannot create snapshot: untracked {layer_name} file(s) on disk: {', '.join(untracked_files)}"
-        )
+        raise ValueError(f"cannot create snapshot: untracked file(s) on disk: {', '.join(untracked_files)}")
 
     return [actual_files[rel_path] for rel_path in sorted(actual_files)]
 
@@ -849,9 +847,7 @@ def _validate_ingest_layer(
 
     untracked_files = sorted(actual_files.keys() - expected_hashes.keys())
     if untracked_files:
-        raise ValueError(
-            f"cannot create snapshot: untracked {layer_dir.name} file(s) on disk: {', '.join(untracked_files)}"
-        )
+        raise ValueError(f"cannot create snapshot: untracked file(s) on disk: {', '.join(untracked_files)}")
     return actual_hashes, verified_paths
 
 
