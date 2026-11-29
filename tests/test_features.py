@@ -1287,8 +1287,10 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
             )
             .remove(kcs_next_game_but_its_quarterbacks)
         )
-        broken_rows.write_parquet(player_path)
-        return broken_rows.height
+        a_backups_row = broken_rows.filter(~pl.col("is_listed_starter") & ~pl.col("is_expected_starting_qb")).head(1)
+        with_a_row_twice = pl.concat([broken_rows, a_backups_row])
+        with_a_row_twice.write_parquet(player_path)
+        return with_a_row_twice.height
 
     misbehaving_specs = (
         replace(team_spec, build=build_team_rows_that_break_rules),
@@ -1298,6 +1300,8 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
         build_feature_tables(lake, table_specs=misbehaving_specs)
     errors = {outcome.name: outcome for outcome in failure.value.report.errors}
     assert set(errors) == {
+        "features_one_row_per_key",
+        "features_one_game_per_player_week",
         "features_one_roof_type_per_venue",
         "features_next_games_filled_like_past_games",
         "features_no_nonfinite_floats_and_valid_ranges",

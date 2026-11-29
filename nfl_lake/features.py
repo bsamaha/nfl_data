@@ -1927,6 +1927,22 @@ def _rebuild_before_kickoffs(
     return rebuilds
 
 
+def _row_key_sql(spec: TableSpec) -> str:
+    return " || ' ' || ".join(f"CAST({quote_name(column)} AS VARCHAR)" for column in spec.key_columns)
+
+
+def _keys_with_more_than_one_row_sql(features_dir: Path) -> str:
+    keys_of_each_table = " UNION ALL ".join(
+        f"""
+            SELECT '{spec.name}' AS table_name, {_row_key_sql(spec)} AS row_key, count(*) AS row_count
+            FROM read_parquet('{sql_path(features_dir / f"{spec.name}.parquet")}')
+            GROUP BY row_key
+            HAVING count(*) > 1"""
+        for spec in FEATURE_TABLE_SPECS
+    )
+    return f"{keys_of_each_table}\n            ORDER BY table_name, row_key"
+
+
 def _differences_from_rebuilds_sql(
     connection: duckdb.DuckDBPyConnection,
     features_dir: Path,
@@ -1940,7 +1956,7 @@ def _differences_from_rebuilds_sql(
             rebuilt_table = f"read_parquet('{sql_path(rebuilt.features_dir / f'{spec.name}.parquet')}')"
             column_types = _parquet_column_types(connection, sql_path(features_dir / f"{spec.name}.parquet"))
             key_list = ", ".join(quote_name(column) for column in spec.key_columns)
-            row_key = " || ' ' || ".join(f"CAST({quote_name(column)} AS VARCHAR)" for column in spec.key_columns)
+            row_key = _row_key_sql(spec)
             for games, rows, outcomes_compared in (
                 ("of that week", f"season = {rebuilt.season} AND week = {rebuilt.week}", False),
                 ("before that week", f"kickoff_utc < {rebuilt.first_kickoff_sql}", True),
@@ -2102,6 +2118,16 @@ def build_feature_validation_checks(
     least_share_words = ", ".join(f"{least_shares[position]:.0%} of {position}" for position in lineup)
 
     checks = [
+        DataCheck(
+            name="features_one_row_per_key",
+            severity="error",
+            description=(
+                "Each table has one row per key: "
+                + " and ".join(f"{spec.name} one per ({', '.join(spec.key_columns)})" for spec in FEATURE_TABLE_SPECS)
+                + ". Rows are the keys that have more than one row, with their row counts"
+            ),
+            query=_keys_with_more_than_one_row_sql(features_dir),
+        ),
         DataCheck(
             name="features_one_game_per_player_week",
             severity="error",
