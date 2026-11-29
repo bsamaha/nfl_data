@@ -1504,7 +1504,8 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
                    CASE WHEN column_name IN ({line_columns}) THEN NULL
                         WHEN reference_fill >= 0.5 AND column_name NOT IN ({chart_columns}) THEN reference_fill - 0.10
                         WHEN reference_fill >= 0.05 THEN 0.5 * reference_fill
-                   END - 2 * standard_error AS lowest_passing_fill
+                   END - CASE WHEN column_name IN ({chart_columns}) THEN 0 ELSE 2 * standard_error END
+                       AS lowest_passing_fill
             FROM compared
         )
         SELECT table_name, column_name, reference_rows, round(reference_fill, 3) AS reference_fill,
@@ -2195,9 +2196,10 @@ def build_feature_validation_checks(
                 "progress does, fails, and a column the earlier rows fill on every row has no such allowance. The "
                 "columns filled only for the candidates the game's depth chart lists ("
                 + ", ".join(sorted(_COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART))
-                + ") are compared within each classic_position and held to half their share however high it is, as "
-                "their share falls with no source missing when the rosters take on players the charts do not list "
-                "(docs/DATA_VERIFICATION.md 3.4), so a chart that lists no player of one position fails. The outcomes "
+                + ") are compared within each classic_position and held to half their share however high it is, with "
+                "no such allowance: their share falls with no source missing when the rosters take on players the "
+                "charts do not list, but far less than half (docs/DATA_VERIFICATION.md 3.4), so a chart that lists no "
+                "player of one position fails. The outcomes "
                 "(target_*, is_played and in_player_game) are left out, and so are report_status and "
                 "practice_status, which fill as the week's injury reports come out, and the betting lines ("
                 + ", ".join(sorted(_BETTING_LINE_COLUMNS))
