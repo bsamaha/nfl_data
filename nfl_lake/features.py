@@ -370,8 +370,8 @@ _PLAYER_WINDOWED_STATS = (
 
 
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
-    # From DuckDB's default thread count a build can run out of memory under a 2 GB memory_limit, and DuckDB adds up
-    # a window frame of over 16 rows in an order that depends on the thread count (docs/DATA_VERIFICATION.md 3.4).
+    # From DuckDB's default thread count the build can run out of memory under a 2 GB memory_limit
+    # (docs/DATA_VERIFICATION.md 3.4).
     connection.execute("SET threads = 1")
     return write_cleaned_text_parquet(connection, query, dest_path)
 
@@ -1737,11 +1737,10 @@ def _game_columns_emptied_before(rebuilt: FeaturesRebuiltBeforeKickoff) -> dict[
 def _write_core_as_it_stood_before(
     connection: duckdb.DuckDBPyConnection, core_dir: Path, dest_dir: Path, rebuilt: FeaturesRebuiltBeforeKickoff
 ) -> None:
-    """Copy the core tables the feature build reads into `dest_dir` as they stood before `rebuilt.first_kickoff`
-    (docs/DATA_VERIFICATION.md 3.4): the schedule lists a game not yet played with no score, weather or referee and a
-    retractable roof empty, and its betting lines only from about a week before it, while a feature may read the lines
-    of its own game only. A week's rosters list its game-day inactives `ACT` until the inactive list is announced.
-    Each table is written in the order of its key, as the core writes it.
+    """The schedule lists a game not yet played with no score, weather or referee and a retractable roof empty, and its
+    betting lines only from about a week before it, while a feature may read the lines of its own game only
+    (docs/DATA_VERIFICATION.md 3.4). A week's rosters list its game-day inactives `ACT` until the inactive list is
+    announced.
     """
     season, week, kickoff = rebuilt.season, rebuilt.week, rebuilt.first_kickoff_sql
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
@@ -2365,11 +2364,11 @@ def build_feature_validation_checks(
             name="features_source_counts_match_their_averages",
             severity="error",
             description=(
-                "Each count of a player's last 8 games that have a source's value agrees with the average of that "
-                "value over the same games: it is 0 exactly when the average is empty, and at most the games his "
+                "Each count of a player's last 8 offensive games that have a source's value agrees with the average of "
+                "that value over the same games: it is 0 exactly when the average is empty, and at most the games his "
                 "windows hold (prior_offense_games_l8). The count of a source whose values start in a later season "
-                "than the tables, as Pro Football Reference's and Next Gen Stats' rushing yards over expected do, is "
-                "0 on the rows of the seasons before. The counts, with their averages: "
+                "than the tables, as Pro Football Reference's values and Next Gen Stats' rushing yards over expected "
+                "do, is 0 on the rows of the seasons before. The counts, with their averages: "
                 + "; ".join(
                     f"{source.count} with {source.average}"
                     + ("" if source.first_season is None else f", 0 before {source.first_season}")
@@ -2448,9 +2447,9 @@ def build_feature_validation_checks(
                 f"is held to the band from the week whose every team played {_SEASON_WINDOW_GAMES_HELD_TO_THE_BAND} "
                 f"games earlier that season. The {len(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN)} columns of "
                 "_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN in nfl_lake/features.py are not held to the band, as "
-                "their weekly ratio to the reference did not stay 4 standard deviations inside it when measured "
-                "(docs/DATA_VERIFICATION.md 3.4); features_per_game_league_means_four_sd_inside_the_band lists a held "
-                "column whose ratio no longer does"
+                "their weekly ratio to the reference did not stay 4 standard deviations inside it when measured, or "
+                "would not in the lake states measured (docs/DATA_VERIFICATION.md 3.4); "
+                "features_per_game_league_means_four_sd_inside_the_band lists a held column whose ratio no longer does"
             ),
             query=f"""
                 {per_game_league_mean_ratios}
