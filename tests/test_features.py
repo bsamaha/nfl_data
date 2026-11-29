@@ -1,5 +1,5 @@
-"""Classic feature tables, on the league that fake_league.py generates and, for the cases the league does not hold, on
-a small lake written here: point-in-time rows, row-order invariance, candidates, checks, the CLI and snapshots."""
+"""Classic feature tables, on the league that fake_league.py generates and on a small lake written here: point-in-time
+rows, row-order invariance, candidates, checks, the CLI and snapshots."""
 
 from __future__ import annotations
 
@@ -1216,14 +1216,6 @@ def _points_of_each_teams_next_game(core_dir: Path) -> pl.DataFrame:
 
 
 def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(league_build: LeagueBuild, tmp_path: Path):
-    """README: a feature may use the games of earlier weeks and its own game's listings, not the score of the team's
-    next game, 0 until it is played ('Known before kickoff'); every stadium has one roof type; and every column is
-    filled on each team's next game about as often as on the played games of those weeks in earlier seasons. The
-    player builder passed in adds the score of the next game and leaves ngs_passing_aggressiveness_l8, a column filled
-    on few rows, empty on every row of the season in progress, with no games counted for it, and the team builder
-    leaves the roof type of DET's stadium empty and off_epa_per_play_l8 empty on every row of the season in progress,
-    as columns from a source with no file for that season would be. The build fails the check of each rule and no
-    other, and the next-games check fails those two columns."""
     lake = LakeStore(tmp_path / "lake")
     shutil.copytree(league_build.lake.core_dir, lake.core_dir)
     lake.save_core_state(league_build.lake.load_core_state())
@@ -1325,8 +1317,7 @@ def test_build_features_publishes_when_every_game_to_come_is_at_a_retractable_st
     league_build: LeagueBuild, tmp_path: Path
 ):
     """The schedule lists a retractable roof empty until the game is played, so before the last game of a round at
-    such a stadium, as before Super Bowl LVII, no game to come has a roof (docs/DATA_VERIFICATION.md 3.4). The league
-    is cut before its last 2016 game at such a stadium, and the games after it are left out."""
+    such a stadium, as before Super Bowl LVII, no game to come has a roof (docs/DATA_VERIFICATION.md 3.4)."""
     last_game = max(
         (game for game in fake_league.schedule() if game.season == 2016 and game.home in fake_league.RETRACTABLE_ROOF),
         key=lambda game: game.kickoff_utc,
@@ -1445,8 +1436,7 @@ def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_bu
 def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and_is_absent_for_his_teammates(
     league_build: LeagueBuild,
 ):
-    """A 2016 roster status can be stale (docs/DATA_VERIFICATION.md 3.4): the charted player is a candidate, so his
-    points count toward recall, while on_active_roster and his teammates' vacated shares follow the status."""
+    """A 2016 roster status can be stale (docs/DATA_VERIFICATION.md 3.4)."""
     case = fake_league.STALE_SUSPENSION
     game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
     role = fake_league.players()[case["player"]].role
@@ -1473,9 +1463,7 @@ def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and
 def test_a_weekly_roster_pulled_before_the_cut_to_53_gives_candidates_from_the_depth_chart_only(
     league_build: LeagueBuild,
 ):
-    """README: a weekly roster listing 64 or more players ACT or INA is a preseason roster, as most of upstream's
-    2016 week-1 rosters are, and its team-week's candidates are the players on the game's depth chart, so the skill
-    players cut before week 2 have no rows."""
+    """Most of upstream's 2016 week-1 rosters list 64 or more players ACT or INA (docs/DATA_VERIFICATION.md 3.4)."""
     case = fake_league.PRESEASON_CUTS
     week_rows = read_features(league_build.lake, "player_game_features").filter(
         (pl.col("season") == case["season"]) & (pl.col("week") == case["week"])
@@ -1493,8 +1481,6 @@ def test_a_weekly_roster_pulled_before_the_cut_to_53_gives_candidates_from_the_d
 
 
 def test_a_candidate_whom_no_core_table_names_has_an_empty_full_name(league_build: LeagueBuild):
-    """full_name is the player's name in core.player, else on the game's depth chart, and empty when neither names
-    him (docs/SOURCE_INVENTORY.md): the build once wrote his gsis_id there."""
     rows = read_features(league_build.lake, "player_game_features")
     his_rows = rows.filter(pl.col("gsis_id") == fake_league.NOT_IN_PLAYERS["player"])
     assert his_rows.height > 0
@@ -1543,8 +1529,6 @@ def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(
 
 
 def test_the_injury_report_flag_is_false_on_the_games_whose_report_is_not_out(league_build: LeagueBuild):
-    """README: injury_report_has_game_statuses is false on a next game until its report gives game statuses. Every
-    played team-game of the league has a game status on its report, and the week in progress has no report yet."""
     for table_name in FEATURE_TABLE_NAMES:
         rows = read_features(league_build.lake, table_name)
         flags = rows.group_by("is_played").agg(pl.col("injury_report_has_game_statuses").unique()).sort("is_played")
@@ -1563,11 +1547,6 @@ def _team_games_of_the_week_from(season: int, week: int, kickoff_utc: datetime) 
 def test_games_not_yet_played_have_rows_once_both_teams_rosters_for_their_week_are_out(
     league_build: LeagueBuild, latest_season_start: list[LeagueAsItStood]
 ):
-    """README 'Games not yet played': a game not yet played has rows once both teams' weekly rosters for its week are
-    published, and the league lists rosters for the played weeks and the week in progress and never for a bye, so
-    the games not yet played that have rows are those of the week in progress: none of a team on its bye
-    (the league before week 7) or of the two teams that played the season's opener (the league cut after it). The
-    receiver on reserve from week 6, whom the snapshots keep listing, has no row from then on."""
     season, config = max(fake_league.SEASONS.items())
     week_in_progress = config.played_weeks + 1
     first_kickoff = min(
@@ -1620,8 +1599,20 @@ def test_roof_type_is_the_stadiums_whether_or_not_the_game_was_played(league_bui
 def test_both_chart_eras_list_one_quarterback_running_back_and_tight_end_and_three_receivers_as_starters(
     league_build: LeagueBuild,
 ):
-    """A weekly chart lists the first two receivers at depth 1 and the third at depth 2, and a snapshot the first
-    three at depth 1 in their slots; FULLBACK's chart lists him at depth 1 beside the first running back in both."""
+    offense_charts = pl.read_parquet(league_build.lake.core_dir / "game_depth_chart.parquet").filter(
+        pl.col("formation") == "Offense"
+    )
+    receivers_at_depth_1 = offense_charts.group_by("game_id", "team").agg(
+        pl.col("source_kind").first(),
+        (pl.col("depth_position").is_in(["LWR", "RWR", "SWR", "WR"]) & (pl.col("depth_rank") == 1)).sum(),
+    )
+    assert sorted(set(receivers_at_depth_1.drop("game_id", "team").iter_rows())) == [("snapshot", 3), ("weekly", 2)]
+    fullback_listings = offense_charts.filter(pl.col("gsis_id") == fake_league.FULLBACK["player"])
+    assert set(fullback_listings.select("source_kind", "depth_position", "depth_rank").iter_rows()) == {
+        ("snapshot", "FB", 1),
+        ("weekly", "FB", 1),
+    }
+
     rows = read_features(league_build.lake, "player_game_features")
     starters = rows.group_by("game_id", "team").agg(
         pl.col("depth_source_kind").drop_nulls().first(),
@@ -1639,8 +1630,6 @@ def test_both_chart_eras_list_one_quarterback_running_back_and_tight_end_and_thr
 
 
 def test_a_game_at_a_neutral_site_is_a_home_game_for_neither_team(league_build: LeagueBuild):
-    """README: a row is a home game for its team when is_designated_home is true and is_neutral_site false, and
-    is_neutral_site is the same on every row of a game."""
     case = fake_league.NEUTRAL_SITE
     neutral_game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
     team_rows = read_features(league_build.lake, "team_game_features")
@@ -1665,8 +1654,8 @@ def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(l
 
 
 def test_the_2015_lookback_counts_receivers_by_the_position_they_played_that_season(league_build: LeagueBuild):
-    """2015 has no weekly rosters, and upstream lists POSITION_TODAY's receiver as a tight end in every season. Every
-    2015 receiver line is the same, his too, so every team starts 2016 having allowed receivers the same points."""
+    """2015 has no weekly rosters, and upstream lists POSITION_TODAY's receiver as a tight end in every season
+    (docs/DATA_VERIFICATION.md 2.9)."""
     week_1 = read_features(league_build.lake, "team_game_features").filter(
         (pl.col("season") == 2016) & (pl.col("week") == 1)
     )
@@ -1676,9 +1665,6 @@ def test_the_2015_lookback_counts_receivers_by_the_position_they_played_that_sea
 
 
 def test_each_opponent_column_of_a_player_row_holds_one_unit(league_build: LeagueBuild):
-    """One column gave a quarterback his opponent's EPA allowed per dropback, a running back its rushing yards allowed a
-    game and a receiver or tight end its targets allowed a game. Now the targets allowed at the player's position have
-    a column, empty for a quarterback, and the running backs' rushing yards allowed one of their own."""
     opponent_rows = read_features(league_build.lake, "team_game_features").select(
         "game_id",
         pl.col("team").alias("opponent"),
@@ -1718,14 +1704,6 @@ def _played_games_before(team: str, game: fake_league.Game, games: int) -> list[
 
 
 def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild):
-    """docs/SOURCE_INVENTORY.md, Terms: a play is a pass or a run that is not a two-point try; a red-zone pass attempt,
-    carry or target is not a sack, spike, kneel or two-point try; a dropback is a pass attempt, sack or scramble that
-    is not a two-point try, with its qb_epa as passing EPA; a sack rate divides by pass attempts plus sacks;
-    turnovers are interceptions thrown and fumbles lost on sacks, runs and receptions; and a player's windows hold
-    his offensive games. The game of TRIES_KNEEL_AND_SPIKE and SCRAMBLE has those plays in its play-by-play only,
-    and its other plays are the ones its box scores add up; its team stats also count FUMBLES_LOST's fumbles, a muffed
-    punt among them; the reception it fumbles away is a dropback whose qb_epa is not its epa; and SPECIAL_TEAMS_ONLY's
-    receiver plays it on special teams only."""
     case = fake_league.TRIES_KNEEL_AND_SPIKE
     fumbles, special_teams_only = fake_league.FUMBLES_LOST, fake_league.SPECIAL_TEAMS_ONLY
     assert fake_league.SCRAMBLE == case == {key: fumbles[key] for key in case}
@@ -1842,9 +1820,6 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
 
 
 def test_the_pass_rate_over_expected_adds_up_the_plays_of_the_last_8_games(league_build: LeagueBuild):
-    """README: off_pass_rate_over_expected_l8 is the share of plays a team dropped back on, less the share xpass
-    expected, over the plays of its last 8 played games. It once averaged each game's own figure, so a game of few
-    plays counted as much as one of many."""
     played_games: dict[str, list[fake_league.Game]] = {team: [] for team in fake_league.TEAMS}
     for game in fake_league.schedule():
         if game.played:
@@ -1979,14 +1954,11 @@ def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_b
 @pytest.mark.parametrize(
     ("week_1_chart_formation", "week_1_chart_position", "week_1_snap_count_position"),
     [("Defense", "CB", "WR"), ("Offense", "WR", "CB")],
+    ids=["a_receiver_in_the_snap_counts_only", "a_receiver_on_the_offensive_chart_only"],
 )
 def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_position_in_that_game(
     multiweek_lake: LakeStore, week_1_chart_formation: str, week_1_chart_position: str, week_1_snap_count_position: str
 ):
-    """KC's first back, Out in week 2, is a defensive back on the week-1 roster, while upstream labels him a running
-    back today. In week 1 he played as a receiver: KC's offensive chart lists him there, or, when only its defensive
-    chart lists him, the snap counts do. So his week-1 snaps, half of those KC's receivers played, are vacated for KC's
-    receivers in week 2, not for its backs."""
     in_week_1 = (pl.col("week") == 1) & (pl.col("gsis_id") == "00-KCRB1")
     rosters_path = multiweek_lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
     pl.read_parquet(rosters_path).with_columns(
@@ -2291,8 +2263,7 @@ def test_a_feature_build_that_fails_a_check_publishes_nothing(
     league_build: LeagueBuild, tmp_path: Path, run_cli: Callable[..., CliResult]
 ):
     """A receiver plays while his roster lists him DEV and no depth chart lists him, as two 2016 players did
-    (docs/DATA_VERIFICATION.md 3.4), so he is no candidate; from week 9 on, his DraftKings points are more than the
-    recall check lets a build miss."""
+    (docs/DATA_VERIFICATION.md 3.4)."""
     league = league_build.copy_to(tmp_path)
     lake, upstream_dir = league.lake, league.upstream_dir
     practice_squad_weeks = (pl.col("gsis_id") == fake_league.player_id("KC", "WR1")) & (pl.col("week") >= 9)

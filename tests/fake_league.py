@@ -1,10 +1,9 @@
 """A generated 32-team league, written as the upstream nflverse files that `update` reads.
 
-Seasons 2015 and 2016 are complete: 17 weeks, with four teams on a bye in each of weeks 4-11. 2016 also has a
-postseason of sixteen teams: eight wild-card games in week 18, four divisional games between their winners in week 19
-and two conference games in week 20, so the rows of the later rounds average 17 and 18 games in a season window, more
-than the 16 that DuckDB adds up in window order (docs/DATA_VERIFICATION.md 3.4). DuckDB 2.0.1 adds some of those
-player frames out of order, and every team frame of the league in order. 2025 is in progress: weeks 1-6 played, week 7
+Seasons 2015 and 2016 are complete: 17 weeks, with four teams on a bye in each of weeks 4-11. 2016 also has a postseason
+of sixteen teams: eight wild-card games in week 18, four divisional games between their winners in week 19 and two
+conference games in week 20, so the rows of the later rounds average 17 and 18 games in a season window, more than the
+16 that DuckDB adds up in window order (docs/DATA_VERIFICATION.md 3.4). 2025 is in progress: weeks 1-6 played, week 7
 next, weeks 8 and 9 on the schedule, byes in weeks 5-9. Every regular-season week has a Thursday, an early and a late
 Sunday, a Sunday night and a Monday game. Rosters, injury reports and depth charts start in 2016, where the catalog
 starts ingesting rosters and charts. A team-week lists 16 skill players (3 QB, 4 RB, 6 WR, 3 TE), 5 linemen and 11
@@ -12,8 +11,7 @@ defenders on its roster, and its chart lists every one of the skill players: a w
 The defenders are on the field for every defensive snap and have no stat lines. Rosters cover the played weeks and the
 week in progress, never a bye. Box scores add up and equal the play-by-play sums, every 2016 injury report row has its
 time, every played team-game has a game status on its injury report, and FTN charts every play of every 2025 game
-played.
-Next Gen Stats leave the rushing yards over expected empty before 2018, as upstream's do.
+played. Next Gen Stats leave the rushing yards over expected empty before 2018, as upstream's do.
 
 The cases, by the constant that names them:
 - TRADE: a receiver traded on the Tuesday of 2016 week 9, who stays with his new team in 2025. His old team's chart
@@ -35,7 +33,7 @@ The cases, by the constant that names them:
 - POSITION_TODAY: a receiver on every roster, depth chart and snap count whom players.parquet and the stat lines list
   as a tight end, since upstream writes a player's position today into every season he played.
 - TRIES_KNEEL_AND_SPIKE: a team's first game of 2025 also has, in its play-by-play only, a failed two-point pass and
-  run and a kneel and a spike by its quarterback inside the 20, each for no gain.
+  run, and a kneel and a spike by its quarterback, all inside the 20 and each for no gain.
 - SCRAMBLE: in the same game, also in its play-by-play only, a scramble by that quarterback outside the 20, for no
   gain.
 - FUMBLES_LOST: in the same game the team also loses a fumble on a sack, a run and a reception, and a punt it muffs.
@@ -50,9 +48,8 @@ The cases, by the constant that names them:
 
 Play EPA, expected pass rates and expected fantasy points are almost never exact binary fractions, and most DraftKings
 points are not either (2015's identical receiver lines are), so a float sum of three or more of them taken in another
-row order can come out different in its last bit. That is why three or
-more players at each of QB, RB, WR and TE have stat lines in every team-game but QB_RULED_OUT's, which has two
-quarterbacks.
+row order can come out different in its last bit. That is why three or more players at each of QB, RB, WR and TE have
+stat lines in every team-game but QB_RULED_OUT's, which has two quarterbacks.
 """
 
 from __future__ import annotations
@@ -691,9 +688,6 @@ def _with_catches_fumbled_away(plays: tuple[dict[str, object], ...], fumbles: in
 
 
 def plays_only_in_play_by_play(game: Game, team: str) -> tuple[dict[str, object], ...]:
-    """TRIES_KNEEL_AND_SPIKE's and SCRAMBLE's plays of the team's game, which no box score counts: a failed two-point
-    pass and run and a kneel and a spike by the quarterback inside the 20, and a scramble by him outside it, each for
-    no gain."""
     roles = roles_for(game.season, game.week, team)
     plays: list[dict[str, object]] = []
     if _is_the_game_of(TRIES_KNEEL_AND_SPIKE, game, team):
@@ -869,7 +863,6 @@ def fantasy_points_ppr(line: dict[str, float]) -> float:
 
 @functools.cache
 def game_plays(game: Game) -> tuple[dict[str, object], ...]:
-    """Both teams' plays of a played game, the home team's first, with the game's own columns."""
     home, away = team_game(game, game.home), team_game(game, game.away)
     venue = venue_of(game)
     shared = {
@@ -900,8 +893,6 @@ def game_plays(game: Game) -> tuple[dict[str, object], ...]:
 
 
 def venue_of(game: Game) -> dict[str, str | None]:
-    """The schedule's location, stadium, roof and surface of a game: a retractable roof reads open or closed once
-    played."""
     if any(_is_the_game_of(NEUTRAL_SITE, game, team) for team in (game.home, game.away)):
         return {
             "location": "Neutral",
@@ -925,18 +916,28 @@ def venue_of(game: Game) -> dict[str, str | None]:
     }
 
 
-def snaps(side: TeamGame) -> list[tuple[Player, int, int, int]]:
-    """(player, offense snaps, defense snaps, special-teams snaps) of everyone who played for the team."""
+class PlayerSnaps(NamedTuple):
+    player: Player
+    offense: int
+    defense: int
+    special_teams: int
+
+
+def snaps(side: TeamGame) -> list[PlayerSnaps]:
     team_snaps = len(side.plays)
     played = [
-        (players()[side.roles[role]], round(share * team_snaps), 0, SPECIAL_TEAMS_SNAPS.get(role, 0))
+        PlayerSnaps(players()[side.roles[role]], round(share * team_snaps), 0, SPECIAL_TEAMS_SNAPS.get(role, 0))
         for role, share in OFFENSE_SNAP_SHARES.items()
         if role in side.roles
     ]
-    played += [(players()[player_id(side.team, role)], team_snaps, 0, 0) for role in LINE_POSITIONS]
+    played += [PlayerSnaps(players()[player_id(side.team, role)], team_snaps, 0, 0) for role in LINE_POSITIONS]
     if _is_the_game_of(SPECIAL_TEAMS_ONLY, side.game, side.team):
-        played.append((players()[SPECIAL_TEAMS_ONLY["player"]], 0, 0, SPECIAL_TEAMS_ONLY["special_teams_snaps"]))
-    return played + [(players()[player_id(side.team, role)], 0, side.defense_snaps, 0) for role in DEFENSE_POSITIONS]
+        played.append(
+            PlayerSnaps(players()[SPECIAL_TEAMS_ONLY["player"]], 0, 0, SPECIAL_TEAMS_ONLY["special_teams_snaps"])
+        )
+    return played + [
+        PlayerSnaps(players()[player_id(side.team, role)], 0, side.defense_snaps, 0) for role in DEFENSE_POSITIONS
+    ]
 
 
 @dataclass(frozen=True)
