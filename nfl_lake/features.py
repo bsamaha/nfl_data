@@ -144,12 +144,14 @@ _TEAM_GAMES_SQL = "\n            UNION ALL".join(
             WHERE g.season >= {_LOOKBACK_MIN_SEASON}"""
     for own, other, is_home, spread_sign in (("home", "away", "true", ""), ("away", "home", "false", "-"))
 )
+_NOT_A_TWO_POINT_TRY_SQL = "coalesce(pl.two_point_attempt, 0) = 0"
+_QB_DROPBACK_SQL = "coalesce(pl.qb_dropback, 0) = 1"
 _PASS_OPPORTUNITY_SQL = (
     "coalesce(pl.pass_attempt, 0) = 1 AND coalesce(pl.sack, 0) = 0 AND coalesce(pl.qb_spike, 0) = 0"
-    " AND coalesce(pl.two_point_attempt, 0) = 0"
+    f" AND {_NOT_A_TWO_POINT_TRY_SQL}"
 )
 _RUSH_OPPORTUNITY_SQL = (
-    "coalesce(pl.rush_attempt, 0) = 1 AND coalesce(pl.qb_kneel, 0) = 0 AND coalesce(pl.two_point_attempt, 0) = 0"
+    f"coalesce(pl.rush_attempt, 0) = 1 AND coalesce(pl.qb_kneel, 0) = 0 AND {_NOT_A_TWO_POINT_TRY_SQL}"
 )
 _OFFENSIVE_GAME_SQL = (
     "coalesce(pg.offense_snaps, 0) > 0"
@@ -160,7 +162,7 @@ _DROPBACKS_BY_PASSER_SQL = f"""
                    sum(pl.qb_epa ORDER BY pl.play_id) AS qb_epa
             FROM core.play pl
             WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.passer_id IS NOT NULL
-              AND coalesce(pl.qb_dropback, 0) = 1 AND coalesce(pl.two_point_attempt, 0) = 0
+              AND {_QB_DROPBACK_SQL} AND {_NOT_A_TWO_POINT_TRY_SQL}
             GROUP BY pl.game_id, pl.passer_id"""
 _GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL = """
             SELECT team_game.game_id
@@ -204,6 +206,11 @@ def _over_window(aggregate: str, value: str, window: str) -> str:
 
 
 def _windowed_stat_sql(stat: _WindowedStat, window: str) -> str:
+    if window in ("l1", "ewma") and (stat.per is not None or stat.aggregate != "avg"):
+        raise ValueError(
+            f"{stat.stem}_{window}: an l1 or ewma window averages the value itself, so it takes no per= and no "
+            "aggregate other than avg"
+        )
     if stat.per is not None:
         per_where_value_known = f"CASE WHEN {stat.value} IS NOT NULL THEN {stat.per} ELSE 0 END"
         return (
@@ -511,14 +518,14 @@ def _build_team_game_features_table(
                     AS pass_over_expected,
                 CAST(count(pl."pass" - pl.xpass) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS DOUBLE)
                     AS pass_expected_plays,
-                CAST(count(*) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS DOUBLE) AS dropbacks,
-                sum(pl.qb_epa ORDER BY pl.play_id) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS dropback_qb_epa,
+                CAST(count(*) FILTER (WHERE {_QB_DROPBACK_SQL}) AS DOUBLE) AS dropbacks,
+                sum(pl.qb_epa ORDER BY pl.play_id) FILTER (WHERE {_QB_DROPBACK_SQL}) AS dropback_qb_epa,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20) AS DOUBLE) AS redzone_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 5) AS DOUBLE) AS goalline_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20 AND coalesce(CAST(pl.touchdown AS INTEGER), 0) = 1) AS DOUBLE) AS redzone_tds,
                 avg(pl.epa ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play
             FROM core.play pl
-            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL AND coalesce(pl.two_point_attempt, 0) = 0
+            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL AND {_NOT_A_TWO_POINT_TRY_SQL}
             GROUP BY pl.game_id, pl.posteam
         ),
         allowed_by_position AS (
@@ -554,7 +561,7 @@ def _build_team_game_features_table(
                 sched.season,
                 sched.kickoff_utc,
                 sched.played_actual_qb_id,
-                coalesce(offense_plays.scrimmage_plays, CAST(coalesce(tg.attempts, 0) + coalesce(tg.sacks_suffered, 0) + coalesce(tg.carries, 0) AS DOUBLE)) AS off_plays,
+                offense_plays.scrimmage_plays AS off_plays,
                 offense_plays.neutral_pass_plays,
                 offense_plays.neutral_scrimmage_plays,
                 offense_plays.pass_over_expected,
