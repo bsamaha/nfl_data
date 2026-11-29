@@ -165,13 +165,14 @@ _DROPBACKS_BY_PASSER_SQL = f"""
 _GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL = """
             SELECT team_game.game_id
             FROM team_games team_game
-            JOIN (
-                SELECT DISTINCT season, week, team
-                FROM core.player_week_availability
-                WHERE roster_status IS NOT NULL
-            ) roster_team_week USING (season, week, team)
+            JOIN roster_team_weeks USING (season, week, team)
             GROUP BY team_game.game_id
             HAVING count(*) = 2"""
+_ROSTER_TEAM_WEEKS_SQL = """
+            SELECT season, week, team, count(*) FILTER (WHERE roster_status IN ('ACT', 'INA')) AS active_roster_size
+            FROM core.player_week_availability
+            WHERE roster_status IS NOT NULL
+            GROUP BY season, week, team"""
 # Upstream pulled most 2016 week-1 weekly rosters before the cut to 53 (docs/DATA_VERIFICATION.md 3.4).
 _PRESEASON_ACTIVE_ROSTER_SIZE = 64
 
@@ -422,6 +423,7 @@ def _build_team_game_features_table(
 
     query = f"""
         WITH team_games AS ({_TEAM_GAMES_SQL}),
+        roster_team_weeks AS ({_ROSTER_TEAM_WEEKS_SQL}),
         rostered_games AS ({_GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL}),
         dc_qbs AS (
             SELECT
@@ -732,6 +734,7 @@ def _build_player_game_features_table(
 
     query = f"""
         WITH team_games AS ({_TEAM_GAMES_SQL}),
+        roster_team_weeks AS ({_ROSTER_TEAM_WEEKS_SQL}),
         rostered_games AS ({_GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL}),
         rostered_team_games AS (
             SELECT *
@@ -772,15 +775,10 @@ def _build_player_game_features_table(
                 ORDER BY gdc.depth_rank, gdc.pos_slot, gdc.depth_position
             ) = 1
         ),
-        weekly_roster_sizes AS (
-            SELECT season, week, team, count(*) FILTER (WHERE roster_status IN ('ACT', 'INA')) AS active_roster_size
-            FROM core.player_week_availability
-            GROUP BY season, week, team
-        ),
         candidate_keys AS (
             SELECT tg.game_id, tg.team, pwa.gsis_id
             FROM rostered_team_games tg
-            JOIN weekly_roster_sizes roster_size
+            JOIN roster_team_weeks roster_size
               ON roster_size.season = tg.season AND roster_size.week = tg.week AND roster_size.team = tg.team
             JOIN core.player_week_availability pwa
               ON pwa.season = tg.season AND pwa.week = tg.week AND pwa.team = tg.team
@@ -1397,8 +1395,17 @@ def _float_columns_and_their_ranges_sql(table_name: str, table_path: str, column
         )"""
 
 
+def _next_games_sql(team_features: str) -> str:
+    return f"""
+            SELECT game_id, team, season, week
+            FROM read_parquet('{team_features}')
+            WHERE NOT is_played
+            QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1"""
+
+
 def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection, features_dir: Path) -> str:
     chart_columns = ", ".join(f"'{column}'" for column in sorted(_COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART))
+    team_features = sql_path(features_dir / "team_game_features.parquet")
     filled_by_group = []
     for spec in FEATURE_TABLE_SPECS:
         table_path = sql_path(features_dir / f"{spec.name}.parquet")
@@ -1429,14 +1436,9 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
                        PARTITION BY season, team ORDER BY kickoff_utc, game_id
                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
                    ) > 0 AS played_earlier_this_season
-            FROM read_parquet('{sql_path(features_dir / "team_game_features.parquet")}')
+            FROM read_parquet('{team_features}')
         ),
-        next_games AS (
-            SELECT game_id, team, season, week
-            FROM team_games
-            WHERE NOT is_played
-            QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1
-        ),
+        next_games AS ({_next_games_sql(team_features)}),
         team_games_compared AS (
             SELECT team_games.game_id, team_games.team, team_games.week, team_games.played_earlier_this_season,
                    next_games.game_id IS NOT NULL AS is_next_game
@@ -2208,18 +2210,9 @@ def build_feature_validation_checks(
                 "team-games outside that range and the weeks outside that average, with their counts"
             ),
             query=f"""
-                WITH team_games AS (
-                    SELECT game_id, team, season, week, kickoff_utc, is_played
-                    FROM read_parquet('{team_features}')
-                ),
-                next_games AS (
-                    SELECT game_id, team, season, week
-                    FROM team_games
-                    WHERE NOT is_played
-                    QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1
-                ),
+                WITH next_games AS ({_next_games_sql(team_features)}),
                 checked_team_games AS (
-                    SELECT game_id, team, season, week FROM team_games WHERE is_played
+                    SELECT game_id, team, season, week FROM read_parquet('{team_features}') WHERE is_played
                     UNION ALL
                     SELECT game_id, team, season, week FROM next_games
                 ),
