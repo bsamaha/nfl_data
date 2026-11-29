@@ -1564,6 +1564,40 @@ def _average_of_the_last_16_games_sql(
             )"""
 
 
+def _expected_quarterbacks_last_games_sql(team_features: str) -> str:
+    quarterback_games = (
+        "(SELECT * FROM core.player_game pg WHERE pg.roster_position = 'QB' OR coalesce(pg.attempts, 0) > 0)"
+    )
+    started = (
+        "core_row.gsis_id = CASE WHEN core_row.team = game.home_team THEN game.home_qb_id ELSE game.away_qb_id END"
+    )
+    played = _core_games_played_sql(
+        quarterback_games,
+        f"core_row.gsis_id, {started} AS was_starter, coalesce(core_row.attempts, 0) AS attempts, "
+        "coalesce(core_row.sacks_suffered, 0) AS sacks_suffered",
+    )
+    return f"""(
+                SELECT game_id, team, expected_qb_prior_starts_l16, expected_qb_sack_rate_l8,
+                       count(*) FILTER (WHERE games_back < 16 AND was_starter) AS starts_in_his_last_16_games,
+                       sum(sacks_suffered) FILTER (WHERE games_back < 8)
+                           / NULLIF(sum(attempts + sacks_suffered) FILTER (WHERE games_back < 8), 0)
+                           AS sack_rate_in_his_last_8_games
+                FROM (
+                    SELECT feature_row.game_id, feature_row.team, feature_row.expected_qb_prior_starts_l16,
+                           feature_row.expected_qb_sack_rate_l8, played.was_starter, played.attempts,
+                           played.sacks_suffered,
+                           row_number() OVER (
+                               PARTITION BY feature_row.game_id, feature_row.team ORDER BY played.kickoff_utc DESC
+                           ) - 1 AS games_back
+                    FROM read_parquet('{team_features}') feature_row
+                    LEFT JOIN {played} played
+                      ON played.gsis_id = feature_row.expected_starting_qb_id
+                     AND played.kickoff_utc < feature_row.kickoff_utc
+                )
+                GROUP BY ALL
+            )"""
+
+
 def _windows_holding_the_same_games_differ_sql(
     team_features: str, team_columns: Sequence[str], player_features: str, player_columns: Sequence[str]
 ) -> str:
@@ -1652,6 +1686,17 @@ def _windows_holding_the_same_games_differ_sql(
             ),
         )
     ]
+    rules.append(
+        (
+            ("team_game_features", _expected_quarterbacks_last_games_sql(team_features), "team"),
+            "true",
+            "expected_qb_prior_starts_l16 and expected_qb_sack_rate_l8 hold his last 16 and 8 games before kickoff",
+            [
+                ("expected_qb_prior_starts_l16", "starts_in_his_last_16_games"),
+                ("expected_qb_sack_rate_l8", "sack_rate_in_his_last_8_games"),
+            ],
+        )
+    )
     parts = []
     for (table_name, table, row_key), rows, rule, pairs in rules:
         differing = ", ".join(
@@ -2359,7 +2404,12 @@ def build_feature_validation_checks(
                 f"of games with a score in core.game, from {_LOOKBACK_MIN_SEASON} on, that kicked off before the "
                 "row's game, counted here from the core, and def_td_and_safety_events_per_game_l16 is the average of "
                 "the touchdowns a DraftKings DST scores plus the safeties over the last 16 of them, computed here from "
-                "the core, as every _l16 window over the team's own games is taken over the same games; and on each "
+                "the core, as every _l16 window over the team's own games is taken over the same games, and "
+                "expected_qb_prior_starts_l16 and expected_qb_sack_rate_l8 are the games started, and the sacks over "
+                "pass attempts and sacks, in the last 16 and the last 8 games of the row's expected_starting_qb_id "
+                "(his core.player_game rows as a quarterback or with a pass attempt, of games with a score, from "
+                f"{_LOOKBACK_MIN_SEASON} on, that kicked off before the row's game), computed here from the core, as "
+                "every expected_qb_* window is taken over the same games of his; and on each "
                 "player_game_features row prior_offense_games_l3, _l8 and _season are the same of his offensive games "
                 "(his core.player_game rows with an offensive snap, a pass attempt, a sack, a carry or a target), and "
                 "offense_snaps_ewma is the average of their offense_snaps (0 when empty) over the last 16 of them, "
