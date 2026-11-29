@@ -5,10 +5,9 @@ exception is a feature build from the same core files, code, DraftKings rules an
 one: `build_feature_tables` compares it with a tolerance of 0 and publishes nothing when the comparison reports a
 change.
 
-Two floating-point values are the same when they differ by at most the tolerance, `SAME_FLOAT_TOLERANCE` unless the
-caller passes another, times the larger of 1 and their size, and at a tolerance of 0 when they are equal and have the
-same sign. Upstream republishes play-by-play and player stats with sums such as EPA a few units of the last binary
-digit apart; section 2.21 of docs/DATA_VERIFICATION.md has the measurements.
+Floating-point values are compared with a tolerance (`floats_differ_sql`): upstream republishes play-by-play and
+player stats with sums such as EPA a few units of the last binary digit apart; section 2.21 of
+docs/DATA_VERIFICATION.md has the measurements.
 """
 
 from __future__ import annotations

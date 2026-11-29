@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import duckdb
@@ -72,6 +73,15 @@ def quote_name(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def json_scalar(value: object) -> bool | int | float | str | None:
+    """A value DuckDB returned, as JSON can hold it: dates as text, and NaN or infinity as text too."""
+    if value is None or isinstance(value, bool | int | str):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return str(value)
+
+
 def write_cleaned_text_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
     """Write the rows of `query` to `dest_path` with every text column cleaned by `clean_text_sql`.
 
@@ -100,8 +110,6 @@ def depth_chart_slot_sql(depth_position_expr: str, position_expr: str) -> str:
 
 
 def skill_position_sql(position_expr: str) -> str:
-    """The DraftKings Classic position a position label names: `RB` for `RB`, `FB` and `HB`, and `QB`, `WR` or `TE` for
-    itself; NULL for any other label."""
     return (
         f"CASE WHEN {position_expr} IN ('RB', 'FB', 'HB') THEN 'RB' "
         f"WHEN {position_expr} IN ('QB', 'WR', 'TE') THEN {position_expr} END"

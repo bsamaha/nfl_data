@@ -21,7 +21,6 @@ together with the checksum of every clean file the build read.
 from __future__ import annotations
 
 import logging
-import math
 import re
 import shutil
 import time
@@ -49,6 +48,7 @@ from .sql import (
     clean_text_sql,
     depth_chart_slot_sql,
     fumble_recovery_touchdowns_sql,
+    json_scalar,
     normalize_franchise_code_sql,
     open_utc_duckdb,
     snap_counts_with_player_sql,
@@ -69,6 +69,7 @@ from .store import (
     hash_core_code,
     list_changed_files,
     recover_interrupted_core_publish,
+    recovery_restores_recorded_core,
     replace_with_retry,
     utc_now,
 )
@@ -1442,7 +1443,7 @@ def build_tables(
 ) -> dict[str, int]:
     """Build each table of `specs` from `input_dir` into `staged_dir`, and return the rows of each.
 
-    A table that cannot be built raises `failed`, which names it under the layer folder `staged_dir` stands for.
+    A table that cannot be built raises `failed`.
     """
     row_counts: dict[str, int] = {}
     for index, spec in enumerate(specs, start=1):
@@ -1511,7 +1512,7 @@ def publish_staged_tables(
     except OSError as error:
         reason = error.strerror or error
         raise failed(
-            [f"{published_dir} could not be replaced ({reason}); close any program using a {layer} file and try again"]
+            [f"{published_dir} could not be replaced ({reason}); close any program using a file in it and try again"]
         ) from error
     try:
         save_state()
@@ -1530,15 +1531,6 @@ def publish_staged_tables(
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 
-def _json_scalar(value: object) -> bool | int | float | str | None:
-    """A value of a failing row as JSON can hold it: dates as text, and NaN or infinity as text too."""
-    if value is None or isinstance(value, bool | int | str):
-        return value
-    if isinstance(value, float) and math.isfinite(value):
-        return value
-    return str(value)
-
-
 def _aggregate_null_rates(null_rate_columns: tuple[str, ...], rows: Sequence[tuple]) -> dict[str, float]:
     total_rows = sum(int(row[1]) for row in rows)
     if total_rows <= 0:
@@ -1552,8 +1544,9 @@ def _aggregate_null_rates(null_rate_columns: tuple[str, ...], rows: Sequence[tup
 def profile_tables(
     connection: duckdb.DuckDBPyConnection, specs: Sequence[TableSpec], layer_dir: Path, failed: type[BuildFailed]
 ) -> dict[str, TableQualityRecord]:
-    """The share of empty values in each table's profiled columns: over all its rows, since 2016 and in the latest
-    season. A table that cannot be read is left out with a warning; one that lacks a profiled column raises `failed`."""
+    """The share of empty values in each table's profiled columns: over all its rows and, for a table with a season
+    column, since 2016 and in its latest season. A table that cannot be read is left out with a warning; one that lacks
+    a profiled column raises `failed`."""
     profiles: dict[str, TableQualityRecord] = {}
     for spec in specs:
         table_sql = f"read_parquet('{sql_path(spec.parquet_glob(layer_dir))}', union_by_name=true)"
@@ -1615,7 +1608,6 @@ def assemble_quality_report(
     table_profiles: dict[str, TableQualityRecord],
     table_changes: list[TableChange] | None,
 ) -> QualityReport:
-    """The quality report of a build: every check's outcome, the profiles of the tables and what changed."""
     checks = [
         CheckResultRecord(
             name=outcome.name,
@@ -1623,7 +1615,7 @@ def assemble_quality_report(
             description=outcome.description,
             failure_count=outcome.failure_count,
             sample_rows=[
-                {col: _json_scalar(val) for col, val in zip(outcome.columns, row, strict=True)}
+                {col: json_scalar(val) for col, val in zip(outcome.columns, row, strict=True)}
                 for row in outcome.sample_rows
             ],
         )
@@ -1807,9 +1799,13 @@ def build_core_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: dat
             shutil.rmtree(lake.staging_dir, ignore_errors=True)
 
 
-def core_needs_rebuild(lake: LakeStore) -> str | None:
-    """Return a short reason why `data/core/` needs rebuilding, or None when it is intact and current."""
-    damage = find_core_damage(lake)
+def core_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
+    """Return a short reason why `data/core/` needs rebuilding, or None when it is intact and current.
+
+    With `after_recovery`, damage that `recover_interrupted_core_publish` repairs is no reason, since `update`, and so
+    `sync`, runs that recovery before it looks.
+    """
+    damage = find_core_damage(lake, after_recovery=after_recovery)
     if damage is not None:
         return damage
     core_state = lake.load_core_state()
@@ -1819,7 +1815,7 @@ def core_needs_rebuild(lake: LakeStore) -> str | None:
     if changed_inputs:
         return f"{len(changed_inputs)} clean input file(s) changed"
     if not core_was_built_by_this_code(core_state):
-        return "core was built by other nfl_lake code"
+        return "core was built by other core code"
     return None
 
 
@@ -1850,7 +1846,7 @@ def find_layer_damage(
     if published_dir.exists():
         for root_parquet in sorted(published_dir.glob("*.parquet")):
             if lake.relative_posix_path(root_parquet) not in expected_root_files:
-                return f"untracked {layer} file {root_parquet.name}"
+                return f"untracked file {layer}/{root_parquet.name}"
     for spec in specs:
         table_record = state.tables.get(spec.name)
         if table_record is None or not table_record.files:
@@ -1869,8 +1865,14 @@ def find_layer_damage(
     return None
 
 
-def find_core_damage(lake: LakeStore) -> str | None:
-    """Return a short reason when `data/core/` is not the files `core_state.json` records, or None when it is."""
+def find_core_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
+    """Return a short reason when `data/core/` is not the files `core_state.json` records, or None when it is.
+
+    With `after_recovery`, damage that `recover_interrupted_core_publish` repairs is not reported, since `update`, and
+    so `sync`, runs that recovery before it looks.
+    """
+    if after_recovery and recovery_restores_recorded_core(lake):
+        return None
     return find_layer_damage(lake, CORE_TABLE_SPECS, lake.core_dir, lake.core_backup_dir, lake.load_core_state)
 
 
@@ -1901,7 +1903,7 @@ def verify_layer_files(
         for root_parquet in sorted(published_dir.glob("*.parquet")):
             rel_root_path = lake.relative_posix_path(root_parquet)
             if rel_root_path not in expected_root_files:
-                errors.append(f"{rel_root_path}: untracked {layer} file on disk; run {build_command} to clean up")
+                errors.append(f"{rel_root_path}: untracked file on disk; run {build_command} to clean up")
     for spec in specs:
         table_record = state.tables.get(spec.name)
         if table_record is None or not table_record.files:
@@ -1910,23 +1912,21 @@ def verify_layer_files(
         if spec.partitioned and (published_dir / spec.name).exists():
             actual_partition_files = {lake.relative_posix_path(path) for path in spec.list_files(published_dir)}
             for extra_path in sorted(actual_partition_files - set(table_record.files)):
-                errors.append(f"{extra_path}: untracked {layer} file on disk; run {build_command} to clean up")
+                errors.append(f"{extra_path}: untracked file on disk; run {build_command} to clean up")
         for rel_path, expected_sha256 in sorted(table_record.files.items()):
             checked_files += 1
             file_path = lake.root_dir / rel_path
             if not file_path.exists():
-                errors.append(f"{rel_path}: {layer} file is missing; run {build_command} to rebuild it")
+                errors.append(f"{rel_path}: file is missing; run {build_command} to rebuild it")
             elif deep:
                 try:
                     actual_sha256 = compute_file_sha256(file_path)
                 except OSError as error:
-                    errors.append(
-                        f"{rel_path}: {layer} file cannot be read ({type(error).__name__}); run {build_command}"
-                    )
+                    errors.append(f"{rel_path}: file cannot be read ({type(error).__name__}); run {build_command}")
                 else:
                     if actual_sha256 != expected_sha256:
                         errors.append(
-                            f"{rel_path}: {layer} file no longer matches its recorded checksum; "
+                            f"{rel_path}: file no longer matches its recorded checksum; "
                             f"run {build_command} to rebuild it"
                         )
     return checked_files, errors
@@ -1951,7 +1951,7 @@ def verify_layer_rows(
                 ).fetchall()[0][0]
             )
         except duckdb.Error as error:
-            errors.append(f"{layer}/{spec.name}: {layer} parquet cannot be read ({error}); run {build_command}")
+            errors.append(f"{layer}/{spec.name}: cannot be read ({error}); run {build_command}")
             continue
         if actual_rows != recorded_rows:
             errors.append(f"{layer}/{spec.name}: has {actual_rows} rows, recorded {recorded_rows}; run {build_command}")

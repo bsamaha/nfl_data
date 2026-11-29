@@ -1,8 +1,9 @@
 """Properties of the parts that only compute: the key rules, the --seasons option, upstream file matching and
 the code fingerprints.
 
-Hypothesis generates the inputs, so each test holds for every case it can build and not for a list someone
-thought of. What a whole run does with these parts is in test_update.py and test_cli.py.
+Hypothesis generates the inputs, so each of its tests holds for every case it can build and not for a list someone
+thought of; the fingerprint test edits each module of the package in turn. What a whole run does with the key rules, the
+option and the file matching is in test_update.py and test_cli.py.
 """
 
 import argparse

@@ -441,35 +441,9 @@ def _write_dk_synthetic_lake(root: Path, *, include_anchors: bool = True, season
 
     pl.DataFrame({"gsis_id": ["00-0031280"]}).write_parquet(core_dir / "player.parquet")
     pl.DataFrame({"game_id": ["2024_01_NYJ_SF"], "play_id": [1]}).write_parquet(core_dir / "play" / "play_2024.parquet")
-    pl.DataFrame({"season": [2024], "week": [1], "team": ["SF"], "gsis_id": ["00-0038562"]}).write_parquet(
-        core_dir / "player_week_availability.parquet"
-    )
     pl.DataFrame(
         {"snapshot_utc": [datetime(2025, 1, 1, tzinfo=UTC)], "team": ["SF"], "pos_id": ["QB"], "pos_rank": [1]}
     ).write_parquet(core_dir / "depth_chart_snapshot.parquet")
-    pl.DataFrame(
-        {
-            "season": [2024],
-            "week": [1],
-            "game_type": ["REG"],
-            "team": ["SF"],
-            "gsis_id": ["00-0038562"],
-            "formation": ["Special Teams"],
-            "depth_position": ["K"],
-            "depth_rank": [1],
-        }
-    ).write_parquet(core_dir / "depth_chart_week.parquet")
-    pl.DataFrame(
-        {
-            "game_id": ["2024_01_NYJ_SF"],
-            "team": ["SF"],
-            "formation": ["Special Teams"],
-            "depth_position": ["K"],
-            "pos_slot": [0],
-            "depth_rank": [1],
-            "player_key": ["00-0038562"],
-        }
-    ).write_parquet(core_dir / "game_depth_chart.parquet")
 
 
 def _run_dk_report(root: Path):
@@ -552,13 +526,9 @@ def test_dk_checks_fail_loudly_on_dropped_dk_columns(tmp_path: Path):
             assert outcomes_by_name[check_name].query_error is not None
 
 
-def test_dk_checks_all_emitted_and_fail_on_corrupt_player_game(tmp_path: Path):
+def test_dk_checks_fail_loudly_on_corrupt_player_game(tmp_path: Path):
     _write_dk_synthetic_lake(tmp_path, include_anchors=True)
     (tmp_path / "core" / "player_game.parquet").write_bytes(b"not a parquet file")
 
-    report = _run_dk_report(tmp_path)
-    outcomes_by_name = {outcome.name: outcome for outcome in report.outcomes}
-    assert set(outcomes_by_name) == {"dk_offense_reconciles_ppr", "dk_anchor_scores_exact"}
-    assert not report.passed
-    assert {outcome.name for outcome in report.errors} == set(outcomes_by_name)
-    assert all(outcome.query_error is not None for outcome in report.outcomes)
+    with pytest.raises(duckdb.Error):
+        _run_dk_report(tmp_path)

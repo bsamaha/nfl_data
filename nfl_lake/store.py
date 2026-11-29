@@ -135,8 +135,7 @@ class CoreState(_CoreRecord):
     """What `manifest/core_state.json` holds: one core build, what it read and what it published.
 
     `run_id` begins with the UTC time the build started, and `built_at` is when it published. The clean-layer checks
-    that depend on the date, such as the FTN error for a game played more than 60 days before, take the day the build
-    started as today, and `verify` runs them as of that day too.
+    that depend on the date take the day the build started as today, and `verify` runs them as of that day too.
     """
 
     run_id: str
@@ -651,22 +650,44 @@ def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
     )
 
 
+def _recovery_restores_recorded_layer(
+    lake: LakeStore, layer_dir: Path, backup_dir: Path, holds_recorded, load_state
+) -> bool:
+    if not backup_dir.exists() or not holds_recorded(lake, backup_dir):
+        return False
+    recorded = {rel_path for table in load_state().tables.values() for rel_path in table.files}
+    backup_folders = {backup_dir} | {
+        backup_dir / Path(rel_path).relative_to(layer_dir.name).parent for rel_path in recorded
+    }
+    backup_files = {
+        lake.relative_posix_path(layer_dir / path.relative_to(backup_dir))
+        for folder in backup_folders
+        for path in folder.glob("*.parquet")
+    }
+    if not backup_files <= recorded:
+        return False
+    return not layer_dir.exists() or not holds_recorded(lake, layer_dir)
+
+
+def recovery_restores_recorded_core(lake: LakeStore) -> bool:
+    """True when `recover_interrupted_core_publish` would put back `_core_backup/` and it holds every file
+    `core_state.json` records and no other parquet file at its top level or beside a recorded file, so that `core/` is
+    intact once the recovery has run."""
+    return _recovery_restores_recorded_layer(
+        lake, lake.core_dir, lake.core_backup_dir, _holds_recorded_core, lake.load_core_state
+    )
+
+
 def recovery_restores_recorded_features(lake: LakeStore) -> bool:
     """True when `recover_interrupted_features_publish` would put back `_features_backup/` and it holds every file
     `features_state.json` records and no other parquet file at its top level, so that `features/` is intact once the
     recovery has run."""
-    backup_dir = lake.features_backup_dir
-    if not backup_dir.exists() or not _holds_recorded_features(lake, backup_dir):
-        return False
-    recorded = {rel_path for table in lake.load_features_state().tables.values() for rel_path in table.files}
-    top_level = {lake.relative_posix_path(lake.features_dir / path.name) for path in backup_dir.glob("*.parquet")}
-    if not top_level <= recorded:
-        return False
-    return not lake.features_dir.exists() or not _holds_recorded_features(lake, lake.features_dir)
+    return _recovery_restores_recorded_layer(
+        lake, lake.features_dir, lake.features_backup_dir, _holds_recorded_features, lake.load_features_state
+    )
 
 
 def list_changed_files(current: dict[str, str], recorded: dict[str, str]) -> list[str]:
-    """The paths whose checksum in `current` is not the one in `recorded`, a path in only one of them included."""
     return sorted(path for path in current.keys() | recorded.keys() if current.get(path) != recorded.get(path))
 
 
@@ -675,11 +696,9 @@ def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> 
 
     Empty when `core_state.json` records the checksums the features were built with, whatever run published them.
     Only the core tables of which `features_state.json` records a file are compared, so a core table it records no file
-    of, such as one added after the build, does not count, while a new or missing file of a recorded table does. The
-    build records the files of the seven core tables it reads, so a change to `depth_chart_snapshot` or
-    `depth_chart_week` alone does not count either. A core file that no longer matches `core_state.json` is damage of
-    the core layer, not a change of it, so it is left to `find_core_damage`. A `core_state.json` that cannot be read
-    records no file, so every input counts as changed.
+    of, such as one added after the build, does not count, while a new or missing file of a recorded table does. A core
+    file that no longer matches `core_state.json` is damage of the core layer, not a change of it, so it is left to
+    `find_core_damage`. A `core_state.json` that cannot be read records no file, so every input counts as changed.
     """
     try:
         core_state = lake.load_core_state()

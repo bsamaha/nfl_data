@@ -2744,7 +2744,9 @@ def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> 
     """Return a short reason why `data/features/` needs rebuilding, or None when intact and current.
 
     With `after_recovery`, damage that `recover_interrupted_features_publish` repairs is no reason, since `update`,
-    and so `sync`, runs that recovery before it looks.
+    and so `sync`, runs that recovery before it looks. While `data/core/` needs repair (`find_core_damage`, with the
+    same `after_recovery`) the core inputs are not compared: `build-core` repairs the core first, and the features are
+    judged against the record it writes.
     """
     damage = find_features_damage(lake)
     if damage is not None and not (after_recovery and recovery_restores_recorded_features(lake)):
@@ -2752,7 +2754,8 @@ def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> 
     features_state = lake.load_features_state()
     if features_state is None:
         return "feature tables have not been built yet"
-    changed_core = list_changed_core_inputs(lake, features_state)
+    core_needs_repair = find_core_damage(lake, after_recovery=after_recovery) is not None
+    changed_core = [] if core_needs_repair else list_changed_core_inputs(lake, features_state)
     if changed_core:
         return f"{len(changed_core)} core input file(s) changed"
     if not features_was_built_by_this_code(features_state):
