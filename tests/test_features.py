@@ -1679,7 +1679,7 @@ def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_bu
 def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and_is_absent_for_his_teammates(
     league_build: LeagueBuild,
 ):
-    """A 2016 roster status can be stale (docs/DATA_VERIFICATION.md 3.4)."""
+    """The 2016 rosters list some players RES, SUS or DEV in a week they play (docs/DATA_VERIFICATION.md 3.4)."""
     case = fake_league.STALE_SUSPENSION
     game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
     role = fake_league.players()[case["player"]].role

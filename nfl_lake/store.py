@@ -134,8 +134,9 @@ class CoreTableRecord(_CoreRecord):
 class CoreState(_CoreRecord):
     """What `manifest/core_state.json` holds: one core build, what it read and what it published.
 
-    `run_id` begins with the UTC time the build started, and `built_at` is when it published. The clean-layer checks
-    that depend on the date take the day the build started as today, and `verify` runs them as of that day too.
+    `run_id` starts with `core_` and the UTC time the build started, and `built_at` is when it published. The
+    clean-layer checks that depend on the date take the day the build started as today, and `verify` runs them as of
+    that day too.
     """
 
     run_id: str

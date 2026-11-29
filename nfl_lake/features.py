@@ -1813,9 +1813,9 @@ def _write_core_as_it_stood_before(
     connection: duckdb.DuckDBPyConnection, core_dir: Path, dest_dir: Path, rebuilt: FeaturesRebuiltBeforeKickoff
 ) -> None:
     """The schedule lists a game not yet played with no score, weather or referee and a retractable roof empty, and its
-    betting lines only from about a week before it, while a feature may read the lines of its own game only
-    (docs/DATA_VERIFICATION.md 3.4). A week's rosters list its game-day inactives `ACT` until the inactive list is
-    announced.
+    betting lines only from about a week before it, while a feature may read the lines of its own game and of earlier
+    weeks' games only (docs/DATA_VERIFICATION.md 3.4). A week's rosters list its game-day inactives `ACT` until the
+    inactive list is announced.
     """
     season, week, kickoff = rebuilt.season, rebuilt.week, rebuilt.first_kickoff_sql
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"

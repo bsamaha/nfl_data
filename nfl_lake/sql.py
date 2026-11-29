@@ -74,7 +74,8 @@ def quote_name(name: str) -> str:
 
 
 def json_scalar(value: object) -> bool | int | float | str | None:
-    """A value DuckDB returned, as JSON can hold it: dates as text, and NaN or infinity as text too."""
+    """A value DuckDB returned, as JSON can hold it: None, a boolean, an integer, text or a finite float as it is, and
+    any other value, such as a date, a timestamp, a decimal, a list, NaN or an infinity, as its text."""
     if value is None or isinstance(value, bool | int | str):
         return value
     if isinstance(value, float) and math.isfinite(value):

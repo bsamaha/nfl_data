@@ -1868,8 +1868,7 @@ def find_layer_damage(
 def find_core_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a short reason when `data/core/` is not the files `core_state.json` records, or None when it is.
 
-    With `after_recovery`, damage that `recover_interrupted_core_publish` repairs is not reported, since `update`, and
-    so `sync`, runs that recovery before it looks.
+    With `after_recovery`, damage that `recover_interrupted_core_publish` repairs is not reported.
     """
     if after_recovery and recovery_restores_recorded_core(lake):
         return None
