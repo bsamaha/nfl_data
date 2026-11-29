@@ -162,11 +162,13 @@ def _exit_with_errors(error_lines: list[str]) -> NoReturn:
     raise SystemExit(1)
 
 
-def _report_deferral_or_exit_on_core_damage(lake: LakeStore, deferred: CoreBuildDeferred, errors: list[str]) -> None:
+def _report_deferral_or_exit_on_core_damage(
+    lake: LakeStore, deferred: CoreBuildDeferred, errors: list[str], *, after_recovery: bool = False
+) -> None:
     timestamp = format_utc_iso(utc_now())
     for reason in deferred.reasons:
         print(f"{timestamp} DEFERRED {reason}", file=sys.stderr)
-    damage = find_core_damage(lake)
+    damage = find_core_damage(lake, after_recovery=after_recovery)
     if damage is not None:
         _exit_with_errors(
             [*errors, f"core build deferred until recent games land, but data/core needs repair now: {damage}"]
@@ -341,7 +343,10 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 f"({format_name_sample(changed_inputs)}); run build-core"
             )
         if not core_was_built_by_this_code(core_state):
-            print("core was built by other nfl_lake code than this checkout's; build-core --dry-run shows what changes")
+            print(
+                "core was built by other core code (every nfl_lake module but features.py) than this checkout's; "
+                "build-core --dry-run shows what changes"
+            )
         _print_layer_quality(
             "core", core_state.run_id, lake.load_quality_report, lake.manifest_dir / "quality_report.json"
         )
@@ -364,10 +369,8 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 f"({format_name_sample(changed_core)}); run build-features"
             )
         if not features_was_built_by_this_code(features_state):
-            print(
-                "features was built by other nfl_lake code or DraftKings rules than this checkout's; "
-                "build-features --dry-run shows what changes"
-            )
+            what_changes = "" if core_damage is not None else "; build-features --dry-run shows what changes"
+            print(f"features was built by other nfl_lake code or DraftKings rules than this checkout's{what_changes}")
         _print_layer_quality(
             "features",
             features_state.run_id,
@@ -484,7 +487,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
                 print(f"  fetch {file_id}")
             update_errors.extend(update_summary.plan_errors)
         update_would_publish = update_summary is not None and bool(update_summary.published_file_ids)
-        rebuild_reason = core_needs_rebuild(lake)
+        rebuild_reason = core_needs_rebuild(lake, after_recovery=True)
         core_deferred: CoreBuildDeferred | None = None
         if update_would_publish:
             print("core: would rebuild (clean files would change), or wait if a recent game has not reached every feed")
@@ -499,9 +502,11 @@ def _cmd_sync(args: argparse.Namespace) -> None:
                 )
             if core_deferred is not None:
                 print(f"core: would wait for recent games to reach every feed ({rebuild_reason})")
-                _report_deferral_or_exit_on_core_damage(lake, core_deferred, update_errors)
+                _report_deferral_or_exit_on_core_damage(lake, core_deferred, update_errors, after_recovery=True)
             else:
                 print(f"core: would rebuild ({rebuild_reason})")
+        elif find_core_damage(lake) is not None:
+            print("core: up to date once update puts back core/ from _core_backup/")
         else:
             print("core: up to date")
         core_would_rebuild = update_would_publish or (rebuild_reason is not None and core_deferred is None)
@@ -511,7 +516,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             if feat_reason is not None:
                 print(f"features: would rebuild ({feat_reason})")
             elif core_would_rebuild:
-                print("features: would rebuild if the core build changes a core file")
+                print("features: would rebuild if the core build changes a file of a core table they are built from")
             elif features_damage is not None:
                 print("features: up to date once update puts back features/ from _features_backup/")
             else:

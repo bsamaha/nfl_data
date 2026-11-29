@@ -1,5 +1,5 @@
-"""Shared fixtures: a fake nflverse on disk, an empty lake, the generated league built once with the upstream folder
-and catalog it was ingested from, a catalog builder, a command runner and a clean-file writer.
+"""Shared fixtures: a fake nflverse on disk, an empty lake, the generated league, built once in each test process, with
+the upstream folder and catalog it was ingested from, a catalog builder, a command runner and a clean-file writer.
 
 The tests check what a run did: which files are on disk, what was fetched and published, which exit code came back.
 None of them matches the wording of a message, so each bad input has exactly one fault.

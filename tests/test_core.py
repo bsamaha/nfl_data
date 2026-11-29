@@ -1126,7 +1126,7 @@ def test_snaps_under_a_namesakes_pfr_id_before_2016_reach_the_player_of_that_nam
 def test_a_later_game_leaves_the_player_game_rows_of_an_earlier_game_unchanged(lake: LakeStore):
     _populate_valid_clean_lake(lake)
     _move_the_valid_clean_lake_to_2015(lake)
-    # As with Chris Williams in 2014: players gives the lineman no PFR id, no weekly roster lists him, and his only
+    # As with Chris Williams in 2014: players gives the lineman no PFR id, no weekly roster lists him, and his first
     # stat line of the season comes in a game after his first snaps.
     _rewrite_clean(
         lake,
@@ -2015,6 +2015,10 @@ def test_build_core_fails_on_a_game_ftn_lacks_after_60_days_and_verify_judges_as
     published_after_midnight = {"run_id": "core_20260409T235930Z_0000", "built_at": "2026-04-10T00:01:10Z"}
     lake.save_core_state(lake.load_core_state().model_copy(update=published_after_midnight))
     assert verify_core_tables(lake) == (9, [])
+    started_after_midnight = {"run_id": "core_20260410T000010Z_0000"}
+    lake.save_core_state(lake.load_core_state().model_copy(update=started_after_midnight))
+    checked_files, errors = verify_core_tables(lake)
+    assert checked_files == 9 and [error.partition(" ")[0] for error in errors] == ["clean_ftn_covers_played_games"]
 
     published_hashes = _hash_core_files(lake)
     with pytest.raises(CoreBuildFailed) as failure:
@@ -2595,7 +2599,6 @@ def test_quality_report_separates_all_era_since_2016_and_latest_season_null_rate
 
 
 def _move_the_valid_clean_lake_to_2015(lake: LakeStore) -> None:
-    """The valid clean lake's two games, played in 2015 as `2015_01_KC_OAK` and `2015_22_LAR_BUF`."""
     sched_path = lake.clean_file_path("schedules", "games.parquet")
     pl.read_parquet(sched_path).with_columns(
         pl.when(pl.col("game_id") == GAME_1)

@@ -144,12 +144,14 @@ _TEAM_GAMES_SQL = "\n            UNION ALL".join(
             WHERE g.season >= {_LOOKBACK_MIN_SEASON}"""
     for own, other, is_home, spread_sign in (("home", "away", "true", ""), ("away", "home", "false", "-"))
 )
+_NOT_A_TWO_POINT_TRY_SQL = "coalesce(pl.two_point_attempt, 0) = 0"
+_QB_DROPBACK_SQL = "coalesce(pl.qb_dropback, 0) = 1"
 _PASS_OPPORTUNITY_SQL = (
     "coalesce(pl.pass_attempt, 0) = 1 AND coalesce(pl.sack, 0) = 0 AND coalesce(pl.qb_spike, 0) = 0"
-    " AND coalesce(pl.two_point_attempt, 0) = 0"
+    f" AND {_NOT_A_TWO_POINT_TRY_SQL}"
 )
 _RUSH_OPPORTUNITY_SQL = (
-    "coalesce(pl.rush_attempt, 0) = 1 AND coalesce(pl.qb_kneel, 0) = 0 AND coalesce(pl.two_point_attempt, 0) = 0"
+    f"coalesce(pl.rush_attempt, 0) = 1 AND coalesce(pl.qb_kneel, 0) = 0 AND {_NOT_A_TWO_POINT_TRY_SQL}"
 )
 _OFFENSIVE_GAME_SQL = (
     "coalesce(pg.offense_snaps, 0) > 0"
@@ -160,18 +162,19 @@ _DROPBACKS_BY_PASSER_SQL = f"""
                    sum(pl.qb_epa ORDER BY pl.play_id) AS qb_epa
             FROM core.play pl
             WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.passer_id IS NOT NULL
-              AND coalesce(pl.qb_dropback, 0) = 1 AND coalesce(pl.two_point_attempt, 0) = 0
+              AND {_QB_DROPBACK_SQL} AND {_NOT_A_TWO_POINT_TRY_SQL}
             GROUP BY pl.game_id, pl.passer_id"""
 _GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL = """
             SELECT team_game.game_id
             FROM team_games team_game
-            JOIN (
-                SELECT DISTINCT season, week, team
-                FROM core.player_week_availability
-                WHERE roster_status IS NOT NULL
-            ) roster_team_week USING (season, week, team)
+            JOIN roster_team_weeks USING (season, week, team)
             GROUP BY team_game.game_id
             HAVING count(*) = 2"""
+_ROSTER_TEAM_WEEKS_SQL = """
+            SELECT season, week, team, count(*) FILTER (WHERE roster_status IN ('ACT', 'INA')) AS active_roster_size
+            FROM core.player_week_availability
+            WHERE roster_status IS NOT NULL
+            GROUP BY season, week, team"""
 # Upstream pulled most 2016 week-1 weekly rosters before the cut to 53 (docs/DATA_VERIFICATION.md 3.4).
 _PRESEASON_ACTIVE_ROSTER_SIZE = 64
 
@@ -204,6 +207,11 @@ def _over_window(aggregate: str, value: str, window: str) -> str:
 
 
 def _windowed_stat_sql(stat: _WindowedStat, window: str) -> str:
+    if window in ("l1", "ewma") and (stat.per is not None or stat.aggregate != "avg"):
+        raise ValueError(
+            f"{stat.stem}_{window}: an l1 or ewma window averages the value itself, so it takes no per= and no "
+            "aggregate other than avg"
+        )
     if stat.per is not None:
         per_where_value_known = f"CASE WHEN {stat.value} IS NOT NULL THEN {stat.per} ELSE 0 END"
         return (
@@ -363,8 +371,8 @@ _PLAYER_WINDOWED_STATS = (
 
 
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
-    # From DuckDB's default thread count a build can run out of memory under a 2 GB memory_limit, and DuckDB adds up
-    # a window frame of over 16 rows in an order that depends on the thread count (docs/DATA_VERIFICATION.md 3.4).
+    # From DuckDB's default thread count the build can run out of memory under a 2 GB memory_limit
+    # (docs/DATA_VERIFICATION.md 3.4).
     connection.execute("SET threads = 1")
     return write_cleaned_text_parquet(connection, query, dest_path)
 
@@ -422,6 +430,7 @@ def _build_team_game_features_table(
 
     query = f"""
         WITH team_games AS ({_TEAM_GAMES_SQL}),
+        roster_team_weeks AS ({_ROSTER_TEAM_WEEKS_SQL}),
         rostered_games AS ({_GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL}),
         dc_qbs AS (
             SELECT
@@ -511,14 +520,14 @@ def _build_team_game_features_table(
                     AS pass_over_expected,
                 CAST(count(pl."pass" - pl.xpass) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS DOUBLE)
                     AS pass_expected_plays,
-                CAST(count(*) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS DOUBLE) AS dropbacks,
-                sum(pl.qb_epa ORDER BY pl.play_id) FILTER (WHERE coalesce(pl.qb_dropback, 0) = 1) AS dropback_qb_epa,
+                CAST(count(*) FILTER (WHERE {_QB_DROPBACK_SQL}) AS DOUBLE) AS dropbacks,
+                sum(pl.qb_epa ORDER BY pl.play_id) FILTER (WHERE {_QB_DROPBACK_SQL}) AS dropback_qb_epa,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20) AS DOUBLE) AS redzone_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 5) AS DOUBLE) AS goalline_plays,
                 CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20 AND coalesce(CAST(pl.touchdown AS INTEGER), 0) = 1) AS DOUBLE) AS redzone_tds,
                 avg(pl.epa ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play
             FROM core.play pl
-            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL AND coalesce(pl.two_point_attempt, 0) = 0
+            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL AND {_NOT_A_TWO_POINT_TRY_SQL}
             GROUP BY pl.game_id, pl.posteam
         ),
         allowed_by_position AS (
@@ -554,7 +563,7 @@ def _build_team_game_features_table(
                 sched.season,
                 sched.kickoff_utc,
                 sched.played_actual_qb_id,
-                coalesce(offense_plays.scrimmage_plays, CAST(coalesce(tg.attempts, 0) + coalesce(tg.sacks_suffered, 0) + coalesce(tg.carries, 0) AS DOUBLE)) AS off_plays,
+                offense_plays.scrimmage_plays AS off_plays,
                 offense_plays.neutral_pass_plays,
                 offense_plays.neutral_scrimmage_plays,
                 offense_plays.pass_over_expected,
@@ -732,6 +741,7 @@ def _build_player_game_features_table(
 
     query = f"""
         WITH team_games AS ({_TEAM_GAMES_SQL}),
+        roster_team_weeks AS ({_ROSTER_TEAM_WEEKS_SQL}),
         rostered_games AS ({_GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL}),
         rostered_team_games AS (
             SELECT *
@@ -772,15 +782,10 @@ def _build_player_game_features_table(
                 ORDER BY gdc.depth_rank, gdc.pos_slot, gdc.depth_position
             ) = 1
         ),
-        weekly_roster_sizes AS (
-            SELECT season, week, team, count(*) FILTER (WHERE roster_status IN ('ACT', 'INA')) AS active_roster_size
-            FROM core.player_week_availability
-            GROUP BY season, week, team
-        ),
         candidate_keys AS (
             SELECT tg.game_id, tg.team, pwa.gsis_id
             FROM rostered_team_games tg
-            JOIN weekly_roster_sizes roster_size
+            JOIN roster_team_weeks roster_size
               ON roster_size.season = tg.season AND roster_size.week = tg.week AND roster_size.team = tg.team
             JOIN core.player_week_availability pwa
               ON pwa.season = tg.season AND pwa.week = tg.week AND pwa.team = tg.team
@@ -1299,6 +1304,7 @@ _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS = frozenset({"report_status", "pract
 _BETTING_LINE_COLUMNS = frozenset(
     {"favored_by", "total_line", "team_implied_total", "opponent_implied_total", "team_vig_free_win_probability"}
 )
+_LINES_SOME_NEXT_GAME_LISTS = frozenset({"favored_by", "total_line"})
 _COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART = frozenset({"depth_source_kind"})
 _FEWEST_NEXT_GAMES_JUDGED = 18
 _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
@@ -1397,8 +1403,19 @@ def _float_columns_and_their_ranges_sql(table_name: str, table_path: str, column
         )"""
 
 
+def _next_games_sql(team_features: str) -> str:
+    return f"""
+            SELECT game_id, team, season, week
+            FROM read_parquet('{team_features}')
+            WHERE NOT is_played
+            QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1"""
+
+
 def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection, features_dir: Path) -> str:
     chart_columns = ", ".join(f"'{column}'" for column in sorted(_COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART))
+    line_columns = ", ".join(f"'{column}'" for column in sorted(_LINES_SOME_NEXT_GAME_LISTS))
+    team_features = sql_path(features_dir / "team_game_features.parquet")
+    lines_not_compared = _BETTING_LINE_COLUMNS - _LINES_SOME_NEXT_GAME_LISTS
     filled_by_group = []
     for spec in FEATURE_TABLE_SPECS:
         table_path = sql_path(features_dir / f"{spec.name}.parquet")
@@ -1406,22 +1423,35 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
             column
             for column in _parquet_column_types(connection, table_path)
             if not _is_outcome_column(column)
-            and column not in _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS | _BETTING_LINE_COLUMNS
+            and column not in _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS | lines_not_compared
         ]
-        filled_by_group.append(
-            f"""
-            SELECT '{spec.name}' AS table_name, week, played_earlier_this_season, is_next_game, row_count,
-                   unnest([{", ".join(f"'{column}'" for column in columns)}]) AS column_name,
+        for compared_columns, classic_position in (
+            (
+                [column for column in columns if column not in _COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART],
+                "CAST(NULL AS VARCHAR)",
+            ),
+            (
+                [column for column in columns if column in _COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART],
+                "feature_row.classic_position",
+            ),
+        ):
+            if not compared_columns:
+                continue
+            filled_by_group.append(
+                f"""
+            SELECT '{spec.name}' AS table_name, week, played_earlier_this_season, is_next_game, classic_position,
+                   row_count, unnest([{", ".join(f"'{column}'" for column in compared_columns)}]) AS column_name,
                    unnest(filled_counts) AS filled_rows
             FROM (
                 SELECT team_game.week, team_game.played_earlier_this_season, team_game.is_next_game,
-                       count(*) AS row_count,
-                       [{", ".join(f"count(feature_row.{quote_name(column)})" for column in columns)}] AS filled_counts
+                       {classic_position} AS classic_position, count(*) AS row_count,
+                       [{", ".join(f"count(feature_row.{quote_name(column)})" for column in compared_columns)}]
+                           AS filled_counts
                 FROM read_parquet('{table_path}') feature_row
                 JOIN team_games_compared team_game USING (game_id, team)
                 GROUP BY ALL
             )"""
-        )
+            )
     return f"""
         WITH team_games AS (
             SELECT game_id, team, season, week, kickoff_utc, is_played,
@@ -1429,14 +1459,9 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
                        PARTITION BY season, team ORDER BY kickoff_utc, game_id
                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
                    ) > 0 AS played_earlier_this_season
-            FROM read_parquet('{sql_path(features_dir / "team_game_features.parquet")}')
+            FROM read_parquet('{team_features}')
         ),
-        next_games AS (
-            SELECT game_id, team, season, week
-            FROM team_games
-            WHERE NOT is_played
-            QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1
-        ),
+        next_games AS ({_next_games_sql(team_features)}),
         team_games_compared AS (
             SELECT team_games.game_id, team_games.team, team_games.week, team_games.played_earlier_this_season,
                    next_games.game_id IS NOT NULL AS is_next_game
@@ -1449,37 +1474,48 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
         ),
         filled_by_group AS ({" UNION ALL ".join(filled_by_group)}),
         groups_compared AS (
-            SELECT table_name, column_name, reference.row_count AS reference_rows,
+            SELECT table_name, column_name, next_game.classic_position, reference.row_count AS reference_rows,
                    reference.filled_rows / reference.row_count AS reference_fill,
                    next_game.row_count AS next_game_rows, next_game.filled_rows AS next_game_filled_rows
             FROM filled_by_group next_game
             JOIN filled_by_group reference USING (table_name, column_name, week, played_earlier_this_season)
             WHERE next_game.is_next_game AND NOT reference.is_next_game
+              AND next_game.classic_position IS NOT DISTINCT FROM reference.classic_position
         ),
         compared AS (
-            SELECT table_name, column_name, sum(reference_rows) AS reference_rows,
+            SELECT table_name, column_name, classic_position, sum(reference_rows) AS reference_rows,
                    sum(next_game_rows * reference_fill) / sum(next_game_rows) AS reference_fill,
                    sqrt(sum(next_game_rows * reference_fill * (1 - reference_fill))) / sum(next_game_rows)
                        AS standard_error,
                    sum(next_game_rows) AS next_game_rows,
                    sum(next_game_filled_rows) / sum(next_game_rows) AS next_game_fill
             FROM groups_compared
-            GROUP BY table_name, column_name
+            GROUP BY table_name, column_name, classic_position
+        ),
+        tables_whose_next_games_list_no_line AS (
+            SELECT table_name
+            FROM compared
+            WHERE column_name IN ({line_columns})
+            GROUP BY table_name
+            HAVING max(next_game_fill) = 0
         ),
         judged AS (
             SELECT *,
-                   CASE WHEN reference_fill >= 0.5 AND column_name NOT IN ({chart_columns}) THEN reference_fill - 0.10
+                   CASE WHEN column_name IN ({line_columns}) THEN NULL
+                        WHEN reference_fill >= 0.5 AND column_name NOT IN ({chart_columns}) THEN reference_fill - 0.10
                         WHEN reference_fill >= 0.05 THEN 0.5 * reference_fill
                    END - 2 * standard_error AS lowest_passing_fill
             FROM compared
         )
         SELECT table_name, column_name, reference_rows, round(reference_fill, 3) AS reference_fill,
                next_game_rows, round(next_game_fill, 3) AS next_game_fill,
-               round(lowest_passing_fill, 3) AS lowest_passing_fill
+               round(lowest_passing_fill, 3) AS lowest_passing_fill, classic_position
         FROM judged
-        WHERE next_game_fill < lowest_passing_fill
+        WHERE (next_game_fill < lowest_passing_fill
+               OR (column_name IN ({line_columns})
+                   AND table_name IN (SELECT table_name FROM tables_whose_next_games_list_no_line)))
           AND (SELECT count(*) FROM next_games) >= {_FEWEST_NEXT_GAMES_JUDGED}
-        ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name"""
+        ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name, classic_position"""
 
 
 def _stems_published_at_both(columns: Sequence[str], window: str, twin: str) -> list[str]:
@@ -1530,6 +1566,40 @@ def _average_of_the_last_16_games_sql(
                     FROM {feature_rows} feature_row
                     LEFT JOIN {played} played
                       ON played.{row_key} = feature_row.{row_key} AND played.kickoff_utc < feature_row.kickoff_utc
+                )
+                GROUP BY ALL
+            )"""
+
+
+def _expected_quarterbacks_last_games_sql(team_features: str) -> str:
+    quarterback_games = (
+        "(SELECT * FROM core.player_game pg WHERE pg.roster_position = 'QB' OR coalesce(pg.attempts, 0) > 0)"
+    )
+    started = (
+        "core_row.gsis_id = CASE WHEN core_row.team = game.home_team THEN game.home_qb_id ELSE game.away_qb_id END"
+    )
+    played = _core_games_played_sql(
+        quarterback_games,
+        f"core_row.gsis_id, {started} AS was_starter, coalesce(core_row.attempts, 0) AS attempts, "
+        "coalesce(core_row.sacks_suffered, 0) AS sacks_suffered",
+    )
+    return f"""(
+                SELECT game_id, team, expected_qb_prior_starts_l16, expected_qb_sack_rate_l8,
+                       count(*) FILTER (WHERE games_back < 16 AND was_starter) AS starts_in_his_last_16_games,
+                       sum(sacks_suffered) FILTER (WHERE games_back < 8)
+                           / NULLIF(sum(attempts + sacks_suffered) FILTER (WHERE games_back < 8), 0)
+                           AS sack_rate_in_his_last_8_games
+                FROM (
+                    SELECT feature_row.game_id, feature_row.team, feature_row.expected_qb_prior_starts_l16,
+                           feature_row.expected_qb_sack_rate_l8, played.was_starter, played.attempts,
+                           played.sacks_suffered,
+                           row_number() OVER (
+                               PARTITION BY feature_row.game_id, feature_row.team ORDER BY played.kickoff_utc DESC
+                           ) - 1 AS games_back
+                    FROM read_parquet('{team_features}') feature_row
+                    LEFT JOIN {played} played
+                      ON played.gsis_id = feature_row.expected_starting_qb_id
+                     AND played.kickoff_utc < feature_row.kickoff_utc
                 )
                 GROUP BY ALL
             )"""
@@ -1623,6 +1693,17 @@ def _windows_holding_the_same_games_differ_sql(
             ),
         )
     ]
+    rules.append(
+        (
+            ("team_game_features", _expected_quarterbacks_last_games_sql(team_features), "team"),
+            "true",
+            "expected_qb_prior_starts_l16 and expected_qb_sack_rate_l8 hold his last 16 and 8 games before kickoff",
+            [
+                ("expected_qb_prior_starts_l16", "starts_in_his_last_16_games"),
+                ("expected_qb_sack_rate_l8", "sack_rate_in_his_last_8_games"),
+            ],
+        )
+    )
     parts = []
     for (table_name, table, row_key), rows, rule, pairs in rules:
         differing = ", ".join(
@@ -1730,11 +1811,10 @@ def _game_columns_emptied_before(rebuilt: FeaturesRebuiltBeforeKickoff) -> dict[
 def _write_core_as_it_stood_before(
     connection: duckdb.DuckDBPyConnection, core_dir: Path, dest_dir: Path, rebuilt: FeaturesRebuiltBeforeKickoff
 ) -> None:
-    """Copy the core tables the feature build reads into `dest_dir` as they stood before `rebuilt.first_kickoff`
-    (docs/DATA_VERIFICATION.md 3.4): the schedule lists a game not yet played with no score, weather or referee and a
-    retractable roof empty, and its betting lines only from about a week before it, while a feature may read the lines
-    of its own game only. A week's rosters list its game-day inactives `ACT` until the inactive list is announced.
-    Each table is written in the order of its key, as the core writes it.
+    """The schedule lists a game not yet played with no score, weather or referee and a retractable roof empty, and its
+    betting lines only from about a week before it, while a feature may read the lines of its own game only
+    (docs/DATA_VERIFICATION.md 3.4). A week's rosters list its game-day inactives `ACT` until the inactive list is
+    announced.
     """
     season, week, kickoff = rebuilt.season, rebuilt.week, rebuilt.first_kickoff_sql
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
@@ -2111,20 +2191,25 @@ def build_feature_validation_checks(
                 "half, on at least half their share, each less two standard errors of the next games' share (the "
                 "square root of the sum, over the parts, of the next games' rows times the earlier share times one "
                 "less it, divided by the next games' rows), by which the next games' share can fall short by chance. "
-                "The columns filled only for the candidates the game's depth chart lists ("
+                "So a column that the games to come lack, as one from a source with no file for the season in "
+                "progress does, fails, and a column the earlier rows fill on every row has no such allowance. The "
+                "columns filled only for the candidates the game's depth chart lists ("
                 + ", ".join(sorted(_COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART))
-                + ") are held to half their share however high it is, as their share falls with no source missing when "
-                "the rosters take on players the charts do not list (docs/DATA_VERIFICATION.md 3.4). So a column "
-                "that the games to come lack, as one from a source with no file for the season in progress does, "
-                "fails, and a column the earlier rows fill on every row has no such allowance. The outcomes "
+                + ") are compared within each classic_position and held to half their share however high it is, as "
+                "their share falls with no source missing when the rosters take on players the charts do not list "
+                "(docs/DATA_VERIFICATION.md 3.4), so a chart that lists no player of one position fails. The outcomes "
                 "(target_*, is_played and in_player_game) are left out, and so are report_status and "
                 "practice_status, which fill as the week's injury reports come out, and the betting lines ("
                 + ", ".join(sorted(_BETTING_LINE_COLUMNS))
-                + "), which the schedule can take off a game after listing them. The next games are judged only "
+                + "), which the schedule can take off a game after listing them, but "
+                + " and ".join(sorted(_LINES_SOME_NEXT_GAME_LISTS))
+                + " fail when both are empty on every next-game row of a table, as when the schedule lists no line "
+                "for any game to come. The next games are judged only "
                 f"when {_FEWEST_NEXT_GAMES_JUDGED} or more teams have one: once a week's Sunday early games are over, "
                 "and in the postseason, fewer nearly always do, and one game's own empty values, such as a new "
                 "starting quarterback's rates, move a column's share past the margin (docs/DATA_VERIFICATION.md 3.4). "
-                "Rows are the columns that fail, with both shares and the lowest share that passes"
+                "Rows are the columns that fail, with both shares, the lowest share that passes (none for the lines) "
+                "and the classic_position a column is compared within"
             ),
             query=_columns_filled_less_on_next_games_sql(connection, features_dir),
         ),
@@ -2208,18 +2293,9 @@ def build_feature_validation_checks(
                 "team-games outside that range and the weeks outside that average, with their counts"
             ),
             query=f"""
-                WITH team_games AS (
-                    SELECT game_id, team, season, week, kickoff_utc, is_played
-                    FROM read_parquet('{team_features}')
-                ),
-                next_games AS (
-                    SELECT game_id, team, season, week
-                    FROM team_games
-                    WHERE NOT is_played
-                    QUALIFY row_number() OVER (PARTITION BY team ORDER BY kickoff_utc, game_id) = 1
-                ),
+                WITH next_games AS ({_next_games_sql(team_features)}),
                 checked_team_games AS (
-                    SELECT game_id, team, season, week FROM team_games WHERE is_played
+                    SELECT game_id, team, season, week FROM read_parquet('{team_features}') WHERE is_played
                     UNION ALL
                     SELECT game_id, team, season, week FROM next_games
                 ),
@@ -2334,7 +2410,12 @@ def build_feature_validation_checks(
                 f"of games with a score in core.game, from {_LOOKBACK_MIN_SEASON} on, that kicked off before the "
                 "row's game, counted here from the core, and def_td_and_safety_events_per_game_l16 is the average of "
                 "the touchdowns a DraftKings DST scores plus the safeties over the last 16 of them, computed here from "
-                "the core, as every _l16 window over the team's own games is taken over the same games; and on each "
+                "the core, as every _l16 window over the team's own games is taken over the same games, and "
+                "expected_qb_prior_starts_l16 and expected_qb_sack_rate_l8 are the games started, and the sacks over "
+                "pass attempts and sacks, in the last 16 and the last 8 games of the row's expected_starting_qb_id "
+                "(his core.player_game rows as a quarterback or with a pass attempt, of games with a score, from "
+                f"{_LOOKBACK_MIN_SEASON} on, that kicked off before the row's game), computed here from the core, as "
+                "every expected_qb_* window is taken over the same games of his; and on each "
                 "player_game_features row prior_offense_games_l3, _l8 and _season are the same of his offensive games "
                 "(his core.player_game rows with an offensive snap, a pass attempt, a sack, a carry or a target), and "
                 "offense_snaps_ewma is the average of their offense_snaps (0 when empty) over the last 16 of them, "
@@ -2358,11 +2439,11 @@ def build_feature_validation_checks(
             name="features_source_counts_match_their_averages",
             severity="error",
             description=(
-                "Each count of a player's last 8 games that have a source's value agrees with the average of that "
-                "value over the same games: it is 0 exactly when the average is empty, and at most the games his "
+                "Each count of a player's last 8 offensive games that have a source's value agrees with the average of "
+                "that value over the same games: it is 0 exactly when the average is empty, and at most the games his "
                 "windows hold (prior_offense_games_l8). The count of a source whose values start in a later season "
-                "than the tables, as Pro Football Reference's and Next Gen Stats' rushing yards over expected do, is "
-                "0 on the rows of the seasons before. The counts, with their averages: "
+                "than the tables, as Pro Football Reference's values and Next Gen Stats' rushing yards over expected "
+                "do, is 0 on the rows of the seasons before. The counts, with their averages: "
                 + "; ".join(
                     f"{source.count} with {source.average}"
                     + ("" if source.first_season is None else f", 0 before {source.first_season}")
@@ -2441,9 +2522,9 @@ def build_feature_validation_checks(
                 f"is held to the band from the week whose every team played {_SEASON_WINDOW_GAMES_HELD_TO_THE_BAND} "
                 f"games earlier that season. The {len(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN)} columns of "
                 "_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN in nfl_lake/features.py are not held to the band, as "
-                "their weekly ratio to the reference did not stay 4 standard deviations inside it when measured "
-                "(docs/DATA_VERIFICATION.md 3.4); features_per_game_league_means_four_sd_inside_the_band lists a held "
-                "column whose ratio no longer does"
+                "their weekly ratio to the reference did not stay 4 standard deviations inside it when measured, or "
+                "would not in the lake states measured (docs/DATA_VERIFICATION.md 3.4); "
+                "features_per_game_league_means_four_sd_inside_the_band lists a held column whose ratio no longer does"
             ),
             query=f"""
                 {per_game_league_mean_ratios}
@@ -2744,7 +2825,9 @@ def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> 
     """Return a short reason why `data/features/` needs rebuilding, or None when intact and current.
 
     With `after_recovery`, damage that `recover_interrupted_features_publish` repairs is no reason, since `update`,
-    and so `sync`, runs that recovery before it looks.
+    and so `sync`, runs that recovery before it looks. While `data/core/` needs repair (`find_core_damage`, with the
+    same `after_recovery`) the core inputs are not compared: `build-core` repairs the core first, and the features are
+    judged against the record it writes.
     """
     damage = find_features_damage(lake)
     if damage is not None and not (after_recovery and recovery_restores_recorded_features(lake)):
@@ -2752,7 +2835,8 @@ def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> 
     features_state = lake.load_features_state()
     if features_state is None:
         return "feature tables have not been built yet"
-    changed_core = list_changed_core_inputs(lake, features_state)
+    core_needs_repair = find_core_damage(lake, after_recovery=after_recovery) is not None
+    changed_core = [] if core_needs_repair else list_changed_core_inputs(lake, features_state)
     if changed_core:
         return f"{len(changed_core)} core input file(s) changed"
     if not features_was_built_by_this_code(features_state):

@@ -19,7 +19,7 @@ from typing import Any, Literal, Self
 
 import duckdb
 
-from .sql import quote_name, sql_path
+from .sql import json_scalar, quote_name, sql_path
 from .store import LakeStore
 
 OutputFormat = Literal["table", "csv", "json"]
@@ -400,14 +400,6 @@ def profile_table(
     return TableProfileResult(table=canonical_table, has_season=has_season, entries=tuple(entries))
 
 
-def _json_scalar(value: object) -> bool | int | float | str | None:
-    if value is None or isinstance(value, bool | int | str):
-        return value
-    if isinstance(value, float) and math.isfinite(value):
-        return value
-    return str(value)
-
-
 def _unique_column_keys(columns: Sequence[str]) -> tuple[str, ...]:
     used: set[str] = set()
     keys: list[str] = []
@@ -452,7 +444,7 @@ def format_query_result(result: QueryResult, output_format: OutputFormat) -> str
     """Format a QueryResult as a fixed-width table, CSV, or JSON."""
     if output_format == "json":
         keys = _unique_column_keys(result.columns)
-        payload = [{key: _json_scalar(value) for key, value in zip(keys, row, strict=True)} for row in result.rows]
+        payload = [{key: json_scalar(value) for key, value in zip(keys, row, strict=True)} for row in result.rows]
         return json.dumps(payload, indent=2, allow_nan=False)
     if output_format == "csv":
         buffer = io.StringIO()
@@ -492,16 +484,16 @@ def format_table_profile(profile: TableProfileResult, output_format: OutputForma
             "has_season": profile.has_season,
             "entries": [
                 {
-                    "season": _json_scalar(entry.season),
+                    "season": json_scalar(entry.season),
                     "column": entry.column,
                     "data_type": entry.data_type,
                     "row_count": entry.row_count,
                     "non_null_count": entry.non_null_count,
-                    "null_rate": _json_scalar(entry.null_rate),
+                    "null_rate": json_scalar(entry.null_rate),
                     "distinct_count": entry.distinct_count,
-                    "min_value": _json_scalar(entry.min_value),
-                    "median_value": _json_scalar(entry.median_value),
-                    "max_value": _json_scalar(entry.max_value),
+                    "min_value": json_scalar(entry.min_value),
+                    "median_value": json_scalar(entry.median_value),
+                    "max_value": json_scalar(entry.max_value),
                 }
                 for entry in profile.entries
             ],

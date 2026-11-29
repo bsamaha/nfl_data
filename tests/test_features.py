@@ -1,5 +1,5 @@
-"""Classic feature tables, on the league that fake_league.py generates and, for the cases the league does not hold, on
-a small lake written here: point-in-time rows, row-order invariance, candidates, checks, the CLI and snapshots."""
+"""Classic feature tables, on the league that fake_league.py generates and on a small lake written here: point-in-time
+rows, row-order invariance, candidates, checks, the CLI and snapshots."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from conftest import (
 )
 
 from nfl_lake.catalog import load_catalog
+from nfl_lake.checks import CheckOutcome
 from nfl_lake.core import build_core_tables
 from nfl_lake.features import (
     FEATURE_TABLE_NAMES,
@@ -1141,8 +1142,7 @@ def _write_core_as_it_stood_before(
 ) -> None:
     source_dir, dest_dir = league_lake.core_dir, lake.core_dir
     (dest_dir / "play").mkdir(parents=True)
-    for table_name in ("player", "depth_chart_snapshot", "depth_chart_week"):
-        shutil.copyfile(source_dir / f"{table_name}.parquet", dest_dir / f"{table_name}.parquet")
+    shutil.copyfile(source_dir / "player.parquet", dest_dir / "player.parquet")
 
     listed = (pl.col("season") < season) | ((pl.col("season") == season) & (pl.col("week") <= week))
     on_the_schedule = listed | ((pl.col("season") == season) & (pl.col("game_type") == "REG"))
@@ -1215,79 +1215,91 @@ def _points_of_each_teams_next_game(core_dir: Path) -> pl.DataFrame:
     )
 
 
+def _columns_named_by(outcome: CheckOutcome) -> set[tuple[str, str]]:
+    rows = [dict(zip(outcome.columns, row, strict=True)) for row in outcome.sample_rows]
+    return {(row["table_name"], row["column_name"]) for row in rows}
+
+
 def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(league_build: LeagueBuild, tmp_path: Path):
-    """README: a feature may use the games of earlier weeks and its own game's listings, not the score of the team's
-    next game, 0 until it is played ('Known before kickoff'); every stadium has one roof type; and every column is
-    filled on each team's next game about as often as on the played games of those weeks in earlier seasons. The
-    player builder passed in adds the score of the next game and leaves ngs_passing_aggressiveness_l8, a column filled
-    on few rows, empty on every row of the season in progress, with no games counted for it, and the team builder
-    leaves the roof type of DET's stadium empty and off_epa_per_play_l8 empty on every row of the season in progress,
-    as columns from a source with no file for that season would be. The build fails the check of each rule and no
-    other, and the next-games check fails those two columns."""
     lake = LakeStore(tmp_path / "lake")
     shutil.copytree(league_build.lake.core_dir, lake.core_dir)
     lake.save_core_state(league_build.lake.load_core_state())
     team_spec, player_spec = FEATURE_TABLE_SPECS
-    season_in_progress = max(fake_league.SEASONS)
+    season_in_progress, config = max(fake_league.SEASONS.items())
+    this_season = pl.col("season") == season_in_progress
+    at_detroits_stadium = pl.col("game_id").is_in(
+        [game.game_id for game in fake_league.schedule() if game.home == "DET"]
+    )
+    kcs_next_game = this_season & (pl.col("week") == config.played_weeks + 1) & (pl.col("team") == "KC")
 
-    def build_team_rows_without_a_roof_type_at_a_stadium_or_an_epa_this_season(
-        connection, core_dir: Path, staged_dir: Path
-    ) -> int:
+    def build_team_rows_that_break_rules(connection, core_dir: Path, staged_dir: Path) -> int:
         row_count = team_spec.build(connection, core_dir, staged_dir)
         team_path = staged_dir / "team_game_features.parquet"
-        team_rows = pl.read_parquet(team_path)
-        detroit_home_games = team_rows.filter((pl.col("team") == "DET") & pl.col("is_designated_home"))["game_id"]
-        team_rows.with_columns(
-            pl.when(pl.col("game_id").is_in(detroit_home_games.implode()))
-            .then(None)
-            .otherwise(pl.col("roof_type"))
-            .alias("roof_type"),
-            pl.when(pl.col("season") == season_in_progress)
-            .then(None)
-            .otherwise(pl.col("off_epa_per_play_l8"))
-            .alias("off_epa_per_play_l8"),
+        pl.read_parquet(team_path).with_columns(
+            roof_type=pl.when(at_detroits_stadium).then(None).otherwise(pl.col("roof_type")),
+            off_epa_per_play_l8=pl.when(this_season).then(None).otherwise(pl.col("off_epa_per_play_l8")),
+            team_vig_free_win_probability=pl.when(at_detroits_stadium)
+            .then(1.5)
+            .otherwise(pl.col("team_vig_free_win_probability")),
+            def_epa_per_play_allowed_l3=2 * pl.col("def_epa_per_play_allowed_l3"),
         ).write_parquet(team_path)
         return row_count
 
-    def build_player_rows_with_the_next_games_points_and_no_passing_ngs_this_season(
-        connection, core_dir: Path, staged_dir: Path
-    ) -> int:
-        row_count = player_spec.build(connection, core_dir, staged_dir)
+    def build_player_rows_that_break_rules(connection, core_dir: Path, staged_dir: Path) -> int:
+        player_spec.build(connection, core_dir, staged_dir)
         player_path = staged_dir / "player_game_features.parquet"
         player_rows = pl.read_parquet(player_path)
-        this_season = pl.col("season") == season_in_progress
-        player_rows.join(
-            _points_of_each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left"
-        ).with_columns(
-            pl.when(this_season)
-            .then(None)
-            .otherwise(pl.col("ngs_passing_aggressiveness_l8"))
-            .alias("ngs_passing_aggressiveness_l8"),
-            pl.when(this_season)
-            .then(pl.lit(0, dtype=player_rows.schema["prior_games_with_ngs_passing_l8"]))
-            .otherwise(pl.col("prior_games_with_ngs_passing_l8"))
-            .alias("prior_games_with_ngs_passing_l8"),
-        ).write_parquet(player_path)
-        return row_count
+        values_this_season = {
+            "ngs_passing_aggressiveness_l8": None,
+            "prior_games_with_ngs_passing_l8": 0,
+            "prior_games_with_expected_fantasy_points_l8": 0,
+        }
+        labels_of_today = pl.read_parquet(core_dir / "player.parquet").select(
+            "gsis_id", "latest_team", pl.col("career_position").alias("position_of_today")
+        )
+        kcs_next_game_but_its_quarterbacks = kcs_next_game & (pl.col("classic_position") != "QB")
+        broken_rows = (
+            player_rows.join(
+                _points_of_each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left"
+            )
+            .join(labels_of_today, on="gsis_id", how="left", maintain_order="left")
+            .with_columns(
+                pl.when(this_season)
+                .then(pl.lit(value, dtype=player_rows.schema[column]))
+                .otherwise(pl.col(column))
+                .alias(column)
+                for column, value in values_this_season.items()
+            )
+            .remove(kcs_next_game_but_its_quarterbacks)
+        )
+        broken_rows.write_parquet(player_path)
+        return broken_rows.height
 
     misbehaving_specs = (
-        replace(team_spec, build=build_team_rows_without_a_roof_type_at_a_stadium_or_an_epa_this_season),
-        replace(player_spec, build=build_player_rows_with_the_next_games_points_and_no_passing_ngs_this_season),
+        replace(team_spec, build=build_team_rows_that_break_rules),
+        replace(player_spec, build=build_player_rows_that_break_rules),
     )
     with pytest.raises(FeaturesBuildFailed) as failure:
         build_feature_tables(lake, table_specs=misbehaving_specs)
     errors = {outcome.name: outcome for outcome in failure.value.report.errors}
     assert set(errors) == {
-        "features_known_before_kickoff",
         "features_one_roof_type_per_venue",
         "features_next_games_filled_like_past_games",
+        "features_no_nonfinite_floats_and_valid_ranges",
+        "features_windows_hold_their_games",
+        "features_known_before_kickoff",
+        "features_no_post_kickoff_columns_exposed",
+        "features_source_counts_match_their_averages",
+        "features_candidates_per_team_game_in_range",
     }
-    assert {
-        (table_name, column_name)
-        for table_name, column_name, *_ in errors["features_next_games_filled_like_past_games"].sample_rows
-    } == {
+    assert [name for name, outcome in errors.items() if outcome.query_error is not None] == []
+    assert _columns_named_by(errors["features_next_games_filled_like_past_games"]) == {
         ("team_game_features", "off_epa_per_play_l8"),
         ("player_game_features", "ngs_passing_aggressiveness_l8"),
+    }
+    assert _columns_named_by(errors["features_known_before_kickoff"]) >= {
+        ("player_game_features", "next_game_points"),
+        ("player_game_features", "position_of_today"),
     }
 
 
@@ -1325,8 +1337,7 @@ def test_build_features_publishes_when_every_game_to_come_is_at_a_retractable_st
     league_build: LeagueBuild, tmp_path: Path
 ):
     """The schedule lists a retractable roof empty until the game is played, so before the last game of a round at
-    such a stadium, as before Super Bowl LVII, no game to come has a roof (docs/DATA_VERIFICATION.md 3.4). The league
-    is cut before its last 2016 game at such a stadium, and the games after it are left out."""
+    such a stadium, as before Super Bowl LVII, no game to come has a roof (docs/DATA_VERIFICATION.md 3.4)."""
     last_game = max(
         (game for game in fake_league.schedule() if game.season == 2016 and game.home in fake_league.RETRACTABLE_ROOF),
         key=lambda game: game.kickoff_utc,
@@ -1346,12 +1357,10 @@ def test_games_added_to_the_core_leave_the_rows_of_the_games_before_them_identic
 ):
     for fewer_games in latest_season_start:
         earlier_games = pl.col("kickoff_utc") < fewer_games.kickoff_utc
-        for table_name, key_columns in (
-            ("team_game_features", ["game_id", "team"]),
-            ("player_game_features", ["game_id", "gsis_id"]),
-        ):
-            with_more_games = read_features(league_build.lake, table_name).filter(earlier_games).sort(key_columns)
-            before_them = read_features(fewer_games.lake, table_name).filter(earlier_games).sort(key_columns)
+        for spec in FEATURE_TABLE_SPECS:
+            key_columns = list(spec.key_columns)
+            with_more_games = read_features(league_build.lake, spec.name).filter(earlier_games).sort(key_columns)
+            before_them = read_features(fewer_games.lake, spec.name).filter(earlier_games).sort(key_columns)
             assert before_them.height == with_more_games.height > 0
             assert [
                 name for name in with_more_games.columns if not before_them[name].equals(with_more_games[name])
@@ -1445,8 +1454,7 @@ def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_bu
 def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and_is_absent_for_his_teammates(
     league_build: LeagueBuild,
 ):
-    """A 2016 roster status can be stale (docs/DATA_VERIFICATION.md 3.4): the charted player is a candidate, so his
-    points count toward recall, while on_active_roster and his teammates' vacated shares follow the status."""
+    """A 2016 roster status can be stale (docs/DATA_VERIFICATION.md 3.4)."""
     case = fake_league.STALE_SUSPENSION
     game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
     role = fake_league.players()[case["player"]].role
@@ -1473,9 +1481,7 @@ def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and
 def test_a_weekly_roster_pulled_before_the_cut_to_53_gives_candidates_from_the_depth_chart_only(
     league_build: LeagueBuild,
 ):
-    """README: a weekly roster listing 64 or more players ACT or INA is a preseason roster, as most of upstream's
-    2016 week-1 rosters are, and its team-week's candidates are the players on the game's depth chart, so the skill
-    players cut before week 2 have no rows."""
+    """Most of upstream's 2016 week-1 rosters list 64 or more players ACT or INA (docs/DATA_VERIFICATION.md 3.4)."""
     case = fake_league.PRESEASON_CUTS
     week_rows = read_features(league_build.lake, "player_game_features").filter(
         (pl.col("season") == case["season"]) & (pl.col("week") == case["week"])
@@ -1493,8 +1499,6 @@ def test_a_weekly_roster_pulled_before_the_cut_to_53_gives_candidates_from_the_d
 
 
 def test_a_candidate_whom_no_core_table_names_has_an_empty_full_name(league_build: LeagueBuild):
-    """full_name is the player's name in core.player, else on the game's depth chart, and empty when neither names
-    him (docs/SOURCE_INVENTORY.md): the build once wrote his gsis_id there."""
     rows = read_features(league_build.lake, "player_game_features")
     his_rows = rows.filter(pl.col("gsis_id") == fake_league.NOT_IN_PLAYERS["player"])
     assert his_rows.height > 0
@@ -1543,8 +1547,6 @@ def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(
 
 
 def test_the_injury_report_flag_is_false_on_the_games_whose_report_is_not_out(league_build: LeagueBuild):
-    """README: injury_report_has_game_statuses is false on a next game until its report gives game statuses. Every
-    played team-game of the league has a game status on its report, and the week in progress has no report yet."""
     for table_name in FEATURE_TABLE_NAMES:
         rows = read_features(league_build.lake, table_name)
         flags = rows.group_by("is_played").agg(pl.col("injury_report_has_game_statuses").unique()).sort("is_played")
@@ -1563,11 +1565,6 @@ def _team_games_of_the_week_from(season: int, week: int, kickoff_utc: datetime) 
 def test_games_not_yet_played_have_rows_once_both_teams_rosters_for_their_week_are_out(
     league_build: LeagueBuild, latest_season_start: list[LeagueAsItStood]
 ):
-    """README 'Games not yet played': a game not yet played has rows once both teams' weekly rosters for its week are
-    published, and the league lists rosters for the played weeks and the week in progress and never for a bye, so
-    the games not yet played that have rows are those of the week in progress: none of a team on its bye
-    (the league before week 7) or of the two teams that played the season's opener (the league cut after it). The
-    receiver on reserve from week 6, whom the snapshots keep listing, has no row from then on."""
     season, config = max(fake_league.SEASONS.items())
     week_in_progress = config.played_weeks + 1
     first_kickoff = min(
@@ -1620,8 +1617,20 @@ def test_roof_type_is_the_stadiums_whether_or_not_the_game_was_played(league_bui
 def test_both_chart_eras_list_one_quarterback_running_back_and_tight_end_and_three_receivers_as_starters(
     league_build: LeagueBuild,
 ):
-    """A weekly chart lists the first two receivers at depth 1 and the third at depth 2, and a snapshot the first
-    three at depth 1 in their slots; FULLBACK's chart lists him at depth 1 beside the first running back in both."""
+    offense_charts = pl.read_parquet(league_build.lake.core_dir / "game_depth_chart.parquet").filter(
+        pl.col("formation") == "Offense"
+    )
+    receivers_at_depth_1 = offense_charts.group_by("game_id", "team").agg(
+        pl.col("source_kind").first(),
+        (pl.col("depth_position").is_in(["LWR", "RWR", "SWR", "WR"]) & (pl.col("depth_rank") == 1)).sum(),
+    )
+    assert sorted(set(receivers_at_depth_1.drop("game_id", "team").iter_rows())) == [("snapshot", 3), ("weekly", 2)]
+    fullback_listings = offense_charts.filter(pl.col("gsis_id") == fake_league.FULLBACK["player"])
+    assert set(fullback_listings.select("source_kind", "depth_position", "depth_rank").iter_rows()) == {
+        ("snapshot", "FB", 1),
+        ("weekly", "FB", 1),
+    }
+
     rows = read_features(league_build.lake, "player_game_features")
     starters = rows.group_by("game_id", "team").agg(
         pl.col("depth_source_kind").drop_nulls().first(),
@@ -1639,8 +1648,6 @@ def test_both_chart_eras_list_one_quarterback_running_back_and_tight_end_and_thr
 
 
 def test_a_game_at_a_neutral_site_is_a_home_game_for_neither_team(league_build: LeagueBuild):
-    """README: a row is a home game for its team when is_designated_home is true and is_neutral_site false, and
-    is_neutral_site is the same on every row of a game."""
     case = fake_league.NEUTRAL_SITE
     neutral_game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
     team_rows = read_features(league_build.lake, "team_game_features")
@@ -1665,8 +1672,8 @@ def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(l
 
 
 def test_the_2015_lookback_counts_receivers_by_the_position_they_played_that_season(league_build: LeagueBuild):
-    """2015 has no weekly rosters, and upstream lists POSITION_TODAY's receiver as a tight end in every season. Every
-    2015 receiver line is the same, his too, so every team starts 2016 having allowed receivers the same points."""
+    """2015 has no weekly rosters, and upstream lists POSITION_TODAY's receiver as a tight end in every season
+    (docs/DATA_VERIFICATION.md 2.9)."""
     week_1 = read_features(league_build.lake, "team_game_features").filter(
         (pl.col("season") == 2016) & (pl.col("week") == 1)
     )
@@ -1676,9 +1683,6 @@ def test_the_2015_lookback_counts_receivers_by_the_position_they_played_that_sea
 
 
 def test_each_opponent_column_of_a_player_row_holds_one_unit(league_build: LeagueBuild):
-    """One column gave a quarterback his opponent's EPA allowed per dropback, a running back its rushing yards allowed a
-    game and a receiver or tight end its targets allowed a game. Now the targets allowed at the player's position have
-    a column, empty for a quarterback, and the running backs' rushing yards allowed one of their own."""
     opponent_rows = read_features(league_build.lake, "team_game_features").select(
         "game_id",
         pl.col("team").alias("opponent"),
@@ -1718,14 +1722,6 @@ def _played_games_before(team: str, game: fake_league.Game, games: int) -> list[
 
 
 def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild):
-    """docs/SOURCE_INVENTORY.md, Terms: a play is a pass or a run that is not a two-point try; a red-zone pass attempt,
-    carry or target is not a sack, spike, kneel or two-point try; a dropback is a pass attempt, sack or scramble that
-    is not a two-point try, with its qb_epa as passing EPA; a sack rate divides by pass attempts plus sacks;
-    turnovers are interceptions thrown and fumbles lost on sacks, runs and receptions; and a player's windows hold
-    his offensive games. The game of TRIES_KNEEL_AND_SPIKE and SCRAMBLE has those plays in its play-by-play only,
-    and its other plays are the ones its box scores add up; its team stats also count FUMBLES_LOST's fumbles, a muffed
-    punt among them; the reception it fumbles away is a dropback whose qb_epa is not its epa; and SPECIAL_TEAMS_ONLY's
-    receiver plays it on special teams only."""
     case = fake_league.TRIES_KNEEL_AND_SPIKE
     fumbles, special_teams_only = fake_league.FUMBLES_LOST, fake_league.SPECIAL_TEAMS_ONLY
     assert fake_league.SCRAMBLE == case == {key: fumbles[key] for key in case}
@@ -1798,8 +1794,13 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
         counted_plays([played], played.opponent_of(opponent))[0]
         for played in _played_games_before(opponent, next_game_of(opponent), 8)
     ]
+    passes_faced = [play for game_plays in allowed for play in game_plays if play["play_type"] == "pass"]
+    expected_opponent = {
+        "def_pass_epa_allowed_per_dropback_l8": epa_per_dropback(allowed),
+        "def_sack_rate_forced_l8": sum(play["sack"] for play in passes_faced) / len(passes_faced),
+    }
     opponent_row = rows_of_next_game("team_game_features", opponent).row(0, named=True)
-    assert opponent_row["def_pass_epa_allowed_per_dropback_l8"] == pytest.approx(epa_per_dropback(allowed))
+    assert {column: opponent_row[column] for column in expected_opponent} == pytest.approx(expected_opponent)
 
     def opportunities(gsis_id: str, player_column: str, yardline: int) -> float:
         return a_game(
@@ -1842,9 +1843,6 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
 
 
 def test_the_pass_rate_over_expected_adds_up_the_plays_of_the_last_8_games(league_build: LeagueBuild):
-    """README: off_pass_rate_over_expected_l8 is the share of plays a team dropped back on, less the share xpass
-    expected, over the plays of its last 8 played games. It once averaged each game's own figure, so a game of few
-    plays counted as much as one of many."""
     played_games: dict[str, list[fake_league.Game]] = {team: [] for team in fake_league.TEAMS}
     for game in fake_league.schedule():
         if game.played:
@@ -1979,14 +1977,11 @@ def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_b
 @pytest.mark.parametrize(
     ("week_1_chart_formation", "week_1_chart_position", "week_1_snap_count_position"),
     [("Defense", "CB", "WR"), ("Offense", "WR", "CB")],
+    ids=["a_receiver_in_the_snap_counts_only", "a_receiver_on_the_offensive_chart_only"],
 )
 def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_position_in_that_game(
     multiweek_lake: LakeStore, week_1_chart_formation: str, week_1_chart_position: str, week_1_snap_count_position: str
 ):
-    """KC's first back, Out in week 2, is a defensive back on the week-1 roster, while upstream labels him a running
-    back today. In week 1 he played as a receiver: KC's offensive chart lists him there, or, when only its defensive
-    chart lists him, the snap counts do. So his week-1 snaps, half of those KC's receivers played, are vacated for KC's
-    receivers in week 2, not for its backs."""
     in_week_1 = (pl.col("week") == 1) & (pl.col("gsis_id") == "00-KCRB1")
     rosters_path = multiweek_lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
     pl.read_parquet(rosters_path).with_columns(
@@ -2113,6 +2108,17 @@ def test_a_dry_run_of_build_features_publishes_nothing(
     assert not lake.features_dir.exists()
 
 
+def test_sync_builds_no_features_until_build_features_has_run(
+    lake_before_features: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake = lake_before_features.lake
+    sync = run_cli(
+        lake.root_dir, "sync", *lake_before_features.catalog_option, source_dir=lake_before_features.upstream_dir
+    )
+    assert sync.exit_code == 0
+    assert not lake.features_dir.exists()
+
+
 def test_a_published_feature_build_verifies_and_can_be_queried(
     lake_before_features: IngestedLake, run_cli: Callable[..., CliResult]
 ):
@@ -2196,9 +2202,16 @@ def test_an_interrupted_feature_publish_is_put_back(ingested_lake: IngestedLake,
     assert any(lake.features_backup_dir.name in note for note in lake.load_run_records()[-1]["notes"])
 
 
-def test_sync_rebuilds_features_whose_record_is_damaged(ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]):
+@pytest.mark.parametrize("damage", ["unreadable", "missing"])
+def test_sync_rebuilds_features_whose_record_is_damaged(
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult], damage: str
+):
     lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
-    (lake.manifest_dir / "features_state.json").write_text("{", encoding="utf-8")
+    features_state_path = lake.manifest_dir / "features_state.json"
+    if damage == "missing":
+        features_state_path.unlink()
+    else:
+        features_state_path.write_text("{", encoding="utf-8")
     for dry_run in (("--dry-run",), ()):
         assert run_cli(lake.root_dir, "sync", *catalog_option, *dry_run, source_dir=upstream_dir).exit_code == 0
     assert run_cli(lake.root_dir, "verify", *catalog_option, "--deep").exit_code == 0
@@ -2291,8 +2304,7 @@ def test_a_feature_build_that_fails_a_check_publishes_nothing(
     league_build: LeagueBuild, tmp_path: Path, run_cli: Callable[..., CliResult]
 ):
     """A receiver plays while his roster lists him DEV and no depth chart lists him, as two 2016 players did
-    (docs/DATA_VERIFICATION.md 3.4), so he is no candidate; from week 9 on, his DraftKings points are more than the
-    recall check lets a build miss."""
+    (docs/DATA_VERIFICATION.md 3.4)."""
     league = league_build.copy_to(tmp_path)
     lake, upstream_dir = league.lake, league.upstream_dir
     practice_squad_weeks = (pl.col("gsis_id") == fake_league.player_id("KC", "WR1")) & (pl.col("week") >= 9)

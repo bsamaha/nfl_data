@@ -393,20 +393,6 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
     return checks
 
 
-_PLAYER_GAME_BASELINE_FLOAT_COLUMNS = (
-    "target_share",
-    "air_yards_share",
-    "wopr",
-    "offense_pct",
-    "defense_pct",
-    "st_pct",
-    "expected_total_fantasy_points",
-    "expected_receptions",
-    "ngs_pass_cpoe",
-    "ngs_rush_ryoe",
-    "ngs_rec_avg_separation",
-)
-_PLAY_BASELINE_FLOAT_COLUMNS = ("epa", "wpa", "xpass", "air_yards", "cp", "cpoe")
 _FTN_CHARTED_PLAY_TYPES = "'pass', 'run', 'punt', 'field_goal', 'kickoff', 'extra_point', 'qb_kneel', 'qb_spike'"
 _DK_OFFENSE_ANCHORS = (
     ("anchor_1_carr_dk", "2015_01_CIN_OAK", "00-0031280", 3.24, 3.24),
@@ -425,25 +411,17 @@ _DK_DST_ANCHORS = (
 )
 
 
-def _describe_parquet_columns(
+def _float_columns(
     connection: duckdb.DuckDBPyConnection, parquet_glob: str, *, union_by_name: bool = False
-) -> dict[str, str] | None:
+) -> list[str]:
     read_options = ", union_by_name=true" if union_by_name else ""
-    try:
-        rows = connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{parquet_glob}'{read_options})").fetchall()
-    except duckdb.Error:
-        return None
-    return {row[0]: row[1] for row in rows}
-
-
-def _float_columns_for_parquet(columns: Mapping[str, str] | None, fallback_columns: Sequence[str]) -> list[str]:
-    if columns is None:
-        return list(fallback_columns)
-    float_columns = [name for name, col_type in columns.items() if col_type in ("FLOAT", "DOUBLE")]
-    return float_columns if float_columns else list(fallback_columns)
+    rows = connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{parquet_glob}'{read_options})").fetchall()
+    return [str(row[0]) for row in rows if str(row[1]) in ("FLOAT", "DOUBLE")]
 
 
 def _nonfinite_where_sql(columns: Sequence[str]) -> str:
+    if not columns:
+        return "false"
     return "\n                   OR ".join(f'("{col}" IS NOT NULL AND NOT isfinite("{col}"))' for col in columns)
 
 
@@ -493,10 +471,8 @@ def build_core_validation_checks(
     clean_ngs_pass = sql_path(clean_dir / "ngs_passing" / "ngs_passing.parquet")
     clean_ngs_rush = sql_path(clean_dir / "ngs_rushing" / "ngs_rushing.parquet")
     clean_ngs_rec = sql_path(clean_dir / "ngs_receiving" / "ngs_receiving.parquet")
-    player_game_columns = _describe_parquet_columns(connection, player_game)
-    player_game_float_columns = _float_columns_for_parquet(player_game_columns, _PLAYER_GAME_BASELINE_FLOAT_COLUMNS)
-    play_columns = _describe_parquet_columns(connection, play, union_by_name=True)
-    play_float_columns = _float_columns_for_parquet(play_columns, _PLAY_BASELINE_FLOAT_COLUMNS)
+    player_game_float_columns = _float_columns(connection, player_game)
+    play_float_columns = _float_columns(connection, play, union_by_name=True)
     participation_seasons = sorted(
         int(match.group(1))
         for path in (clean_dir / "pbp_participation").glob("*.parquet")
@@ -578,7 +554,7 @@ def build_core_validation_checks(
                 SELECT table_name, core_rows, source_rows FROM row_counts WHERE core_rows != source_rows
             """,
         ),
-        # Upstream gives a few PFR ids to an older player of the same name (section 2.8 of docs/DATA_VERIFICATION.md).
+        # Upstream gives a few PFR ids to another player of the same name (section 2.8 of docs/DATA_VERIFICATION.md).
         DataCheck(
             name="core_one_game_per_player_week",
             severity="error",
@@ -1852,7 +1828,7 @@ def build_core_validation_checks(
             )
         )
 
-    # expected_fantasy_points_week comes from ffverse's independent play-by-play build, so player_game cross-checks keys, teams, receptions and scoring (section 2.14 of docs/DATA_VERIFICATION.md).
+    # expected_fantasy_points_week comes from ffverse's independent play-by-play build (section 2.14 of docs/DATA_VERIFICATION.md).
     expected_points_dir = clean_dir / "expected_fantasy_points_week"
     if any(expected_points_dir.glob("*.parquet")):
         clean_expected_points = sql_path(expected_points_dir / "*.parquet")
