@@ -32,7 +32,7 @@ from conftest import (
 
 from nfl_lake.catalog import load_catalog
 from nfl_lake.checks import CheckOutcome
-from nfl_lake.core import build_core_tables
+from nfl_lake.core import BuildSummary, build_core_tables
 from nfl_lake.features import (
     FEATURE_TABLE_NAMES,
     FEATURE_TABLE_SPECS,
@@ -1356,10 +1356,9 @@ def test_a_team_row_holding_the_total_line_of_a_later_weeks_game_publishes_nothi
     assert ("team_game_features", "total_line") in _columns_named_by(errors["features_known_before_kickoff"])
 
 
-def test_a_next_games_share_short_of_its_margin_by_less_than_two_standard_errors_publishes(
+def test_a_next_games_share_short_of_its_margin_publishes_only_while_within_two_standard_errors(
     league_build: LeagueBuild, tmp_path: Path
 ):
-    lake = _lake_with_the_league_core(league_build, tmp_path)
     team_spec, player_spec = FEATURE_TABLE_SPECS
     season_in_progress, config = max(fake_league.SEASONS.items())
     week_to_come = pl.col("week") == config.played_weeks + 1
@@ -1368,21 +1367,34 @@ def test_a_next_games_share_short_of_its_margin_by_less_than_two_standard_errors
     published = read_features(league_build.lake, "player_game_features")
     earlier_rows = published.filter(pl.col("is_played") & week_to_come & (pl.col("season") < season_in_progress))
     next_game_rows = published.filter(next_games)
-    filled_under_the_margin = math.ceil((earlier_rows[column].is_not_null().mean() - 0.10) * next_game_rows.height) - 1
-    rows_to_empty = next_game_rows[column].is_not_null().sum() - filled_under_the_margin
+    earlier_share = earlier_rows[column].is_not_null().mean()
+    floor = earlier_share - 0.10
+    two_standard_errors = 2 * math.sqrt(earlier_share * (1 - earlier_share) / next_game_rows.height)
+    fewest_filled_rows_that_pass = math.ceil((floor - two_standard_errors) * next_game_rows.height)
+    assert fewest_filled_rows_that_pass < floor * next_game_rows.height
     filled_next_game_row = next_games & pl.col(column).is_not_null()
-    emptied = filled_next_game_row & (filled_next_game_row.cum_sum() <= rows_to_empty)
 
-    def build_player_rows_filled_just_under_the_margin(connection, core_dir: Path, staged_dir: Path) -> int:
-        row_count = player_spec.build(connection, core_dir, staged_dir)
-        player_path = staged_dir / "player_game_features.parquet"
-        pl.read_parquet(player_path).with_columns(
-            pl.when(emptied).then(None).otherwise(pl.col(column)).alias(column)
-        ).write_parquet(player_path)
-        return row_count
+    def build_with_filled_next_game_rows(filled_rows: int, lake_dir: Path) -> BuildSummary:
+        rows_to_empty = next_game_rows[column].is_not_null().sum() - filled_rows
+        emptied = filled_next_game_row & (filled_next_game_row.cum_sum() <= rows_to_empty)
 
-    misbehaving_specs = (team_spec, replace(player_spec, build=build_player_rows_filled_just_under_the_margin))
-    assert build_feature_tables(lake, table_specs=misbehaving_specs).published
+        def build_player_rows_with_fewer_filled_next_game_rows(connection, core_dir: Path, staged_dir: Path) -> int:
+            row_count = player_spec.build(connection, core_dir, staged_dir)
+            player_path = staged_dir / "player_game_features.parquet"
+            pl.read_parquet(player_path).with_columns(
+                pl.when(emptied).then(None).otherwise(pl.col(column)).alias(column)
+            ).write_parquet(player_path)
+            return row_count
+
+        misbehaving_specs = (team_spec, replace(player_spec, build=build_player_rows_with_fewer_filled_next_game_rows))
+        return build_feature_tables(_lake_with_the_league_core(league_build, lake_dir), table_specs=misbehaving_specs)
+
+    assert build_with_filled_next_game_rows(fewest_filled_rows_that_pass, tmp_path / "within_the_allowance").published
+    with pytest.raises(FeaturesBuildFailed) as failure:
+        build_with_filled_next_game_rows(fewest_filled_rows_that_pass - 1, tmp_path / "beyond_it")
+    errors = {outcome.name: outcome for outcome in failure.value.report.errors}
+    assert set(errors) == {"features_next_games_filled_like_past_games"}
+    assert _columns_named_by(errors["features_next_games_filled_like_past_games"]) == {("player_game_features", column)}
 
 
 class LeagueAsItStood(NamedTuple):
