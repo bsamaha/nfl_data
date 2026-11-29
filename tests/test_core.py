@@ -1126,9 +1126,9 @@ def test_snaps_under_a_namesakes_pfr_id_before_2016_reach_the_player_of_that_nam
 def test_a_later_game_leaves_the_player_game_rows_of_an_earlier_game_unchanged(lake: LakeStore):
     _populate_valid_clean_lake(lake)
     _move_the_valid_clean_lake_to(lake, 2015)
-    # As with Chicago's receiver Chris Williams in 2014 (section 2.8 of docs/DATA_VERIFICATION.md): players gives the
-    # lineman no PFR id, no weekly roster lists him, and his first stat line of the season comes in a game after his
-    # first snaps.
+    # As with Chicago's receiver Chris Williams in 2014 (section 2.8 of docs/DATA_VERIFICATION.md), the lineman has no
+    # PFR id in players, is on no weekly roster, and has his first stat line of the season in a game after his first
+    # snaps.
     _rewrite_clean(
         lake,
         "players",
