@@ -1297,6 +1297,7 @@ _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS = frozenset({"report_status", "pract
 _BETTING_LINE_COLUMNS = frozenset(
     {"favored_by", "total_line", "team_implied_total", "opponent_implied_total", "team_vig_free_win_probability"}
 )
+_LINES_SOME_NEXT_GAME_LISTS = frozenset({"favored_by", "total_line"})
 _COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART = frozenset({"depth_source_kind"})
 _FEWEST_NEXT_GAMES_JUDGED = 18
 _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
@@ -1405,7 +1406,9 @@ def _next_games_sql(team_features: str) -> str:
 
 def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection, features_dir: Path) -> str:
     chart_columns = ", ".join(f"'{column}'" for column in sorted(_COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART))
+    line_columns = ", ".join(f"'{column}'" for column in sorted(_LINES_SOME_NEXT_GAME_LISTS))
     team_features = sql_path(features_dir / "team_game_features.parquet")
+    lines_not_compared = _BETTING_LINE_COLUMNS - _LINES_SOME_NEXT_GAME_LISTS
     filled_by_group = []
     for spec in FEATURE_TABLE_SPECS:
         table_path = sql_path(features_dir / f"{spec.name}.parquet")
@@ -1413,22 +1416,35 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
             column
             for column in _parquet_column_types(connection, table_path)
             if not _is_outcome_column(column)
-            and column not in _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS | _BETTING_LINE_COLUMNS
+            and column not in _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS | lines_not_compared
         ]
-        filled_by_group.append(
-            f"""
-            SELECT '{spec.name}' AS table_name, week, played_earlier_this_season, is_next_game, row_count,
-                   unnest([{", ".join(f"'{column}'" for column in columns)}]) AS column_name,
+        for compared_columns, classic_position in (
+            (
+                [column for column in columns if column not in _COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART],
+                "CAST(NULL AS VARCHAR)",
+            ),
+            (
+                [column for column in columns if column in _COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART],
+                "feature_row.classic_position",
+            ),
+        ):
+            if not compared_columns:
+                continue
+            filled_by_group.append(
+                f"""
+            SELECT '{spec.name}' AS table_name, week, played_earlier_this_season, is_next_game, classic_position,
+                   row_count, unnest([{", ".join(f"'{column}'" for column in compared_columns)}]) AS column_name,
                    unnest(filled_counts) AS filled_rows
             FROM (
                 SELECT team_game.week, team_game.played_earlier_this_season, team_game.is_next_game,
-                       count(*) AS row_count,
-                       [{", ".join(f"count(feature_row.{quote_name(column)})" for column in columns)}] AS filled_counts
+                       {classic_position} AS classic_position, count(*) AS row_count,
+                       [{", ".join(f"count(feature_row.{quote_name(column)})" for column in compared_columns)}]
+                           AS filled_counts
                 FROM read_parquet('{table_path}') feature_row
                 JOIN team_games_compared team_game USING (game_id, team)
                 GROUP BY ALL
             )"""
-        )
+            )
     return f"""
         WITH team_games AS (
             SELECT game_id, team, season, week, kickoff_utc, is_played,
@@ -1451,37 +1467,48 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
         ),
         filled_by_group AS ({" UNION ALL ".join(filled_by_group)}),
         groups_compared AS (
-            SELECT table_name, column_name, reference.row_count AS reference_rows,
+            SELECT table_name, column_name, next_game.classic_position, reference.row_count AS reference_rows,
                    reference.filled_rows / reference.row_count AS reference_fill,
                    next_game.row_count AS next_game_rows, next_game.filled_rows AS next_game_filled_rows
             FROM filled_by_group next_game
             JOIN filled_by_group reference USING (table_name, column_name, week, played_earlier_this_season)
             WHERE next_game.is_next_game AND NOT reference.is_next_game
+              AND next_game.classic_position IS NOT DISTINCT FROM reference.classic_position
         ),
         compared AS (
-            SELECT table_name, column_name, sum(reference_rows) AS reference_rows,
+            SELECT table_name, column_name, classic_position, sum(reference_rows) AS reference_rows,
                    sum(next_game_rows * reference_fill) / sum(next_game_rows) AS reference_fill,
                    sqrt(sum(next_game_rows * reference_fill * (1 - reference_fill))) / sum(next_game_rows)
                        AS standard_error,
                    sum(next_game_rows) AS next_game_rows,
                    sum(next_game_filled_rows) / sum(next_game_rows) AS next_game_fill
             FROM groups_compared
-            GROUP BY table_name, column_name
+            GROUP BY table_name, column_name, classic_position
+        ),
+        tables_whose_next_games_list_no_line AS (
+            SELECT table_name
+            FROM compared
+            WHERE column_name IN ({line_columns})
+            GROUP BY table_name
+            HAVING max(next_game_fill) = 0
         ),
         judged AS (
             SELECT *,
-                   CASE WHEN reference_fill >= 0.5 AND column_name NOT IN ({chart_columns}) THEN reference_fill - 0.10
+                   CASE WHEN column_name IN ({line_columns}) THEN NULL
+                        WHEN reference_fill >= 0.5 AND column_name NOT IN ({chart_columns}) THEN reference_fill - 0.10
                         WHEN reference_fill >= 0.05 THEN 0.5 * reference_fill
                    END - 2 * standard_error AS lowest_passing_fill
             FROM compared
         )
         SELECT table_name, column_name, reference_rows, round(reference_fill, 3) AS reference_fill,
                next_game_rows, round(next_game_fill, 3) AS next_game_fill,
-               round(lowest_passing_fill, 3) AS lowest_passing_fill
+               round(lowest_passing_fill, 3) AS lowest_passing_fill, classic_position
         FROM judged
-        WHERE next_game_fill < lowest_passing_fill
+        WHERE (next_game_fill < lowest_passing_fill
+               OR (column_name IN ({line_columns})
+                   AND table_name IN (SELECT table_name FROM tables_whose_next_games_list_no_line)))
           AND (SELECT count(*) FROM next_games) >= {_FEWEST_NEXT_GAMES_JUDGED}
-        ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name"""
+        ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name, classic_position"""
 
 
 def _stems_published_at_both(columns: Sequence[str], window: str, twin: str) -> list[str]:
@@ -2113,20 +2140,25 @@ def build_feature_validation_checks(
                 "half, on at least half their share, each less two standard errors of the next games' share (the "
                 "square root of the sum, over the parts, of the next games' rows times the earlier share times one "
                 "less it, divided by the next games' rows), by which the next games' share can fall short by chance. "
-                "The columns filled only for the candidates the game's depth chart lists ("
+                "So a column that the games to come lack, as one from a source with no file for the season in "
+                "progress does, fails, and a column the earlier rows fill on every row has no such allowance. The "
+                "columns filled only for the candidates the game's depth chart lists ("
                 + ", ".join(sorted(_COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART))
-                + ") are held to half their share however high it is, as their share falls with no source missing when "
-                "the rosters take on players the charts do not list (docs/DATA_VERIFICATION.md 3.4). So a column "
-                "that the games to come lack, as one from a source with no file for the season in progress does, "
-                "fails, and a column the earlier rows fill on every row has no such allowance. The outcomes "
+                + ") are compared within each classic_position and held to half their share however high it is, as "
+                "their share falls with no source missing when the rosters take on players the charts do not list "
+                "(docs/DATA_VERIFICATION.md 3.4), so a chart that lists no player of one position fails. The outcomes "
                 "(target_*, is_played and in_player_game) are left out, and so are report_status and "
                 "practice_status, which fill as the week's injury reports come out, and the betting lines ("
                 + ", ".join(sorted(_BETTING_LINE_COLUMNS))
-                + "), which the schedule can take off a game after listing them. The next games are judged only "
+                + "), which the schedule can take off a game after listing them, but "
+                + " and ".join(sorted(_LINES_SOME_NEXT_GAME_LISTS))
+                + " fail when both are empty on every next-game row of a table, as when the schedule lists no line "
+                "for any game to come. The next games are judged only "
                 f"when {_FEWEST_NEXT_GAMES_JUDGED} or more teams have one: once a week's Sunday early games are over, "
                 "and in the postseason, fewer nearly always do, and one game's own empty values, such as a new "
                 "starting quarterback's rates, move a column's share past the margin (docs/DATA_VERIFICATION.md 3.4). "
-                "Rows are the columns that fail, with both shares and the lowest share that passes"
+                "Rows are the columns that fail, with both shares, the lowest share that passes (none for the lines) "
+                "and the classic_position a column is compared within"
             ),
             query=_columns_filled_less_on_next_games_sql(connection, features_dir),
         ),
