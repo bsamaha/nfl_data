@@ -2326,6 +2326,27 @@ def test_an_interrupted_feature_publish_is_put_back(ingested_lake: IngestedLake,
     assert any(lake.features_backup_dir.name in note for note in lake.load_run_records()[-1]["notes"])
 
 
+def test_a_dry_run_of_sync_after_an_interrupted_core_publish_says_update_puts_it_back_and_exits_as_sync_does(
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
+    run_ids = (lake.load_core_state().run_id, lake.load_features_state().run_id)
+    shutil.move(lake.core_dir, lake.core_backup_dir)
+    files_before = checksums_of_files_under(lake.root_dir)
+    dry_run = run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir)
+    assert dry_run.exit_code == 0
+    assert lake.core_backup_dir.name in dry_run.stdout
+    assert checksums_of_files_under(lake.root_dir) == files_before
+    assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 0
+    assert (lake.load_core_state().run_id, lake.load_features_state().run_id) == run_ids
+
+    _add_a_game_played_today_missing_from_feeds(upstream_dir)
+    assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
+    shutil.move(lake.core_dir, lake.core_backup_dir)
+    dry_run_exit_code = run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir).exit_code
+    assert dry_run_exit_code == run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
+
+
 @pytest.mark.parametrize("damage", ["unreadable", "missing"])
 def test_sync_rebuilds_features_whose_record_is_damaged(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult], damage: str
