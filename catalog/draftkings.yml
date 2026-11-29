@@ -3,7 +3,6 @@
 # The offense and dst entries agree with the text of the NFL Classic rules page (25 Nov 2026), and
 # lake edge cases are verified in `docs/DATA_VERIFICATION.md` Section 4.
 
-# Points for offensive players.
 offense:
   passing_yards: 0.04  # per yard
   passing_tds: 4
