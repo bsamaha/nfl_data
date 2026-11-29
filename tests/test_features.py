@@ -1356,6 +1356,39 @@ def test_a_team_row_holding_the_total_line_of_a_later_weeks_game_publishes_nothi
     assert ("team_game_features", "total_line") in _columns_named_by(errors["features_known_before_kickoff"])
 
 
+def test_a_team_row_counting_its_expected_quarterbacks_starts_twice_publishes_nothing(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake = _lake_with_the_league_core(league_build, tmp_path)
+    team_spec, player_spec = FEATURE_TABLE_SPECS
+
+    def build_team_rows_counting_the_expected_quarterbacks_starts_twice(
+        connection, core_dir: Path, staged_dir: Path
+    ) -> int:
+        row_count = team_spec.build(connection, core_dir, staged_dir)
+        team_path = staged_dir / "team_game_features.parquet"
+        pl.read_parquet(team_path).with_columns(
+            expected_qb_prior_starts_l16=2 * pl.col("expected_qb_prior_starts_l16")
+        ).write_parquet(team_path)
+        return row_count
+
+    misbehaving_specs = (
+        replace(team_spec, build=build_team_rows_counting_the_expected_quarterbacks_starts_twice),
+        player_spec,
+    )
+    with pytest.raises(FeaturesBuildFailed) as failure:
+        build_feature_tables(lake, table_specs=misbehaving_specs)
+    errors = {outcome.name: outcome for outcome in failure.value.report.errors}
+    assert set(errors) == {"features_windows_hold_their_games"}
+    outcome = errors["features_windows_hold_their_games"]
+    rows = [dict(zip(outcome.columns, row, strict=True)) for row in outcome.sample_rows]
+    assert {(row["table_name"], *row["columns_that_differ"]) for row in rows} == {
+        ("team_game_features", "expected_qb_prior_starts_l16")
+    }
+    starts = read_features(league_build.lake, "team_game_features")["expected_qb_prior_starts_l16"]
+    assert outcome.failure_count == (starts > 0).sum()
+
+
 def _build_with_a_player_column_emptied(
     league_build: LeagueBuild, lake_dir: Path, column: str, emptied: pl.Expr
 ) -> BuildSummary:
