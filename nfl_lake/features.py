@@ -1623,16 +1623,16 @@ def _windows_holding_the_same_games_differ_sql(
         (
             (table_name, _games_played_before_kickoff_sql(feature_rows, row_key, core_rows, counts), row_key),
             "true",
-            f"{counts}_l3, _l8 and _season count the games played before kickoff",
+            f"{counts}_l3, _l8 and _season count {games_counted} played before kickoff",
             [
                 (f"{counts}_l3", "least(3, games_played_before)"),
                 (f"{counts}_l8", "least(8, games_played_before)"),
                 (f"{counts}_season", "games_played_before_this_season"),
             ],
         )
-        for (table_name, feature_rows, row_key), core_rows, counts in (
-            (team, "core.team_game", "off_prior_games"),
-            (player, offensive_games, "prior_offense_games"),
+        for (table_name, feature_rows, row_key), core_rows, counts, games_counted in (
+            (team, "core.team_game", "off_prior_games", "the games"),
+            (player, offensive_games, "prior_offense_games", "his offensive games"),
         )
     ]
     rules += [
