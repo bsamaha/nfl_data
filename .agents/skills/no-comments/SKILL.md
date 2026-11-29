@@ -23,7 +23,7 @@ Do not audit your own comments in the same context, because the writer almost al
 
 - **`DELETE`**: Restates what the code does, narrates steps, draws section banners (`# ---`), or is commented-out code.
 - **`MUST KILL`**: Explains confusing, surprising, or awkward internal code, or rationalizes a workaround. Flag the exact symbol or block so the code itself is renamed, extracted, or refactored to be self-explanatory without prose.
-- **`ENCODE & DELETE`**: Acts as a guardrail warning (for example, *"do not remove"*, *"must stay in sync"*, or *"must run in this order"*). Name the cheapest automated check that enforces it—a check in `nfl_lake/checks.py`, a rule in `tests/test_rules_for_*.py`, a type or runtime assertion, or a test in `tests/`—so the rule is encoded and the comment is deleted.
+- **`ENCODE & DELETE`**: Acts as a guardrail warning (for example, *"do not remove"*, *"must stay in sync"*, or *"must run in this order"*). Name the cheapest automated check that enforces it—a check in `nfl_lake/checks.py` (core tables) or `nfl_lake/features.py` (feature tables), a rule in `tests/test_rules_for_*.py`, a type or runtime assertion, or a test in `tests/`—so the rule is encoded and the comment is deleted.
 - **`KEEP`**: Allowed only for:
   1. External upstream nflverse or ffverse data quirks we cannot change (verify the claim against `docs/DATA_VERIFICATION.md` or real data; prefer a brief reference to `docs/DATA_VERIFICATION.md` over long inline prose).
   2. External library, runtime, or OS quirks we cannot reshape (for example, Polars `PanicException`, DuckDB 2 relation API, Windows `tzdata`).
