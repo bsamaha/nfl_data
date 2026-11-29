@@ -37,14 +37,30 @@ logger = logging.getLogger("nfl_lake")
 CheckSeverity = Literal["error", "warn"]
 
 _TEAM_SQL_LIST = ", ".join(f"'{code}'" for code in NFL_FRANCHISE_CODES)
-_HISTORICAL_PLAYLESS_GAMES = "'1999_01_BAL_STL', '2000_03_SD_KC', '2000_06_BUF_MIA'"
+_HISTORICAL_PLAYLESS_GAMES = ("1999_01_BAL_STL", "2000_03_SD_KC", "2000_06_BUF_MIA")
+_HISTORICAL_PLAYLESS_GAMES_SQL_LIST = ", ".join(f"'{game_id}'" for game_id in _HISTORICAL_PLAYLESS_GAMES)
 # Upstream merges both teams of 16 Jacksonville home games (2001-2002) into the visitor's row (section 2.13 of docs/DATA_VERIFICATION.md).
 _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP = (
-    _HISTORICAL_PLAYLESS_GAMES
-    + ", '2001_01_PIT_JAX', '2001_02_TEN_JAX', '2001_03_CLE_JAX', '2001_06_BUF_JAX', '2001_09_CIN_JAX'"
-    + ", '2001_11_BAL_JAX', '2001_12_GB_JAX', '2001_16_KC_JAX', '2002_01_IND_JAX', '2002_04_NYJ_JAX'"
-    + ", '2002_05_PHI_JAX', '2002_08_HOU_JAX', '2002_10_WAS_JAX', '2002_13_PIT_JAX', '2002_14_CLE_JAX'"
-    + ", '2002_16_TEN_JAX'"
+    *_HISTORICAL_PLAYLESS_GAMES,
+    "2001_01_PIT_JAX",
+    "2001_02_TEN_JAX",
+    "2001_03_CLE_JAX",
+    "2001_06_BUF_JAX",
+    "2001_09_CIN_JAX",
+    "2001_11_BAL_JAX",
+    "2001_12_GB_JAX",
+    "2001_16_KC_JAX",
+    "2002_01_IND_JAX",
+    "2002_04_NYJ_JAX",
+    "2002_05_PHI_JAX",
+    "2002_08_HOU_JAX",
+    "2002_10_WAS_JAX",
+    "2002_13_PIT_JAX",
+    "2002_14_CLE_JAX",
+    "2002_16_TEN_JAX",
+)
+_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP_SQL_LIST = ", ".join(
+    f"'{game_id}'" for game_id in _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP
 )
 # Seasons where upstream participation lists hold other than 11 players on hundreds of plays (section 2.11 of docs/DATA_VERIFICATION.md).
 _SEASONS_WITH_PARTICIPATION_COUNTS_OFF = "2016, 2018, 2019"
@@ -250,15 +266,15 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
                 missing AS (
                     SELECT 'pbp' AS missing_from, p.game_id, p.season, p.gameday, p.latest_season
                     FROM played p LEFT JOIN pbp_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
                     UNION ALL
                     SELECT 'stats_player_week', p.game_id, p.season, p.gameday, p.latest_season
                     FROM played p LEFT JOIN player_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
                     UNION ALL
                     SELECT 'stats_team_week', p.game_id, p.season, p.gameday, p.latest_season
                     FROM played p LEFT JOIN team_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
                     UNION ALL
                     SELECT 'snap_counts', p.game_id, p.season, p.gameday, p.latest_season
                     FROM played p LEFT JOIN snap_games x USING (game_id)
@@ -287,15 +303,15 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
                 missing AS (
                     SELECT 'pbp' AS missing_from, p.game_id, p.season, p.gameday, p.latest_season
                     FROM played p LEFT JOIN pbp_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
                     UNION ALL
                     SELECT 'stats_player_week', p.game_id, p.season, p.gameday, p.latest_season
                     FROM played p LEFT JOIN player_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
                     UNION ALL
                     SELECT 'stats_team_week', p.game_id, p.season, p.gameday, p.latest_season
                     FROM played p LEFT JOIN team_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES})
+                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
                     UNION ALL
                     SELECT 'snap_counts', p.game_id, p.season, p.gameday, p.latest_season
                     FROM played p LEFT JOIN snap_games x USING (game_id)
@@ -497,6 +513,9 @@ def build_core_validation_checks(
         "\n                       OR count(pg.expected_total_fantasy_points) < 0.15 * count(*)"
         if has_expected_points
         else ""
+    )
+    season_after_the_known_box_score_games = 1 + max(
+        int(game_id.split("_")[0]) for game_id in _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP
     )
 
     checks = [
@@ -756,11 +775,14 @@ def build_core_validation_checks(
         DataCheck(
             name="core_box_scores_add_up_except_known_games",
             severity="error",
-            description="Every played game's team stats add up to its score, except 19 known games before 2003",
+            description=(
+                f"Every played game's team stats add up to its score, except {len(_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP)} "
+                f"known games before {season_after_the_known_box_score_games}"
+            ),
             query=f"""
                 SELECT game_id, season
                 FROM read_parquet('{game}')
-                WHERE box_scores_add_up = false AND game_id NOT IN ({_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP})
+                WHERE box_scores_add_up = false AND game_id NOT IN ({_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP_SQL_LIST})
             """,
         ),
         DataCheck(
@@ -770,7 +792,7 @@ def build_core_validation_checks(
             query=f"""
                 SELECT game_id, season
                 FROM read_parquet('{game}')
-                WHERE box_scores_add_up = true AND game_id IN ({_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP})
+                WHERE box_scores_add_up = true AND game_id IN ({_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP_SQL_LIST})
             """,
         ),
         DataCheck(
