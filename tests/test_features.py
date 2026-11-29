@@ -1242,7 +1242,8 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
     at_detroits_stadium = pl.col("game_id").is_in(
         [game.game_id for game in fake_league.schedule() if game.home == "DET"]
     )
-    kcs_next_game = this_season & (pl.col("week") == config.played_weeks + 1) & (pl.col("team") == "KC")
+    games_to_come = this_season & (pl.col("week") == config.played_weeks + 1)
+    kcs_next_game = games_to_come & (pl.col("team") == "KC")
 
     def build_team_rows_that_break_rules(connection, core_dir: Path, staged_dir: Path) -> int:
         row_count = team_spec.build(connection, core_dir, staged_dir)
@@ -1285,6 +1286,10 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
                 .alias(column)
                 for column, value in values_this_season.items()
             )
+            .with_columns(
+                pl.when(games_to_come).then(None).otherwise(pl.col(line)).alias(line)
+                for line in ("favored_by", "total_line")
+            )
             .remove(kcs_next_game_but_its_quarterbacks)
         )
         a_backups_row = broken_rows.filter(~pl.col("is_listed_starter") & ~pl.col("is_expected_starting_qb")).head(1)
@@ -1315,6 +1320,8 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
     assert _columns_named_by(errors["features_next_games_filled_like_past_games"]) == {
         ("team_game_features", "off_epa_per_play_l8"),
         ("player_game_features", "ngs_passing_aggressiveness_l8"),
+        ("player_game_features", "favored_by"),
+        ("player_game_features", "total_line"),
     }
     assert _columns_named_by(errors["features_known_before_kickoff"]) >= {
         ("player_game_features", "next_game_points"),
