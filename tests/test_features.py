@@ -1408,6 +1408,40 @@ def test_build_features_publishes_before_a_season_starts_and_after_its_first_gam
             assert games_to_come.height > 0
 
 
+def _list_the_rosters_of_the_weeks_after(league_lake: LakeStore, lake: LakeStore, season: int, week: int) -> None:
+    availability_path = lake.core_dir / "player_week_availability.parquet"
+    later_weeks = pl.read_parquet(league_lake.core_dir / "player_week_availability.parquet").filter(
+        (pl.col("season") == season) & (pl.col("week") > week)
+    )
+    injury_report_columns = [
+        name
+        for name in later_weeks.columns
+        if name.startswith(("report_", "practice_")) or name == "injury_report_modified_utc"
+    ]
+    listed_before_their_games = later_weeks.with_columns(
+        *(pl.lit(None, dtype=later_weeks.schema[name]).alias(name) for name in injury_report_columns),
+        pl.when(pl.col("roster_status") == "INA")
+        .then(pl.lit("ACT"))
+        .otherwise(pl.col("roster_status"))
+        .alias("roster_status"),
+    )
+    pl.concat([pl.read_parquet(availability_path), listed_before_their_games]).write_parquet(availability_path)
+
+
+def test_build_features_publishes_before_a_season_starts_whose_later_weeks_rosters_are_out(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    season, config = max(fake_league.SEASONS.items())
+    first_kickoff = min(game.kickoff_utc for game in fake_league.schedule() if (game.season, game.week) == (season, 1))
+    lake = LakeStore(tmp_path / "lake")
+    _write_core_as_it_stood_before(league_build.lake, lake, first_kickoff, season, 1)
+    _list_the_rosters_of_the_weeks_after(league_build.lake, lake, season, 1)
+
+    assert build_feature_tables(lake).published
+    team_rows = read_features(lake, "team_game_features").filter(pl.col("season") == season)
+    assert sorted(team_rows["week"].unique()) == list(range(1, config.roster_weeks + 1))
+
+
 def test_build_features_publishes_when_every_game_to_come_is_at_a_retractable_stadium(
     league_build: LeagueBuild, tmp_path: Path
 ):
