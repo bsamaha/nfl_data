@@ -1,5 +1,5 @@
-"""Properties of the parts that only compute: the key rules, the --seasons option, upstream file matching and
-the code fingerprints.
+"""Properties of the parts that only compute: the key rules, the --seasons option, upstream file matching, the code
+fingerprints and the sample rows a check keeps.
 
 Hypothesis generates the inputs, so each of its tests holds for every case it can build and not for a list someone
 thought of; the fingerprint test edits each module of the package in turn. What a whole run does with the key rules, the
@@ -12,6 +12,7 @@ import shutil
 import string
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+import duckdb
 import polars as pl
 import pytest
 from conftest import make_catalog
@@ -19,6 +20,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import nfl_lake
+from nfl_lake.checks import DataCheck, run_checks
 from nfl_lake.cli import parse_season_filter
 from nfl_lake.contract import ContractError, apply_clean_contract, count_key_violations
 from nfl_lake.store import hash_core_code, hash_features_code, validate_snapshot_id
@@ -228,6 +230,36 @@ def test_validate_snapshot_id_rejects_windows_reserved_stems_case_insensitively(
             validate_snapshot_id(f"{cased_stem}.{extension}")
     suffixed = f"{cased_stem}_{extension or '1'}"
     assert validate_snapshot_id(suffixed) == suffixed
+
+
+failing_rows = st.lists(
+    st.tuples(st.integers(-50, 50), st.sampled_from(["a", "b", None])),
+    min_size=1,
+    max_size=12,
+    unique_by=lambda row: row[0],
+)
+
+
+def _sample_rows(connection: duckdb.DuckDBPyConnection, query: str) -> list[tuple]:
+    (outcome,) = run_checks(connection, [DataCheck("a_check", "warn", "rows that fail", query)]).outcomes
+    return outcome.sample_rows
+
+
+def _listed_in_this_order(rows: list[tuple]) -> str:
+    listed = ", ".join(f"({number}, {'NULL' if letter is None else repr(letter)})" for number, letter in rows)
+    return f"(VALUES {listed}) AS failing(number, letter)"
+
+
+@given(rows=failing_rows, data=st.data())
+def test_a_checks_sample_rows_follow_its_own_order_or_else_do_not_depend_on_the_order_its_rows_come_in(rows, data):
+    connection = duckdb.connect()
+    reordered = data.draw(st.permutations(rows))
+    assert _sample_rows(connection, f"SELECT * FROM {_listed_in_this_order(rows)}") == _sample_rows(
+        connection, f"SELECT * FROM {_listed_in_this_order(reordered)}"
+    )
+    by_number_descending = _sample_rows(connection, f"SELECT * FROM {_listed_in_this_order(rows)} ORDER BY number DESC")
+    assert by_number_descending
+    assert by_number_descending == sorted(rows, reverse=True)[: len(by_number_descending)]
 
 
 def _imports_the_feature_module(node: ast.AST) -> bool:
