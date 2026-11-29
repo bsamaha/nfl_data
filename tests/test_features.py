@@ -4,6 +4,7 @@ rows, row-order invariance, candidates, checks, the CLI and snapshots."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -1342,6 +1343,35 @@ def test_a_team_row_holding_the_total_line_of_a_later_weeks_game_publishes_nothi
     errors = {outcome.name: outcome for outcome in failure.value.report.errors}
     assert set(errors) == {"features_known_before_kickoff"}
     assert ("team_game_features", "total_line") in _columns_named_by(errors["features_known_before_kickoff"])
+
+
+def test_a_next_games_share_short_of_its_margin_by_less_than_two_standard_errors_publishes(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake = _lake_with_the_league_core(league_build, tmp_path)
+    team_spec, player_spec = FEATURE_TABLE_SPECS
+    season_in_progress, config = max(fake_league.SEASONS.items())
+    week_to_come = pl.col("week") == config.played_weeks + 1
+    next_games = (pl.col("season") == season_in_progress) & week_to_come
+    column = "draftkings_offense_points_max_l8"
+    published = read_features(league_build.lake, "player_game_features")
+    earlier_rows = published.filter(pl.col("is_played") & week_to_come & (pl.col("season") < season_in_progress))
+    next_game_rows = published.filter(next_games)
+    filled_under_the_margin = math.ceil((earlier_rows[column].is_not_null().mean() - 0.10) * next_game_rows.height) - 1
+    rows_to_empty = next_game_rows[column].is_not_null().sum() - filled_under_the_margin
+    filled_next_game_row = next_games & pl.col(column).is_not_null()
+    emptied = filled_next_game_row & (filled_next_game_row.cum_sum() <= rows_to_empty)
+
+    def build_player_rows_filled_just_under_the_margin(connection, core_dir: Path, staged_dir: Path) -> int:
+        row_count = player_spec.build(connection, core_dir, staged_dir)
+        player_path = staged_dir / "player_game_features.parquet"
+        pl.read_parquet(player_path).with_columns(
+            pl.when(emptied).then(None).otherwise(pl.col(column)).alias(column)
+        ).write_parquet(player_path)
+        return row_count
+
+    misbehaving_specs = (team_spec, replace(player_spec, build=build_player_rows_filled_just_under_the_margin))
+    assert build_feature_tables(lake, table_specs=misbehaving_specs).published
 
 
 class LeagueAsItStood(NamedTuple):
