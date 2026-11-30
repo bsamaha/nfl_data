@@ -87,24 +87,27 @@ def compute_file_sha256(file_path: Path) -> str:
         return hashlib.file_digest(file_handle, "sha256").hexdigest()
 
 
-def _hash_modules(module_paths: list[Path]) -> str:
+def _hash_files(file_paths: list[Path]) -> str:
     digest = hashlib.sha256()
-    for module_path in sorted(module_paths):
-        digest.update(module_path.name.encode() + b"\0" + module_path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    for file_path in sorted(file_paths):
+        digest.update(file_path.name.encode() + b"\0" + file_path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return digest.hexdigest()
 
 
 def hash_core_code(package_dir: Path = _PACKAGE_DIR) -> str:
-    """One SHA-256 over the modules a core build runs, the same in every checkout of the same code.
+    """One SHA-256 over what a core build runs, the same in every checkout of the same code: the modules but
+    `features.py`, and the DraftKings rules in `catalog/draftkings.yml`, with which its checks score the core tables.
 
-    `features.py` is left out, so editing it leaves core current.
+    Editing `features.py` leaves core current, and so does editing `catalog/datasets.yml`: it reaches the core only
+    through the clean files it changes, and `core_state.json` records each of those.
     """
-    return _hash_modules([path for path in package_dir.glob("*.py") if path.name != "features.py"])
+    core_modules = [path for path in package_dir.glob("*.py") if path.name != "features.py"]
+    return _hash_files([*core_modules, package_dir.parent / "catalog" / "draftkings.yml"])
 
 
 def hash_features_code(package_dir: Path = _PACKAGE_DIR) -> str:
     """One SHA-256 over every `nfl_lake` module: a feature build runs `features.py` and the core code it imports."""
-    return _hash_modules(list(package_dir.glob("*.py")))
+    return _hash_files(list(package_dir.glob("*.py")))
 
 
 def validate_snapshot_id(snapshot_id: str) -> str:

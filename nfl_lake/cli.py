@@ -344,8 +344,8 @@ def _cmd_status(args: argparse.Namespace) -> None:
             )
         if not core_was_built_by_this_code(core_state):
             print(
-                "core was built by other core code (every nfl_lake module but features.py) than this checkout's; "
-                "build-core --dry-run shows what changes"
+                "core was built by other core code (every nfl_lake module but features.py) or DraftKings rules than "
+                "this checkout's; build-core --dry-run shows what changes"
             )
         _print_layer_quality(
             "core", core_state.run_id, lake.load_quality_report, lake.manifest_dir / "quality_report.json"

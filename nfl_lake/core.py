@@ -1427,9 +1427,11 @@ def list_changed_clean_inputs(lake: LakeStore, core_state: CoreState) -> list[st
 
 
 def core_was_built_by_this_code(core_state: CoreState) -> bool:
-    """False when other core code built the published core tables, so a build now could publish others.
+    """False when other core code or DraftKings rules built the published core tables, so a build now could publish
+    other tables or fail other checks.
 
-    The core code is every `nfl_lake` module but `features.py`, which only the feature build runs.
+    The core code is every `nfl_lake` module but `features.py`, which only the feature build runs. The DraftKings rules
+    are `catalog/draftkings.yml`, with which `dk_offense_reconciles_ppr` and `dk_anchor_scores_exact` score the core.
     """
     return core_state.code_sha256 == hash_core_code()
 
@@ -1815,7 +1817,7 @@ def core_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str 
     if changed_inputs:
         return f"{len(changed_inputs)} clean input file(s) changed"
     if not core_was_built_by_this_code(core_state):
-        return "core was built by other core code"
+        return "core was built by other core code or DraftKings rules"
     return None
 
 
