@@ -350,6 +350,40 @@ def test_schema_change_is_refused_until_accepted(upstream, lake):
     assert read_clean_frame(lake).schema["targets"] == pl.Float64
 
 
+def test_equivalent_utc_timezone_aliases_do_not_count_as_schema_change(upstream, lake):
+    catalog = make_catalog(stats=STATS_DATASET_SPEC)
+
+    def make_timestamped_frame(dtype: pl.DataType) -> pl.DataFrame:
+        return make_stats_frame().with_columns(
+            pl.Series("updated_at", [1_700_000_000_000, 1_700_000_001_000], dtype=pl.Int64).cast(dtype)
+        )
+
+    upstream.put("stats_player", STATS_FILENAME, make_timestamped_frame(pl.Datetime("us", "UTC")))
+    run_update(catalog, upstream.source, lake)
+    assert read_clean_frame(lake).schema["updated_at"] == pl.Datetime("us", "UTC")
+
+    upstream.put("stats_player", STATS_FILENAME, make_timestamped_frame(pl.Datetime("us", "Etc/UTC")))
+    run_update(catalog, upstream.source, lake)
+    assert read_clean_frame(lake).schema["updated_at"] == pl.Datetime("us", "Etc/UTC")
+
+    upstream.put("stats_player", STATS_FILENAME, make_timestamped_frame(pl.Datetime("us", "UTC")))
+    run_update(catalog, upstream.source, lake)
+    assert read_clean_frame(lake).schema["updated_at"] == pl.Datetime("us", "UTC")
+
+    for incompatible_dtype in (
+        pl.Datetime("us", "America/New_York"),
+        pl.Datetime("us"),
+        pl.Datetime("ms", "UTC"),
+    ):
+        upstream.put("stats_player", STATS_FILENAME, make_timestamped_frame(incompatible_dtype))
+        with pytest.raises(UpdateFailed):
+            run_update(catalog, upstream.source, lake)
+        assert read_clean_frame(lake).schema["updated_at"] == pl.Datetime("us", "UTC")
+
+    run_update(catalog, upstream.source, lake, accept_schema_change=True)
+    assert read_clean_frame(lake).schema["updated_at"] == pl.Datetime("ms", "UTC")
+
+
 def test_missing_or_deselected_upstream_files_are_errors_not_skips(upstream, lake):
     catalog = make_catalog(stats=STATS_DATASET_SPEC)
     upstream.put("other", "x.parquet", make_stats_frame())
