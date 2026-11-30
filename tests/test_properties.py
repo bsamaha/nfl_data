@@ -1,8 +1,9 @@
 """Properties of the parts that only compute, such as the key rules, the --seasons option, upstream file matching,
-snapshot ids, the sample rows a check keeps and the code fingerprints.
+snapshot ids, the sample rows a check keeps, the code fingerprints and the vocabulary audit's name, type and token rules.
 
 Hypothesis generates the inputs of every test here but the fingerprint test, which edits each module of the package in
-turn. What a whole run does with the key rules, the option and the file matching is in test_update.py and test_cli.py.
+turn. What a whole run does with the key rules, the option and the file matching is in test_update.py and test_cli.py,
+and what the vocabulary audit finds in a built lake in test_vocabulary.py.
 """
 
 import argparse
@@ -23,6 +24,7 @@ from nfl_lake.checks import DataCheck, run_checks
 from nfl_lake.cli import parse_season_filter
 from nfl_lake.contract import ContractError, apply_clean_contract, count_key_violations
 from nfl_lake.store import hash_core_code, hash_features_code, validate_snapshot_id
+from nfl_lake.vocabulary import VocabularyContract, analyze_schema_tokens, audit_schemas
 
 KEY_COLUMNS = ["player_id", "game_id"]
 player_ids = st.sampled_from(["a", "b", "c", "", None])
@@ -288,3 +290,163 @@ def test_only_an_edit_outside_features_py_changes_the_core_code_fingerprint(tmp_
         if any(_imports_the_feature_module(node) for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))))
     }
     assert modules_importing_features == {"cli.py"}
+
+
+_PROPERTY_VOCAB = VocabularyContract.model_validate(
+    {
+        "contexts": {
+            "core": {"time_boundary": "mixed_fact", "strict_column_audit": False, "pass_through_tables": ["play"]},
+            "features": {"time_boundary": "pre_kickoff_and_outcome", "strict_column_audit": True},
+            "projections": {"time_boundary": "pre_kickoff", "strict_column_audit": True},
+        },
+        "canonical_keys": {
+            "game_id": {"data_type": "VARCHAR", "description": "Game ID."},
+            "season": {"data_type": "INTEGER", "description": "Season."},
+        },
+        "prefixes": {
+            "expected_": {
+                "meaning": "ffopportunity model",
+                "time_boundary": "post_play_model",
+                "allowed_schemas": ["core", "features"],
+            },
+        },
+        "bare_homographs": ["points"],
+        "forbidden_abbreviations": [
+            {"pattern": "dk", "canonical": "draftkings", "description": "Spell out draftkings."},
+            {"pattern": "opp", "canonical": "opponent", "description": "Spell out opponent."},
+            {"pattern": "sal", "canonical": "draftkings_salary", "description": "Spell out salary."},
+            {"pattern": "yds", "canonical": "yards", "description": "Spell out yards."},
+        ],
+        "time_boundary_rules": {
+            "enforced_schemas": ["features", "projections"],
+            "lookback_suffix_pattern": r"_(l\d+|season|ewma)$",
+            "require_lookback_prefixes": ["expected_", "ngs_", "pfr_"],
+        },
+    }
+)
+
+
+@given(
+    prefix_tokens=st.lists(st.sampled_from(["passing", "rushing", "weekly", "season"]), max_size=2),
+    target_rule=st.sampled_from(["dk", "opp", "sal", "yds"]),
+    suffix_tokens=st.lists(st.sampled_from(["yards", "points", "share", "rate"]), max_size=2),
+)
+def test_forbidden_abbreviation_matches_only_whole_underscore_tokens(
+    prefix_tokens: list[str], target_rule: str, suffix_tokens: list[str]
+) -> None:
+    token_column = "_".join([*prefix_tokens, target_rule, *suffix_tokens])
+    embedded_column = "_".join([*prefix_tokens, f"alpha{target_rule}beta", *suffix_tokens])
+
+    flagged_report = audit_schemas({("features", "player_game_features"): {token_column: "DOUBLE"}}, _PROPERTY_VOCAB)
+    assert ("abbreviation_drift", f"features.player_game_features.{token_column}") in {
+        (item.category, item.key) for item in flagged_report.unexpected
+    }
+
+    embedded_report = audit_schemas(
+        {("features", "player_game_features"): {embedded_column: "DOUBLE"}}, _PROPERTY_VOCAB
+    )
+    assert ("abbreviation_drift", f"features.player_game_features.{embedded_column}") not in {
+        (item.category, item.key) for item in embedded_report.unexpected
+    }
+
+
+@given(
+    pair=st.sampled_from(
+        [
+            ("INTEGER", "INT", "INT4", "VARCHAR"),
+            ("BOOLEAN", "BOOL", "bool", "INTEGER"),
+            ("DOUBLE", "FLOAT8", "float8", "VARCHAR"),
+            ("TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ", "timestamptz", "VARCHAR"),
+        ]
+    ),
+    reverse_order=st.booleans(),
+)
+def test_sql_type_aliases_and_type_drift_symmetry(pair: tuple[str, str, str, str], reverse_order: bool) -> None:
+    canonical_type, alias_one, alias_two, mismatch_type = pair
+    aligned = audit_schemas(
+        {
+            ("core", "table_a"): {"metric_col": canonical_type},
+            ("core", "table_b"): {"metric_col": alias_one},
+            ("features", "table_c"): {"metric_col": alias_two},
+        },
+        _PROPERTY_VOCAB,
+    )
+    assert [item for item in aligned.unexpected if item.category == "type_drift"] == []
+
+    entries = [
+        (("core", "table_a"), {"metric_col": canonical_type}),
+        (("features", "table_b"), {"metric_col": mismatch_type}),
+    ]
+    if reverse_order:
+        entries.reverse()
+    drifted = audit_schemas(dict(entries), _PROPERTY_VOCAB)
+    assert ("type_drift", "metric_col") in {(item.category, item.key) for item in drifted.unexpected}
+
+
+@given(
+    prefix=st.sampled_from(["expected_", "ngs_", "pfr_"]),
+    stem=st.sampled_from(["passing_yards", "rushing_yards", "fantasy_points", "completion_pct", "separation"]),
+    valid_suffix=st.sampled_from(["_l3", "_l8", "_l16", "_season", "_ewma"]),
+    unwindowed_suffix=st.sampled_from(["", "_total", "_avg", "_raw"]),
+)
+def test_lookback_suffix_property_on_model_prefixes(
+    prefix: str, stem: str, valid_suffix: str, unwindowed_suffix: str
+) -> None:
+    windowed_col = f"{prefix}{stem}{valid_suffix}"
+    bare_col = f"{prefix}{stem}{unwindowed_suffix}"
+
+    windowed_report = audit_schemas({("features", "player_game_features"): {windowed_col: "DOUBLE"}}, _PROPERTY_VOCAB)
+    assert [item for item in windowed_report.unexpected if item.category == "time_boundary_violations"] == []
+
+    bare_features = audit_schemas({("features", "player_game_features"): {bare_col: "DOUBLE"}}, _PROPERTY_VOCAB)
+    assert ("time_boundary_violations", f"features.player_game_features.{bare_col}") in {
+        (item.category, item.key) for item in bare_features.unexpected
+    }
+
+    bare_core = audit_schemas({("core", "player_game"): {bare_col: "DOUBLE"}}, _PROPERTY_VOCAB)
+    assert [item for item in bare_core.unexpected if item.category == "time_boundary_violations"] == []
+
+
+@given(
+    table_entries=st.lists(
+        st.tuples(
+            st.sampled_from(["table_alpha", "table_beta", "table_gamma"]),
+            st.lists(
+                st.sampled_from(
+                    [
+                        "rush_yards",
+                        "rushing_yards",
+                        "touchdown",
+                        "touchdowns",
+                        "target_share",
+                        "targat_share",
+                        "dk_points",
+                    ]
+                ),
+                min_size=1,
+                max_size=4,
+            ),
+        ),
+        min_size=1,
+        max_size=3,
+        unique_by=lambda entry: entry[0],
+    )
+)
+def test_analyze_schema_tokens_is_order_invariant_and_tracks_unique_tokens(
+    table_entries: list[tuple[str, list[str]]],
+) -> None:
+    forward_schemas = {("features", table_name): {col: "DOUBLE" for col in cols} for table_name, cols in table_entries}
+    reversed_schemas = {
+        ("features", table_name): {col: "DOUBLE" for col in reversed(cols)}
+        for table_name, cols in reversed(table_entries)
+    }
+
+    first_report = analyze_schema_tokens(forward_schemas, _PROPERTY_VOCAB)
+    second_report = analyze_schema_tokens(reversed_schemas, _PROPERTY_VOCAB)
+    expected_tokens = {
+        tok for cols in forward_schemas.values() for col in cols for tok in col.lower().split("_") if tok
+    }
+
+    assert first_report.distinct_tokens == len(expected_tokens)
+    assert first_report == second_report
+    assert first_report.tables_analyzed == len(forward_schemas)
