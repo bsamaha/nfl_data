@@ -89,7 +89,7 @@ def test_custom_yaml_weights_propagate_to_duckdb_sql(tmp_path: Path):
     raw["offense"]["passing_300_yards_bonus"] = {"threshold": 250, "points": 5}
     raw["dst"]["points_allowed_brackets"] = {"0-3": 12, "4-10": 5, "11+": -2}
 
-    custom_path = tmp_path / "custom_dk.yml"
+    custom_path = tmp_path / "custom_draftkings.yml"
     custom_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     rules = load_draftkings_rules(custom_path)
 
@@ -125,7 +125,7 @@ def _with_pa_brackets(brackets: dict[str, float]):
 def test_invalid_draftkings_yaml_rejected(tmp_path: Path, mutator):
     raw = yaml.safe_load(DEFAULT_DRAFTKINGS_PATH.read_text(encoding="utf-8"))
     mutator(raw)
-    bad_path = tmp_path / "bad_dk.yml"
+    bad_path = tmp_path / "bad_draftkings.yml"
     bad_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     with pytest.raises(ValidationError):
         load_draftkings_rules(bad_path)
@@ -226,7 +226,9 @@ def test_section_5_anchor_scores():
     assert _duckdb_eval_one(dst_points_sql(), cle_dst) == pytest.approx(3.0)
 
 
-def _write_dk_synthetic_lake(root: Path, *, include_anchors: bool = True, season_override: int | None = None) -> None:
+def _write_draftkings_synthetic_lake(
+    root: Path, *, include_anchors: bool = True, season_override: int | None = None
+) -> None:
     core_dir = root / "core"
     clean_dir = root / "clean"
     set_aside_dir = root / "set_aside"
@@ -446,7 +448,7 @@ def _write_dk_synthetic_lake(root: Path, *, include_anchors: bool = True, season
     ).write_parquet(core_dir / "depth_chart_snapshot.parquet")
 
 
-def _run_dk_report(root: Path):
+def _run_draftkings_report(root: Path):
     connection = duckdb.connect(":memory:")
     try:
         checks = build_core_validation_checks(
@@ -456,32 +458,32 @@ def _run_dk_report(root: Path):
             CORE_TABLE_KEYS,
             connection=connection,
         )
-        dk_checks = [check for check in checks if check.name.startswith("dk_")]
-        return run_checks(connection, dk_checks)
+        draftkings_checks = [check for check in checks if check.name.startswith("dk_")]
+        return run_checks(connection, draftkings_checks)
     finally:
         connection.close()
 
 
-def _run_dk_checks(root: Path) -> dict[str, int]:
-    report = _run_dk_report(root)
+def _run_draftkings_checks(root: Path) -> dict[str, int]:
+    report = _run_draftkings_report(root)
     assert all(outcome.query_error is None for outcome in report.outcomes)
     return {outcome.name: outcome.failure_count for outcome in report.outcomes}
 
 
-def test_dk_core_checks_pass_on_valid_synthetic_lake(tmp_path: Path):
-    _write_dk_synthetic_lake(tmp_path, include_anchors=True)
-    counts = _run_dk_checks(tmp_path)
+def test_draftkings_core_checks_pass_on_valid_synthetic_lake(tmp_path: Path):
+    _write_draftkings_synthetic_lake(tmp_path, include_anchors=True)
+    counts = _run_draftkings_checks(tmp_path)
     assert counts == {"dk_offense_reconciles_ppr": 0, "dk_anchor_scores_exact": 0}
 
 
-def test_dk_core_checks_pass_when_no_2016_or_anchor_games(tmp_path: Path):
-    _write_dk_synthetic_lake(tmp_path, include_anchors=False, season_override=2014)
-    counts = _run_dk_checks(tmp_path)
+def test_draftkings_core_checks_pass_when_no_2016_or_anchor_games(tmp_path: Path):
+    _write_draftkings_synthetic_lake(tmp_path, include_anchors=False, season_override=2014)
+    counts = _run_draftkings_checks(tmp_path)
     assert counts == {"dk_offense_reconciles_ppr": 0, "dk_anchor_scores_exact": 0}
 
 
-def test_dk_core_checks_detect_ppr_and_anchor_tampering(tmp_path: Path):
-    _write_dk_synthetic_lake(tmp_path, include_anchors=True)
+def test_draftkings_core_checks_detect_ppr_and_anchor_tampering(tmp_path: Path):
+    _write_draftkings_synthetic_lake(tmp_path, include_anchors=True)
     pg_path = tmp_path / "core" / "player_game.parquet"
     pg = pl.read_parquet(pg_path)
     pg_tampered = pg.with_columns(
@@ -501,22 +503,22 @@ def test_dk_core_checks_detect_ppr_and_anchor_tampering(tmp_path: Path):
         .alias("points_allowed_excluding_offense")
     ).write_parquet(tg_path)
 
-    counts = _run_dk_checks(tmp_path)
+    counts = _run_draftkings_checks(tmp_path)
     assert counts["dk_offense_reconciles_ppr"] == 1
     assert counts["dk_anchor_scores_exact"] == 2
 
 
-def test_dk_checks_fail_loudly_on_dropped_dk_columns(tmp_path: Path):
+def test_draftkings_checks_fail_loudly_on_dropped_scoring_columns(tmp_path: Path):
     for table_file, dropped_col, expected_failing in (
         ("player_game.parquet", "fumbles_lost_total", {"dk_offense_reconciles_ppr", "dk_anchor_scores_exact"}),
         ("team_game.parquet", "def_punt_blocks", {"dk_anchor_scores_exact"}),
     ):
         lake_dir = tmp_path / f"drop_{dropped_col}"
-        _write_dk_synthetic_lake(lake_dir, include_anchors=True)
+        _write_draftkings_synthetic_lake(lake_dir, include_anchors=True)
         parquet_path = lake_dir / "core" / table_file
         pl.read_parquet(parquet_path).drop(dropped_col).write_parquet(parquet_path)
 
-        report = _run_dk_report(lake_dir)
+        report = _run_draftkings_report(lake_dir)
         outcomes_by_name = {outcome.name: outcome for outcome in report.outcomes}
         assert set(outcomes_by_name) == {"dk_offense_reconciles_ppr", "dk_anchor_scores_exact"}
         assert not report.passed
@@ -526,9 +528,9 @@ def test_dk_checks_fail_loudly_on_dropped_dk_columns(tmp_path: Path):
             assert outcomes_by_name[check_name].query_error is not None
 
 
-def test_dk_checks_fail_loudly_on_corrupt_player_game(tmp_path: Path):
-    _write_dk_synthetic_lake(tmp_path, include_anchors=True)
+def test_draftkings_checks_fail_loudly_on_corrupt_player_game(tmp_path: Path):
+    _write_draftkings_synthetic_lake(tmp_path, include_anchors=True)
     (tmp_path / "core" / "player_game.parquet").write_bytes(b"not a parquet file")
 
     with pytest.raises(duckdb.Error):
-        _run_dk_report(tmp_path)
+        _run_draftkings_report(tmp_path)

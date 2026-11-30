@@ -325,7 +325,11 @@ _PLAYER_WINDOWED_STATS = (
     _WindowedStat("receiving_yards", "receiving_yards", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("yards_per_target", "receiving_yards", ("l8",), per="targets"),
     _WindowedStat("air_yards_share", "coalesce(air_yards_share, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("weighted_opportunity_rating", "coalesce(wopr, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat(
+        "weighted_opportunity_rating",
+        "coalesce(weighted_opportunity_rating, 0.0)",
+        ("l1", "l3", "l8", "season", "ewma"),
+    ),
     _WindowedStat("receiving_tds", "receiving_tds", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("receiving_epa_per_target", "receiving_epa", ("l8",), per="targets"),
     _WindowedStat("redzone_pass_attempts", "redzone_pass_attempts", ("l8",)),
@@ -917,7 +921,7 @@ def _build_player_game_features_table(
                 CAST(coalesce(pg.receptions, 0) AS DOUBLE) AS receptions,
                 CAST(coalesce(pg.receiving_yards, 0) AS DOUBLE) AS receiving_yards,
                 CAST(pg.air_yards_share AS DOUBLE) AS air_yards_share,
-                CAST(pg.wopr AS DOUBLE) AS wopr,
+                CAST(pg.wopr AS DOUBLE) AS weighted_opportunity_rating,
                 CAST(coalesce(pg.receiving_tds, 0) AS DOUBLE) AS receiving_tds,
                 pg.receiving_epa AS receiving_epa,
                 coalesce(redzone_player.redzone_pass_attempts, 0.0) AS redzone_pass_attempts,
@@ -2039,21 +2043,23 @@ def build_feature_validation_checks(
     team_features = sql_path(features_dir / "team_game_features.parquet")
     player_features = sql_path(features_dir / "player_game_features.parquet")
 
-    dk_rules = load_draftkings_rules()
-    dk_off_pg_sql = offense_points_sql(dk_rules, alias="pg")
+    draftkings_rules = load_draftkings_rules()
+    draftkings_offense_points_expr = offense_points_sql(draftkings_rules, alias="pg")
 
-    tf_cols = _parquet_column_types(connection, team_features)
-    pf_cols = _parquet_column_types(connection, player_features)
+    team_column_types = _parquet_column_types(connection, team_features)
+    player_column_types = _parquet_column_types(connection, player_features)
     float_columns_and_their_ranges = " UNION ALL ".join(
         _float_columns_and_their_ranges_sql(table_name, table_path, column_types)
         for table_name, table_path, column_types in (
-            ("team_game_features", team_features, tf_cols),
-            ("player_game_features", player_features, pf_cols),
+            ("team_game_features", team_features, team_column_types),
+            ("player_game_features", player_features, player_column_types),
         )
     )
     fraction_words = ", ".join(_WORDS_OF_A_FRACTION[:-1]) + f" or {_WORDS_OF_A_FRACTION[-1]}"
-    tf_per_game = [col for col in tf_cols if "_per_game_" in col]
-    unsteady_per_game_sql = ", ".join(f"'{col}'" for col in sorted(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN))
+    team_per_game_columns = [column for column in team_column_types if "_per_game_" in column]
+    unsteady_per_game_sql = ", ".join(
+        f"'{column}'" for column in sorted(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN)
+    )
     per_game_league_mean_ratios = f"""
         WITH team_rows AS (
             SELECT *,
@@ -2068,7 +2074,7 @@ def build_feature_validation_checks(
                    min(games_played_earlier_this_season) AS fewest_games_played_earlier,
                    max(games_played_earlier_this_season) AS most_games_played_earlier,
                    bool_or(is_played) AS a_game_was_played,
-                   {", ".join(f'avg("{col}") AS "{col}"' for col in tf_per_game)}
+                   {", ".join(f'avg("{column}") AS "{column}"' for column in team_per_game_columns)}
             FROM team_rows
             GROUP BY season, week
             HAVING count(*) >= 20
@@ -2101,10 +2107,13 @@ def build_feature_validation_checks(
     """
 
     forbidden_found = sorted(
-        f"{table_name}.{col}"
-        for table_name, cols in (("team_game_features", tf_cols), ("player_game_features", pf_cols))
-        for col in cols
-        if col in _FORBIDDEN_FEATURE_COLUMNS
+        f"{table_name}.{column}"
+        for table_name, columns in (
+            ("team_game_features", team_column_types),
+            ("player_game_features", player_column_types),
+        )
+        for column in columns
+        if column in _FORBIDDEN_FEATURE_COLUMNS
     )
     forbidden_sql = (
         " UNION ALL ".join(f"SELECT '{item}' AS forbidden_column" for item in forbidden_found)
@@ -2350,30 +2359,32 @@ def build_feature_validation_checks(
             """,
         ),
         DataCheck(
-            name="features_candidate_recall_of_dk_points",
+            name="features_candidate_recall_of_draftkings_points",
             severity="error",
             description="Per season with >= 100 played skill rows, player_game_features captures >= 99.8% (2016) and >= 99.95% (2017+) of realized skill DraftKings points",
             query=f"""
-                WITH pg_skill AS (
-                    SELECT pg.season, pg.game_id, pg.gsis_id, {dk_off_pg_sql} AS dk_pts
+                WITH skill_player_games AS (
+                    SELECT pg.season, pg.game_id, pg.gsis_id, {draftkings_offense_points_expr} AS draftkings_points
                     FROM core.player_game pg
                     WHERE pg.season >= {STRICT_MIN_SEASON}
                       AND pg.roster_position IN ('QB', 'RB', 'WR', 'TE')
                 ),
                 by_season AS (
-                    SELECT p.season,
+                    SELECT skill_game.season,
                            count(*) AS skill_rows,
-                           sum(p.dk_pts) AS total_pts,
-                           sum(p.dk_pts) FILTER (WHERE pf.gsis_id IS NOT NULL) AS captured_pts
-                    FROM pg_skill p
-                    LEFT JOIN read_parquet('{player_features}') pf USING (game_id, gsis_id)
-                    GROUP BY p.season
+                           sum(skill_game.draftkings_points) AS total_points,
+                           sum(skill_game.draftkings_points) FILTER (WHERE player_row.gsis_id IS NOT NULL)
+                               AS captured_points
+                    FROM skill_player_games skill_game
+                    LEFT JOIN read_parquet('{player_features}') player_row USING (game_id, gsis_id)
+                    GROUP BY skill_game.season
                 )
-                SELECT season, skill_rows, round(total_pts, 2) AS total_pts, round(captured_pts, 2) AS captured_pts
+                SELECT season, skill_rows, round(total_points, 2) AS total_points,
+                       round(captured_points, 2) AS captured_points
                 FROM by_season
                 WHERE skill_rows >= 100
-                  AND total_pts > 0
-                  AND captured_pts / total_pts < CASE WHEN season = 2016 THEN 0.998 ELSE 0.9995 END
+                  AND total_points > 0
+                  AND captured_points / total_points < CASE WHEN season = 2016 THEN 0.998 ELSE 0.9995 END
             """,
         ),
         DataCheck(
@@ -2460,7 +2471,7 @@ def build_feature_validation_checks(
                 "that fail, with their columns that differ"
             ),
             query=_windows_holding_the_same_games_differ_sql(
-                team_features, list(tf_cols), player_features, list(pf_cols)
+                team_features, list(team_column_types), player_features, list(player_column_types)
             ),
         ),
         DataCheck(
