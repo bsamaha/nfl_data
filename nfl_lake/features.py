@@ -90,9 +90,9 @@ class FeaturesBuildFailed(BuildFailed):
 
 def _depth_chart_listing_is_candidate_sql(*, listing: str, season: str, week: str) -> str:
     return f"""(
-                pwa.roster_status IS NULL
-                OR pwa.roster_status IN ('ACT', 'INA')
-                OR ({season} = 2016 AND coalesce(pwa.report_status, '') != 'Out')
+                availability.roster_status IS NULL
+                OR availability.roster_status IN ('ACT', 'INA')
+                OR ({season} = 2016 AND coalesce(availability.report_status, '') != 'Out')
             )
               AND NOT EXISTS (
                 SELECT 1
@@ -325,7 +325,11 @@ _PLAYER_WINDOWED_STATS = (
     _WindowedStat("receiving_yards", "receiving_yards", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("yards_per_target", "receiving_yards", ("l8",), per="targets"),
     _WindowedStat("air_yards_share", "coalesce(air_yards_share, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("weighted_opportunity_rating", "coalesce(wopr, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
+    _WindowedStat(
+        "weighted_opportunity_rating",
+        "coalesce(weighted_opportunity_rating, 0.0)",
+        ("l1", "l3", "l8", "season", "ewma"),
+    ),
     _WindowedStat("receiving_tds", "receiving_tds", ("l1", "l3", "l8", "season", "ewma")),
     _WindowedStat("receiving_epa_per_target", "receiving_epa", ("l8",), per="targets"),
     _WindowedStat("redzone_pass_attempts", "redzone_pass_attempts", ("l8",)),
@@ -423,30 +427,32 @@ def _build_team_game_features_table(
     _register_core_views(connection, core_dir)
     rules = load_draftkings_rules()
 
-    draftkings_dst_points_expr = dst_points_sql(rules, alias="tg")
+    draftkings_dst_points_expr = dst_points_sql(rules, alias="team_stats")
     draftkings_offense_points_expr = offense_points_sql(rules, alias="pg")
 
-    qb_listing_is_candidate = _depth_chart_listing_is_candidate_sql(listing="gdc", season="gdc.season", week="gdc.week")
+    qb_listing_is_candidate = _depth_chart_listing_is_candidate_sql(
+        listing="listing", season="listing.season", week="listing.week"
+    )
 
     query = f"""
         WITH team_games AS ({_TEAM_GAMES_SQL}),
         roster_team_weeks AS ({_ROSTER_TEAM_WEEKS_SQL}),
         rostered_games AS ({_GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL}),
-        dc_qbs AS (
+        depth_chart_quarterbacks AS (
             SELECT
-                gdc.game_id,
-                gdc.team,
-                gdc.gsis_id,
-                min(gdc.depth_rank) AS best_rank,
-                pwa.roster_status,
-                pwa.report_status
-            FROM core.game_depth_chart gdc
-            LEFT JOIN core.player_week_availability pwa
-              ON pwa.season = gdc.season AND pwa.week = gdc.week
-             AND pwa.team = gdc.team AND pwa.gsis_id = gdc.gsis_id
-            WHERE gdc.formation = 'Offense' AND gdc.depth_position = 'QB' AND gdc.gsis_id IS NOT NULL
+                listing.game_id,
+                listing.team,
+                listing.gsis_id,
+                min(listing.depth_rank) AS best_rank,
+                availability.roster_status,
+                availability.report_status
+            FROM core.game_depth_chart listing
+            LEFT JOIN core.player_week_availability availability
+              ON availability.season = listing.season AND availability.week = listing.week
+             AND availability.team = listing.team AND availability.gsis_id = listing.gsis_id
+            WHERE listing.formation = 'Offense' AND listing.depth_position = 'QB' AND listing.gsis_id IS NOT NULL
               AND {qb_listing_is_candidate}
-            GROUP BY gdc.game_id, gdc.team, gdc.gsis_id, pwa.roster_status, pwa.report_status
+            GROUP BY listing.game_id, listing.team, listing.gsis_id, availability.roster_status, availability.report_status
         ),
         expected_qb_by_game AS (
             SELECT
@@ -464,7 +470,7 @@ def _build_team_game_features_table(
                         gsis_id
                     )
                 ) AS expected_starting_qb_id
-            FROM dc_qbs
+            FROM depth_chart_quarterbacks
             GROUP BY game_id, team
         ),
         team_week_injury_reports AS (
@@ -569,34 +575,37 @@ def _build_team_game_features_table(
                 offense_plays.pass_over_expected,
                 offense_plays.pass_expected_plays,
                 offense_plays.dropbacks AS off_dropbacks,
-                CAST(coalesce(tg.attempts, 0) + coalesce(tg.sacks_suffered, 0) AS DOUBLE) AS off_attempts_and_sacks,
-                CAST(coalesce(tg.attempts, 0) AS DOUBLE) AS off_attempts,
-                CAST(coalesce(tg.carries, 0) AS DOUBLE) AS off_carries,
+                CAST(coalesce(team_stats.attempts, 0) + coalesce(team_stats.sacks_suffered, 0) AS DOUBLE) AS off_attempts_and_sacks,
+                CAST(coalesce(team_stats.attempts, 0) AS DOUBLE) AS off_attempts,
+                CAST(coalesce(team_stats.carries, 0) AS DOUBLE) AS off_carries,
                 coalesce(offense_plays.redzone_plays, 0.0) AS off_redzone_plays,
                 coalesce(offense_plays.goalline_plays, 0.0) AS off_goalline_plays,
                 offense_plays.epa_per_play AS off_epa_per_play,
                 offense_plays.dropback_qb_epa AS off_pass_epa_sum,
-                tg.rushing_epa AS off_rush_epa_sum,
-                CAST(tg.points_scored AS DOUBLE) AS off_points,
-                CAST(coalesce(tg.sacks_suffered, 0) AS DOUBLE) AS off_sacks_suffered,
-                CAST(coalesce(tg.passing_interceptions, 0) AS DOUBLE) AS off_interceptions,
+                team_stats.rushing_epa AS off_rush_epa_sum,
+                CAST(team_stats.points_scored AS DOUBLE) AS off_points,
+                CAST(coalesce(team_stats.sacks_suffered, 0) AS DOUBLE) AS off_sacks_suffered,
+                CAST(coalesce(team_stats.passing_interceptions, 0) AS DOUBLE) AS off_interceptions,
                 CAST(
-                    coalesce(tg.passing_interceptions, 0) + coalesce(tg.sack_fumbles_lost, 0)
-                    + coalesce(tg.rushing_fumbles_lost, 0) + coalesce(tg.receiving_fumbles_lost, 0) AS DOUBLE
+                    coalesce(team_stats.passing_interceptions, 0) + coalesce(team_stats.sack_fumbles_lost, 0)
+                    + coalesce(team_stats.rushing_fumbles_lost, 0) + coalesce(team_stats.receiving_fumbles_lost, 0) AS DOUBLE
                 ) AS off_turnovers,
                 {draftkings_dst_points_expr} AS def_draftkings_dst_points,
-                CAST(tg.points_allowed_excluding_offense AS DOUBLE) AS def_points_allowed_excluding_offense,
-                CAST(coalesce(tg.team_def_sacks, 0) AS DOUBLE) AS def_sacks,
+                CAST(team_stats.points_allowed_excluding_offense AS DOUBLE) AS def_points_allowed_excluding_offense,
+                CAST(coalesce(team_stats.team_def_sacks, 0) AS DOUBLE) AS def_sacks,
                 opponent_offense_plays.dropbacks AS opp_dropbacks_faced,
-                CAST(coalesce(opp_tg.attempts, 0) + coalesce(opp_tg.sacks_suffered, 0) AS DOUBLE) AS opp_attempts_and_sacks_faced,
-                CAST(coalesce(tg.def_interceptions, 0) AS DOUBLE) AS def_interceptions,
-                CAST(coalesce(tg.fumble_recovery_opp, 0) AS DOUBLE) AS def_fumble_recoveries,
-                CAST(coalesce(tg.def_interceptions, 0) + coalesce(tg.fumble_recovery_opp, 0) AS DOUBLE) AS def_takeaways,
-                {dst_touchdowns_sql(alias="tg")} + CAST(coalesce(tg.def_safeties, 0) AS DOUBLE) AS def_td_and_safety_events,
+                CAST(coalesce(opponent_stats.attempts, 0) + coalesce(opponent_stats.sacks_suffered, 0) AS DOUBLE)
+                    AS opp_attempts_and_sacks_faced,
+                CAST(coalesce(team_stats.def_interceptions, 0) AS DOUBLE) AS def_interceptions,
+                CAST(coalesce(team_stats.fumble_recovery_opp, 0) AS DOUBLE) AS def_fumble_recoveries,
+                CAST(coalesce(team_stats.def_interceptions, 0) + coalesce(team_stats.fumble_recovery_opp, 0) AS DOUBLE)
+                    AS def_takeaways,
+                {dst_touchdowns_sql(alias="team_stats")} + CAST(coalesce(team_stats.def_safeties, 0) AS DOUBLE)
+                    AS def_td_and_safety_events,
                 opponent_offense_plays.epa_per_play AS def_epa_per_play_allowed,
                 opponent_offense_plays.dropback_qb_epa AS def_pass_epa_allowed_sum,
-                opp_tg.rushing_epa AS def_rush_epa_allowed_sum,
-                CAST(coalesce(opp_tg.carries, 0) AS DOUBLE) AS opp_carries_faced,
+                opponent_stats.rushing_epa AS def_rush_epa_allowed_sum,
+                CAST(coalesce(opponent_stats.carries, 0) AS DOUBLE) AS opp_carries_faced,
                 opponent_offense_plays.redzone_tds AS def_redzone_tds_allowed,
                 opponent_offense_plays.redzone_plays AS def_redzone_plays_faced,
                 coalesce(allowed.qb_draftkings_points_allowed, 0.0) AS def_qb_draftkings_points_allowed,
@@ -608,10 +617,10 @@ def _build_team_game_features_table(
                 coalesce(allowed.te_draftkings_points_allowed, 0.0) AS def_te_draftkings_points_allowed,
                 coalesce(allowed.te_targets_allowed, 0.0) AS def_te_targets_allowed
             FROM team_games sched
-            JOIN core.team_game tg
-              ON tg.game_id = sched.game_id AND tg.team = sched.team
-            LEFT JOIN core.team_game opp_tg
-              ON opp_tg.game_id = sched.game_id AND opp_tg.team = sched.opponent
+            JOIN core.team_game team_stats
+              ON team_stats.game_id = sched.game_id AND team_stats.team = sched.team
+            LEFT JOIN core.team_game opponent_stats
+              ON opponent_stats.game_id = sched.game_id AND opponent_stats.team = sched.opponent
             LEFT JOIN offense_play_totals offense_plays ON offense_plays.game_id = sched.game_id AND offense_plays.team = sched.team
             LEFT JOIN offense_play_totals opponent_offense_plays ON opponent_offense_plays.game_id = sched.game_id AND opponent_offense_plays.team = sched.opponent
             LEFT JOIN allowed_by_position allowed ON allowed.game_id = sched.game_id AND allowed.def_team = sched.team
@@ -667,60 +676,63 @@ def _build_team_game_features_table(
                 sched.opponent_implied_total,
                 sched.team_vig_free_win_probability,
                 coalesce(team_injury_report.has_game_statuses, false) AS injury_report_has_game_statuses,
-                eqb.expected_starting_qb_id,
+                expected_qb.expected_starting_qb_id,
                 CASE
-                    WHEN eqb.expected_starting_qb_id IS NOT NULL AND tc.last_played_qb_id IS NOT NULL
-                    THEN eqb.expected_starting_qb_id != tc.last_played_qb_id
+                    WHEN expected_qb.expected_starting_qb_id IS NOT NULL AND rolling_windows.last_played_qb_id IS NOT NULL
+                    THEN expected_qb.expected_starting_qb_id != rolling_windows.last_played_qb_id
                 END AS is_expected_qb_change,
                 coalesce(qb_history.prior_starts_l16, 0) AS expected_qb_prior_starts_l16,
                 qb_history.pass_epa_per_dropback_l8 AS expected_qb_pass_epa_per_dropback_l8,
                 qb_history.sack_rate_l8 AS expected_qb_sack_rate_l8,
                 qb_history.interception_rate_l8 AS expected_qb_interception_rate_l8,
-                coalesce(tc.off_prior_games_l3, 0) AS off_prior_games_l3,
-                coalesce(tc.off_prior_games_l8, 0) AS off_prior_games_l8,
-                coalesce(ts.off_prior_games_season, 0) AS off_prior_games_season,
-                {_window_columns(_TEAM_WINDOWED_STATS, rolling="tc", season="ts")}
+                coalesce(rolling_windows.off_prior_games_l3, 0) AS off_prior_games_l3,
+                coalesce(rolling_windows.off_prior_games_l8, 0) AS off_prior_games_l8,
+                coalesce(season_windows.off_prior_games_season, 0) AS off_prior_games_season,
+                {_window_columns(_TEAM_WINDOWED_STATS, rolling="rolling_windows", season="season_windows")}
             FROM team_games sched
-            LEFT JOIN expected_qb_by_game eqb ON eqb.game_id = sched.game_id AND eqb.team = sched.team
+            LEFT JOIN expected_qb_by_game expected_qb ON expected_qb.game_id = sched.game_id AND expected_qb.team = sched.team
             LEFT JOIN team_week_injury_reports team_injury_report
               ON team_injury_report.season = sched.season AND team_injury_report.week = sched.week
              AND team_injury_report.team = sched.team
-            ASOF LEFT JOIN team_rolling_cross tc
-              ON tc.team = sched.team AND tc.kickoff_utc < sched.kickoff_utc
-            ASOF LEFT JOIN team_rolling_season ts
-              ON ts.team = sched.team AND ts.season = sched.season AND ts.kickoff_utc < sched.kickoff_utc
+            ASOF LEFT JOIN team_rolling_cross rolling_windows
+              ON rolling_windows.team = sched.team AND rolling_windows.kickoff_utc < sched.kickoff_utc
+            ASOF LEFT JOIN team_rolling_season season_windows
+              ON season_windows.team = sched.team AND season_windows.season = sched.season
+             AND season_windows.kickoff_utc < sched.kickoff_utc
             ASOF LEFT JOIN qb_rolling qb_history
-              ON qb_history.gsis_id = eqb.expected_starting_qb_id AND qb_history.kickoff_utc < sched.kickoff_utc
+              ON qb_history.gsis_id = expected_qb.expected_starting_qb_id AND qb_history.kickoff_utc < sched.kickoff_utc
             WHERE sched.season >= {STRICT_MIN_SEASON}
               AND (sched.is_played OR sched.game_id IN (SELECT game_id FROM rostered_games))
         )
         SELECT
-            oc.*,
-            opp.off_dropbacks_per_game_l8 AS opp_off_dropbacks_per_game_l8,
-            opp.off_sack_rate_suffered_l8 AS opp_off_sack_rate_suffered_l8,
-            opp.off_interception_rate_thrown_l8 AS opp_off_interception_rate_thrown_l8,
-            opp.off_turnovers_per_game_l8 AS opp_off_turnovers_per_game_l8,
-            opp.is_expected_qb_change AS opp_is_expected_qb_change,
-            opp.expected_qb_sack_rate_l8 AS opp_expected_qb_sack_rate_l8,
-            opp.expected_qb_interception_rate_l8 AS opp_expected_qb_interception_rate_l8,
-            CASE WHEN oc.is_played THEN CAST(tg.team_def_sacks AS DOUBLE) END AS target_dst_sacks,
-            CASE WHEN oc.is_played THEN CAST(tg.def_interceptions AS DOUBLE) END AS target_dst_interceptions,
-            CASE WHEN oc.is_played THEN CAST(tg.fumble_recovery_opp AS DOUBLE) END AS target_dst_fumble_recoveries,
-            CASE WHEN oc.is_played THEN CAST(tg.def_safeties AS DOUBLE) END AS target_dst_safeties,
-            CASE WHEN oc.is_played THEN {dst_touchdowns_sql(alias="tg")} END AS target_dst_touchdowns,
-            CASE WHEN oc.is_played THEN CAST(
-                coalesce(tg.def_punt_blocks, 0) + coalesce(tg.def_pat_blocks, 0) + coalesce(tg.def_fg_blocks, 0)
+            team_context.*,
+            opponent_context.off_dropbacks_per_game_l8 AS opp_off_dropbacks_per_game_l8,
+            opponent_context.off_sack_rate_suffered_l8 AS opp_off_sack_rate_suffered_l8,
+            opponent_context.off_interception_rate_thrown_l8 AS opp_off_interception_rate_thrown_l8,
+            opponent_context.off_turnovers_per_game_l8 AS opp_off_turnovers_per_game_l8,
+            opponent_context.is_expected_qb_change AS opp_is_expected_qb_change,
+            opponent_context.expected_qb_sack_rate_l8 AS opp_expected_qb_sack_rate_l8,
+            opponent_context.expected_qb_interception_rate_l8 AS opp_expected_qb_interception_rate_l8,
+            CASE WHEN team_context.is_played THEN CAST(team_stats.team_def_sacks AS DOUBLE) END AS target_dst_sacks,
+            CASE WHEN team_context.is_played THEN CAST(team_stats.def_interceptions AS DOUBLE) END AS target_dst_interceptions,
+            CASE WHEN team_context.is_played THEN CAST(team_stats.fumble_recovery_opp AS DOUBLE) END AS target_dst_fumble_recoveries,
+            CASE WHEN team_context.is_played THEN CAST(team_stats.def_safeties AS DOUBLE) END AS target_dst_safeties,
+            CASE WHEN team_context.is_played THEN {dst_touchdowns_sql(alias="team_stats")} END AS target_dst_touchdowns,
+            CASE WHEN team_context.is_played THEN CAST(
+                coalesce(team_stats.def_punt_blocks, 0) + coalesce(team_stats.def_pat_blocks, 0)
+                + coalesce(team_stats.def_fg_blocks, 0)
                 AS DOUBLE
             ) END AS target_dst_blocked_kicks,
-            CASE WHEN oc.is_played THEN CAST(tg.def_2pt_made AS DOUBLE) END AS target_dst_two_point_returns,
-            CASE WHEN oc.is_played THEN CAST(tg.points_allowed_excluding_offense AS DOUBLE) END
+            CASE WHEN team_context.is_played THEN CAST(team_stats.def_2pt_made AS DOUBLE) END AS target_dst_two_point_returns,
+            CASE WHEN team_context.is_played THEN CAST(team_stats.points_allowed_excluding_offense AS DOUBLE) END
                 AS target_points_allowed_excluding_offense,
-            CASE WHEN oc.is_played THEN {draftkings_dst_points_expr} END AS target_draftkings_dst_points
-        FROM own_context oc
-        LEFT JOIN own_context opp ON opp.game_id = oc.game_id AND opp.team = oc.opponent
-        LEFT JOIN core.team_game tg
-          ON oc.is_played AND tg.game_id = oc.game_id AND tg.team = oc.team
-        ORDER BY oc.game_id, oc.team
+            CASE WHEN team_context.is_played THEN {draftkings_dst_points_expr} END AS target_draftkings_dst_points
+        FROM own_context team_context
+        LEFT JOIN own_context opponent_context
+          ON opponent_context.game_id = team_context.game_id AND opponent_context.team = team_context.opponent
+        LEFT JOIN core.team_game team_stats
+          ON team_context.is_played AND team_stats.game_id = team_context.game_id AND team_stats.team = team_context.team
+        ORDER BY team_context.game_id, team_context.team
     """
     return _write_feature_parquet(connection, query, staged_features_dir / "team_game_features.parquet")
 
@@ -733,11 +745,13 @@ def _build_player_game_features_table(
     team_features_path = staged_features_dir / "team_game_features.parquet"
 
     draftkings_offense_points_expr = offense_points_sql(rules, alias="pg")
-    pass_bonus_threshold = rules.offense.passing_300_yards_bonus.threshold
-    rush_bonus_threshold = rules.offense.rushing_100_yards_bonus.threshold
-    rec_bonus_threshold = rules.offense.receiving_100_yards_bonus.threshold
+    passing_bonus_threshold = rules.offense.passing_300_yards_bonus.threshold
+    rushing_bonus_threshold = rules.offense.rushing_100_yards_bonus.threshold
+    receiving_bonus_threshold = rules.offense.receiving_100_yards_bonus.threshold
 
-    listing_is_candidate = _depth_chart_listing_is_candidate_sql(listing="dc", season="tg.season", week="tg.week")
+    listing_is_candidate = _depth_chart_listing_is_candidate_sql(
+        listing="listing", season="team_game.season", week="team_game.week"
+    )
 
     query = f"""
         WITH team_games AS ({_TEAM_GAMES_SQL}),
@@ -758,81 +772,81 @@ def _build_player_game_features_table(
             FROM team_games
             WHERE is_played
         ),
-        dc_skill AS (
+        depth_chart_skill_players AS (
             SELECT
-                gdc.game_id,
-                gdc.team,
-                gdc.gsis_id,
-                gdc.source_kind AS depth_source_kind,
-                gdc.depth_rank AS slot_depth_rank,
-                gdc.depth_position = 'FB' AS is_listed_fullback,
-                gdc.full_name AS depth_chart_full_name,
+                listing.game_id,
+                listing.team,
+                listing.gsis_id,
+                listing.source_kind AS depth_source_kind,
+                listing.depth_rank AS slot_depth_rank,
+                listing.depth_position = 'FB' AS is_listed_fullback,
+                listing.full_name AS depth_chart_full_name,
                 CASE
-                    WHEN gdc.depth_position = 'QB' THEN 'QB'
-                    WHEN gdc.depth_position IN ('RB', 'FB', 'HB') THEN 'RB'
-                    WHEN gdc.depth_position IN ('WR', 'LWR', 'RWR', 'SWR') THEN 'WR'
-                    WHEN gdc.depth_position = 'TE' THEN 'TE'
+                    WHEN listing.depth_position = 'QB' THEN 'QB'
+                    WHEN listing.depth_position IN ('RB', 'FB', 'HB') THEN 'RB'
+                    WHEN listing.depth_position IN ('WR', 'LWR', 'RWR', 'SWR') THEN 'WR'
+                    WHEN listing.depth_position = 'TE' THEN 'TE'
                 END AS depth_chart_classic_position
-            FROM core.game_depth_chart gdc
-            WHERE gdc.formation = 'Offense'
-              AND gdc.depth_position IN ('QB', 'RB', 'FB', 'HB', 'WR', 'LWR', 'RWR', 'SWR', 'TE')
-              AND gdc.gsis_id IS NOT NULL
+            FROM core.game_depth_chart listing
+            WHERE listing.formation = 'Offense'
+              AND listing.depth_position IN ('QB', 'RB', 'FB', 'HB', 'WR', 'LWR', 'RWR', 'SWR', 'TE')
+              AND listing.gsis_id IS NOT NULL
             QUALIFY row_number() OVER (
-                PARTITION BY gdc.game_id, gdc.team, gdc.gsis_id
-                ORDER BY gdc.depth_rank, gdc.pos_slot, gdc.depth_position
+                PARTITION BY listing.game_id, listing.team, listing.gsis_id
+                ORDER BY listing.depth_rank, listing.pos_slot, listing.depth_position
             ) = 1
         ),
         candidate_keys AS (
-            SELECT tg.game_id, tg.team, pwa.gsis_id
-            FROM rostered_team_games tg
+            SELECT team_game.game_id, team_game.team, availability.gsis_id
+            FROM rostered_team_games team_game
             JOIN roster_team_weeks roster_size
-              ON roster_size.season = tg.season AND roster_size.week = tg.week AND roster_size.team = tg.team
-            JOIN core.player_week_availability pwa
-              ON pwa.season = tg.season AND pwa.week = tg.week AND pwa.team = tg.team
+              ON roster_size.season = team_game.season AND roster_size.week = team_game.week AND roster_size.team = team_game.team
+            JOIN core.player_week_availability availability
+              ON availability.season = team_game.season AND availability.week = team_game.week AND availability.team = team_game.team
             WHERE roster_size.active_roster_size < {_PRESEASON_ACTIVE_ROSTER_SIZE}
-              AND pwa.roster_position IN ('QB', 'RB', 'WR', 'TE')
-              AND pwa.roster_status IN ('ACT', 'INA')
+              AND availability.roster_position IN ('QB', 'RB', 'WR', 'TE')
+              AND availability.roster_status IN ('ACT', 'INA')
             UNION
-            SELECT tg.game_id, tg.team, dc.gsis_id
-            FROM rostered_team_games tg
-            JOIN dc_skill dc
-              ON dc.game_id = tg.game_id AND dc.team = tg.team
-            LEFT JOIN core.player_week_availability pwa
-              ON pwa.season = tg.season AND pwa.week = tg.week
-             AND pwa.team = tg.team AND pwa.gsis_id = dc.gsis_id
+            SELECT team_game.game_id, team_game.team, listing.gsis_id
+            FROM rostered_team_games team_game
+            JOIN depth_chart_skill_players listing
+              ON listing.game_id = team_game.game_id AND listing.team = team_game.team
+            LEFT JOIN core.player_week_availability availability
+              ON availability.season = team_game.season AND availability.week = team_game.week
+             AND availability.team = team_game.team AND availability.gsis_id = listing.gsis_id
             WHERE {listing_is_candidate}
         ),
         candidates_raw AS (
             SELECT
-                tg.game_id,
-                tg.season,
-                tg.week,
-                tg.game_type,
-                tg.gameday,
-                tg.kickoff_utc,
-                tg.team,
-                tg.opponent,
-                tg.is_played,
+                team_game.game_id,
+                team_game.season,
+                team_game.week,
+                team_game.game_type,
+                team_game.gameday,
+                team_game.kickoff_utc,
+                team_game.team,
+                team_game.opponent,
+                team_game.is_played,
                 ck.gsis_id,
                 coalesce(
-                    CASE WHEN pwa.roster_position IN ('QB', 'RB', 'WR', 'TE') THEN pwa.roster_position END,
-                    dc.depth_chart_classic_position
+                    CASE WHEN availability.roster_position IN ('QB', 'RB', 'WR', 'TE') THEN availability.roster_position END,
+                    listing.depth_chart_classic_position
                 ) AS classic_position,
-                coalesce(pwa.roster_status IN ('ACT', 'INA'), false) AS on_active_roster,
-                pwa.report_status,
-                pwa.practice_status,
-                coalesce(pwa.practice_primary_injury = 'Not injury related - resting player', false) AS is_resting_veteran,
-                dc.depth_source_kind,
-                dc.slot_depth_rank,
-                coalesce(dc.is_listed_fullback, false) AS is_listed_fullback,
-                dc.depth_chart_full_name
+                coalesce(availability.roster_status IN ('ACT', 'INA'), false) AS on_active_roster,
+                availability.report_status,
+                availability.practice_status,
+                coalesce(availability.practice_primary_injury = 'Not injury related - resting player', false) AS is_resting_veteran,
+                listing.depth_source_kind,
+                listing.slot_depth_rank,
+                coalesce(listing.is_listed_fullback, false) AS is_listed_fullback,
+                listing.depth_chart_full_name
             FROM candidate_keys ck
-            JOIN team_games tg ON tg.game_id = ck.game_id AND tg.team = ck.team
-            LEFT JOIN core.player_week_availability pwa
-              ON pwa.season = tg.season AND pwa.week = tg.week
-             AND pwa.team = tg.team AND pwa.gsis_id = ck.gsis_id
-            LEFT JOIN dc_skill dc
-              ON dc.game_id = ck.game_id AND dc.team = ck.team AND dc.gsis_id = ck.gsis_id
+            JOIN team_games team_game ON team_game.game_id = ck.game_id AND team_game.team = ck.team
+            LEFT JOIN core.player_week_availability availability
+              ON availability.season = team_game.season AND availability.week = team_game.week
+             AND availability.team = team_game.team AND availability.gsis_id = ck.gsis_id
+            LEFT JOIN depth_chart_skill_players listing
+              ON listing.game_id = ck.game_id AND listing.team = ck.team AND listing.gsis_id = ck.gsis_id
         ),
         redzone_player_plays AS (
             SELECT game_id, gsis_id,
@@ -888,14 +902,14 @@ def _build_player_game_features_table(
                 pg.gsis_id,
                 pg.team,
                 CAST(pg.season AS INTEGER) AS season,
-                atg.kickoff_utc,
+                team_game.kickoff_utc,
                 team_seq.team_played_seq,
                 CASE
                     WHEN pg.roster_position IN ('QB', 'RB', 'WR', 'TE') THEN pg.roster_position
-                    WHEN dc.depth_chart_classic_position IS NOT NULL THEN dc.depth_chart_classic_position
+                    WHEN listing.depth_chart_classic_position IS NOT NULL THEN listing.depth_chart_classic_position
                     ELSE {skill_position_sql("pg.snap_count_position")}
                 END AS played_classic_position,
-                row_number() OVER (PARTITION BY pg.gsis_id ORDER BY atg.kickoff_utc, pg.game_id) AS player_game_seq,
+                row_number() OVER (PARTITION BY pg.gsis_id ORDER BY team_game.kickoff_utc, pg.game_id) AS player_game_seq,
                 CAST(coalesce(pg.offense_snaps, 0) AS DOUBLE) AS offense_snaps,
                 CAST(coalesce(pg.offense_pct, 0.0) AS DOUBLE) AS offense_snap_share,
                 CAST(coalesce(pg.attempts, 0) AS DOUBLE) AS pass_attempts,
@@ -908,7 +922,7 @@ def _build_player_game_features_table(
                 passer.qb_epa AS passing_epa,
                 pg.passing_cpoe AS passing_cpoe,
                 CAST(coalesce(pg.carries, 0) AS DOUBLE) AS carries,
-                CAST(coalesce(pg.carries, 0) AS DOUBLE) / NULLIF(CAST(tg.carries AS DOUBLE), 0.0) AS team_carry_share,
+                CAST(coalesce(pg.carries, 0) AS DOUBLE) / NULLIF(CAST(team_stats.carries AS DOUBLE), 0.0) AS team_carry_share,
                 CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE) AS rushing_yards,
                 CAST(coalesce(pg.rushing_tds, 0) AS DOUBLE) AS rushing_tds,
                 pg.rushing_epa AS rushing_epa,
@@ -917,7 +931,7 @@ def _build_player_game_features_table(
                 CAST(coalesce(pg.receptions, 0) AS DOUBLE) AS receptions,
                 CAST(coalesce(pg.receiving_yards, 0) AS DOUBLE) AS receiving_yards,
                 CAST(pg.air_yards_share AS DOUBLE) AS air_yards_share,
-                CAST(pg.wopr AS DOUBLE) AS wopr,
+                CAST(pg.wopr AS DOUBLE) AS weighted_opportunity_rating,
                 CAST(coalesce(pg.receiving_tds, 0) AS DOUBLE) AS receiving_tds,
                 pg.receiving_epa AS receiving_epa,
                 coalesce(redzone_player.redzone_pass_attempts, 0.0) AS redzone_pass_attempts,
@@ -940,18 +954,20 @@ def _build_player_game_features_table(
                 pg.pfr_rush_yards_after_contact_avg AS pfr_rushing_yards_after_contact_per_carry,
                 pg.pfr_rec_drop_pct AS pfr_receiving_drop_rate,
                 {draftkings_offense_points_expr} AS draftkings_offense_points,
-                CASE WHEN coalesce(pg.passing_yards, 0) >= {pass_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_300_passing_yards,
-                CASE WHEN coalesce(pg.rushing_yards, 0) >= {rush_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_100_rushing_yards,
-                CASE WHEN coalesce(pg.receiving_yards, 0) >= {rec_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_100_receiving_yards
+                CASE WHEN coalesce(pg.passing_yards, 0) >= {passing_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_300_passing_yards,
+                CASE WHEN coalesce(pg.rushing_yards, 0) >= {rushing_bonus_threshold} THEN 1.0 ELSE 0.0 END AS hit_100_rushing_yards,
+                CASE WHEN coalesce(pg.receiving_yards, 0) >= {receiving_bonus_threshold} THEN 1.0 ELSE 0.0 END
+                    AS hit_100_receiving_yards
             FROM core.player_game pg
-            JOIN team_games atg ON atg.game_id = pg.game_id AND atg.team = pg.team
+            JOIN team_games team_game ON team_game.game_id = pg.game_id AND team_game.team = pg.team
             JOIN played_team_seq team_seq ON team_seq.game_id = pg.game_id AND team_seq.team = pg.team
-            LEFT JOIN core.team_game tg ON tg.game_id = pg.game_id AND tg.team = pg.team
+            LEFT JOIN core.team_game team_stats ON team_stats.game_id = pg.game_id AND team_stats.team = pg.team
             LEFT JOIN redzone_player_plays redzone_player ON redzone_player.game_id = pg.game_id AND redzone_player.gsis_id = pg.gsis_id
             LEFT JOIN redzone_team_plays redzone_team ON redzone_team.game_id = pg.game_id AND redzone_team.team = pg.team
             LEFT JOIN dropbacks_by_passer passer ON passer.game_id = pg.game_id AND passer.gsis_id = pg.gsis_id
-            LEFT JOIN dc_skill dc ON dc.game_id = pg.game_id AND dc.team = pg.team AND dc.gsis_id = pg.gsis_id
-            WHERE atg.is_played AND ({_OFFENSIVE_GAME_SQL})
+            LEFT JOIN depth_chart_skill_players listing
+              ON listing.game_id = pg.game_id AND listing.team = pg.team AND listing.gsis_id = pg.gsis_id
+            WHERE team_game.is_played AND ({_OFFENSIVE_GAME_SQL})
         ),
         player_rolling_cross AS (
             SELECT
@@ -969,10 +985,10 @@ def _build_player_game_features_table(
                 w16 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 15 PRECEDING AND CURRENT ROW)
         ),
         candidates_one_per_game AS (
-            SELECT c.*, prc.offense_snap_share_l8 AS prior_offense_snap_share_l8
+            SELECT c.*, rolling_windows.offense_snap_share_l8 AS prior_offense_snap_share_l8
             FROM candidates_raw c
-            ASOF LEFT JOIN player_rolling_cross prc
-              ON prc.gsis_id = c.gsis_id AND prc.kickoff_utc < c.kickoff_utc
+            ASOF LEFT JOIN player_rolling_cross rolling_windows
+              ON rolling_windows.gsis_id = c.gsis_id AND rolling_windows.kickoff_utc < c.kickoff_utc
         ),
         candidates AS (
             SELECT
@@ -995,10 +1011,10 @@ def _build_player_game_features_table(
                 c.game_id,
                 ({_OFFENSIVE_GAME_SQL}) AS played_offense
             FROM candidates c
-            JOIN team_games atg ON atg.game_id = c.game_id AND atg.team = c.team
+            JOIN team_games team_game ON team_game.game_id = c.game_id AND team_game.team = c.team
             LEFT JOIN core.player_game pg
               ON pg.game_id = c.game_id AND pg.gsis_id = c.gsis_id
-            WHERE atg.is_played
+            WHERE team_game.is_played
         ),
         candidate_offense_rolling AS (
             SELECT
@@ -1021,52 +1037,57 @@ def _build_player_game_features_table(
         ),
         target_team_prior_seq AS (
             SELECT
-                tg.game_id,
-                tg.team,
-                tg.season,
-                tg.week,
-                tg.kickoff_utc,
+                team_game.game_id,
+                team_game.team,
+                team_game.season,
+                team_game.week,
+                team_game.kickoff_utc,
                 team_seq.team_played_seq AS last_team_seq
-            FROM rostered_team_games tg
+            FROM rostered_team_games team_game
             ASOF LEFT JOIN played_team_seq team_seq
-              ON team_seq.team = tg.team AND team_seq.kickoff_utc < tg.kickoff_utc
+              ON team_seq.team = team_game.team AND team_seq.kickoff_utc < team_game.kickoff_utc
         ),
         prior_l4_contributors AS (
             SELECT
-                ttps.game_id AS target_game_id,
-                ttps.team,
-                ttps.season,
-                ttps.week,
-                pps.gsis_id,
-                max(pps.played_classic_position) AS contributor_position,
-                sum(coalesce(pps.target_share, 0.0) ORDER BY pps.team_played_seq) / least(ttps.last_team_seq, 4) AS contributor_target_share_l4,
-                sum(coalesce(pps.air_yards_share, 0.0) ORDER BY pps.team_played_seq) / least(ttps.last_team_seq, 4) AS contributor_air_yards_share_l4,
-                sum(coalesce(pps.team_carry_share, 0.0) ORDER BY pps.team_played_seq) / least(ttps.last_team_seq, 4) AS contributor_carry_share_l4,
-                sum(coalesce(pps.offense_snap_share, 0.0) ORDER BY pps.team_played_seq) / least(ttps.last_team_seq, 4) AS contributor_offense_snap_share_l4
-            FROM target_team_prior_seq ttps
-            JOIN player_played_stats pps
-              ON pps.team = ttps.team
-             AND pps.team_played_seq BETWEEN ttps.last_team_seq - 3 AND ttps.last_team_seq
-            WHERE ttps.last_team_seq IS NOT NULL
-            GROUP BY ttps.game_id, ttps.team, ttps.season, ttps.week, ttps.last_team_seq, pps.gsis_id
+                target_game.game_id AS target_game_id,
+                target_game.team,
+                target_game.season,
+                target_game.week,
+                contributor.gsis_id,
+                max(contributor.played_classic_position) AS contributor_position,
+                sum(coalesce(contributor.target_share, 0.0) ORDER BY contributor.team_played_seq)
+                    / least(target_game.last_team_seq, 4) AS contributor_target_share_l4,
+                sum(coalesce(contributor.air_yards_share, 0.0) ORDER BY contributor.team_played_seq)
+                    / least(target_game.last_team_seq, 4) AS contributor_air_yards_share_l4,
+                sum(coalesce(contributor.team_carry_share, 0.0) ORDER BY contributor.team_played_seq)
+                    / least(target_game.last_team_seq, 4) AS contributor_carry_share_l4,
+                sum(coalesce(contributor.offense_snap_share, 0.0) ORDER BY contributor.team_played_seq)
+                    / least(target_game.last_team_seq, 4) AS contributor_offense_snap_share_l4
+            FROM target_team_prior_seq target_game
+            JOIN player_played_stats contributor
+              ON contributor.team = target_game.team
+             AND contributor.team_played_seq BETWEEN target_game.last_team_seq - 3 AND target_game.last_team_seq
+            WHERE target_game.last_team_seq IS NOT NULL
+            GROUP BY target_game.game_id, target_game.team, target_game.season, target_game.week,
+                     target_game.last_team_seq, contributor.gsis_id
         ),
         absent_l4_contributors AS (
             SELECT
-                plc.target_game_id AS game_id,
-                plc.team,
-                plc.gsis_id AS absent_gsis_id,
-                plc.contributor_position,
-                plc.contributor_target_share_l4,
-                plc.contributor_air_yards_share_l4,
-                plc.contributor_carry_share_l4,
-                plc.contributor_offense_snap_share_l4
-            FROM prior_l4_contributors plc
-            LEFT JOIN core.player_week_availability pwa
-              ON pwa.season = plc.season AND pwa.week = plc.week
-             AND pwa.team = plc.team AND pwa.gsis_id = plc.gsis_id
-            WHERE pwa.gsis_id IS NULL
-               OR coalesce(pwa.report_status, '') IN ('Out', 'Doubtful')
-               OR pwa.roster_status NOT IN ('ACT', 'INA')
+                contributor.target_game_id AS game_id,
+                contributor.team,
+                contributor.gsis_id AS absent_gsis_id,
+                contributor.contributor_position,
+                contributor.contributor_target_share_l4,
+                contributor.contributor_air_yards_share_l4,
+                contributor.contributor_carry_share_l4,
+                contributor.contributor_offense_snap_share_l4
+            FROM prior_l4_contributors contributor
+            LEFT JOIN core.player_week_availability availability
+              ON availability.season = contributor.season AND availability.week = contributor.week
+             AND availability.team = contributor.team AND availability.gsis_id = contributor.gsis_id
+            WHERE availability.gsis_id IS NULL
+               OR coalesce(availability.report_status, '') IN ('Out', 'Doubtful')
+               OR availability.roster_status NOT IN ('ACT', 'INA')
         ),
         position_snap_totals AS (
             SELECT
@@ -1082,17 +1103,20 @@ def _build_player_game_features_table(
             SELECT
                 c.game_id,
                 c.gsis_id,
-                coalesce(sum(ac.contributor_target_share_l4 ORDER BY ac.absent_gsis_id) FILTER (WHERE ac.absent_gsis_id != c.gsis_id), 0.0)
-                    AS team_vacated_target_share_l4,
-                coalesce(sum(ac.contributor_air_yards_share_l4 ORDER BY ac.absent_gsis_id) FILTER (WHERE ac.absent_gsis_id != c.gsis_id), 0.0)
-                    AS team_vacated_air_yards_share_l4,
-                coalesce(sum(ac.contributor_carry_share_l4 ORDER BY ac.absent_gsis_id) FILTER (WHERE ac.absent_gsis_id != c.gsis_id), 0.0)
-                    AS team_vacated_carry_share_l4,
-                coalesce(sum(ac.contributor_offense_snap_share_l4 ORDER BY ac.absent_gsis_id) FILTER (
-                    WHERE ac.absent_gsis_id != c.gsis_id AND ac.contributor_position = c.classic_position
-                ) / NULLIF(max(position_snaps.position_offense_snap_share_l4), 0), 0.0) AS same_position_vacated_snap_share_l4
+                coalesce(sum(absent_contributor.contributor_target_share_l4 ORDER BY absent_contributor.absent_gsis_id)
+                    FILTER (WHERE absent_contributor.absent_gsis_id != c.gsis_id), 0.0) AS team_vacated_target_share_l4,
+                coalesce(sum(absent_contributor.contributor_air_yards_share_l4 ORDER BY absent_contributor.absent_gsis_id)
+                    FILTER (WHERE absent_contributor.absent_gsis_id != c.gsis_id), 0.0) AS team_vacated_air_yards_share_l4,
+                coalesce(sum(absent_contributor.contributor_carry_share_l4 ORDER BY absent_contributor.absent_gsis_id)
+                    FILTER (WHERE absent_contributor.absent_gsis_id != c.gsis_id), 0.0) AS team_vacated_carry_share_l4,
+                coalesce(sum(absent_contributor.contributor_offense_snap_share_l4 ORDER BY absent_contributor.absent_gsis_id)
+                    FILTER (
+                        WHERE absent_contributor.absent_gsis_id != c.gsis_id
+                          AND absent_contributor.contributor_position = c.classic_position
+                    ) / NULLIF(max(position_snaps.position_offense_snap_share_l4), 0), 0.0) AS same_position_vacated_snap_share_l4
             FROM candidates c
-            LEFT JOIN absent_l4_contributors ac ON ac.game_id = c.game_id AND ac.team = c.team
+            LEFT JOIN absent_l4_contributors absent_contributor
+              ON absent_contributor.game_id = c.game_id AND absent_contributor.team = c.team
             LEFT JOIN position_snap_totals position_snaps
               ON position_snaps.game_id = c.game_id AND position_snaps.team = c.team
              AND position_snaps.contributor_position = c.classic_position
@@ -1118,61 +1142,62 @@ def _build_player_game_features_table(
             c.report_status,
             c.practice_status,
             c.is_resting_veteran,
-            tf.injury_report_has_game_statuses,
+            team_row.injury_report_has_game_statuses,
             c.depth_source_kind,
             c.position_order_rank,
             c.slot_depth_rank IS NOT NULL
                 AND c.position_order_rank <= {_listed_starters_at_position_sql("c.classic_position")}
                 AS is_listed_starter,
-            coalesce(tf.expected_starting_qb_id = c.gsis_id, false) AS is_expected_starting_qb,
+            coalesce(team_row.expected_starting_qb_id = c.gsis_id, false) AS is_expected_starting_qb,
             c.higher_ranked_teammate_out_or_doubtful,
             CASE
-                WHEN prc.last_played_team = c.team AND ttps.last_team_seq IS NOT NULL AND prc.last_played_team_seq IS NOT NULL
-                THEN CAST(greatest(ttps.last_team_seq - prc.last_played_team_seq, 0) AS INTEGER)
+                WHEN rolling_windows.last_played_team = c.team AND target_game.last_team_seq IS NOT NULL
+                 AND rolling_windows.last_played_team_seq IS NOT NULL
+                THEN CAST(greatest(target_game.last_team_seq - rolling_windows.last_played_team_seq, 0) AS INTEGER)
                 ELSE 0
             END AS consecutive_team_games_missed,
-            coalesce(vac.team_vacated_target_share_l4, 0.0) AS team_vacated_target_share_l4,
-            coalesce(vac.team_vacated_air_yards_share_l4, 0.0) AS team_vacated_air_yards_share_l4,
-            coalesce(vac.team_vacated_carry_share_l4, 0.0) AS team_vacated_carry_share_l4,
-            coalesce(vac.same_position_vacated_snap_share_l4, 0.0) AS same_position_vacated_snap_share_l4,
-            coalesce(prc.prior_offense_games_l3, 0) AS prior_offense_games_l3,
-            coalesce(prc.prior_offense_games_l8, 0) AS prior_offense_games_l8,
-            coalesce(prs.prior_offense_games_season, 0) AS prior_offense_games_season,
+            coalesce(vacated.team_vacated_target_share_l4, 0.0) AS team_vacated_target_share_l4,
+            coalesce(vacated.team_vacated_air_yards_share_l4, 0.0) AS team_vacated_air_yards_share_l4,
+            coalesce(vacated.team_vacated_carry_share_l4, 0.0) AS team_vacated_carry_share_l4,
+            coalesce(vacated.same_position_vacated_snap_share_l4, 0.0) AS same_position_vacated_snap_share_l4,
+            coalesce(rolling_windows.prior_offense_games_l3, 0) AS prior_offense_games_l3,
+            coalesce(rolling_windows.prior_offense_games_l8, 0) AS prior_offense_games_l8,
+            coalesce(season_windows.prior_offense_games_season, 0) AS prior_offense_games_season,
             offense_rate.prior_candidate_played_offense_rate_l8,
-            {_window_columns(_PLAYER_WINDOWED_STATS, rolling="prc", season="prs")},
-            tf.is_designated_home,
-            tf.is_neutral_site,
-            tf.is_division_game,
-            tf.roof_type,
-            tf.surface,
-            tf.team_rest_days,
-            tf.rest_days_advantage,
-            tf.favored_by,
-            tf.total_line,
-            tf.team_implied_total,
-            tf.opponent_implied_total,
-            tf.team_vig_free_win_probability,
-            tf.is_expected_qb_change,
-            tf.expected_qb_pass_epa_per_dropback_l8,
-            tf.off_plays_per_game_l8 AS team_off_plays_per_game_l8,
-            tf.off_neutral_pass_rate_l8 AS team_off_neutral_pass_rate_l8,
-            tf.off_pass_epa_per_dropback_l8 AS team_off_pass_epa_per_dropback_l8,
-            opp_tf.def_epa_per_play_allowed_l8 AS opp_def_epa_per_play_allowed_l8,
-            opp_tf.def_pass_epa_allowed_per_dropback_l8 AS opp_def_pass_epa_allowed_per_dropback_l8,
-            opp_tf.def_rush_epa_allowed_per_carry_l8 AS opp_def_rush_epa_allowed_per_carry_l8,
-            opp_tf.def_sack_rate_forced_l8 AS opp_def_sack_rate_forced_l8,
+            {_window_columns(_PLAYER_WINDOWED_STATS, rolling="rolling_windows", season="season_windows")},
+            team_row.is_designated_home,
+            team_row.is_neutral_site,
+            team_row.is_division_game,
+            team_row.roof_type,
+            team_row.surface,
+            team_row.team_rest_days,
+            team_row.rest_days_advantage,
+            team_row.favored_by,
+            team_row.total_line,
+            team_row.team_implied_total,
+            team_row.opponent_implied_total,
+            team_row.team_vig_free_win_probability,
+            team_row.is_expected_qb_change,
+            team_row.expected_qb_pass_epa_per_dropback_l8,
+            team_row.off_plays_per_game_l8 AS team_off_plays_per_game_l8,
+            team_row.off_neutral_pass_rate_l8 AS team_off_neutral_pass_rate_l8,
+            team_row.off_pass_epa_per_dropback_l8 AS team_off_pass_epa_per_dropback_l8,
+            opponent_row.def_epa_per_play_allowed_l8 AS opp_def_epa_per_play_allowed_l8,
+            opponent_row.def_pass_epa_allowed_per_dropback_l8 AS opp_def_pass_epa_allowed_per_dropback_l8,
+            opponent_row.def_rush_epa_allowed_per_carry_l8 AS opp_def_rush_epa_allowed_per_carry_l8,
+            opponent_row.def_sack_rate_forced_l8 AS opp_def_sack_rate_forced_l8,
             CASE c.classic_position
-                WHEN 'QB' THEN opp_tf.def_qb_draftkings_points_allowed_per_game_l8
-                WHEN 'RB' THEN opp_tf.def_rb_draftkings_points_allowed_per_game_l8
-                WHEN 'WR' THEN opp_tf.def_wr_draftkings_points_allowed_per_game_l8
-                WHEN 'TE' THEN opp_tf.def_te_draftkings_points_allowed_per_game_l8
+                WHEN 'QB' THEN opponent_row.def_qb_draftkings_points_allowed_per_game_l8
+                WHEN 'RB' THEN opponent_row.def_rb_draftkings_points_allowed_per_game_l8
+                WHEN 'WR' THEN opponent_row.def_wr_draftkings_points_allowed_per_game_l8
+                WHEN 'TE' THEN opponent_row.def_te_draftkings_points_allowed_per_game_l8
             END AS opp_def_same_position_draftkings_points_allowed_per_game_l8,
             CASE c.classic_position
-                WHEN 'RB' THEN opp_tf.def_rb_targets_allowed_per_game_l8
-                WHEN 'WR' THEN opp_tf.def_wr_targets_allowed_per_game_l8
-                WHEN 'TE' THEN opp_tf.def_te_targets_allowed_per_game_l8
+                WHEN 'RB' THEN opponent_row.def_rb_targets_allowed_per_game_l8
+                WHEN 'WR' THEN opponent_row.def_wr_targets_allowed_per_game_l8
+                WHEN 'TE' THEN opponent_row.def_te_targets_allowed_per_game_l8
             END AS opp_def_same_position_targets_allowed_per_game_l8,
-            opp_tf.def_rb_rushing_yards_allowed_per_game_l8 AS opp_def_rb_rushing_yards_allowed_per_game_l8,
+            opponent_row.def_rb_rushing_yards_allowed_per_game_l8 AS opp_def_rb_rushing_yards_allowed_per_game_l8,
             CASE WHEN c.is_played THEN (pg.gsis_id IS NOT NULL) END AS in_player_game,
             CASE WHEN c.is_played THEN (coalesce(pg.offense_snaps, 0) > 0) END AS target_played_offense_snap,
             CASE WHEN c.is_played THEN CAST(coalesce(pg.offense_snaps, 0) AS DOUBLE) END AS target_offense_snaps,
@@ -1200,29 +1225,29 @@ def _build_player_game_features_table(
                 coalesce(pg.special_teams_tds, 0) + coalesce(pg.offensive_fumble_recovery_tds, 0)
                 AS DOUBLE
             ) END AS target_return_and_offensive_fumble_recovery_tds,
-            CASE WHEN c.is_played THEN coalesce(pg.passing_yards, 0) >= {pass_bonus_threshold} END
+            CASE WHEN c.is_played THEN coalesce(pg.passing_yards, 0) >= {passing_bonus_threshold} END
                 AS target_hit_300_passing_yards,
-            CASE WHEN c.is_played THEN coalesce(pg.rushing_yards, 0) >= {rush_bonus_threshold} END
+            CASE WHEN c.is_played THEN coalesce(pg.rushing_yards, 0) >= {rushing_bonus_threshold} END
                 AS target_hit_100_rushing_yards,
-            CASE WHEN c.is_played THEN coalesce(pg.receiving_yards, 0) >= {rec_bonus_threshold} END
+            CASE WHEN c.is_played THEN coalesce(pg.receiving_yards, 0) >= {receiving_bonus_threshold} END
                 AS target_hit_100_receiving_yards,
             CASE WHEN c.is_played THEN {draftkings_offense_points_expr} END AS target_draftkings_offense_points
         FROM candidates c
         LEFT JOIN core.player p ON p.gsis_id = c.gsis_id
-        LEFT JOIN read_parquet('{sql_path(team_features_path)}') tf
-          ON tf.game_id = c.game_id AND tf.team = c.team
-        LEFT JOIN read_parquet('{sql_path(team_features_path)}') opp_tf
-          ON opp_tf.game_id = c.game_id AND opp_tf.team = c.opponent
-        LEFT JOIN target_team_prior_seq ttps
-          ON ttps.game_id = c.game_id AND ttps.team = c.team
-        ASOF LEFT JOIN player_rolling_cross prc
-          ON prc.gsis_id = c.gsis_id AND prc.kickoff_utc < c.kickoff_utc
-        ASOF LEFT JOIN player_rolling_season prs
-          ON prs.gsis_id = c.gsis_id AND prs.season = c.season AND prs.kickoff_utc < c.kickoff_utc
+        LEFT JOIN read_parquet('{sql_path(team_features_path)}') team_row
+          ON team_row.game_id = c.game_id AND team_row.team = c.team
+        LEFT JOIN read_parquet('{sql_path(team_features_path)}') opponent_row
+          ON opponent_row.game_id = c.game_id AND opponent_row.team = c.opponent
+        LEFT JOIN target_team_prior_seq target_game
+          ON target_game.game_id = c.game_id AND target_game.team = c.team
+        ASOF LEFT JOIN player_rolling_cross rolling_windows
+          ON rolling_windows.gsis_id = c.gsis_id AND rolling_windows.kickoff_utc < c.kickoff_utc
+        ASOF LEFT JOIN player_rolling_season season_windows
+          ON season_windows.gsis_id = c.gsis_id AND season_windows.season = c.season AND season_windows.kickoff_utc < c.kickoff_utc
         ASOF LEFT JOIN candidate_offense_rolling offense_rate
           ON offense_rate.gsis_id = c.gsis_id AND offense_rate.kickoff_utc < c.kickoff_utc
-        LEFT JOIN vacated_by_candidate vac
-          ON vac.game_id = c.game_id AND vac.gsis_id = c.gsis_id
+        LEFT JOIN vacated_by_candidate vacated
+          ON vacated.game_id = c.game_id AND vacated.gsis_id = c.gsis_id
         LEFT JOIN core.player_game pg
           ON c.is_played AND pg.game_id = c.game_id AND pg.gsis_id = c.gsis_id
         ORDER BY c.game_id, c.gsis_id
@@ -2039,21 +2064,23 @@ def build_feature_validation_checks(
     team_features = sql_path(features_dir / "team_game_features.parquet")
     player_features = sql_path(features_dir / "player_game_features.parquet")
 
-    dk_rules = load_draftkings_rules()
-    dk_off_pg_sql = offense_points_sql(dk_rules, alias="pg")
+    draftkings_rules = load_draftkings_rules()
+    draftkings_offense_points_expr = offense_points_sql(draftkings_rules, alias="pg")
 
-    tf_cols = _parquet_column_types(connection, team_features)
-    pf_cols = _parquet_column_types(connection, player_features)
+    team_column_types = _parquet_column_types(connection, team_features)
+    player_column_types = _parquet_column_types(connection, player_features)
     float_columns_and_their_ranges = " UNION ALL ".join(
         _float_columns_and_their_ranges_sql(table_name, table_path, column_types)
         for table_name, table_path, column_types in (
-            ("team_game_features", team_features, tf_cols),
-            ("player_game_features", player_features, pf_cols),
+            ("team_game_features", team_features, team_column_types),
+            ("player_game_features", player_features, player_column_types),
         )
     )
     fraction_words = ", ".join(_WORDS_OF_A_FRACTION[:-1]) + f" or {_WORDS_OF_A_FRACTION[-1]}"
-    tf_per_game = [col for col in tf_cols if "_per_game_" in col]
-    unsteady_per_game_sql = ", ".join(f"'{col}'" for col in sorted(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN))
+    team_per_game_columns = [column for column in team_column_types if "_per_game_" in column]
+    unsteady_per_game_sql = ", ".join(
+        f"'{column}'" for column in sorted(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN)
+    )
     per_game_league_mean_ratios = f"""
         WITH team_rows AS (
             SELECT *,
@@ -2068,7 +2095,7 @@ def build_feature_validation_checks(
                    min(games_played_earlier_this_season) AS fewest_games_played_earlier,
                    max(games_played_earlier_this_season) AS most_games_played_earlier,
                    bool_or(is_played) AS a_game_was_played,
-                   {", ".join(f'avg("{col}") AS "{col}"' for col in tf_per_game)}
+                   {", ".join(f'avg("{column}") AS "{column}"' for column in team_per_game_columns)}
             FROM team_rows
             GROUP BY season, week
             HAVING count(*) >= 20
@@ -2101,10 +2128,13 @@ def build_feature_validation_checks(
     """
 
     forbidden_found = sorted(
-        f"{table_name}.{col}"
-        for table_name, cols in (("team_game_features", tf_cols), ("player_game_features", pf_cols))
-        for col in cols
-        if col in _FORBIDDEN_FEATURE_COLUMNS
+        f"{table_name}.{column}"
+        for table_name, columns in (
+            ("team_game_features", team_column_types),
+            ("player_game_features", player_column_types),
+        )
+        for column in columns
+        if column in _FORBIDDEN_FEATURE_COLUMNS
     )
     forbidden_sql = (
         " UNION ALL ".join(f"SELECT '{item}' AS forbidden_column" for item in forbidden_found)
@@ -2147,15 +2177,16 @@ def build_feature_validation_checks(
                 "them have on_active_roster false and an offensive snap (core.player_game.offense_snaps > 0)"
             ),
             query=f"""
-                SELECT pf.season, count(*) AS played_rows,
-                       count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false))
+                SELECT player_row.season, count(*) AS played_rows,
+                       count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(player_row.on_active_roster, false))
                            AS snap_takers_off_the_active_roster
-                FROM read_parquet('{player_features}') pf
+                FROM read_parquet('{player_features}') player_row
                 LEFT JOIN core.player_game pg USING (game_id, gsis_id)
-                WHERE pf.is_played
-                GROUP BY pf.season
+                WHERE player_row.is_played
+                GROUP BY player_row.season
                 HAVING count(*) >= 600
-                   AND count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(pf.on_active_roster, false)) > 0.005 * count(*)
+                   AND count(*) FILTER (WHERE pg.offense_snaps > 0 AND NOT coalesce(player_row.on_active_roster, false))
+                       > 0.005 * count(*)
             """,
         ),
         DataCheck(
@@ -2196,12 +2227,12 @@ def build_feature_validation_checks(
             ),
             query=f"""
                 SELECT coalesce(g.stadium_id, g.stadium) AS venue, count(*) AS team_rows,
-                       list(DISTINCT coalesce(tf.roof_type, 'empty') ORDER BY coalesce(tf.roof_type, 'empty'))
+                       list(DISTINCT coalesce(team_row.roof_type, 'empty') ORDER BY coalesce(team_row.roof_type, 'empty'))
                            AS roof_types
-                FROM read_parquet('{team_features}') tf
+                FROM read_parquet('{team_features}') team_row
                 JOIN core.game g USING (game_id)
                 GROUP BY venue
-                HAVING count(DISTINCT tf.roof_type) != 1 OR count(tf.roof_type) < count(*)
+                HAVING count(DISTINCT team_row.roof_type) != 1 OR count(team_row.roof_type) < count(*)
                 ORDER BY venue
             """,
         ),
@@ -2350,30 +2381,32 @@ def build_feature_validation_checks(
             """,
         ),
         DataCheck(
-            name="features_candidate_recall_of_dk_points",
+            name="features_candidate_recall_of_draftkings_points",
             severity="error",
             description="Per season with >= 100 played skill rows, player_game_features captures >= 99.8% (2016) and >= 99.95% (2017+) of realized skill DraftKings points",
             query=f"""
-                WITH pg_skill AS (
-                    SELECT pg.season, pg.game_id, pg.gsis_id, {dk_off_pg_sql} AS dk_pts
+                WITH skill_player_games AS (
+                    SELECT pg.season, pg.game_id, pg.gsis_id, {draftkings_offense_points_expr} AS draftkings_points
                     FROM core.player_game pg
                     WHERE pg.season >= {STRICT_MIN_SEASON}
                       AND pg.roster_position IN ('QB', 'RB', 'WR', 'TE')
                 ),
                 by_season AS (
-                    SELECT p.season,
+                    SELECT skill_game.season,
                            count(*) AS skill_rows,
-                           sum(p.dk_pts) AS total_pts,
-                           sum(p.dk_pts) FILTER (WHERE pf.gsis_id IS NOT NULL) AS captured_pts
-                    FROM pg_skill p
-                    LEFT JOIN read_parquet('{player_features}') pf USING (game_id, gsis_id)
-                    GROUP BY p.season
+                           sum(skill_game.draftkings_points) AS total_points,
+                           sum(skill_game.draftkings_points) FILTER (WHERE player_row.gsis_id IS NOT NULL)
+                               AS captured_points
+                    FROM skill_player_games skill_game
+                    LEFT JOIN read_parquet('{player_features}') player_row USING (game_id, gsis_id)
+                    GROUP BY skill_game.season
                 )
-                SELECT season, skill_rows, round(total_pts, 2) AS total_pts, round(captured_pts, 2) AS captured_pts
+                SELECT season, skill_rows, round(total_points, 2) AS total_points,
+                       round(captured_points, 2) AS captured_points
                 FROM by_season
                 WHERE skill_rows >= 100
-                  AND total_pts > 0
-                  AND captured_pts / total_pts < CASE WHEN season = 2016 THEN 0.998 ELSE 0.9995 END
+                  AND total_points > 0
+                  AND captured_points / total_points < CASE WHEN season = 2016 THEN 0.998 ELSE 0.9995 END
             """,
         ),
         DataCheck(
@@ -2410,7 +2443,7 @@ def build_feature_validation_checks(
                 "of them"
             ),
             query=f"""
-                SELECT 'team_wk5_nulls' AS scope, season, count(*) AS rows_checked,
+                SELECT 'team rows from week 5' AS scope, season, count(*) AS rows_checked,
                        count(*) FILTER (
                            WHERE off_plays_per_game_l8 IS NULL OR def_draftkings_dst_points_per_game_l8 IS NULL
                        ) AS missing_rows
@@ -2419,7 +2452,7 @@ def build_feature_validation_checks(
                 GROUP BY season
                 HAVING count(*) >= 200 AND missing_rows > 0
                 UNION ALL
-                SELECT 'starter_wk5_nulls', season, count(*),
+                SELECT 'listed starter rows from week 5', season, count(*),
                        count(*) FILTER (WHERE offense_snap_share_l8 IS NULL OR draftkings_offense_points_l8 IS NULL)
                 FROM read_parquet('{player_features}')
                 WHERE week >= 5 AND is_played AND is_listed_starter AND on_active_roster
@@ -2460,7 +2493,7 @@ def build_feature_validation_checks(
                 "that fail, with their columns that differ"
             ),
             query=_windows_holding_the_same_games_differ_sql(
-                team_features, list(tf_cols), player_features, list(pf_cols)
+                team_features, list(team_column_types), player_features, list(player_column_types)
             ),
         ),
         DataCheck(
@@ -2511,15 +2544,15 @@ def build_feature_validation_checks(
                     WHERE is_played
                 ),
                 team_game_starters AS (
-                    SELECT tg.depth_source_kind, lineup.classic_position, lineup.starters_listed,
-                           lineup.least_share_among_snap_leaders, tg.game_id, tg.team,
+                    SELECT team_game.depth_source_kind, lineup.classic_position, lineup.starters_listed,
+                           lineup.least_share_among_snap_leaders, team_game.game_id, team_game.team,
                            count(*) FILTER (WHERE c.is_listed_starter) AS listed_starters,
                            count(*) FILTER (WHERE c.is_listed_starter AND c.snap_rank <= lineup.starters_listed)
                                AS listed_starters_among_snap_leaders
-                    FROM charted_team_games tg
+                    FROM charted_team_games team_game
                     CROSS JOIN lineup
                     LEFT JOIN candidates_by_snaps c
-                      ON c.game_id = tg.game_id AND c.team = tg.team AND c.classic_position = lineup.classic_position
+                      ON c.game_id = team_game.game_id AND c.team = team_game.team AND c.classic_position = lineup.classic_position
                     GROUP BY ALL
                 )
                 SELECT depth_source_kind, classic_position, count(*) AS played_team_games,
@@ -2615,12 +2648,12 @@ def build_feature_validation_checks(
             description="expected_starting_qb_id matches the actual starter in >= 88% of played team-games (>= 200 games), and in at most 60% of the 2016-2024 team-games whose starter differs from the team's previous game that season (>= 100 games), of which a pick made before kickoff gets about half",
             query=f"""
                 WITH played_qbs AS (
-                    SELECT tf.game_id, tf.season, tf.week, tf.team, tf.kickoff_utc,
-                           tf.expected_starting_qb_id,
-                           CASE WHEN tf.is_designated_home THEN g.home_qb_id ELSE g.away_qb_id END AS actual_qb_id
-                    FROM read_parquet('{team_features}') tf
+                    SELECT team_row.game_id, team_row.season, team_row.week, team_row.team, team_row.kickoff_utc,
+                           team_row.expected_starting_qb_id,
+                           CASE WHEN team_row.is_designated_home THEN g.home_qb_id ELSE g.away_qb_id END AS actual_qb_id
+                    FROM read_parquet('{team_features}') team_row
                     JOIN core.game g USING (game_id)
-                    WHERE tf.is_played
+                    WHERE team_row.is_played
                 ),
                 with_prev AS (
                     SELECT *,
@@ -2653,11 +2686,11 @@ def build_feature_validation_checks(
                     WHERE is_expected_starting_qb
                     GROUP BY game_id, team
                 )
-                SELECT game_id, team, tf.expected_starting_qb_id, f.flagged_gsis_ids
-                FROM read_parquet('{team_features}') tf
+                SELECT game_id, team, team_row.expected_starting_qb_id, f.flagged_gsis_ids
+                FROM read_parquet('{team_features}') team_row
                 FULL OUTER JOIN flagged f USING (game_id, team)
                 WHERE f.flagged_gsis_ids IS DISTINCT FROM
-                      CASE WHEN tf.expected_starting_qb_id IS NOT NULL THEN [tf.expected_starting_qb_id] END
+                      CASE WHEN team_row.expected_starting_qb_id IS NOT NULL THEN [team_row.expected_starting_qb_id] END
                 ORDER BY game_id, team
             """,
         ),

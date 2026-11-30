@@ -2083,18 +2083,18 @@ def test_the_pass_rate_over_expected_adds_up_the_plays_of_the_last_8_games(leagu
 
 
 def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiweek_build: LakeStore):
-    pf = read_features(multiweek_build, "player_game_features")
-    kc_rb2_wk2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-KCRB2")).row(
-        0, named=True
-    )
+    player_features = read_features(multiweek_build, "player_game_features")
+    kc_rb2_wk2 = player_features.filter(
+        (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-KCRB2")
+    ).row(0, named=True)
     assert kc_rb2_wk2["team_vacated_carry_share_l4"] > 0.8
 
-    buf_wr1_wk2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-BUFWR1")).row(
-        0, named=True
-    )
+    buf_wr1_wk2 = player_features.filter(
+        (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-BUFWR1")
+    ).row(0, named=True)
     assert buf_wr1_wk2["is_resting_veteran"] is True
 
-    playoff_game = pf.filter(pl.col("game_id") == "2025_19_BUF_KC")
+    playoff_game = player_features.filter(pl.col("game_id") == "2025_19_BUF_KC")
     assert playoff_game.height > 0
     assert set(playoff_game["game_type"].to_list()) == {"WC"}
     assert playoff_game["target_draftkings_offense_points"].null_count() == playoff_game.height
@@ -2111,11 +2111,11 @@ def test_quarterback_traded_before_his_old_team_redraws_its_chart_is_not_its_exp
     assert build_core_tables(multiweek_lake).published
     assert build_feature_tables(multiweek_lake).published
 
-    tf = pl.read_parquet(multiweek_lake.features_dir / "team_game_features.parquet")
-    pf = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
+    team_features = pl.read_parquet(multiweek_lake.features_dir / "team_game_features.parquet")
+    player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
     buf_game = (pl.col("game_id") == "2025_19_BUF_KC") & (pl.col("team") == "BUF")
-    assert tf.filter(buf_game)["expected_starting_qb_id"].to_list() == ["00-BUFQB2"]
-    assert pf.filter(buf_game & pl.col("is_expected_starting_qb"))["gsis_id"].to_list() == ["00-BUFQB2"]
+    assert team_features.filter(buf_game)["expected_starting_qb_id"].to_list() == ["00-BUFQB2"]
+    assert player_features.filter(buf_game & pl.col("is_expected_starting_qb"))["gsis_id"].to_list() == ["00-BUFQB2"]
 
 
 def test_team_whose_charted_quarterbacks_are_all_on_reserve_has_no_expected_starter(multiweek_lake: LakeStore):
@@ -2127,11 +2127,11 @@ def test_team_whose_charted_quarterbacks_are_all_on_reserve_has_no_expected_star
     assert build_core_tables(multiweek_lake).published
     assert build_feature_tables(multiweek_lake).published
 
-    tf = pl.read_parquet(multiweek_lake.features_dir / "team_game_features.parquet")
-    pf = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
+    team_features = pl.read_parquet(multiweek_lake.features_dir / "team_game_features.parquet")
+    player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
     buf_game = (pl.col("game_id") == "2025_19_BUF_KC") & (pl.col("team") == "BUF")
-    assert tf.filter(buf_game)["expected_starting_qb_id"].to_list() == [None]
-    assert pf.filter(buf_game & pl.col("is_expected_starting_qb")).height == 0
+    assert team_features.filter(buf_game)["expected_starting_qb_id"].to_list() == [None]
+    assert player_features.filter(buf_game & pl.col("is_expected_starting_qb")).height == 0
 
 
 def test_fullback_listed_beside_the_halfback_ranks_behind_him(multiweek_lake: LakeStore):
@@ -2150,8 +2150,8 @@ def test_fullback_listed_beside_the_halfback_ranks_behind_him(multiweek_lake: La
     assert build_core_tables(multiweek_lake).published
     assert build_feature_tables(multiweek_lake).published
 
-    pf = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
-    kc_rbs = pf.filter(
+    player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
+    kc_rbs = player_features.filter(
         (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC") & (pl.col("classic_position") == "RB")
     ).sort("position_order_rank")
     assert kc_rbs.select("gsis_id", "is_listed_starter", "higher_ranked_teammate_out_or_doubtful").rows() == [
@@ -2192,8 +2192,8 @@ def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_b
     assert build_core_tables(multiweek_lake).published
     assert build_feature_tables(multiweek_lake).published
 
-    pf = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
-    kc_wrs = pf.filter(
+    player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
+    kc_wrs = player_features.filter(
         (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC") & (pl.col("classic_position") == "WR")
     ).sort("position_order_rank")
     assert kc_wrs["gsis_id"].to_list() == ["00-KCWR2", "00-KCWR1"]
@@ -2250,10 +2250,10 @@ def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(m
     assert build_core_tables(multiweek_lake).published
     assert build_feature_tables(multiweek_lake).published
 
-    pf = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
-    kc_qb1_wk3 = pf.filter((pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCQB1")).row(
-        0, named=True
-    )
+    player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
+    kc_qb1_wk3 = player_features.filter(
+        (pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCQB1")
+    ).row(0, named=True)
     assert kc_qb1_wk3["prior_games_with_expected_fantasy_points_l8"] == 1
     assert kc_qb1_wk3["fantasy_points_over_expected_l8"] == pytest.approx(19.0 + 0.04 - 18.5)
 
