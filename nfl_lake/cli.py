@@ -578,7 +578,7 @@ def _cmd_verify(args: argparse.Namespace) -> None:
             checked_file_count += core_checked_count
             errors.extend(core_errors)
             if not errors:
-                feat_checked_count, feat_errors = verify_feature_tables(target_lake, deep=args.deep)
+                feat_checked_count, feat_errors = verify_feature_tables(target_lake, deep=args.deep, snapshot=True)
                 checked_file_count += feat_checked_count
                 errors.extend(feat_errors)
         elif args.datasets is not None and (target_lake.core_dir.exists() or target_lake.features_dir.exists()):
