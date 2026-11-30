@@ -98,8 +98,7 @@ def hash_core_code(package_dir: Path = _PACKAGE_DIR) -> str:
     """One SHA-256 over what a core build runs, the same in every checkout of the same code: the modules but
     `features.py`, and the DraftKings rules in `catalog/draftkings.yml`, with which its checks score the core tables.
 
-    Editing `features.py` leaves core current, and so does editing `catalog/datasets.yml`: it reaches the core only
-    through the clean files it changes, and `core_state.json` records each of those.
+    Editing `features.py` or `catalog/datasets.yml` leaves core current.
     """
     core_modules = [path for path in package_dir.glob("*.py") if path.name != "features.py"]
     return _hash_files([*core_modules, package_dir.parent / "catalog" / "draftkings.yml"])

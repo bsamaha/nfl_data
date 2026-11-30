@@ -1430,8 +1430,7 @@ def core_was_built_by_this_code(core_state: CoreState) -> bool:
     """False when other core code or DraftKings rules built the published core tables, so a build now could publish
     other tables or fail other checks.
 
-    The core code is every `nfl_lake` module but `features.py`, which only the feature build runs. The DraftKings rules
-    are `catalog/draftkings.yml`, with which `dk_offense_reconciles_ppr` and `dk_anchor_scores_exact` score the core.
+    The core code is every `nfl_lake` module but `features.py`, which only the feature build runs.
     """
     return core_state.code_sha256 == hash_core_code()
 
