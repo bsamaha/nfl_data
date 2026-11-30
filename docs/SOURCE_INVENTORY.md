@@ -1,6 +1,6 @@
 # nflverse source inventory
 
-Checked on 21 Nov 2026 (week 11 of the 2026 season) against the public `nflverse/nflverse-data` releases: what each source provides, at what grain, with which key, and where it breaks. Counts and dates below are as of that day.
+Checked on 21 Nov 2026 (week 11 of the 2026 season) against the public `nflverse/nflverse-data` releases: what each source provides, at what grain, with which key, and where it breaks. Counts of what the lake ingests were measured again on its clean layer of 29 Nov 2026, `data/clean/` after that day's update run (the 2026 season through the games of 27 Nov in week 12), and are as of then; other counts and dates are as of 21 Nov 2026, unless their sentence or section says otherwise.
 
 ## How this was checked
 
@@ -13,7 +13,7 @@ The file listing comes from the GitHub releases API. Schemas come from the Parqu
 3. **`gsis_id` is the player key.** Snap counts and PFR advanced stats carry only a PFR ID. The weekly roster and `players.pfr_id` translate it, and `players` gives a few PFR IDs to the wrong player of the same name.
 4. **Two sources changed layout in 2025.** Depth charts became timestamped snapshots with no season or week. Injuries lost `date_modified`.
 5. **Participation is the only source that cannot be used in-season.** It has no 2026 file. FTN charting is published in-season and covers part of the same ground.
-6. **The upstream data is small.** All nflverse-data Parquet files total about 0.76 GB, and play-by-play is 528 MB of that.
+6. **The upstream data is small.** On an empty lake, `update --dry-run` says how much the first run would fetch.
 
 ## Datasets at a glance
 
@@ -23,7 +23,7 @@ The file listing comes from the GitHub releases API. Schemas come from the Parqu
 | Play-by-play | `pbp/play_by_play_{Y}.parquet` | 1999–2026 | 45k–50k | `game_id, play_id` |
 | Player stats, weekly | `stats_player/stats_player_week_{Y}.parquet` | 1999–2026 | 17k–19k | `player_id, game_id` |
 | Team stats, weekly | `stats_team/stats_team_week_{Y}.parquet` | 1999–2026 | 510–570 | `team, game_id` |
-| Players | `players/players.parquet` | all | 24,871 total | `gsis_id` |
+| Players | `players/players.parquet` | all | 24,872 total | `gsis_id` |
 | Rosters, season | `rosters/roster_{Y}.parquet` | 1920–2026 (read from 1990) | 1.6k–2.2k through 2015, about 3,100 from 2016 | `season, team, gsis_id` (1–3 duplicate rows a season, 1998–2011) |
 | Rosters, weekly | `weekly_rosters/roster_weekly_{Y}.parquet` | 2002–2026 | 31k–52k | `season, week, game_type, team, gsis_id` (unique from 2016 once rows with no `gsis_id` are set aside) |
 | Snap counts | `snap_counts/snap_counts_{Y}.parquet` | 2013–2026 | 24k–27k | `game_id, pfr_player_id` |
@@ -33,7 +33,7 @@ The file listing comes from the GitHub releases API. Schemas come from the Parqu
 | Next Gen Stats | `nextgen_stats/ngs_{passing,rushing,receiving}.parquet` | 2016–2026 | 6k, 6k, 15k total | `season, season_type, week, player_gsis_id` |
 | Participation | `pbp_participation/pbp_participation_{Y}.parquet` | 2016–2025 | 45k–51k | `nflverse_game_id, play_id` |
 | FTN charting | `ftn_charting/ftn_charting_{Y}.parquet` | 2022–2026 | 42k–48k | `nflverse_game_id, nflverse_play_id` |
-| PFR advanced, weekly | `pfr_advstats/advstats_week_{pass,rush,rec,def}_{Y}.parquet` | 2018–2026 | 0.7k–8k | `game_id, pfr_player_id` |
+| PFR advanced, weekly | `pfr_advstats/advstats_week_{pass,rush,rec,def}_{Y}.parquet` | 2018–2026 | 0.6k–8k | `game_id, pfr_player_id` |
 
 All URLs have the form `https://github.com/nflverse/nflverse-data/releases/download/{release}/{file}`. Every file also carries its upstream build time in the Parquet metadata key `nflverse_timestamp`, which ingest records as `upstream_built_at` in `data/manifest/ingest_manifest.json` (and sets `refreshed_at` when a newer upstream copy verifies identical clean data).
 
@@ -44,7 +44,7 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Grain:** one row per game, played or scheduled. 46 columns.
 - **Key:** `game_id`, unique with no nulls. Format `2015_01_CIN_OAK`.
 - **Useful columns:** `gameday`, `gametime`, `game_type`, `week`, scores, `spread_line`, `total_line`, moneylines, `away_rest`, `home_rest`, `roof`, `surface`, `temp`, `wind`, starting QB IDs, coaches, `stadium_id`.
-- **Betting lines:** `spread_line` and `total_line` are present for every game from 1999 to 2025. Both moneylines are null for every game from 1999 to 2005, for 135 games in 2006–2009 and for one game in 2017. For the season in progress, lines exist for played games and only the nearest scheduled ones (28 of 121 unplayed games on the check date).
+- **Betting lines:** `spread_line` and `total_line` are present for every game from 1999 to 2025. Both moneylines are null for every game from 1999 to 2005, for 135 games in 2006–2009 and for one game in 2017. For the season in progress, lines exist for played games and only the nearest scheduled ones (28 of 121 unplayed games on 21 Nov 2026).
 - **Kickoff time:** `gameday` and `gametime` are strings in US Eastern time with no zone. `gametime` is null for all of 1999. Convert to UTC when building the game table.
 - **Venue and weather:** the 2025 file puts its seven international games at the home team's own stadium, and some 2026 neutral-site games carry the home team's roof (`dome` at the Melbourne Cricket Ground). `temp` and `wind` are empty for 91 of 198 outdoor games in 2022 and most of 2026; play-by-play's `weather` text has them. Section 2.13 of `docs/DATA_VERIFICATION.md` says how `game` corrects both.
 - **Quirks:** `game_type` is `REG`, `WC`, `DIV`, `CON` or `SB`, where most other sources use `REG` and `POST`. `roof` is an empty string on the games at a retractable stadium not yet played (`17` on 26 Nov 2026) and reads `open` or `closed` once one is played (Section 2.13 of `docs/DATA_VERIFICATION.md`). 2026 rows are regular-season only; playoff rows appear later.
@@ -62,12 +62,12 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 ### Player stats, weekly
 
 - **Grain:** one row per player per game in which the player recorded a stat, all positions including defense and kickers. 150 columns, identical in every season.
-- **Not in this file:** a player who played without recording a stat. From 2013 to 2026, 93,923 snap-count rows of players in `players` have no row here; since 2016 that is 8,066 of the 68,063 QB, RB, WR and TE player-games with an offensive snap (25% for TE, 10% for WR). A stat line with nothing in a category holds 0 in its counts and shares and null in `passing_epa`, `passing_cpoe`, `pacr`, `rushing_epa`, `receiving_epa`, `racr`, `fg_long`, `fg_pct`, `pat_pct` and `pt_long`.
+- **Not in this file:** a player who played without recording a stat. From 2013 to 2026, 94,044 snap-count rows of players in `players` have no row here; since 2016 that is 8,081 of the 68,180 QB, RB, WR and TE player-games with an offensive snap (25% for TE, 10% for WR). A stat line with nothing in a category holds 0 in its counts and shares and null in `passing_epa`, `passing_cpoe`, `pacr`, `rushing_epa`, `receiving_epa`, `racr`, `fg_long`, `fg_pct`, `pat_pct` and `pt_long`.
 - **Not a number:** from 1999 to 2008, `target_share`, `air_yards_share` and `wopr` hold NaN where the share has nothing to divide by (102,141, 76,174 and 126,778 rows), and infinity in 3 rows each of the last two. No later season has either. `player_game` holds null in their place.
 - **Key:** `player_id, game_id`, unique in all 28 seasons. `player_id` is the gsis ID.
 - **Links:** every `game_id` is in the schedule.
 - **Rows to drop:** from 2001 on, one row per week has a null `player_id`, null name and null position (21 or 22 a season). It holds what upstream credits to a team rather than a player across that week's games, such as safeties, under one of those games' `game_id` and team (section 2.17 of `docs/DATA_VERIFICATION.md`).
-- **Team:** `team` is the team for that game, so traded players are handled. 89 players had more than one team in 2025.
+- **Team:** `team` is the team for that game, so traded players are handled. 88 players had more than one team in 2025.
 - **Column names differ from the frozen legacy files:** `team` (was `recent_team`), `passing_interceptions` (was `interceptions`), `sacks_suffered` (was `sacks`), `sack_yards_lost` (was `sack_yards`). `dakota` is gone.
 - **Related files:** `stats_player_reg_{Y}` and `stats_player_post_{Y}` hold season totals. They use `recent_team` and add `games`. `stats_player_regpost_{Y}` also exists; its schema was not read.
 
@@ -79,9 +79,9 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 
 ### Players
 
-- **Grain:** one row per player. 24,871 rows, 39 columns.
+- **Grain:** one row per player. 24,872 rows, 39 columns.
 - **Key:** `gsis_id`, unique with no nulls. Only 76% follow the modern `00-00xxxxx` pattern; older players use other formats.
-- **Other IDs:** `pfr_id` (22,706 filled, unique), `espn_id` (16,603), `pff_id` (11,651), `nfl_id` (11,941), `otc_id` (9,833). `esb_id` and `smart_id` each have one duplicate value.
+- **Other IDs:** `pfr_id` (22,708 filled, unique), `espn_id` (16,604), `pff_id` (11,651), `nfl_id` (11,942), `otc_id` (9,835). `esb_id` and `smart_id` each have one duplicate value.
 - **Missing:** no Sleeper or Yahoo IDs; they are in the roster files and in `ff_playerids`.
 
 ### Rosters
@@ -107,10 +107,10 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 
 - **Grain:** one row per player per team per week, holding the game status and the practice status.
 - **Key:** `season, game_type, week, team, gsis_id`, unique apart from 2 rows in 2024.
-- **In-season:** yes. The 2026 file had rows for weeks 1–11.
+- **In-season:** yes. The 2026 file has rows for weeks 1–12.
 - **Schema breaks:** `season` and `week` are doubles before 2021. From 2025 the file gains `season_type` and loses `date_modified`.
 - **Point in time:** through 2024, `date_modified` shows when the row last changed, and 78% of 2024 rows were last changed on a Friday. So the file is the final weekly report, not a daily history. The value is marked as UTC in every season, but through the 2020 season it holds US Pacific clock time, seven or eight hours behind; `player_week_availability` converts those seasons. From 2025 there is no timestamp at all, so the only way to know what a report said on a given day is to snapshot it yourself.
-- **Values:** `report_status` is null, `Questionable`, `Out` or `Doubtful`, plus 6 rows with `Note` in 2024. Practice status is spelled out in full, and on 210 rows from 2016 it is a line break followed by spaces. Some injury labels come in several spellings that differ only by case or spaces (`right Shoulder`, `Right Shoulder`); `player_week_availability` writes each one way.
+- **Values:** `report_status` is null, `Questionable`, `Out` or `Doubtful`, and also `Probable` through 2015, plus 6 rows with `Note` in 2024. Practice status is spelled out in full, and on 210 rows from 2016 it is a line break followed by spaces. Some injury labels come in several spellings that differ only by case or spaces (`right Shoulder`, `Right Shoulder`); `player_week_availability` writes each one way.
 
 ### Depth charts
 
@@ -120,15 +120,15 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Week-based weeks:** each season has one more regular-season week than the schedule, a chart after the last regular-season game. So in the week of the wild-card round each team that played in it has both a `REG` and a `WC` chart (92 team-weeks, 2016–2024). Every played team-game from 2016 to 2024 has a chart of its own week and game type.
 - **Snapshot layout, 2025 on:** timestamped snapshots with `dt`, `team`, position columns, `pos_slot`, `pos_rank`, `gsis_id` and `espn_id`. There is no `season` or `week`.
 - **Snapshot key:** `dt, team, pos_id, pos_rank`, unique in both files. Every snapshot covers all 32 teams.
-- **History is kept upstream:** the 2025 file holds 221 snapshots from 3 Aug 2025 to 14 Mar 2026, and the 2026 file held 310 from 22 Mar 2026 to 21 Nov 2026. Point-in-time depth charts therefore exist from August 2025 without self-snapshotting.
+- **History is kept upstream:** the 2025 file holds 221 snapshots from 3 Aug 2025 to 14 Mar 2026, and the 2026 file holds 326 from 22 Mar 2026 to 29 Nov 2026. Point-in-time depth charts therefore exist from August 2025 without self-snapshotting.
 - **Quirks:** `gsis_id` is null on 1% of 2025 rows and 3% of 2026 rows, while `espn_id` is always filled. Map those rows through `players.espn_id`. To attach a snapshot to a game, take the latest `dt` before kickoff.
 
 ### Next Gen Stats
 
 - **Grain:** one row per player per week, in three files for passing, rushing and receiving. All seasons are in each file.
 - **Key:** `season, season_type, week, player_gsis_id`, unique.
-- **Rows to drop:** `week = 0` rows are season totals (444, 558 and 1,369 rows).
-- **Quirks:** team column is `team_abbr` and uses `LAR` instead of `LA`. Because Next Gen Stats counts the Pro Bowl bye week, Super Bowl rows are numbered one week higher than `schedules` and `stats_player_week` (`week = 22` in 2016–2020 and `week = 23` in 2021+); subtract 1 for Super Bowl rows before joining. The files hold far fewer players than player stats do (704 distinct receivers across all seasons), so treat a missing row as "not published", not as zero. `aggressiveness`, `expected_completion_percentage`, `percent_attempts_gte_eight_defenders` and `percent_share_of_intended_air_yards` run from 0 to 100, where `rush_pct_over_expected` runs from 0 to 1; `player_game` divides the four by 100.
+- **Rows to drop:** `week = 0` rows are season totals (444, 555 and 1,367 rows).
+- **Quirks:** team column is `team_abbr` and uses `LAR` instead of `LA`. Because Next Gen Stats counts the Pro Bowl bye week, Super Bowl rows are numbered one week higher than `schedules` and `stats_player_week` (`week = 22` in 2016–2020 and `week = 23` in 2021+); subtract 1 for Super Bowl rows before joining. The files hold far fewer players than player stats do (709 distinct receivers across all seasons), so treat a missing row as "not published", not as zero. `aggressiveness`, `expected_completion_percentage`, `percent_attempts_gte_eight_defenders` and `percent_share_of_intended_air_yards` run from 0 to 100, where `rush_pct_over_expected` runs from 0 to 1; `player_game` divides the four by 100.
 
 ### Participation and FTN charting
 
@@ -150,8 +150,8 @@ Outside `nflverse-data`: release `latest-data` of `ffverse/ffopportunity`, file 
 - **Grain:** one row per player per game with a target, carry or pass: the actual stats from play-by-play, what a model expects of those plays (`_exp`), their difference (`_diff`), and the same summed over the team (`_team`). Key `game_id, player_id`, where `player_id` is the gsis ID.
 - **Rows with no player:** 6,634 rows have no player, name or position, and average 1.9 attempts: plays credited to no one. They are 6.2% of rows from 2016 on, and at most 7.2% in a season (2023). Ingest sets them aside.
 - **Key:** unique from 2016. In 2013 one player ID, `00-0028079`, is given to two players in two games, so ingest starts in 2016.
-- **Links:** from 2016, every row with a player has a `player_game` row, and the team (`posteam`, today's codes) agrees on all 57,915 of 2016–2026 (measured on 27 Nov 2026 on the clean layer of 26 Nov 2026). Its actual stats agree with player stats: receptions on 99.98% of rows (99.91–100% a season), rushing yards on 99.95% and receiving yards on 99.74%.
-- **Scoring:** `total_fantasy_points` is within 0.1 of `fantasy_points_ppr` on 97.7% of rows, so the expected points are PPR points. It scores only the passes, runs and targets the model covers, with −2 for a rushing or receiving fumble lost; nflverse's PPR also counts return touchdowns and fumbles lost on sacks, and the two differ by more than 0.01 on 1,336 of the 57,915 rows of 2016–2026 (measured on 26 Nov 2026). The expected parts (receptions, yards, touchdowns, first downs) can be scored for DraftKings.
+- **Links:** from 2016, every row with a player has a `player_game` row, and the team (`posteam`, today's codes) agrees on all 57,915 of 2016–2026 (measured on 27 Nov 2026 on the clean layer of 26 Nov 2026). Its actual stats agree with player stats: receptions on 99.98% of rows (99.91–100% a season), rushing yards on 99.95% and receiving yards on 99.73% (2016–2026, on the core layer of 29 Nov 2026).
+- **Scoring:** `total_fantasy_points` is within 0.1 of `fantasy_points_ppr` on 97.7% of the rows of 2016–2026 (on the core layer of 29 Nov 2026), so the expected points are PPR points. It scores only the passes, runs and targets the model covers, with −2 for a rushing or receiving fumble lost; nflverse's PPR also counts return touchdowns and fumbles lost on sacks, and the two differ by more than 0.01 on 1,336 of the 57,915 rows of 2016–2026 (measured on 26 Nov 2026). The expected parts (receptions, yards, touchdowns, first downs) can be scored for DraftKings.
 - **Types:** `season` is text and `week` a decimal number.
 - **Checksums:** 2 of the 21 files carry a GitHub checksum, so ingest notices most changes by size and update time.
 - **In-season:** the 2026 file was updated at 16:25 UTC on 24 Nov 2026 and had every played game.
