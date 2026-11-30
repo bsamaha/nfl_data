@@ -18,7 +18,7 @@ import duckdb
 import polars as pl
 import pytest
 import yaml
-from conftest import filler, words, write_clean
+from conftest import LeagueBuild, filler, words, write_clean
 
 from nfl_lake.changes import TableChange, format_table_change
 from nfl_lake.checks import build_core_validation_checks, run_checks
@@ -1941,6 +1941,30 @@ def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: Lak
         & (pl.col("depth_position") == "K")
     )
     assert kc_st_k.height == 1
+
+
+def test_two_quarterbacks_listed_first_on_a_chart_are_judged_the_same_in_any_row_order(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake = league_build.copy_to(tmp_path).lake
+    chart_path = lake.core_dir / "game_depth_chart.parquet"
+    chart = pl.read_parquet(chart_path)
+    weekly_second_quarterback = (
+        (pl.col("source_kind") == "weekly") & (pl.col("depth_position") == "QB") & (pl.col("depth_rank") == 2)
+    )
+    both_listed_first = chart.with_columns(
+        pl.when(weekly_second_quarterback)
+        .then(1)
+        .otherwise(pl.col("depth_rank"))
+        .cast(chart.schema["depth_rank"])
+        .alias("depth_rank")
+    )
+    place = ["game_id", "team", "formation", "depth_position", "pos_slot", "depth_rank"]
+    for higher_id_first in (False, True):
+        both_listed_first.sort([*place, "gsis_id"], descending=[*[False] * len(place), higher_id_first]).write_parquet(
+            chart_path
+        )
+        assert verify_core_tables(lake)[1] == [], higher_id_first
 
 
 def test_play_gates_was_pressure_and_ftn_read_thrown_and_cleans_injury_labels(lake: LakeStore):

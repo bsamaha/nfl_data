@@ -274,16 +274,19 @@ def _imports_the_feature_module(node: ast.AST) -> bool:
     return False
 
 
-def test_only_an_edit_outside_features_py_changes_the_core_code_fingerprint(tmp_path: Path):
+def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_every_module_but_features_py(tmp_path: Path):
     package_dir = Path(nfl_lake.__file__).parent
     package_copy = tmp_path / "nfl_lake"
     shutil.copytree(package_dir, package_copy, ignore=shutil.ignore_patterns("__pycache__"))
-    for module in sorted(package_copy.glob("*.py")):
-        original = module.read_bytes()
-        module.write_bytes(original + b"\n# edited\n")
-        assert (hash_core_code(package_copy) == hash_core_code()) == (module.name == "features.py"), module.name
-        assert hash_features_code(package_copy) != hash_features_code(), module.name
-        module.write_bytes(original)
+    shutil.copytree(package_dir.parent / "catalog", tmp_path / "catalog")
+    for edited_file in sorted([*package_copy.glob("*.py"), *(tmp_path / "catalog").glob("*.yml")]):
+        original = edited_file.read_bytes()
+        edited_file.write_bytes(original + b"\n# edited\n")
+        changes_core = edited_file.name not in {"features.py", "datasets.yml", "vocabulary.yml"}
+        assert (hash_core_code(package_copy) != hash_core_code()) == changes_core, edited_file.name
+        if edited_file.suffix == ".py":
+            assert hash_features_code(package_copy) != hash_features_code(), edited_file.name
+        edited_file.write_bytes(original)
     modules_importing_features = {
         module.name
         for module in package_dir.glob("*.py")

@@ -2532,6 +2532,21 @@ def test_a_snapshot_records_the_code_each_layer_was_built_by(
     assert counted == ((features_state.tables["player_game_features"].rows,),)
 
 
+def test_verify_refuses_feature_tables_other_code_or_draftkings_rules_built_until_build_features_rebuilds_them(
+    ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
+):
+    lake, catalog_option = ingested_lake.lake, ingested_lake.catalog_option
+    built_here = lake.load_features_state()
+    assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 0
+    for recorded in ("code_sha256", "draftkings_sha256"):
+        lake.save_features_state(built_here.model_copy(update={recorded: "a" * 64}))
+        assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 1, recorded
+    assert run_cli(lake.root_dir, "snapshot", "create", "--name", "of_other_rules").exit_code == 0
+    assert run_cli(lake.root_dir, "verify", *catalog_option, "--snapshot", "of_other_rules").exit_code == 0
+    assert run_cli(lake.root_dir, "build-features").exit_code == 0
+    assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 0
+
+
 def test_a_snapshot_leaves_out_the_quality_report_of_another_feature_build(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):

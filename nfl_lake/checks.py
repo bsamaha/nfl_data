@@ -1640,10 +1640,10 @@ def build_core_validation_checks(
         DataCheck(
             name="core_game_depth_chart_names_the_starting_quarterback",
             severity="error",
-            description="For each kind of chart in game_depth_chart, the quarterback listed first is game.home_qb_id / away_qb_id in at least 75% of played team-games",
+            description="For each kind of chart in game_depth_chart, the quarterback listed first (by depth_rank, then pos_slot, then gsis_id) is game.home_qb_id / away_qb_id in at least 75% of played team-games",
             query=f"""
                 WITH first_quarterback AS (
-                    SELECT game_id, team, source_kind, arg_min(gsis_id, (depth_rank, pos_slot)) AS chart_qb_id
+                    SELECT game_id, team, source_kind, arg_min(gsis_id, (depth_rank, pos_slot, gsis_id)) AS chart_qb_id
                     FROM read_parquet('{game_depth}')
                     WHERE depth_position = 'QB'
                     GROUP BY game_id, team, source_kind

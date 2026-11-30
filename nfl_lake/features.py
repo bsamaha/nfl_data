@@ -2905,8 +2905,11 @@ def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> 
     return None
 
 
-def verify_feature_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, list[str]]:
-    """Verify published `data/features/` tables against `features_state.json`, `data/core/`, and feature checks."""
+def verify_feature_tables(lake: LakeStore, *, deep: bool = False, snapshot: bool = False) -> tuple[int, list[str]]:
+    """Verify published `data/features/` tables against `features_state.json`, `data/core/`, and feature checks.
+
+    Tables that other `nfl_lake` code or DraftKings rules built are an error unless `snapshot` is set.
+    """
     features_state = lake.load_features_state()
     checked_files, errors = verify_layer_files(
         lake, FEATURE_TABLE_SPECS, lake.features_dir, features_state, deep=deep, build_command="build-features"
@@ -2923,6 +2926,12 @@ def verify_feature_tables(lake: LakeStore, *, deep: bool = False) -> tuple[int, 
         if changed_core:
             built_from_earlier_core = f"features was built at {features_state.built_at} from an earlier core layer"
             return checked_files, [f"{built_from_earlier_core}, such as {changed_core[0]}; run build-features"]
+        if not snapshot and not features_was_built_by_this_code(features_state):
+            built_by_other_code = (
+                f"features was built at {features_state.built_at} by other nfl_lake code or DraftKings rules than "
+                "this checkout's"
+            )
+            return checked_files, [f"{built_by_other_code}; run build-features"]
         report = run_checks(
             connection,
             build_feature_validation_checks(lake.features_dir, lake.core_dir, connection),
