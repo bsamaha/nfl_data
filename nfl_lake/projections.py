@@ -1,16 +1,18 @@
 """Build strictly point-in-time, walk-forward DraftKings Classic projection tables into `data/projections/`.
 
-Tables built solely from `data/features/` (`team_game_features.parquet`, `player_game_features.parquet`) and
-`catalog/draftkings.yml`:
+Tables built solely from `data/features/` (`team_game_features.parquet`, `player_game_features.parquet`), with the
+checksum of `catalog/draftkings.yml` recorded in `manifest/projections_state.json` for invalidation:
 - `team_game_projections.parquet`    key: game_id, team (2018+ played games and unplayed next-game rows; Classic DST
   projections, quantiles, and Vegas-reconciled team skill totals)
 - `player_game_projections.parquet`  key: game_id, gsis_id (2018+ played games and unplayed next-game rows; two-stage
   participation probability, conditional expected DraftKings offense points, Vegas-reconciled mean, and mixture
   quantiles for QB, RB, WR, and TE candidates)
 
-Every table is built into `_staging/<run_id>/projections/` first, verified against publish-time checks (including a
-before-kickoff rebuild on a cut copy of `data/features/` and an out-of-sample walk-forward gate against a trailing
-baseline), and published atomically via `_projections_backup/` only if every `error` check passes.
+Every table is built into `_staging/<run_id>/projections/` first and verified against publish-time checks (including
+before-kickoff rebuilds on cut copies of `data/features/` and an out-of-sample walk-forward gate against a trailing
+baseline). Only if every `error` check passes is that folder published, by two renames (`projections/` to
+`_projections_backup/`, then the staged folder to `projections/`), and recorded in `manifest/projections_state.json`
+and `manifest/projections_quality_report.json`.
 """
 
 from __future__ import annotations
@@ -1036,7 +1038,6 @@ def _rebuild_before_kickoffs(
     projection_run_id: str,
     model_id: str,
 ) -> list[tuple[str, Path, int, int]]:
-    """Create cut copies of `features/` before the earliest kickoff of midpoint and latest played target weeks and rebuild."""
     tf = pl.read_parquet(features_dir / "team_game_features.parquet")
     played_targets = tf.filter(pl.col("is_played") & (pl.col("season") >= PROJECTION_MIN_SEASON))
     if played_targets.is_empty():
