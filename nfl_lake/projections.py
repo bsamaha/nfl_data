@@ -21,7 +21,7 @@ import math
 import shutil
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from pathlib import Path
 
@@ -54,6 +54,7 @@ from .store import (
     hash_projections_code,
     list_changed_features_inputs,
     recover_interrupted_projections_publish,
+    recovery_restores_recorded_features,
     recovery_restores_recorded_projections,
     utc_now,
 )
@@ -523,7 +524,7 @@ def run_walk_forward_projection_model(
     vac_snap = _col_float(pf_df, "same_position_vacated_snap_share_l4", 0.0)
     vac_tgt = _col_float(pf_df, "team_vacated_target_share_l4", 0.0)
     vac_car = _col_float(pf_df, "team_vacated_carry_share_l4", 0.0)
-    draft_inv = 1.0 / _col_float(pf_df, "draft_round", 8.0)
+    draft_inv = 1.0 / np.maximum(_col_float(pf_df, "draft_round", 8.0), 1.0)
     is_rookie = (_col_float(pf_df, "seasons_since_rookie", 3.0) == 0.0).astype(np.float64)
 
     X_stage1 = np.column_stack(
@@ -968,7 +969,9 @@ def _deterministic_projection_run_id(
     return f"proj_{digest.hexdigest()[:16]}"
 
 
-def _find_features_input_damage(lake: LakeStore) -> str | None:
+def _find_features_input_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
+    if after_recovery and recovery_restores_recorded_features(lake):
+        return None
     if not lake.features_dir.exists() and lake.features_backup_dir.exists():
         return "an interrupted features swap needs recovery"
     try:
@@ -976,7 +979,16 @@ def _find_features_input_damage(lake: LakeStore) -> str | None:
     except ValueError:
         return "manifest/features_state.json is damaged"
     if features_state is None:
-        return "manifest/features_state.json is missing; run build-features first"
+        if lake.features_dir.exists() and any(lake.features_dir.rglob("*.parquet")):
+            return "features/ holds files not recorded in manifest/features_state.json"
+        return None
+    expected_root_files = {
+        lake.relative_posix_path(lake.features_dir / f"{table_name}.parquet") for table_name in _FEATURES_TABLES_READ
+    }
+    if lake.features_dir.exists():
+        for root_parquet in sorted(lake.features_dir.glob("*.parquet")):
+            if lake.relative_posix_path(root_parquet) not in expected_root_files:
+                return f"untracked file features/{root_parquet.name}"
     for table_name in _FEATURES_TABLES_READ:
         record = features_state.tables.get(table_name)
         if record is None or not record.files:
@@ -1017,105 +1029,114 @@ def _nonfinite_float_sql(table_name: str, parquet_path: str, column_types: dict[
     return " UNION ALL ".join(checks)
 
 
-def _rebuild_before_latest_kickoff(
+def _rebuild_before_kickoffs(
     features_dir: Path,
     work_dir: Path,
     model_runner: ProjectionModelRunner,
     projection_run_id: str,
     model_id: str,
-) -> tuple[str, Path, int, int] | None:
-    """Create a cut copy of `features/` before the earliest kickoff of the latest played target week and rebuild."""
+) -> list[tuple[str, Path, int, int]]:
+    """Create cut copies of `features/` before the earliest kickoff of midpoint and latest played target weeks and rebuild."""
     tf = pl.read_parquet(features_dir / "team_game_features.parquet")
     played_targets = tf.filter(pl.col("is_played") & (pl.col("season") >= PROJECTION_MIN_SEASON))
     if played_targets.is_empty():
-        return None
-    cut_row = played_targets.sort(["season", "week"]).tail(1)
-    cut_season = int(cut_row["season"][0])
-    cut_week = int(cut_row["week"][0])
-    min_ko = played_targets.filter((pl.col("season") == cut_season) & (pl.col("week") == cut_week))["kickoff_utc"].min()
-
-    cut_features_dir = work_dir / f"cut_features_{cut_season}_{cut_week}"
-    cut_projections_dir = work_dir / f"cut_projections_{cut_season}_{cut_week}"
-    cut_features_dir.mkdir(parents=True, exist_ok=True)
-    cut_projections_dir.mkdir(parents=True, exist_ok=True)
-
-    is_cut_week = (pl.col("season") == cut_season) & (pl.col("week") == cut_week)
-    tf_cut = tf.filter((pl.col("kickoff_utc") < min_ko) | is_cut_week)
-    tf_mask_exprs = [
-        pl.when(is_cut_week).then(pl.lit(False)).otherwise(pl.col("is_played")).alias("is_played"),
-        *(
-            pl.when(is_cut_week).then(pl.lit(None)).otherwise(pl.col(col)).alias(col)
-            for col in tf_cut.columns
-            if col.startswith("realized_")
-        ),
+        return []
+    played_weeks = [
+        (int(row[0]), int(row[1]))
+        for row in played_targets.select(["season", "week"]).unique().sort(["season", "week"]).iter_rows()
     ]
-    tf_cut.with_columns(tf_mask_exprs).write_parquet(cut_features_dir / "team_game_features.parquet")
+    if len(played_weeks) >= 2:
+        chosen_weeks = [played_weeks[(len(played_weeks) - 1) // 2], played_weeks[-1]]
+    else:
+        chosen_weeks = [played_weeks[0]]
 
     pf = pl.read_parquet(features_dir / "player_game_features.parquet")
-    pf_cut = pf.filter((pl.col("kickoff_utc") < min_ko) | is_cut_week)
-    pf_mask_exprs = [
-        pl.when(is_cut_week).then(pl.lit(False)).otherwise(pl.col("is_played")).alias("is_played"),
-        *(
-            pl.when(is_cut_week).then(pl.lit(None)).otherwise(pl.col(col)).alias(col)
-            for col in pf_cut.columns
-            if col.startswith("realized_") or col == "in_player_game"
-        ),
-    ]
-    pf_cut.with_columns(pf_mask_exprs).write_parquet(cut_features_dir / "player_game_features.parquet")
+    rebuilds: list[tuple[str, Path, int, int]] = []
+    for cut_season, cut_week in chosen_weeks:
+        is_cut_week = (pl.col("season") == cut_season) & (pl.col("week") == cut_week)
+        min_ko = tf.filter(is_cut_week)["kickoff_utc"].min()
 
-    model_runner(cut_features_dir, cut_projections_dir, projection_run_id, model_id)
-    return f"{cut_season} week {cut_week}", cut_projections_dir, cut_season, cut_week
+        cut_features_dir = work_dir / f"cut_features_{cut_season}_{cut_week}"
+        cut_projections_dir = work_dir / f"cut_projections_{cut_season}_{cut_week}"
+        cut_features_dir.mkdir(parents=True, exist_ok=True)
+        cut_projections_dir.mkdir(parents=True, exist_ok=True)
+
+        tf_cut = tf.filter((pl.col("kickoff_utc") < min_ko) | is_cut_week)
+        tf_mask_exprs = [
+            pl.when(is_cut_week).then(pl.lit(False)).otherwise(pl.col("is_played")).alias("is_played"),
+            *(
+                pl.when(is_cut_week).then(pl.lit(None)).otherwise(pl.col(col)).alias(col)
+                for col in tf_cut.columns
+                if col.startswith("realized_")
+            ),
+        ]
+        tf_cut.with_columns(tf_mask_exprs).write_parquet(cut_features_dir / "team_game_features.parquet")
+
+        pf_cut = pf.filter((pl.col("kickoff_utc") < min_ko) | is_cut_week)
+        pf_mask_exprs = [
+            pl.when(is_cut_week).then(pl.lit(False)).otherwise(pl.col("is_played")).alias("is_played"),
+            *(
+                pl.when(is_cut_week).then(pl.lit(None)).otherwise(pl.col(col)).alias(col)
+                for col in pf_cut.columns
+                if col.startswith("realized_") or col == "in_player_game"
+            ),
+        ]
+        pf_cut.with_columns(pf_mask_exprs).write_parquet(cut_features_dir / "player_game_features.parquet")
+
+        model_runner(cut_features_dir, cut_projections_dir, f"{projection_run_id}_{cut_season}_{cut_week}", model_id)
+        shutil.rmtree(cut_features_dir, ignore_errors=True)
+        rebuilds.append((f"{cut_season} week {cut_week}", cut_projections_dir, cut_season, cut_week))
+    return rebuilds
 
 
 def _before_kickoff_diff_sql(
     connection: duckdb.DuckDBPyConnection,
     projections_dir: Path,
-    cut_projections_dir: Path,
-    cut_season: int,
-    cut_week: int,
+    rebuilds: Sequence[tuple[str, Path, int, int]],
 ) -> str:
     parts: list[str] = []
-    for spec in PROJECTION_TABLE_SPECS:
-        full_path = sql_path(projections_dir / f"{spec.name}.parquet")
-        cut_path = sql_path(cut_projections_dir / f"{spec.name}.parquet")
-        col_types = _parquet_column_types(connection, full_path)
-        join_expr = " AND ".join(f"full_t.{quote_name(k)} = cut_t.{quote_name(k)}" for k in spec.key_columns)
-        key_null_full = f"full_t.{quote_name(spec.key_columns[0])} IS NULL"
-        key_null_cut = f"cut_t.{quote_name(spec.key_columns[0])} IS NULL"
-        compare_cols = [col for col in col_types if col not in (*spec.key_columns, "projection_run_id")]
-        diff_exprs = []
-        for col in compare_cols:
-            dtype = col_types[col]
-            qcol = quote_name(col)
-            if dtype in ("FLOAT", "DOUBLE"):
-                cond = floats_differ_sql(f"full_t.{qcol}", f"cut_t.{qcol}", 0.0)
-            else:
-                cond = f"full_t.{qcol} IS DISTINCT FROM cut_t.{qcol}"
-            diff_exprs.append(f"count_if(NOT ({key_null_full}) AND NOT ({key_null_cut}) AND ({cond}))")
-        parts.append(
-            f"""
-            SELECT '{spec.name}' AS table_name, 'row_presence' AS column_name,
-                   count_if(({key_null_full}) OR ({key_null_cut})) AS differing_rows
-            FROM (
-                SELECT * FROM read_parquet('{full_path}')
-                WHERE season < {cut_season} OR (season = {cut_season} AND week <= {cut_week})
-            ) full_t
-            FULL OUTER JOIN read_parquet('{cut_path}') cut_t ON {join_expr}
-            HAVING count_if(({key_null_full}) OR ({key_null_cut})) > 0
-            UNION ALL
-            SELECT '{spec.name}' AS table_name, column_name, differing_rows
-            FROM (
-                SELECT unnest([{", ".join(f"'{col}'" for col in compare_cols)}]) AS column_name,
-                       unnest([{", ".join(diff_exprs)}]) AS differing_rows
+    for week_label, cut_projections_dir, cut_season, cut_week in rebuilds:
+        for spec in PROJECTION_TABLE_SPECS:
+            full_path = sql_path(projections_dir / f"{spec.name}.parquet")
+            cut_path = sql_path(cut_projections_dir / f"{spec.name}.parquet")
+            col_types = _parquet_column_types(connection, full_path)
+            join_expr = " AND ".join(f"full_t.{quote_name(k)} = cut_t.{quote_name(k)}" for k in spec.key_columns)
+            key_null_full = f"full_t.{quote_name(spec.key_columns[0])} IS NULL"
+            key_null_cut = f"cut_t.{quote_name(spec.key_columns[0])} IS NULL"
+            compare_cols = [col for col in col_types if col not in (*spec.key_columns, "projection_run_id")]
+            diff_exprs = []
+            for col in compare_cols:
+                dtype = col_types[col]
+                qcol = quote_name(col)
+                if dtype in ("FLOAT", "DOUBLE"):
+                    cond = floats_differ_sql(f"full_t.{qcol}", f"cut_t.{qcol}", 0.0)
+                else:
+                    cond = f"full_t.{qcol} IS DISTINCT FROM cut_t.{qcol}"
+                diff_exprs.append(f"count_if(NOT ({key_null_full}) AND NOT ({key_null_cut}) AND ({cond}))")
+            parts.append(
+                f"""
+                SELECT '{week_label}' AS cutoff_week, '{spec.name}' AS table_name, 'row_presence' AS column_name,
+                       count_if(({key_null_full}) OR ({key_null_cut})) AS differing_rows
                 FROM (
                     SELECT * FROM read_parquet('{full_path}')
                     WHERE season < {cut_season} OR (season = {cut_season} AND week <= {cut_week})
                 ) full_t
                 FULL OUTER JOIN read_parquet('{cut_path}') cut_t ON {join_expr}
+                HAVING count_if(({key_null_full}) OR ({key_null_cut})) > 0
+                UNION ALL
+                SELECT '{week_label}' AS cutoff_week, '{spec.name}' AS table_name, column_name, differing_rows
+                FROM (
+                    SELECT unnest([{", ".join(f"'{col}'" for col in compare_cols)}]) AS column_name,
+                           unnest([{", ".join(diff_exprs)}]) AS differing_rows
+                    FROM (
+                        SELECT * FROM read_parquet('{full_path}')
+                        WHERE season < {cut_season} OR (season = {cut_season} AND week <= {cut_week})
+                    ) full_t
+                    FULL OUTER JOIN read_parquet('{cut_path}') cut_t ON {join_expr}
+                )
+                WHERE differing_rows > 0"""
             )
-            WHERE differing_rows > 0"""
-        )
-    return "\nUNION ALL\n".join(parts) + "\nORDER BY differing_rows DESC, table_name, column_name"
+    return "\nUNION ALL\n".join(parts) + "\nORDER BY differing_rows DESC, cutoff_week, table_name, column_name"
 
 
 def build_projection_validation_checks(
@@ -1123,7 +1144,7 @@ def build_projection_validation_checks(
     features_dir: Path,
     connection: duckdb.DuckDBPyConnection,
     *,
-    rebuilt_before_kickoff: tuple[str, Path, int, int] | None = None,
+    rebuilt_before_kickoff: Sequence[tuple[str, Path, int, int]] = (),
 ) -> list[DataCheck]:
     """Return every publish-time and `verify` check for `data/projections/`."""
     team_proj = sql_path(projections_dir / "team_game_projections.parquet")
@@ -1190,13 +1211,13 @@ def build_projection_validation_checks(
                 JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id)
                 WHERE (NOT f.on_active_roster OR coalesce(f.report_status, '') = 'Out')
                   AND (
-                      p.projected_plays_offense_probability != 0.0
-                      OR p.projected_draftkings_offense_points_if_plays != 0.0
-                      OR p.projected_draftkings_offense_points != 0.0
-                      OR p.projected_draftkings_offense_points_p50 != 0.0
-                      OR p.projected_draftkings_offense_points_p75 != 0.0
-                      OR p.projected_draftkings_offense_points_p90 != 0.0
-                      OR p.projected_draftkings_offense_points_standard_deviation != 0.0
+                      p.projected_plays_offense_probability IS DISTINCT FROM 0.0
+                      OR p.projected_draftkings_offense_points_if_plays IS DISTINCT FROM 0.0
+                      OR p.projected_draftkings_offense_points IS DISTINCT FROM 0.0
+                      OR p.projected_draftkings_offense_points_p50 IS DISTINCT FROM 0.0
+                      OR p.projected_draftkings_offense_points_p75 IS DISTINCT FROM 0.0
+                      OR p.projected_draftkings_offense_points_p90 IS DISTINCT FROM 0.0
+                      OR p.projected_draftkings_offense_points_standard_deviation IS DISTINCT FROM 0.0
                   )
                 UNION ALL
                 SELECT 'bye_or_missing_team_game', p.game_id, p.team, p.gsis_id,
@@ -1226,18 +1247,29 @@ def build_projection_validation_checks(
                 UNION ALL
                 SELECT 'player_game_projections', 'invalid_range_or_order', game_id || ':' || gsis_id
                 FROM read_parquet('{player_proj}')
-                WHERE projection_as_of_utc IS NULL
+                WHERE projection_run_id IS NULL
+                   OR model_id IS NULL
+                   OR classic_position IS NULL
+                   OR pool_entity_type IS NULL
+                   OR projection_as_of_utc IS NULL
                    OR kickoff_utc IS NULL
                    OR projection_as_of_utc >= kickoff_utc
                    OR projected_plays_offense_probability IS NULL
                    OR projected_plays_offense_probability < 0.0
                    OR projected_plays_offense_probability > 1.0
+                   OR projected_draftkings_offense_points_if_plays IS NULL
                    OR projected_draftkings_offense_points_if_plays < 0.0
+                   OR projected_draftkings_offense_points IS NULL
                    OR projected_draftkings_offense_points < 0.0
+                   OR projected_draftkings_offense_points_p50 IS NULL
                    OR projected_draftkings_offense_points_p50 < 0.0
+                   OR projected_draftkings_offense_points_p75 IS NULL
                    OR projected_draftkings_offense_points_p75 < projected_draftkings_offense_points_p50 - 1e-9
+                   OR projected_draftkings_offense_points_p90 IS NULL
                    OR projected_draftkings_offense_points_p90 < projected_draftkings_offense_points_p75 - 1e-9
+                   OR projected_draftkings_offense_points_standard_deviation IS NULL
                    OR projected_draftkings_offense_points_standard_deviation < 0.0
+                   OR projected_team_reconciliation_factor IS NULL
                    OR projected_team_reconciliation_factor < {_RECONCILE_MIN_FACTOR} - 1e-9
                    OR projected_team_reconciliation_factor > {_RECONCILE_MAX_FACTOR} + 1e-9
                    OR abs(
@@ -1249,13 +1281,23 @@ def build_projection_validation_checks(
                 UNION ALL
                 SELECT 'team_game_projections', 'invalid_range_or_order', game_id || ':' || team
                 FROM read_parquet('{team_proj}')
-                WHERE projection_as_of_utc IS NULL
+                WHERE projection_run_id IS NULL
+                   OR model_id IS NULL
+                   OR pool_entity_type IS NULL
+                   OR projection_as_of_utc IS NULL
                    OR kickoff_utc IS NULL
                    OR projection_as_of_utc >= kickoff_utc
+                   OR projected_team_skill_draftkings_points IS NULL
+                   OR projected_team_skill_draftkings_points < 0.0
                    OR projected_draftkings_dst_points IS NULL
+                   OR projected_draftkings_dst_points_p50 IS NULL
+                   OR projected_draftkings_dst_points_p75 IS NULL
+                   OR projected_draftkings_dst_points_p90 IS NULL
                    OR projected_draftkings_dst_points_p75 < projected_draftkings_dst_points_p50 - 1e-9
                    OR projected_draftkings_dst_points_p90 < projected_draftkings_dst_points_p75 - 1e-9
+                   OR projected_draftkings_dst_points_standard_deviation IS NULL
                    OR projected_draftkings_dst_points_standard_deviation < 0.0
+                   OR projected_team_reconciliation_factor IS NULL
                    OR projected_team_reconciliation_factor < {_RECONCILE_MIN_FACTOR} - 1e-9
                    OR projected_team_reconciliation_factor > {_RECONCILE_MAX_FACTOR} + 1e-9
                 UNION ALL
@@ -1266,7 +1308,8 @@ def build_projection_validation_checks(
                     FROM read_parquet('{player_proj}')
                     GROUP BY game_id, team
                 ) p USING (game_id, team)
-                WHERE abs(t.projected_team_skill_draftkings_points - coalesce(p.sum_player_pts, 0.0)) > 1e-6
+                WHERE t.projected_team_skill_draftkings_points IS NULL
+                   OR abs(t.projected_team_skill_draftkings_points - coalesce(p.sum_player_pts, 0.0)) > 1e-6
                 ORDER BY table_name, issue, detail
             """,
         ),
@@ -1477,19 +1520,19 @@ def build_projection_validation_checks(
         ),
     ]
 
-    if rebuilt_before_kickoff is not None:
-        week_label, cut_dir, cut_season, cut_week = rebuilt_before_kickoff
+    if rebuilt_before_kickoff:
+        weeks_desc = " and ".join(week_label for week_label, *_ in rebuilt_before_kickoff)
         checks.append(
             DataCheck(
                 name="projections_known_before_kickoff",
                 severity="error",
                 description=(
-                    f"Rebuilt from a copy of data/features/ cut before the earliest kickoff of {week_label} "
-                    "(later weeks dropped; that week's is_played set false and realized_* / in_player_game nulled), "
-                    "every row of that week and every earlier week matches this build bit for bit on every column "
+                    f"Rebuilt from copies of data/features/ cut before the earliest kickoff of {weeks_desc} "
+                    "(later weeks dropped; each cut week's is_played set false and realized_* / in_player_game nulled), "
+                    "every row of each cut week and every earlier week matches this build bit for bit on every column "
                     "except projection_run_id"
                 ),
-                query=_before_kickoff_diff_sql(connection, projections_dir, cut_dir, cut_season, cut_week),
+                query=_before_kickoff_diff_sql(connection, projections_dir, rebuilt_before_kickoff),
             )
         )
     return checks
@@ -1527,7 +1570,7 @@ def projections_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) 
     projections_state = lake.load_projections_state()
     if projections_state is None:
         return "projection tables have not been built yet"
-    features_needs_repair = _find_features_input_damage(lake) is not None
+    features_needs_repair = _find_features_input_damage(lake, after_recovery=after_recovery) is not None
     changed_features = [] if features_needs_repair else list_changed_features_inputs(lake, projections_state)
     if changed_features:
         return f"{len(changed_features)} feature input file(s) changed"
@@ -1558,7 +1601,11 @@ def build_projection_tables(
                 [f"data/features needs repair before building projections ({features_damage}); run build-features"]
             )
         features_state = lake.load_features_state()
-        features_run_id = features_state.run_id if features_state is not None else ""
+        if features_state is None:
+            raise ProjectionsBuildFailed(
+                ["data/features has not been built yet (manifest/features_state.json is missing); run build-features"]
+            )
+        features_run_id = features_state.run_id
         published_state = lake.load_projections_state() if find_projections_damage(lake) is None else None
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:
@@ -1578,7 +1625,7 @@ def build_projection_tables(
 
             try:
                 row_counts = model_runner(lake.features_dir, staged_projections_dir, projection_run_id, model_id)
-                rebuilt_before_kickoff = _rebuild_before_latest_kickoff(
+                rebuilt_before_kickoff = _rebuild_before_kickoffs(
                     lake.features_dir,
                     staged_projections_dir.parent,
                     model_runner,

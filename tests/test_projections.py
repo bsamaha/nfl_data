@@ -271,6 +271,190 @@ def test_broken_team_conservation_and_duplicate_keys_fail_and_publish_nothing(
     assert not lake.projections_dir.exists()
 
 
+def _resave_features_state(lake) -> None:
+    feat_state = lake.load_features_state()
+    assert feat_state is not None
+    updated_tables = dict(feat_state.tables)
+    for name in ("team_game_features", "player_game_features"):
+        path = lake.features_dir / f"{name}.parquet"
+        rel = lake.relative_posix_path(path)
+        updated_tables[name] = feat_state.tables[name].model_copy(
+            update={"files": {rel: compute_file_sha256(path)}, "rows": len(pl.read_parquet(path))}
+        )
+    lake.save_features_state(feat_state.model_copy(update={"tables": updated_tables}))
+
+
+def test_null_projections_fail_inactive_and_range_checks_and_publish_nothing(league_build: LeagueBuild, tmp_path: Path):
+    copy = league_build.copy_to(tmp_path)
+    lake = copy.lake
+    pf_path = lake.features_dir / "player_game_features.parquet"
+    pf = pl.read_parquet(pf_path)
+    target_row = pf.filter(pl.col("season") >= PROJECTION_MIN_SEASON).head(1)
+    target_game = str(target_row["game_id"][0])
+    target_gsis = str(target_row["gsis_id"][0])
+    pf.with_columns(
+        pl.when((pl.col("game_id") == target_game) & (pl.col("gsis_id") == target_gsis))
+        .then(pl.lit("Out"))
+        .otherwise(pl.col("report_status"))
+        .alias("report_status")
+    ).write_parquet(pf_path)
+    _resave_features_state(lake)
+
+    def null_runner(features_dir: Path, staged_dir: Path, projection_run_id: str, model_id: str) -> dict[str, int]:
+        counts = run_walk_forward_projection_model(features_dir, staged_dir, projection_run_id, model_id)
+        pp = (
+            pl.read_parquet(staged_dir / "player_game_projections.parquet")
+            .with_row_index("row_idx")
+            .with_columns(
+                pl.when(pl.col("report_status") == "Out")
+                .then(pl.lit(None, dtype=pl.Float64))
+                .otherwise(pl.col("projected_draftkings_offense_points"))
+                .alias("projected_draftkings_offense_points"),
+                pl.when(pl.col("row_idx") == 0)
+                .then(pl.lit(None, dtype=pl.Float64))
+                .otherwise(pl.col("projected_draftkings_offense_points_p90"))
+                .alias("projected_draftkings_offense_points_p90"),
+            )
+            .drop("row_idx")
+        )
+        pp.write_parquet(staged_dir / "player_game_projections.parquet")
+        tp = (
+            pl.read_parquet(staged_dir / "team_game_projections.parquet")
+            .with_row_index("row_idx")
+            .with_columns(
+                pl.when(pl.col("row_idx") == 0)
+                .then(pl.lit(None, dtype=pl.Float64))
+                .otherwise(pl.col("projected_team_skill_draftkings_points"))
+                .alias("projected_team_skill_draftkings_points"),
+                pl.when(pl.col("row_idx") == 0)
+                .then(pl.lit(None, dtype=pl.Float64))
+                .otherwise(pl.col("projected_draftkings_dst_points_p90"))
+                .alias("projected_draftkings_dst_points_p90"),
+            )
+            .drop("row_idx")
+        )
+        tp.write_parquet(staged_dir / "team_game_projections.parquet")
+        return counts
+
+    with pytest.raises(ProjectionsBuildFailed) as exc_info:
+        build_projection_tables(lake, model_runner=null_runner)
+
+    failed = _failed_check_names(exc_info.value)
+    assert "projections_inactive_and_bye_zero" in failed
+    assert "projections_no_nonfinite_floats_and_valid_ranges" in failed
+    assert not lake.projections_dir.exists()
+
+
+def test_global_future_feature_leakage_on_all_played_lake_fails_known_before_kickoff(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    copy = league_build.copy_to(tmp_path)
+    lake = copy.lake
+    tf_path = lake.features_dir / "team_game_features.parquet"
+    tf_played = pl.read_parquet(tf_path).filter(pl.col("is_played"))
+    last_row = tf_played.sort(["season", "week"]).tail(1)
+    last_season, last_week = int(last_row["season"][0]), int(last_row["week"][0])
+    is_last_week = (pl.col("season") == last_season) & (pl.col("week") == last_week)
+    tf_played.with_columns(
+        pl.when(is_last_week)
+        .then(pl.col("team_implied_total") + 2.0)
+        .otherwise(pl.col("team_implied_total"))
+        .alias("team_implied_total")
+    ).write_parquet(tf_path)
+    pf_path = lake.features_dir / "player_game_features.parquet"
+    pl.read_parquet(pf_path).filter(pl.col("is_played")).with_columns(
+        pl.when(is_last_week)
+        .then(pl.col("team_implied_total") + 2.0)
+        .otherwise(pl.col("team_implied_total"))
+        .alias("team_implied_total")
+    ).write_parquet(pf_path)
+    _resave_features_state(lake)
+
+    def future_feature_leaky_runner(
+        features_dir: Path, staged_dir: Path, projection_run_id: str, model_id: str
+    ) -> dict[str, int]:
+        counts = run_walk_forward_projection_model(features_dir, staged_dir, projection_run_id, model_id)
+        tf = pl.read_parquet(features_dir / "team_game_features.parquet")
+        global_imp_mean = float(tf["team_implied_total"].drop_nulls().mean())
+        tp = pl.read_parquet(staged_dir / "team_game_projections.parquet").with_columns(
+            (pl.col("projected_draftkings_dst_points") + 0.01 * global_imp_mean).alias(
+                "projected_draftkings_dst_points"
+            ),
+            (pl.col("projected_draftkings_dst_points_p50") + 0.01 * global_imp_mean).alias(
+                "projected_draftkings_dst_points_p50"
+            ),
+            (pl.col("projected_draftkings_dst_points_p75") + 0.01 * global_imp_mean).alias(
+                "projected_draftkings_dst_points_p75"
+            ),
+            (pl.col("projected_draftkings_dst_points_p90") + 0.01 * global_imp_mean).alias(
+                "projected_draftkings_dst_points_p90"
+            ),
+        )
+        tp.write_parquet(staged_dir / "team_game_projections.parquet")
+        return counts
+
+    with pytest.raises(ProjectionsBuildFailed) as exc_info:
+        build_projection_tables(lake, model_runner=future_feature_leaky_runner)
+
+    assert "projections_known_before_kickoff" in _failed_check_names(exc_info.value)
+    assert not lake.projections_dir.exists()
+
+
+def test_projections_needs_rebuild_after_features_recovery_and_when_features_missing(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    copy = league_build.copy_to(tmp_path)
+    lake = copy.lake
+    build_projection_tables(lake)
+
+    tf_path = lake.features_dir / "team_game_features.parquet"
+    pl.read_parquet(tf_path).with_columns(
+        (pl.col("team_implied_total") + 0.0001).alias("team_implied_total")
+    ).write_parquet(tf_path)
+    _resave_features_state(lake)
+    shutil.move(str(lake.features_dir), str(lake.features_backup_dir))
+
+    assert projections_needs_rebuild(lake) is None
+    assert projections_needs_rebuild(lake, after_recovery=True) is not None
+
+    shutil.rmtree(lake.features_backup_dir)
+    (lake.manifest_dir / "features_state.json").unlink()
+    assert projections_needs_rebuild(lake) is not None
+
+
+def test_zero_draft_round_and_missing_vegas_lines_build_cleanly(league_build: LeagueBuild, tmp_path: Path):
+    copy = league_build.copy_to(tmp_path)
+    lake = copy.lake
+    for fname in ("team_game_features.parquet", "player_game_features.parquet"):
+        path = lake.features_dir / fname
+        df = pl.read_parquet(path)
+        null_cols = [
+            col
+            for col in ("team_implied_total", "opponent_implied_total", "favored_by", "total_line")
+            if col in df.columns
+        ]
+        updated = df.with_columns([pl.lit(None, dtype=pl.Float64).alias(col) for col in null_cols])
+        if fname == "player_game_features.parquet":
+            draft_dtype = updated["draft_round"].dtype
+            updated = (
+                updated.with_row_index("row_idx")
+                .with_columns(
+                    pl.when(pl.col("row_idx") == 0)
+                    .then(pl.lit(0, dtype=draft_dtype))
+                    .otherwise(pl.col("draft_round"))
+                    .alias("draft_round")
+                )
+                .drop("row_idx")
+            )
+        updated.write_parquet(path)
+    _resave_features_state(lake)
+
+    summary = build_projection_tables(lake)
+    assert summary.published
+    assert summary.report.passed
+    assert summary.row_counts_by_table["player_game_projections"] > 0
+
+
 def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
     league_build: LeagueBuild, tmp_path: Path, run_cli
 ):
