@@ -23,7 +23,7 @@ import nfl_lake
 from nfl_lake.checks import DataCheck, run_checks
 from nfl_lake.cli import parse_season_filter
 from nfl_lake.contract import ContractError, apply_clean_contract, count_key_violations
-from nfl_lake.store import hash_core_code, hash_features_code, validate_snapshot_id
+from nfl_lake.store import hash_core_code, hash_features_code, hash_projections_code, validate_snapshot_id
 from nfl_lake.vocabulary import VocabularyContract, analyze_schema_tokens, audit_schemas
 
 KEY_COLUMNS = ["player_id", "game_id"]
@@ -263,18 +263,20 @@ def test_a_checks_sample_rows_follow_its_own_order_or_else_do_not_depend_on_the_
     assert by_number_descending == sorted(rows, reverse=True)[: len(by_number_descending)]
 
 
-def _imports_the_feature_module(node: ast.AST) -> bool:
+def _imports_module(node: ast.AST, module_name: str) -> bool:
     if isinstance(node, ast.Import):
-        return any(alias.name == "nfl_lake.features" for alias in node.names)
+        return any(alias.name == f"nfl_lake.{module_name}" for alias in node.names)
     if isinstance(node, ast.ImportFrom):
         module = "." * node.level + (node.module or "")
-        if module in {".features", "nfl_lake.features"}:
+        if module in {f".{module_name}", f"nfl_lake.{module_name}"}:
             return True
-        return module in {".", "nfl_lake"} and any(alias.name == "features" for alias in node.names)
+        return module in {".", "nfl_lake"} and any(alias.name == module_name for alias in node.names)
     return False
 
 
-def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_every_module_but_features_py(tmp_path: Path):
+def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_every_module_but_features_and_projections_py(
+    tmp_path: Path,
+):
     package_dir = Path(nfl_lake.__file__).parent
     package_copy = tmp_path / "nfl_lake"
     shutil.copytree(package_dir, package_copy, ignore=shutil.ignore_patterns("__pycache__"))
@@ -282,17 +284,25 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_every_module_
     for edited_file in sorted([*package_copy.glob("*.py"), *(tmp_path / "catalog").glob("*.yml")]):
         original = edited_file.read_bytes()
         edited_file.write_bytes(original + b"\n# edited\n")
-        changes_core = edited_file.name not in {"features.py", "datasets.yml", "vocabulary.yml"}
+        changes_core = edited_file.name not in {"features.py", "projections.py", "datasets.yml", "vocabulary.yml"}
         assert (hash_core_code(package_copy) != hash_core_code()) == changes_core, edited_file.name
         if edited_file.suffix == ".py":
-            assert hash_features_code(package_copy) != hash_features_code(), edited_file.name
+            changes_features = edited_file.name != "projections.py"
+            assert (hash_features_code(package_copy) != hash_features_code()) == changes_features, edited_file.name
+            assert hash_projections_code(package_copy) != hash_projections_code(), edited_file.name
         edited_file.write_bytes(original)
     modules_importing_features = {
         module.name
         for module in package_dir.glob("*.py")
-        if any(_imports_the_feature_module(node) for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))))
+        if any(_imports_module(node, "features") for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))))
     }
     assert modules_importing_features == {"cli.py"}
+    modules_importing_projections = {
+        module.name
+        for module in package_dir.glob("*.py")
+        if any(_imports_module(node, "projections") for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))))
+    }
+    assert modules_importing_projections == {"cli.py"}
 
 
 _PROPERTY_VOCAB = VocabularyContract.model_validate(

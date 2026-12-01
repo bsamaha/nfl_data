@@ -479,6 +479,7 @@ python_audit:
     - core
     - features
     - ingest
+    - projections
     - query
     - source
     - sql

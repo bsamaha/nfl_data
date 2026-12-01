@@ -493,6 +493,70 @@ Terms the meanings use:
 | `realized_hit_100_receiving_yards` | - | 100 or more receiving yards |
 | `realized_draftkings_offense_points` | - | DraftKings Classic offense points |
 
+## Projection tables (`data/projections/`)
+
+`build-projections` reads solely from `data/features/` and `catalog/draftkings.yml` and writes two strictly pre-kickoff walk-forward DraftKings Classic projection tables covering `2018+` played games and all unplayed next-game rows (`2016–2017` serve strictly as initial training warm-up). Every column passes `catalog/vocabulary.yml` strict `projections` schema audit with zero baseline exceptions.
+
+### Columns of `team_game_projections` (`key: game_id, team`)
+
+| Column | Type | Meaning |
+|---|---|---|
+| `projection_run_id` | `VARCHAR` | Content-addressed identifier of the projection inputs, code, and DraftKings rules |
+| `model_id` | `VARCHAR` | Projection model identifier (`classic_walk_forward_ridge_v1`) |
+| `projection_as_of_utc` | `TIMESTAMPTZ` | Point-in-time UTC cutoff strictly before the week's earliest kickoff (`min(kickoff_utc) - 1s`) |
+| `game_id` | `VARCHAR` | Schedule game identifier |
+| `team` | `VARCHAR` | Current 32-team franchise code |
+| `opponent` | `VARCHAR` | Opposing franchise code |
+| `season` | `INTEGER` | NFL season |
+| `week` | `INTEGER` | Schedule week (postseason continues consecutively) |
+| `game_type` | `VARCHAR` | `REG`, `WC`, `DIV`, `CON`, or `SB` |
+| `kickoff_utc` | `TIMESTAMPTZ` | Game kickoff time in UTC |
+| `pool_entity_type` | `VARCHAR` | Constant `'DST'` for DraftKings pool alignment |
+| `team_implied_total` | `DOUBLE` | Pre-kickoff Vegas implied team total |
+| `opponent_implied_total` | `DOUBLE` | Pre-kickoff Vegas implied opponent total |
+| `favored_by` | `DOUBLE` | Spread favoring the team (negative for underdog) |
+| `total_line` | `DOUBLE` | Game over/under total line |
+| `implied_team_skill_draftkings_points` | `DOUBLE` | Walk-forward Vegas-implied team skill DraftKings points target; empty when `team_implied_total` is empty |
+| `projected_team_skill_draftkings_points` | `DOUBLE` | Sum of reconciled `projected_draftkings_offense_points` across the team's candidates |
+| `projected_team_reconciliation_factor` | `DOUBLE` | Vegas team shrinkage multiplier applied to the team's skill projections (`[0.80, 1.25]`) |
+| `projected_draftkings_dst_points` | `DOUBLE` | Expected DraftKings Classic DST points (walk-forward recency-weighted Ridge) |
+| `projected_draftkings_dst_points_p50` | `DOUBLE` | 50th percentile DST points (empirical heteroscedastic residual quantile) |
+| `projected_draftkings_dst_points_p75` | `DOUBLE` | 75th percentile DST points |
+| `projected_draftkings_dst_points_p90` | `DOUBLE` | 90th percentile DST points |
+| `projected_draftkings_dst_points_standard_deviation` | `DOUBLE` | Predictive standard deviation of DST points |
+
+### Columns of `player_game_projections` (`key: game_id, gsis_id`)
+
+| Column | Type | Meaning |
+|---|---|---|
+| `projection_run_id` | `VARCHAR` | Content-addressed identifier of the projection inputs, code, and DraftKings rules |
+| `model_id` | `VARCHAR` | Projection model identifier (`classic_walk_forward_ridge_v1`) |
+| `projection_as_of_utc` | `TIMESTAMPTZ` | Point-in-time UTC cutoff strictly before the week's earliest kickoff |
+| `game_id` | `VARCHAR` | Schedule game identifier |
+| `gsis_id` | `VARCHAR` | Canonical NFL player identifier |
+| `full_name` | `VARCHAR` | Player display name from `player_game_features` |
+| `season` | `INTEGER` | NFL season |
+| `week` | `INTEGER` | Schedule week |
+| `game_type` | `VARCHAR` | `REG`, `WC`, `DIV`, `CON`, or `SB` |
+| `kickoff_utc` | `TIMESTAMPTZ` | Game kickoff time in UTC |
+| `team` | `VARCHAR` | Candidate's franchise code |
+| `opponent` | `VARCHAR` | Opposing franchise code |
+| `classic_position` | `VARCHAR` | `QB`, `RB`, `WR`, or `TE` |
+| `pool_entity_type` | `VARCHAR` | Constant `'PLAYER'` for DraftKings pool alignment |
+| `on_active_roster` | `BOOLEAN` | Whether the week's roster lists the player `ACT` or `INA` |
+| `report_status` | `VARCHAR` | Pre-kickoff injury game status (`Out`, `Doubtful`, `Questionable`, `Note`, or empty) |
+| `is_listed_starter` | `BOOLEAN` | Listed starter from `player_game_features` |
+| `is_projected_starting_qb` | `BOOLEAN` | Projected starting quarterback from `player_game_features` |
+| `team_implied_total` | `DOUBLE` | Pre-kickoff Vegas implied team total |
+| `projected_plays_offense_probability` | `DOUBLE` | Calibrated probability of taking an offensive snap (`[0, 1]`; exact `0.0` when `NOT on_active_roster` or `report_status = 'Out'`) |
+| `projected_draftkings_offense_points_if_plays` | `DOUBLE` | Conditional expected DraftKings offense points given taking an offensive snap (`>= 0`; exact `0.0` when ineligible) |
+| `projected_team_reconciliation_factor` | `DOUBLE` | Team Vegas reconciliation multiplier matching `team_game_projections` |
+| `projected_draftkings_offense_points` | `DOUBLE` | Final reconciled unconditional expected DraftKings Classic offense points (`probability * conditional_points * reconciliation_factor`) |
+| `projected_draftkings_offense_points_p50` | `DOUBLE` | Unconditional 50th percentile (zero-inflated empirical mixture quantile) |
+| `projected_draftkings_offense_points_p75` | `DOUBLE` | Unconditional 75th percentile |
+| `projected_draftkings_offense_points_p90` | `DOUBLE` | Unconditional 90th percentile |
+| `projected_draftkings_offense_points_standard_deviation` | `DOUBLE` | Unconditional predictive standard deviation via the law of total variance |
+
 ## Open questions
 
 - Exact DraftKings rules: resolved and implemented in `nfl_lake/draftkings.py`, `catalog/draftkings.yml`, `nfl_lake/checks.py`, and Section 4 of `docs/DATA_VERIFICATION.md` (verified on 26 Nov 2026 against the `2016–2026` lake). Covers Classic offense (using `fumbles_lost_total`) and DST (using `team_def_sacks` and `fumble_recovery_tds - offensive_fumble_recovery_tds` directly on `team_game`, plus `points_allowed_excluding_offense`).

@@ -40,6 +40,7 @@ from .store import (
     format_utc_iso,
     recover_interrupted_core_publish,
     recover_interrupted_features_publish,
+    recover_interrupted_projections_publish,
     replace_with_retry,
     utc_now,
 )
@@ -860,6 +861,16 @@ def run_update(
                 summary,
                 f"{lake.features_backup_dir} could not be moved back to {lake.features_dir} "
                 f"({error.strerror or error}); close any program using a file in it and run build-features",
+            )
+        try:
+            projections_recovery_note = recover_interrupted_projections_publish(lake)
+            if projections_recovery_note is not None:
+                summary.notes.append(projections_recovery_note)
+        except OSError as error:
+            _note_damage(
+                summary,
+                f"{lake.projections_backup_dir} could not be moved back to {lake.projections_dir} "
+                f"({error.strerror or error}); close any program using a file in it and run build-projections",
             )
         shutil.rmtree(lake.staging_dir, ignore_errors=True)
         try:

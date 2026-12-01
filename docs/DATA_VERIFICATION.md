@@ -445,15 +445,45 @@ Measured on 26 Nov 2026 on a build of this code from that day's core layer, acro
 
 ---
 
-## Planned Downstream Specifications (Not Yet Built)
+### 3.5 Projections (`data/projections/`): enforced publish-time checks & walk-forward measurements
 
-Section 3.5 specifies planned checks for a future **Projections** module. No code executes them yet.
+Measured on 30 Nov 2026 on a scratch copy of the published lake's `core/`, `features/`, and `manifest/` (`2016–2026` features built 30 Nov 2026; `4,812` team rows: `4,810` played + `2` unplayed 2026 week-12 games; `76,950` skill candidate rows: `76,918` played + `32` unplayed):
 
-### 3.5 Projections (`data/projections/`, not built): publish-time checks
-- **`inactive_and_bye_zero` (`error`):** Players listed `Out`/`IR` or on a bye week receive `0.0` projected points.
-- **`team_projection_conservation` (`warn`):** Sum of projected team player touchdowns/points stays within a calibrated band of Vegas implied team totals from `spread_line` and `total_line`.
-- **`walk_forward_backtest_gate` (`error`):** Chronological out-of-sample MAE/calibration beats (or stays within threshold of) the simple baseline before promoting a new model.
-- **`lineup_legality` (`error`):** Salary `<= 50,000`, exact slot counts, unique players, players from `>= 2` NFL games. The salary cap, the slot counts and the game minimum go into [draftkings.yml](../catalog/draftkings.yml) with the lineup step that reads them.
+- **Enforced publish-time checks (`nfl_lake/projections.py`):**
+  - `projections_one_row_per_key` (`error`): Primary keys `(game_id, team)` on `team_game_projections` and `(game_id, gsis_id)` on `player_game_projections` are unique, non-null, and align 1-to-1 with `features` rows for every `season >= 2018` and every unplayed game.
+  - `projections_inactive_and_bye_zero` (`error`): Every candidate with `NOT on_active_roster` or `report_status = 'Out'` receives exact `0.0` participation probability, conditional points, reconciled points, quantiles (`p50`/`p75`/`p90`), and standard deviation (`2,434` played rows in `2018–2026`, which averaged `0.000` realized points), and zero projection rows exist for teams without a scheduled game (bye weeks).
+  - `projections_no_nonfinite_floats_and_valid_ranges` (`error`): Zero `NaN` or `Inf` values across every float column, `projection_as_of_utc < kickoff_utc`, `projected_plays_offense_probability` in `[0, 1]`, monotonic quantiles (`0 <= p50 <= p75 <= p90` for skill; `p50 <= p75 <= p90` for DST), non-negative standard deviations, reconciliation factors in `[0.80, 1.25]`, exact product identity `projected_draftkings_offense_points == projected_plays_offense_probability * projected_draftkings_offense_points_if_plays * projected_team_reconciliation_factor`, and summed player projections equal `team_game_projections.projected_team_skill_draftkings_points` within `1e-6`.
+  - `projections_team_conservation` (`warn`) & `projections_team_conservation_summary` (`error`): Per-team summed projected skill points are compared against the walk-forward Vegas-implied team skill total (`alpha + beta * team_implied_total`, fitted strictly on prior played games). Individual team-games outside `[0.75, 1.25]` warn (measured: `2` of `4,812` team-games, `0.04%`: `2024_18_NYG_PHI` PHI at `0.737` when starters rested before the playoffs, and `2022_07_TB_CAR` CAR at `0.746`; league-wide mean ratio `1.0023`, `p01 = 0.910`, `p50 = 1.002`, `p99 = 1.105`, max `1.220`). The summary check fails any build with `100+` Vegas-lined team-games whose league-mean ratio leaves `[0.90, 1.10]` or where more than `5%` of team-games leave `[0.75, 1.25]`.
+  - `projections_walk_forward_backtest_gate` (`error`): Across played `2018+` games, overall skill (`>= 200` rows) and DST (`>= 100` rows) must strictly beat the trailing-8-game baseline on MAE, `p75` Pinball loss, and `p90` Pinball loss with mean calibration bias within `+/-0.75` DraftKings points, and each skill position with `>= 1,000` played rows must strictly beat its trailing-8 baseline on MAE.
+  - `projections_known_before_kickoff` (`error`) & exact rebuild parity: Every `build-projections` run creates a cut copy of `data/features/` before the earliest kickoff of the latest played `2018+` week (dropping later weeks and setting that week's `is_played = false` and `realized_*` / `in_player_game` to `NULL`), runs the projection model on the cut copy, and fails if any pre-cutoff row or column other than `projection_run_id` differs at all (`0.0` float tolerance; measured: `0` differing cells). Rebuilding from identical `features/`, `catalog/draftkings.yml`, `nfl_lake` code, and NumPy version also fails on any difference (`float_tolerance = 0.0`; verified `no change` on both tables on the scratch lake).
+
+- **Chronological out-of-sample evaluation (`2018–2026` played games, `classic_walk_forward_ridge_v1` vs trailing-8 baseline):**
+
+  | Segment | Rows | Model MAE | Baseline MAE | Model RMSE | Baseline RMSE | Mean Bias | Model PB75 | Baseline PB75 | Model PB90 | Baseline PB90 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `QB` | `12,257` | `3.650` | `6.795` | `5.984` | `8.515` | `+0.169` | `1.532` | `2.500` | `1.034` | `1.588` |
+  | `RB` | `19,651` | `3.646` | `4.379` | `5.652` | `6.335` | `+0.024` | `1.678` | `1.941` | `1.101` | `1.328` |
+  | `WR` | `28,341` | `3.964` | `4.439` | `5.959` | `6.429` | `+0.089` | `1.811` | `2.015` | `1.175` | `1.350` |
+  | `TE` | `16,669` | `2.759` | `2.964` | `4.413` | `4.585` | `-0.034` | `1.320` | `1.385` | `0.933` | `0.976` |
+  | `ALL_SKILL` | `76,918` | `3.572` | `4.479` | `5.583` | `6.449` | `+0.059` | `1.626` | `1.937` | `1.081` | `1.301` |
+  | `DST` | `4,810` | `4.383` | `4.730` | `5.612` | `6.092` | `+0.154` | `1.925` | `2.060` | `1.171` | `1.234` |
+
+  Participation probability calibration across all `76,918` played `2018–2026` skill rows: mean predicted probability `0.7648` vs realized offensive-snap rate `0.7601` (Brier score `0.0975`).
+
+- **Read-only head-to-head benchmark on 2026 Week 12 Main Slate vs Establish The Run (`etr_dk_projections_2026-11-29.csv`):**
+  Matched `244` of `249` rows (`98.0%`; `5` unmatched fringe/practice-squad players not in `player_game_features`), evaluating strictly pre-lock Week 12 projections (trained strictly on games before Week 12's earliest kickoff) against realized Week 12 DraftKings points:
+
+  | Segment | Matched | Model MAE | ETR MAE | Model RMSE | ETR RMSE | Model Bias | ETR Bias | Pearson `r` (Model vs Actual) | Pearson `r` (ETR vs Actual) | Pearson `r` (Model vs ETR) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `QB` | `19` | `4.872` | `4.675` | `5.900` | `5.816` | `+0.702` | `+1.374` | `0.4264` | `0.4658` | `0.9162` |
+  | `RB` | `59` | `3.990` | `3.722` | `6.638` | `6.482` | `-0.524` | `-0.508` | `0.7176` | `0.7245` | `0.9643` |
+  | `WR` | `89` | `4.010` | `3.797` | `5.364` | `5.355` | `+0.300` | `+0.239` | `0.6762` | `0.6807` | `0.9611` |
+  | `TE` | `59` | `2.171` | `2.139` | `3.003` | `3.020` | `+0.628` | `+0.519` | `0.8109` | `0.8041` | `0.9753` |
+  | `DST` | `18` | `4.269` | `4.383` | `5.322` | `5.435` | `-0.092` | `-0.061` | `0.5179` | `0.4926` | `0.9748` |
+  | `ALL` | `244` | `3.647` | `3.489` | `5.304` | `5.257` | `+0.182` | `+0.192` | `0.7245` | `0.7300` | `0.9696` |
+
+- **Planned downstream lineup check (Step 7):**
+  - **`lineup_legality` (`error`):** Salary `<= 50,000`, exact slot counts, unique players, players from `>= 2` NFL games. The salary cap, slot counts, and game minimum go into [draftkings.yml](../catalog/draftkings.yml) with the lineup step that reads them.
 
 ---
 

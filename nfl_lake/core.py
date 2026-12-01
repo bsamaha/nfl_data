@@ -61,6 +61,7 @@ from .store import (
     CoreTableRecord,
     FeaturesState,
     LakeStore,
+    ProjectionsState,
     QualityReport,
     TableChangeRecord,
     TableQualityRecord,
@@ -202,7 +203,7 @@ def _clean_injury_label_sql(column_expr: str) -> str:
 
 
 class BuildFailed(Exception):
-    """A build stopped before publishing anything; `layer` names the layer, `core` or `features`."""
+    """A build stopped before publishing anything; `layer` names the layer, `core`, `features`, or `projections`."""
 
     layer: str
 
@@ -1825,7 +1826,7 @@ def find_layer_damage(
     specs: Sequence[TableSpec],
     published_dir: Path,
     backup_dir: Path,
-    load_state: Callable[[], CoreState | FeaturesState | None],
+    load_state: Callable[[], CoreState | FeaturesState | ProjectionsState | None],
 ) -> str | None:
     """Return a short reason when `published_dir` is not the files its state file records, or None when it is.
 
@@ -1880,7 +1881,7 @@ def verify_layer_files(
     lake: LakeStore,
     specs: Sequence[TableSpec],
     published_dir: Path,
-    state: CoreState | FeaturesState | None,
+    state: CoreState | FeaturesState | ProjectionsState | None,
     *,
     deep: bool,
     build_command: str,
@@ -1936,7 +1937,7 @@ def verify_layer_rows(
     connection: duckdb.DuckDBPyConnection,
     specs: Sequence[TableSpec],
     published_dir: Path,
-    state: CoreState | FeaturesState,
+    state: CoreState | FeaturesState | ProjectionsState,
     build_command: str,
 ) -> list[str]:
     """An error for each published table whose rows are not the count `state` records, or that cannot be read."""
