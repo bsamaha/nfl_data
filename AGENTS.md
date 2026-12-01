@@ -8,14 +8,14 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 - Each agent works only in its own folder:
   - Gemini works in the worktree `nfl_data-gemini`, next to the main checkout.
   - Claude sessions work in the worktrees the app makes under `.claude/worktrees/`.
-  - The main checkout `nfl_data` stays on `master` and is where merges happen. Do not edit files there unless the user asks you to merge.
+  - The main checkout `nfl_data` stays on `master` and is where merges happen. Do not edit files there directly; merge finished, verified worktree branches into `master` there.
   - A worktree needs its own `uv sync`. Its `data/` is empty, so set `NFL_LAKE_ROOT` to the main checkout's `data` folder to read the real lake.
 - All folders share one git history, so a commit made in one is visible at once in the others. Your folder's files do not change when `master` does.
 - `master` is checked out in the main checkout, so `git switch master` fails in a worktree. Do not work around that by moving to another folder.
 - Start each task on a new branch from the latest `master`: `git switch -c gemini/<task> master` (or `claude/<task>`). To continue a task after `master` moved, run `git merge master` first.
 - Code older than the code that wrote a state file can misread it. On a lake that newer code built, older code takes each layer whose code differs from its own as built by other code, and its `sync` rebuilds that layer with the older rules: the core when `catalog/draftkings.yml` or a module other than `features.py` differs, the features when any module or `catalog/draftkings.yml` does (code without the feature tables rebuilds only the core). A `core_state.json` or `features_state.json` with a key the older code does not know is damage to it, which its `sync` rebuilds or stops on. A snapshot's `snapshot.json` with such a key makes older code's `snapshot list`, `snapshot verify` and `verify --snapshot` exit 1; `sync` reads no snapshot. Merge `master` before you run `nfl_lake` against the real lake.
 - When asked to review recent commits, review `master` (`git log master`) or the branch the user names, not your own folder's branch.
-- The commit hook refuses commits on `master`. Merging into `master`, pushing and deleting a branch each need the user's go-ahead.
+- The commit hook refuses direct commits on `master`. No PRs: once a worktree branch passes formatting, lint, and tests (and real-lake checks when data or build code changed), merge it directly into `master` in the main checkout without waiting for approval, and clean up the merged branch once it is no longer checked out. Pushing to a remote still needs the user's go-ahead.
 - Commit your own work before you stop or hand off. The body says what changed and why, then a `Checked:` line names what you ran. End with a `Co-Authored-By:` trailer that names you and your model, so a reader can tell which agent wrote what.
 - To commit another agent's uncommitted work, commit it unchanged first and say whose it is, then put your changes in a second commit.
 

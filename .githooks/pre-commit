@@ -3,7 +3,7 @@
 # A commit that fails a step is not made, and the step says what to do.
 
 if [ "$(git symbolic-ref --short -q HEAD)" = "master" ]; then
-    echo "pre-commit: commit on a claude/<task> or gemini/<task> branch; master takes merges the user approves" >&2
+    echo "pre-commit: commit on a claude/<task> or gemini/<task> branch, then merge into master" >&2
     exit 1
 fi
 
