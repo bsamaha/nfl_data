@@ -553,3 +553,107 @@ def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
     assert sync_res.exit_code == 0
     assert (lake.projections_dir / "team_game_projections.parquet").is_file()
     assert find_projections_damage(lake) is None
+
+
+def test_saturated_participation_probability_fails_publish_check(league_build: LeagueBuild, tmp_path: Path):
+    copy = league_build.copy_to(tmp_path)
+    lake = copy.lake
+    pf_path = lake.features_dir / "player_game_features.parquet"
+    pf = pl.read_parquet(pf_path)
+    played_te = pf.filter(
+        pl.col("is_played")
+        & (pl.col("season") >= PROJECTION_MIN_SEASON)
+        & (pl.col("classic_position") == "TE")
+        & pl.col("on_active_roster")
+        & (pl.col("report_status").fill_null("") != "Out")
+    )
+    target_season = int(played_te["season"].max())
+    target_week = int(played_te.filter(pl.col("season") == target_season)["week"].max())
+    updated_pf = (
+        pf.with_row_index("row_idx")
+        .with_columns(
+            pl.when(
+                pl.col("is_played")
+                & (pl.col("classic_position") == "TE")
+                & pl.col("on_active_roster")
+                & (pl.col("report_status").fill_null("") != "Out")
+                & (pl.col("row_idx") % 4 == 0)
+            )
+            .then(pl.lit(False))
+            .otherwise(pl.col("realized_played_offense_snap"))
+            .alias("realized_played_offense_snap")
+        )
+        .drop("row_idx")
+    )
+    updated_pf.write_parquet(pf_path)
+    _resave_features_state(lake)
+
+    def saturated_runner(features_dir: Path, staged_dir: Path, projection_run_id: str, model_id: str) -> dict[str, int]:
+        counts = run_walk_forward_projection_model(features_dir, staged_dir, projection_run_id, model_id)
+        is_target_te = (
+            (pl.col("season") == target_season)
+            & (pl.col("week") == target_week)
+            & (pl.col("classic_position") == "TE")
+            & pl.col("on_active_roster")
+            & (pl.col("report_status").fill_null("") != "Out")
+        )
+        pp = pl.read_parquet(staged_dir / "player_game_projections.parquet").with_columns(
+            pl.when(is_target_te)
+            .then(pl.lit(1.0))
+            .otherwise(pl.col("projected_plays_offense_probability"))
+            .alias("projected_plays_offense_probability"),
+        )
+        pp.write_parquet(staged_dir / "player_game_projections.parquet")
+        return counts
+
+    with pytest.raises(ProjectionsBuildFailed) as exc_info:
+        build_projection_tables(lake, model_runner=saturated_runner)
+
+    assert "projections_participation_probability_not_saturated" in _failed_check_names(exc_info.value)
+    assert not lake.projections_dir.exists()
+
+
+def test_snapshot_regime_adapts_backup_qb_projections_without_lookahead(league_build: LeagueBuild, tmp_path: Path):
+    copy = league_build.copy_to(tmp_path)
+    lake = copy.lake
+    pf_path = lake.features_dir / "player_game_features.parquet"
+    pf = pl.read_parquet(pf_path)
+    target_season = int(pf.filter(pl.col("season") >= PROJECTION_MIN_SEASON)["season"].max())
+    season_weeks = sorted(int(w) for w in pf.filter(pl.col("season") == target_season)["week"].unique().to_list())
+    snap_start_week = season_weeks[len(season_weeks) // 2]
+    is_snapshot_window = (pl.col("season") == target_season) & (pl.col("week") >= snap_start_week)
+    is_backup_qb = (
+        (pl.col("classic_position") == "QB")
+        & (~pl.col("is_projected_starting_qb").fill_null(False))
+        & pl.col("on_active_roster")
+        & (pl.col("report_status").fill_null("") != "Out")
+    )
+    updated = pf.with_columns(
+        pl.when(is_snapshot_window).then(pl.lit("snapshot")).otherwise(pl.lit("weekly")).alias("depth_source_kind"),
+        pl.when(is_backup_qb & pl.col("is_played") & pl.col("realized_played_offense_snap").fill_null(False))
+        .then(pl.when(is_snapshot_window).then(pl.lit(0.5)).otherwise(pl.lit(12.0)))
+        .otherwise(pl.col("realized_draftkings_offense_points"))
+        .alias("realized_draftkings_offense_points"),
+    )
+    updated.write_parquet(pf_path)
+    _resave_features_state(lake)
+
+    summary = build_projection_tables(lake)
+    assert summary.published
+    assert summary.report.passed
+
+    pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
+    backup_qbs = pp.filter(
+        (pl.col("season") == target_season)
+        & (pl.col("classic_position") == "QB")
+        & (~pl.col("is_projected_starting_qb").fill_null(False))
+        & pl.col("on_active_roster")
+        & (pl.col("report_status").fill_null("") != "Out")
+    )
+    weekly_mean = float(
+        backup_qbs.filter(pl.col("week") == snap_start_week - 1)["projected_draftkings_offense_points"].mean()
+    )
+    snapshot_late_mean = float(
+        backup_qbs.filter(pl.col("week") == season_weeks[-1])["projected_draftkings_offense_points"].mean()
+    )
+    assert snapshot_late_mean < weekly_mean

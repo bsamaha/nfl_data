@@ -73,6 +73,7 @@ _RECONCILE_MAX_FACTOR = 1.25
 _DST_HALF_LIFE_SEASONS = 4.0
 _STAGE1_L2_PER_ROW = 0.0025
 _STAGE2_L2_PER_ROW = 0.025
+_REGIME_STD_FLOOR = 0.25
 _DST_L2_PER_ROW = 0.12
 _MIN_TRAIN_ROWS = 20
 _CONSERVATION_RATIO_MIN = 0.75
@@ -352,26 +353,34 @@ def _fit_logistic_ridge(
     l2: float,
     *,
     w_init: np.ndarray | None = None,
-    max_iter: int = 12,
+    max_iter: int = 25,
+    std_floor: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     n, p = X.shape
     mean = X.mean(axis=0)
     std = X.std(axis=0)
-    std = np.where(std > 1e-8, std, 1.0)
+    std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
     Xd = np.empty((n, p + 1), dtype=np.float64)
     Xd[:, 0] = 1.0
     np.subtract(X, mean, out=Xd[:, 1:])
     np.divide(Xd[:, 1:], std, out=Xd[:, 1:])
 
-    if w_init is not None and w_init.shape == (p + 1,):
-        w = w_init.copy()
-    else:
-        w = np.zeros(p + 1, dtype=np.float64)
-        p0 = float(np.clip(y.mean(), 1e-4, 1.0 - 1e-4))
-        w[0] = math.log(p0 / (1.0 - p0))
-
     reg = np.full(p + 1, l2, dtype=np.float64)
     reg[0] = 1e-6
+
+    def _loss(wv: np.ndarray) -> float:
+        z = Xd @ wv
+        return float(np.sum(np.logaddexp(0.0, z) - y * z) + 0.5 * np.dot(reg * wv, wv))
+
+    w_fresh = np.zeros(p + 1, dtype=np.float64)
+    p0 = float(np.clip(y.mean(), 1e-4, 1.0 - 1e-4))
+    w_fresh[0] = math.log(p0 / (1.0 - p0))
+    w = (
+        w_init.copy()
+        if (w_init is not None and w_init.shape == (p + 1,) and _loss(w_init) < _loss(w_fresh))
+        else w_fresh
+    )
+    cur_loss = _loss(w)
     diag_idx = np.diag_indices(p + 1)
     for _ in range(max_iter):
         prob = _sigmoid(Xd @ w)
@@ -380,8 +389,19 @@ def _fit_logistic_ridge(
         hess = (Xd.T * wt) @ Xd
         hess[diag_idx] += reg
         step = np.linalg.solve(hess, grad)
-        w -= step
-        if float(np.max(np.abs(step))) < 1e-7:
+        slope = float(np.dot(grad, step))
+        if slope <= 1e-12:
+            break
+        alpha = 1.0
+        while alpha > 1e-6:
+            w_new = w - alpha * step
+            new_loss = _loss(w_new)
+            if new_loss <= cur_loss - 1e-4 * alpha * slope:
+                w = w_new
+                cur_loss = new_loss
+                break
+            alpha *= 0.5
+        if float(np.max(np.abs(alpha * step))) < 1e-7:
             break
     return w, mean, std
 
@@ -392,6 +412,7 @@ def _fit_ridge(
     l2: float,
     *,
     weights: np.ndarray | None = None,
+    std_floor: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     n, p = X.shape
     Xd = np.empty((n, p + 1), dtype=np.float64)
@@ -399,7 +420,7 @@ def _fit_ridge(
     if weights is None:
         mean = X.mean(axis=0)
         std = X.std(axis=0)
-        std = np.where(std > 1e-8, std, 1.0)
+        std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
         np.subtract(X, mean, out=Xd[:, 1:])
         np.divide(Xd[:, 1:], std, out=Xd[:, 1:])
         xtx = Xd.T @ Xd
@@ -409,7 +430,7 @@ def _fit_ridge(
         mean = (weights @ X) / sw
         diff = X - mean
         std = np.sqrt((weights @ (diff * diff)) / sw)
-        std = np.where(std > 1e-8, std, 1.0)
+        std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
         np.divide(diff, std, out=Xd[:, 1:])
         xtx = (Xd.T * weights) @ Xd
         xty = Xd.T @ (weights * y)
@@ -505,6 +526,7 @@ def run_walk_forward_projection_model(
     is_resting = _col_bool(pf_df, "is_resting_veteran")
     has_rep_status = _col_bool(pf_df, "injury_report_has_game_statuses")
     has_chart = pf_df["depth_source_kind"].is_not_null().to_numpy().astype(np.float64)
+    is_snapshot = (pf_df["depth_source_kind"].fill_null("").to_numpy() == "snapshot").astype(np.float64)
     rank = _col_float(pf_df, "position_order_rank", 10.0)
     inv_rank = 1.0 / np.maximum(rank, 1.0)
     is_r1 = (rank == 1.0).astype(np.float64)
@@ -528,6 +550,9 @@ def run_walk_forward_projection_model(
     vac_car = _col_float(pf_df, "team_vacated_carry_share_l4", 0.0)
     draft_inv = 1.0 / np.maximum(_col_float(pf_df, "draft_round", 8.0), 1.0)
     is_rookie = (_col_float(pf_df, "seasons_since_rookie", 3.0) == 0.0).astype(np.float64)
+
+    snapshot_features = np.column_stack([is_snapshot, is_snapshot * is_proj_qb, is_snapshot * is_starter])
+    n_regime_cols = snapshot_features.shape[1]
 
     X_stage1 = np.column_stack(
         [
@@ -567,7 +592,11 @@ def run_walk_forward_projection_model(
             is_proj_qb * is_quest,
             no_prior * is_starter,
             snap_ewma * (missed == 0.0),
+            snapshot_features,
         ]
+    )
+    stage1_std_floor = np.concatenate(
+        [np.zeros(X_stage1.shape[1] - n_regime_cols), np.full(n_regime_cols, _REGIME_STD_FLOOR)]
     )
 
     imp_filled = np.where(np.isnan(p_imp), 22.5, p_imp)
@@ -620,9 +649,10 @@ def run_walk_forward_projection_model(
     pos_s1: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     pos_s2: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     pos_all_X2: dict[str, np.ndarray] = {}
+    pos_s2_std_floor: dict[str, np.ndarray] = {}
     for pos in _SKILL_POSITIONS:
         cols = _STAGE2_COMMON_COLUMNS + _STAGE2_EXTRA_BY_POSITION[pos]
-        X2_full = np.column_stack([base_indicators, *(_col_float(pf_df, c) for c in cols)])
+        X2_full = np.column_stack([base_indicators, *(_col_float(pf_df, c) for c in cols), snapshot_features])
         s1_idx = np.where(p_played & p_eligible & (p_pos == pos))[0]
         s2_idx = np.where(p_played & (p_snapped > 0.5) & (p_pos == pos))[0]
         X2_tr_all = X2_full[s2_idx]
@@ -630,6 +660,9 @@ def run_walk_forward_projection_model(
         pos_s1[pos] = (p_ko_sec[s1_idx], X_stage1[s1_idx], p_snapped[s1_idx])
         pos_s2[pos] = (p_ko_sec[s2_idx], X2_tr_all, p_y[s2_idx], cum_v, cum_s)
         pos_all_X2[pos] = X2_full
+        pos_s2_std_floor[pos] = np.concatenate(
+            [np.zeros(X2_full.shape[1] - n_regime_cols), np.full(n_regime_cols, _REGIME_STD_FLOOR)]
+        )
 
     t_season = tf_df["season"].to_numpy()
     t_week = tf_df["week"].to_numpy()
@@ -733,7 +766,13 @@ def run_walk_forward_projection_model(
             e1 = int(np.searchsorted(ko1, min_ko_sec, side="left"))
             if e1 >= _MIN_TRAIN_ROWS and 0.0 < float(y1_all[:e1].mean()) < 1.0:
                 stage1_l2 = max(1.0, _STAGE1_L2_PER_ROW * e1)
-                w1, m1, s1 = _fit_logistic_ridge(X1_all[:e1], y1_all[:e1], stage1_l2, w_init=last_w1.get(pos))
+                w1, m1, s1 = _fit_logistic_ridge(
+                    X1_all[:e1],
+                    y1_all[:e1],
+                    stage1_l2,
+                    w_init=last_w1.get(pos),
+                    std_floor=stage1_std_floor,
+                )
                 last_w1[pos] = w1
                 p_hat = np.where(te_elig, _sigmoid(_predict_linear(X_stage1[te_idx], w1, m1, s1)), 0.0)
             else:
@@ -750,7 +789,7 @@ def run_walk_forward_projection_model(
                 X2_te_raw = pos_all_X2[pos][te_idx]
                 X2_te = np.where(np.isnan(X2_te_raw), col_means, X2_te_raw)
                 stage2_l2 = max(2.0, _STAGE2_L2_PER_ROW * e2)
-                w2, m2, s2 = _fit_ridge(X2_tr, y2_all[:e2], stage2_l2)
+                w2, m2, s2 = _fit_ridge(X2_tr, y2_all[:e2], stage2_l2, std_floor=pos_s2_std_floor[pos])
                 mu_tr = np.maximum(0.0, _predict_linear(X2_tr, w2, m2, s2))
                 mu_te = np.where(te_elig, np.maximum(0.0, _predict_linear(X2_te, w2, m2, s2)), 0.0)
                 pos_scale[pos] = _fit_scale_and_residuals(y2_all[:e2], mu_tr, min_sigma=0.75)
@@ -1312,6 +1351,43 @@ def build_projection_validation_checks(
                 WHERE t.projected_team_skill_draftkings_points IS NULL
                    OR abs(t.projected_team_skill_draftkings_points - coalesce(p.sum_player_pts, 0.0)) > 1e-6
                 ORDER BY table_name, issue, detail
+            """,
+        ),
+        DataCheck(
+            name="projections_participation_probability_not_saturated",
+            severity="error",
+            description=(
+                "For every season, week, and classic_position with 20 or more eligible players where the position "
+                "has mixed historical participation (played snap rate in (0.05, 0.98)), mean "
+                "projected_plays_offense_probability stays strictly inside [0.05, 0.995] rather than collapsing to 0 "
+                "or saturating at 1"
+            ),
+            query=f"""
+                WITH pos_rates AS (
+                    SELECT classic_position,
+                           avg(CASE WHEN coalesce(realized_played_offense_snap, false) THEN 1.0 ELSE 0.0 END)
+                               AS played_snap_rate
+                    FROM read_parquet('{player_feat}')
+                    WHERE is_played AND on_active_roster AND coalesce(report_status, '') != 'Out'
+                    GROUP BY classic_position
+                )
+                SELECT p.season, p.week, p.classic_position,
+                       count(*) AS eligible_players,
+                       round(avg(p.projected_plays_offense_probability), 4) AS mean_play_probability,
+                       round(max(r.played_snap_rate), 4) AS position_played_snap_rate
+                FROM read_parquet('{player_proj}') p
+                JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id)
+                JOIN pos_rates r ON r.classic_position = p.classic_position
+                WHERE f.on_active_roster AND coalesce(f.report_status, '') != 'Out'
+                  AND r.played_snap_rate > 0.05
+                  AND r.played_snap_rate < 0.98
+                GROUP BY p.season, p.week, p.classic_position
+                HAVING count(*) >= 20
+                   AND (
+                       avg(p.projected_plays_offense_probability) < 0.05
+                       OR avg(p.projected_plays_offense_probability) > 0.995
+                   )
+                ORDER BY p.season, p.week, p.classic_position
             """,
         ),
         DataCheck(
