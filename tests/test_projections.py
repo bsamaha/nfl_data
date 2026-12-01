@@ -455,6 +455,38 @@ def test_zero_draft_round_and_missing_vegas_lines_build_cleanly(league_build: Le
     assert summary.row_counts_by_table["player_game_projections"] > 0
 
 
+def test_small_warmup_with_negative_mean_points_clamps_prior_nonnegative(league_build: LeagueBuild, tmp_path: Path):
+    copy = league_build.copy_to(tmp_path)
+    lake = copy.lake
+    tf_path = lake.features_dir / "team_game_features.parquet"
+    pf_path = lake.features_dir / "player_game_features.parquet"
+    tf = pl.read_parquet(tf_path)
+    pf = pl.read_parquet(pf_path)
+
+    warmup_game = str(tf.filter((pl.col("season") < PROJECTION_MIN_SEASON) & pl.col("is_played"))["game_id"][0])
+    target_game = str(tf.filter(pl.col("season") >= PROJECTION_MIN_SEASON)["game_id"][0])
+    tf.filter(pl.col("game_id").is_in([warmup_game, target_game])).write_parquet(tf_path)
+    pf.filter(pl.col("game_id").is_in([warmup_game, target_game])).with_columns(
+        pl.when(pl.col("game_id") == warmup_game)
+        .then(pl.lit(-2.0))
+        .otherwise(pl.col("realized_draftkings_offense_points"))
+        .alias("realized_draftkings_offense_points"),
+        pl.when(pl.col("game_id") == target_game)
+        .then(pl.lit(0))
+        .otherwise(pl.col("prior_offense_games_l8"))
+        .alias("prior_offense_games_l8"),
+    ).write_parquet(pf_path)
+    _resave_features_state(lake)
+
+    summary = build_projection_tables(lake)
+    assert summary.published
+    assert summary.report.passed
+    pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
+    assert len(pp) > 0
+    assert float(pp["projected_draftkings_offense_points_if_plays"].min()) >= 0.0
+    assert float(pp["projected_draftkings_offense_points"].min()) >= 0.0
+
+
 def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
     league_build: LeagueBuild, tmp_path: Path, run_cli
 ):

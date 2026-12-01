@@ -872,7 +872,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Show what update, build-core and build-features would do, and change nothing.",
+        help="Show what update, build-core, build-features, and build-projections would do, and change nothing.",
     )
     sync_parser.add_argument("--workers", type=_parse_workers, default=8, help="Parallel downloads (1-16).")
 

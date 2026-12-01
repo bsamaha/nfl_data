@@ -25,7 +25,7 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 - `git config core.hooksPath .githooks`, once per clone; worktrees share it. Before each commit the hook runs `ruff format --check`, `ruff check` and the tests. It stops a commit made on `master`, or one made while files on disk differ from what is staged. `uv run ruff format` lays the code out.
 - `uv run python -m nfl_lake update --dry-run` shows what a run would fetch and rebuild, and writes nothing.
 - `uv run python -m nfl_lake build-core --dry-run` builds and checks the core tables from the real clean layer and prints what would change against the published ones. It is safe for a reviewer: it publishes nothing, takes the lake lock while it runs, and builds in `data/_staging/`, which it empties before and after.
-- `uv run python -m nfl_lake status` says whether the published core was built from the current clean files, the current core code (every `nfl_lake` module but `features.py`) and the current DraftKings rules (`catalog/draftkings.yml`).
+- `uv run python -m nfl_lake status` says whether the published core was built from the current clean files, the current core code (every `nfl_lake` module but `features.py` and `projections.py`) and the current DraftKings rules (`catalog/draftkings.yml`).
 
 ## Windows and sandboxes
 
@@ -101,7 +101,7 @@ Do not raise these again in a review:
 - `nfl_lake/`:
   - `cli.py`: the commands.
   - `ingest.py`: update, verify, status.
-  - `core.py`: builds and verifies the core tables, with the build, publish and verify steps the feature layer reuses.
+  - `core.py`: builds and verifies the core tables, with the build, publish and verify steps the feature and projection layers reuse.
   - `features.py`: builds, checks and verifies the point-in-time DraftKings Classic feature and target tables.
   - `projections.py`: builds, checks and verifies the strictly point-in-time walk-forward DraftKings Classic projection tables.
   - `checks.py`: the DuckDB check runner and the clean-layer and core checks.
@@ -115,7 +115,7 @@ Do not raise these again in a review:
   - `catalog.py`: the catalog model.
   - `vocabulary.py`: domain vocabulary contract loader, DuckDB schema auditor, and Python model auditor read from `catalog/vocabulary.yml`.
 - `catalog/datasets.yml`: one contract per dataset. `catalog/draftkings.yml`: DraftKings Classic scoring read by `nfl_lake/draftkings.py`. `catalog/vocabulary.yml`: domain vocabulary contract read by `nfl_lake/vocabulary.py`.
-- `docs/SOURCE_INVENTORY.md`: what each nflverse file holds, the core tables, and every column of the two feature tables, with the windows it is published over and what it holds.
-- `docs/DATA_VERIFICATION.md`: the measured numbers behind the clean-layer, core and feature checks, team-code and join maps, DraftKings scoring differences, and pinned real games.
+- `docs/SOURCE_INVENTORY.md`: what each nflverse file holds, the core tables, and every column of the two feature tables and two projection tables, with the windows they are published over and what they hold.
+- `docs/DATA_VERIFICATION.md`: the measured numbers behind the clean-layer, core, feature and projection checks, team-code and join maps, DraftKings scoring differences, and pinned real games.
 - `.githooks/pre-commit`: the checks a commit must pass.
 - `.agents/skills/no-comments/SKILL.md` (and `.claude/skills/no-comments/SKILL.md`): audits branch-diff comments and suppressions with a fresh read-only subagent.

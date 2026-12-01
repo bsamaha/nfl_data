@@ -755,7 +755,7 @@ def run_walk_forward_projection_model(
                 mu_te = np.where(te_elig, np.maximum(0.0, _predict_linear(X2_te, w2, m2, s2)), 0.0)
                 pos_scale[pos] = _fit_scale_and_residuals(y2_all[:e2], mu_tr, min_sigma=0.75)
             else:
-                prior_mean = float(y2_all[:e2].mean()) if e2 > 0 else 6.0
+                prior_mean = max(0.0, float(y2_all[:e2].mean())) if e2 > 0 else 6.0
                 mu_te = np.where(
                     te_elig, np.where(prior_g8[te_idx] > 0, np.maximum(0.0, dk_l8[te_idx]), prior_mean), 0.0
                 )
@@ -1376,9 +1376,10 @@ def build_projection_validation_checks(
             name="projections_walk_forward_backtest_gate",
             severity="error",
             description=(
-                "Chronological OOS skill (overall with >= 200 played rows and per-position with >= 1,000 played rows) "
-                "and DST (>= 100 played rows) projections must strictly beat the trailing-8 baseline on MAE and "
-                f"p75/p90 Pinball loss, with mean calibration bias within +/-{_MAX_MEAN_CALIBRATION_BIAS:.2f} DraftKings points"
+                "Chronological OOS overall skill (>= 200 played rows) and DST (>= 100 played rows) projections must "
+                "strictly beat the trailing-8 baseline on MAE and p75/p90 Pinball loss with mean calibration bias "
+                f"within +/-{_MAX_MEAN_CALIBRATION_BIAS:.2f} DraftKings points, and each skill position (>= 1,000 "
+                "played rows) must strictly beat it on MAE"
             ),
             query=f"""
                 WITH pos_priors AS (
