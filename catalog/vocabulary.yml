@@ -490,78 +490,19 @@ python_audit:
 known_baseline:
   homographs:
     - core.game_depth_chart.depth_rank
-    - features.player_game_features.expected_qb_pass_epa_per_dropback_l8
-    - features.player_game_features.is_expected_qb_change
-    - features.player_game_features.is_expected_starting_qb
-    - features.player_game_features.target_carries
-    - features.player_game_features.target_completions
-    - features.player_game_features.target_draftkings_offense_points
-    - features.player_game_features.target_fumbles_lost_total
-    - features.player_game_features.target_hit_100_receiving_yards
-    - features.player_game_features.target_hit_100_rushing_yards
-    - features.player_game_features.target_hit_300_passing_yards
-    - features.player_game_features.target_offense_snap_share
-    - features.player_game_features.target_offense_snaps
-    - features.player_game_features.target_pass_attempts
-    - features.player_game_features.target_passing_interceptions
-    - features.player_game_features.target_passing_tds
-    - features.player_game_features.target_passing_yards
-    - features.player_game_features.target_played_offense_snap
-    - features.player_game_features.target_receiving_tds
-    - features.player_game_features.target_receiving_yards
-    - features.player_game_features.target_receptions
-    - features.player_game_features.target_return_and_offensive_fumble_recovery_tds
-    - features.player_game_features.target_rushing_tds
-    - features.player_game_features.target_rushing_yards
-    - features.player_game_features.target_targets
-    - features.player_game_features.target_two_point_conversions
-    - features.team_game_features.expected_qb_interception_rate_l8
-    - features.team_game_features.expected_qb_pass_epa_per_dropback_l8
-    - features.team_game_features.expected_qb_prior_starts_l16
-    - features.team_game_features.expected_qb_sack_rate_l8
-    - features.team_game_features.expected_starting_qb_id
-    - features.team_game_features.is_expected_qb_change
-    - features.team_game_features.opp_expected_qb_interception_rate_l8
-    - features.team_game_features.opp_expected_qb_sack_rate_l8
-    - features.team_game_features.opp_is_expected_qb_change
-    - features.team_game_features.target_draftkings_dst_points
-    - features.team_game_features.target_dst_blocked_kicks
-    - features.team_game_features.target_dst_fumble_recoveries
-    - features.team_game_features.target_dst_interceptions
-    - features.team_game_features.target_dst_sacks
-    - features.team_game_features.target_dst_safeties
-    - features.team_game_features.target_dst_touchdowns
-    - features.team_game_features.target_dst_two_point_returns
-    - features.team_game_features.target_points_allowed_excluding_offense
   bare_homographs:
     - core.depth_chart_week.position
     - core.game.result
     - core.game.total
     - core.player.status
-  abbreviation_drift:
-    - features.player_game_features.expected_total_touchdowns_l8
-    - features.player_game_features.opp_def_epa_per_play_allowed_l8
-    - features.player_game_features.opp_def_pass_epa_allowed_per_dropback_l8
-    - features.player_game_features.opp_def_rb_rushing_yards_allowed_per_game_l8
-    - features.player_game_features.opp_def_rush_epa_allowed_per_carry_l8
-    - features.player_game_features.opp_def_sack_rate_forced_l8
-    - features.player_game_features.opp_def_same_position_draftkings_points_allowed_per_game_l8
-    - features.player_game_features.opp_def_same_position_targets_allowed_per_game_l8
-    - features.team_game_features.opp_expected_qb_interception_rate_l8
-    - features.team_game_features.opp_expected_qb_sack_rate_l8
-    - features.team_game_features.opp_is_expected_qb_change
-    - features.team_game_features.opp_off_dropbacks_per_game_l8
-    - features.team_game_features.opp_off_interception_rate_thrown_l8
-    - features.team_game_features.opp_off_sack_rate_suffered_l8
-    - features.team_game_features.opp_off_turnovers_per_game_l8
+  abbreviation_drift: []
   type_drift:
     - jersey_number
     - passing_yards
     - penalty_yards
     - receiving_yards
     - rushing_yards
-  time_boundary_violations:
-    - features.team_game_features.expected_starting_qb_id
+  time_boundary_violations: []
   retired_terms: []
   code_fields:
     - draftkings.YardageBonus.points
