@@ -5,19 +5,23 @@
 <root>/set_aside/<dataset>/<file name>                             rows set aside for a null key
 <root>/core/                                                       joined, normalized core tables
 <root>/features/                                                   pre-kickoff feature and target tables
+<root>/projections/                                                walk-forward pre-kickoff Classic projections
 <root>/snapshots/<snapshot_id>/                                    frozen, immutable consumer snapshots
 <root>/manifest/ingest_manifest.json                               what each clean file was built from
 <root>/manifest/core_state.json                                    the published core build: tables, checksums, clean inputs
 <root>/manifest/quality_report.json                                checks, empty-value shares and changes of the published core build
 <root>/manifest/features_state.json                                the published features build: tables, checksums, core inputs
 <root>/manifest/features_quality_report.json                       checks, empty-value shares and changes of the published features build
+<root>/manifest/projections_state.json                             the published projections build: tables, checksums, feature inputs
+<root>/manifest/projections_quality_report.json                    checks, empty-value shares and changes of the published projections build
 <root>/manifest/listing_cache.json                                 cached GitHub release pages with ETags
 <root>/manifest/runs.jsonl                                         one line per update run
 <root>/_staging/<run_id>/                                          files being fetched and built; removed after the run
 <root>/_core_backup/                                               the previous core tables while a build is publishing
 <root>/_features_backup/                                           the previous feature tables while a build is publishing
+<root>/_projections_backup/                                        the previous projection tables while a build is publishing
 <root>/_quarantine/raw/...                                         damaged raw snapshots that update moved aside
-<root>/.lake.lock                                                  present while an update, core build, or feature build runs
+<root>/.lake.lock                                                  present while an update, core, feature, or projection build runs
 """
 
 from __future__ import annotations
@@ -96,16 +100,24 @@ def _hash_files(file_paths: list[Path]) -> str:
 
 def hash_core_code(package_dir: Path = _PACKAGE_DIR) -> str:
     """One SHA-256 over what a core build runs, the same in every checkout of the same code: the modules but
-    `features.py`, and the DraftKings rules in `catalog/draftkings.yml`, with which its checks score the core tables.
+    `features.py` and `projections.py`, and the DraftKings rules in `catalog/draftkings.yml`, with which its checks
+    score the core tables.
 
-    Editing `features.py`, `catalog/datasets.yml` or `catalog/vocabulary.yml` leaves core current.
+    Editing `features.py`, `projections.py`, `catalog/datasets.yml` or `catalog/vocabulary.yml` leaves core current.
     """
-    core_modules = [path for path in package_dir.glob("*.py") if path.name != "features.py"]
+    core_modules = [path for path in package_dir.glob("*.py") if path.name not in {"features.py", "projections.py"}]
     return _hash_files([*core_modules, package_dir.parent / "catalog" / "draftkings.yml"])
 
 
 def hash_features_code(package_dir: Path = _PACKAGE_DIR) -> str:
-    """One SHA-256 over every `nfl_lake` module: a feature build runs `features.py` and the core code it imports."""
+    """One SHA-256 over every `nfl_lake` module but `projections.py`: a feature build runs `features.py` and the core
+    code it imports, so editing `projections.py` leaves features current."""
+    feature_modules = [path for path in package_dir.glob("*.py") if path.name != "projections.py"]
+    return _hash_files(feature_modules)
+
+
+def hash_projections_code(package_dir: Path = _PACKAGE_DIR) -> str:
+    """One SHA-256 over every `nfl_lake` module: a projection build runs `projections.py` and the lake code it imports."""
     return _hash_files(list(package_dir.glob("*.py")))
 
 
@@ -168,6 +180,23 @@ class FeaturesState(_CoreRecord):
     duckdb_version: str = ""
 
 
+class ProjectionsState(_CoreRecord):
+    """What `manifest/projections_state.json` holds: one projection build, the checksums of the feature files it read,
+    the DraftKings rules and `nfl_lake` code fingerprints, model identity, NumPy version, and what it published.
+    """
+
+    run_id: str
+    built_at: str
+    features_run_id: str
+    features_inputs: dict[LakeRelativePath, Sha256Hex]
+    draftkings_sha256: Sha256Hex
+    model_id: str
+    projection_run_id: str
+    tables: dict[str, CoreTableRecord]
+    code_sha256: Sha256Hex = ""
+    numpy_version: str = ""
+
+
 class CheckResultRecord(_CoreRecord):
     """One check of a published build. Only a `warn` check can have failing rows: a failing `error` check stops
     the build before anything is recorded."""
@@ -225,8 +254,11 @@ class SnapshotRecord(_CoreRecord):
     core_built_at: str | None = None
     features_run_id: str | None = None
     features_built_at: str | None = None
+    projections_run_id: str | None = None
+    projections_built_at: str | None = None
     code_sha256: Sha256Hex = ""
     features_code_sha256: Sha256Hex | None = None
+    projections_code_sha256: Sha256Hex | None = None
     note: str | None = None
     file_count: int = Field(ge=0)
     total_bytes: int = Field(ge=0)
@@ -328,11 +360,13 @@ class LakeStore:
         self.set_aside_dir = self.root_dir / "set_aside"
         self.core_dir = self.root_dir / "core"
         self.features_dir = self.root_dir / "features"
+        self.projections_dir = self.root_dir / "projections"
         self.snapshots_dir = self.root_dir / "snapshots"
         self.manifest_dir = self.root_dir / "manifest"
         self.staging_dir = self.root_dir / "_staging"
         self.core_backup_dir = self.root_dir / "_core_backup"
         self.features_backup_dir = self.root_dir / "_features_backup"
+        self.projections_backup_dir = self.root_dir / "_projections_backup"
         self.quarantine_dir = self.root_dir / "_quarantine"
         self.lock_path = self.root_dir / ".lake.lock"
         self.lock_takeover_path = self.root_dir / ".lake.lock.takeover"
@@ -465,6 +499,38 @@ class LakeStore:
     def save_features_quality_report(self, quality_report: QualityReport) -> None:
         self._require_writable()
         self._write_json_manifest("features_quality_report.json", quality_report.model_dump())
+
+    def load_projections_state(self) -> ProjectionsState | None:
+        """The record of the published projection build, or None when projection tables have not been built."""
+        state_path = self.manifest_dir / "projections_state.json"
+        if not state_path.exists():
+            return None
+        try:
+            return ProjectionsState.model_validate_json(state_path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(
+                f"{state_path} is not a record that build-projections writes; run build-projections to replace it"
+            ) from error
+
+    def save_projections_state(self, projections_state: ProjectionsState) -> None:
+        self._require_writable()
+        self._write_json_manifest("projections_state.json", projections_state.model_dump())
+
+    def load_projections_quality_report(self) -> QualityReport | None:
+        """The quality report of the published projection build, or None when there is none."""
+        report_path = self.manifest_dir / "projections_quality_report.json"
+        if not report_path.exists():
+            return None
+        try:
+            return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(
+                f"{report_path} is not a quality report written by build-projections; run build-projections to replace it"
+            ) from error
+
+    def save_projections_quality_report(self, quality_report: QualityReport) -> None:
+        self._require_writable()
+        self._write_json_manifest("projections_quality_report.json", quality_report.model_dump())
 
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
@@ -609,6 +675,16 @@ def _holds_recorded_features(lake: LakeStore, folder: Path) -> bool:
     return _holds_recorded_tables(folder, lake.features_dir.name, features_state.tables)
 
 
+def _holds_recorded_projections(lake: LakeStore, folder: Path) -> bool:
+    try:
+        projections_state = lake.load_projections_state()
+    except ValueError:
+        return False
+    if projections_state is None:
+        return False
+    return _holds_recorded_tables(folder, lake.projections_dir.name, projections_state.tables)
+
+
 def _recover_interrupted_layer_publish(
     lake: LakeStore,
     layer_dir: Path,
@@ -653,6 +729,14 @@ def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
     )
 
 
+def recover_interrupted_projections_publish(lake: LakeStore) -> str | None:
+    """Put back the `projections/` folder that `projections_state.json` records when a `build-projections` died while
+    publishing."""
+    return _recover_interrupted_layer_publish(
+        lake, lake.projections_dir, lake.projections_backup_dir, "projections", _holds_recorded_projections
+    )
+
+
 def _recovery_restores_recorded_layer(
     lake: LakeStore, layer_dir: Path, backup_dir: Path, holds_recorded, load_state
 ) -> bool:
@@ -690,6 +774,19 @@ def recovery_restores_recorded_features(lake: LakeStore) -> bool:
     )
 
 
+def recovery_restores_recorded_projections(lake: LakeStore) -> bool:
+    """True when `recover_interrupted_projections_publish` would put back `_projections_backup/` and it holds every
+    file `projections_state.json` records and no other parquet file at its top level, so that `projections/` is intact
+    once the recovery has run."""
+    return _recovery_restores_recorded_layer(
+        lake,
+        lake.projections_dir,
+        lake.projections_backup_dir,
+        _holds_recorded_projections,
+        lake.load_projections_state,
+    )
+
+
 def list_changed_files(current: dict[str, str], recorded: dict[str, str]) -> list[str]:
     return sorted(path for path in current.keys() | recorded.keys() if current.get(path) != recorded.get(path))
 
@@ -713,6 +810,20 @@ def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> 
             if table_record.files.keys() & features_state.core_inputs.keys():
                 published.update(table_record.files)
     return list_changed_files(published, features_state.core_inputs)
+
+
+def list_changed_features_inputs(lake: LakeStore, projections_state: ProjectionsState) -> list[str]:
+    """The feature files whose checksum in `features_state.json` is not the one `projections_state.json` records, sorted."""
+    try:
+        features_state = lake.load_features_state()
+    except ValueError:
+        features_state = None
+    published: dict[str, str] = {}
+    if features_state is not None:
+        for table_record in features_state.tables.values():
+            if table_record.files.keys() & projections_state.features_inputs.keys():
+                published.update(table_record.files)
+    return list_changed_files(published, projections_state.features_inputs)
 
 
 def _is_reparse_link(path: Path) -> bool:
@@ -867,6 +978,7 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
     with lake.acquire_lock():
         recover_interrupted_core_publish(lake)
         recover_interrupted_features_publish(lake)
+        recover_interrupted_projections_publish(lake)
         if _is_reparse_link(lake.snapshots_dir):
             raise ValueError(f"{lake.snapshots_dir} is a symlink or junction")
         core_state = lake.load_core_state()
@@ -899,6 +1011,40 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             raise ValueError(
                 "cannot create snapshot: features/ holds files that manifest/features_state.json does not record; "
                 "run build-features first"
+            )
+
+        if _is_reparse_link(lake.projections_dir):
+            raise ValueError(f"cannot create snapshot: {lake.projections_dir.name}/ is a symlink or junction")
+        projections_state = lake.load_projections_state()
+        projections_parquet_files: list[Path] = []
+        include_projections_quality_report = False
+        if projections_state is not None:
+            if features_state is None:
+                raise ValueError(
+                    "cannot create snapshot: projections/ is present without manifest/features_state.json; "
+                    "run build-features and build-projections first"
+                )
+            projections_parquet_files = _validate_published_layer_matches_state(
+                lake,
+                lake.projections_dir,
+                projections_state.tables,
+                "manifest/projections_state.json",
+                "build-projections",
+            )
+            stale_features_inputs = list_changed_features_inputs(lake, projections_state)
+            if stale_features_inputs:
+                raise ValueError(
+                    f"cannot create snapshot: projections/ is behind features/ ({', '.join(stale_features_inputs)}); "
+                    "run build-projections first"
+                )
+            projections_quality_report = lake.load_projections_quality_report()
+            include_projections_quality_report = (
+                projections_quality_report is not None and projections_quality_report.run_id == projections_state.run_id
+            )
+        elif lake.projections_dir.is_dir() and any(lake.projections_dir.rglob("*.parquet")):
+            raise ValueError(
+                "cannot create snapshot: projections/ holds files that manifest/projections_state.json does not record; "
+                "run build-projections first"
             )
 
         ingest_manifest_path = lake.manifest_dir / "ingest_manifest.json"
@@ -939,12 +1085,22 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             if not snapshot_id:
                 raise ValueError("could not allocate a unique snapshot id")
 
-        source_files: list[Path] = [*core_parquet_files, *features_parquet_files, *clean_files, *set_aside_files]
+        source_files: list[Path] = [
+            *core_parquet_files,
+            *features_parquet_files,
+            *projections_parquet_files,
+            *clean_files,
+            *set_aside_files,
+        ]
         manifest_names_to_copy = list(_SNAPSHOT_MANIFEST_FILES)
         if features_state is not None:
             manifest_names_to_copy.append("features_state.json")
             if include_features_quality_report:
                 manifest_names_to_copy.append("features_quality_report.json")
+        if projections_state is not None:
+            manifest_names_to_copy.append("projections_state.json")
+            if include_projections_quality_report:
+                manifest_names_to_copy.append("projections_quality_report.json")
         for manifest_name in manifest_names_to_copy:
             if manifest_name == "quality_report.json" and not include_quality_report:
                 continue
@@ -977,8 +1133,11 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 core_built_at=core_state.built_at,
                 features_run_id=features_state.run_id if features_state is not None else None,
                 features_built_at=features_state.built_at if features_state is not None else None,
+                projections_run_id=projections_state.run_id if projections_state is not None else None,
+                projections_built_at=projections_state.built_at if projections_state is not None else None,
                 code_sha256=core_state.code_sha256,
                 features_code_sha256=features_state.code_sha256 if features_state is not None else None,
+                projections_code_sha256=projections_state.code_sha256 if projections_state is not None else None,
                 note=note,
                 file_count=len(entries),
                 total_bytes=sum(entry.size_bytes for entry in entries),
@@ -1005,6 +1164,13 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             "features run %s wrote",
             snapshot_id,
             features_state.run_id,
+        )
+    if projections_state is not None and not include_projections_quality_report:
+        logger.warning(
+            "snapshot %s holds no projections quality report: manifest/projections_quality_report.json is not the one "
+            "projections run %s wrote",
+            snapshot_id,
+            projections_state.run_id,
         )
     return record
 

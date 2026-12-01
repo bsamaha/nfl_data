@@ -25,7 +25,7 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 - `git config core.hooksPath .githooks`, once per clone; worktrees share it. Before each commit the hook runs `ruff format --check`, `ruff check` and the tests. It stops a commit made on `master`, or one made while files on disk differ from what is staged. `uv run ruff format` lays the code out.
 - `uv run python -m nfl_lake update --dry-run` shows what a run would fetch and rebuild, and writes nothing.
 - `uv run python -m nfl_lake build-core --dry-run` builds and checks the core tables from the real clean layer and prints what would change against the published ones. It is safe for a reviewer: it publishes nothing, takes the lake lock while it runs, and builds in `data/_staging/`, which it empties before and after.
-- `uv run python -m nfl_lake status` says whether the published core was built from the current clean files, the current core code (every `nfl_lake` module but `features.py`) and the current DraftKings rules (`catalog/draftkings.yml`).
+- `uv run python -m nfl_lake status` says whether the published core was built from the current clean files, the current core code (every `nfl_lake` module but `features.py` and `projections.py`) and the current DraftKings rules (`catalog/draftkings.yml`).
 
 ## Windows and sandboxes
 
@@ -47,7 +47,7 @@ A local lake of nflverse files. `README.md` is the manual (commands, guarantees,
 - A test that needs a collaborator to misbehave passes one in: `GitHubReleasesSource` takes the function that performs its HTTP requests, and `tests/test_source_github.py` passes one that answers from memory.
 - Test a promise through the command or function a user calls. For a part that only computes (key rules, option parsing, file matching), write a Hypothesis property in `tests/test_properties.py`.
 - A new column or a new source of rows gets a check on what its values mean on the real lake, not only that they are filled in. The worst bugs so far passed every fill, key and diff check: Super Bowl players listed under the other team, and early injury times in Pacific time labelled UTC. Checks that caught them: teams agree within a game, report times fall in the afternoon.
-- A core table's check goes in `nfl_lake/checks.py` and a feature table's in `nfl_lake/features.py`, as does any other code that only the feature build runs, but for three functions kept beside the core code they share helpers with: `dst_touchdowns_sql` in `draftkings.py`, beside `dst_points_sql`, and `hash_features_code` and `recovery_restores_recorded_features` in `store.py`, beside `hash_core_code` and `recover_interrupted_features_publish`. The code fingerprint a core build records leaves `features.py` out, so editing that file leaves core current; an edit to any other module of `nfl_lake/`, those three functions included, or to `catalog/draftkings.yml`, whose rules the core checks score with, makes `status` say core was built by other code and `sync` rebuild it.
+- A core table's check goes in `nfl_lake/checks.py`, a feature table's in `nfl_lake/features.py`, and a projection table's in `nfl_lake/projections.py`, as does any other code that only those builds run, apart from shared helpers kept in `draftkings.py` and `store.py` (`dst_touchdowns_sql`, `hash_features_code`, `hash_projections_code`, `recovery_restores_recorded_features`, `recovery_restores_recorded_projections`). The code fingerprint a core build records leaves `features.py` and `projections.py` out, and the code fingerprint a feature build records leaves `projections.py` out, so editing `projections.py` leaves both `core` and `features` current; an edit to any other module of `nfl_lake/` or to `catalog/draftkings.yml` makes `status` say core was built by other code and `sync` rebuild it.
 - Read an input column by name and let a missing one fail the build. Do not put NULL, zero or a fallback list in place of a column or file that is missing: the build would publish an empty column, and the tests would still pass. A season a source does not cover is not a missing column: core keeps one schema and leaves that source's columns empty there.
 - The feature table builders read core only through the `core.<table>` views that `_register_core_views` makes for the tables in `_CORE_TABLES_READ`. To read another core table, add it to that tuple; do not read a core file by path in a builder. Code that reads core files by path, as the copy of the core that `features_known_before_kickoff` rebuilds from does, reads only the tables in that tuple. The tuple is also what `features_state.json` records in `core_inputs`, so a core table read outside it goes unrecorded, and when it changes, `status`, `sync` and `snapshot create` still treat the features as current.
 - Check a change to ingest on real files: point `NFL_LAKE_ROOT` at a scratch folder and run `update --datasets injuries --seasons 2026`. Check a change to the core tables with `build-core --dry-run` and read its change report. A row or column that changed without a reason you can name is a bug.
@@ -101,12 +101,13 @@ Do not raise these again in a review:
 - `nfl_lake/`:
   - `cli.py`: the commands.
   - `ingest.py`: update, verify, status.
-  - `core.py`: builds and verifies the core tables, with the build, publish and verify steps the feature layer reuses.
+  - `core.py`: builds and verifies the core tables, with the build, publish and verify steps the feature and projection layers reuse.
   - `features.py`: builds, checks and verifies the point-in-time DraftKings Classic feature and target tables.
+  - `projections.py`: builds, checks and verifies the strictly point-in-time walk-forward DraftKings Classic projection tables.
   - `checks.py`: the DuckDB check runner and the clean-layer and core checks.
-  - `changes.py`: what a core or feature build changes against the published tables.
-  - `sql.py`: shared DuckDB SQL helpers and constants, the UTC connection and the table writer, used by `core`, `features`, `checks`, `changes` and `query`.
-  - `query.py`: read-only UTC DuckDB view catalog (`core`, `features`, `clean`, `set_aside`), `query`, and `profile`.
+  - `changes.py`: what a core, feature, or projection build changes against the published tables.
+  - `sql.py`: shared DuckDB SQL helpers and constants, the UTC connection and the table writer, used by `core`, `features`, `projections`, `checks`, `changes` and `query`.
+  - `query.py`: read-only UTC DuckDB view catalog (`core`, `features`, `projections`, `clean`, `set_aside`), `query`, and `profile`.
   - `draftkings.py`: DraftKings scoring weights loader and DuckDB SQL expressions read from `catalog/draftkings.yml`.
   - `contract.py`: key rules.
   - `source.py`: the GitHub and local-folder sources.
@@ -114,7 +115,7 @@ Do not raise these again in a review:
   - `catalog.py`: the catalog model.
   - `vocabulary.py`: domain vocabulary contract loader, DuckDB schema auditor, and Python model auditor read from `catalog/vocabulary.yml`.
 - `catalog/datasets.yml`: one contract per dataset. `catalog/draftkings.yml`: DraftKings Classic scoring read by `nfl_lake/draftkings.py`. `catalog/vocabulary.yml`: domain vocabulary contract read by `nfl_lake/vocabulary.py`.
-- `docs/SOURCE_INVENTORY.md`: what each nflverse file holds, the core tables, and every column of the two feature tables, with the windows it is published over and what it holds.
-- `docs/DATA_VERIFICATION.md`: the measured numbers behind the clean-layer, core and feature checks, team-code and join maps, DraftKings scoring differences, and pinned real games.
+- `docs/SOURCE_INVENTORY.md`: what each nflverse file holds, the core tables, and every column of the two feature tables and two projection tables, with the windows they are published over and what they hold.
+- `docs/DATA_VERIFICATION.md`: the measured numbers behind the clean-layer, core, feature and projection checks, team-code and join maps, DraftKings scoring differences, and pinned real games.
 - `.githooks/pre-commit`: the checks a commit must pass.
 - `.agents/skills/no-comments/SKILL.md` (and `.claude/skills/no-comments/SKILL.md`): audits branch-diff comments and suppressions with a fresh read-only subagent.

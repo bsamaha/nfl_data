@@ -42,6 +42,15 @@ from .features import (
     verify_feature_tables,
 )
 from .ingest import UpdateFailed, format_name_sample, get_lake_status, run_update, verify_lake
+from .projections import (
+    PROJECTION_TABLE_NAMES,
+    ProjectionsBuildFailed,
+    build_projection_tables,
+    find_projections_damage,
+    projections_needs_rebuild,
+    projections_was_built_by_this_code,
+    verify_projection_tables,
+)
 from .query import connect_lake, format_query_result, format_table_profile, profile_table, run_read_only_query
 from .source import GitHubReleasesSource, LocalFolderSource, ReleaseRoutedSource, SourceError, UpstreamSource
 from .store import (
@@ -49,9 +58,11 @@ from .store import (
     FeaturesState,
     LakeLocked,
     LakeStore,
+    ProjectionsState,
     QualityReport,
     format_utc_iso,
     list_changed_core_inputs,
+    list_changed_features_inputs,
     utc_now,
 )
 
@@ -344,8 +355,8 @@ def _cmd_status(args: argparse.Namespace) -> None:
             )
         if not core_was_built_by_this_code(core_state):
             print(
-                "core was built by other core code (every nfl_lake module but features.py) or DraftKings rules than "
-                "this checkout's; build-core --dry-run shows what changes"
+                "core was built by other core code (every nfl_lake module but features.py and projections.py) or "
+                "DraftKings rules than this checkout's; build-core --dry-run shows what changes"
             )
         _print_layer_quality(
             "core", core_state.run_id, lake.load_quality_report, lake.manifest_dir / "quality_report.json"
@@ -377,10 +388,39 @@ def _cmd_status(args: argparse.Namespace) -> None:
             lake.load_features_quality_report,
             lake.manifest_dir / "features_quality_report.json",
         )
+    try:
+        projections_state = lake.load_projections_state()
+    except ValueError:
+        projections_state = None
+    projections_damage = find_projections_damage(lake)
+    if projections_state is not None:
+        _print_layer_tables("projections", "projection table", PROJECTION_TABLE_NAMES, projections_state)
+    elif projections_damage is not None:
+        print()
+    if projections_damage is not None:
+        print(f"projections needs repair: {projections_damage}; run build-projections")
+    if projections_state is not None:
+        changed_features = list_changed_features_inputs(lake, projections_state) if features_damage is None else []
+        if changed_features:
+            print(
+                f"projections is behind features: {len(changed_features)} feature file(s) changed since "
+                f"({format_name_sample(changed_features)}); run build-projections"
+            )
+        if not projections_was_built_by_this_code(projections_state):
+            what_changes = "" if features_damage is not None else "; build-projections --dry-run shows what changes"
+            print(
+                f"projections was built by other nfl_lake code or DraftKings rules than this checkout's{what_changes}"
+            )
+        _print_layer_quality(
+            "projections",
+            projections_state.run_id,
+            lake.load_projections_quality_report,
+            lake.manifest_dir / "projections_quality_report.json",
+        )
 
 
 def _print_layer_tables(
-    layer: str, table_label: str, table_names: Sequence[str], state: CoreState | FeaturesState
+    layer: str, table_label: str, table_names: Sequence[str], state: CoreState | FeaturesState | ProjectionsState
 ) -> None:
     width = max(len(table_label), *(len(name) for name in table_names)) + 2
     print()
@@ -444,6 +484,12 @@ def _cmd_build_features(args: argparse.Namespace) -> None:
     lake = _open_lake()
     summary = build_feature_tables(lake, dry_run=args.dry_run)
     _print_build_summary(summary, "features", "feature table")
+
+
+def _cmd_build_projections(args: argparse.Namespace) -> None:
+    lake = _open_lake()
+    summary = build_projection_tables(lake, dry_run=args.dry_run)
+    _print_build_summary(summary, "projections", "projection table")
 
 
 def _cmd_sync(args: argparse.Namespace) -> None:
@@ -511,16 +557,30 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             print("core: up to date")
         core_would_rebuild = update_would_publish or (rebuild_reason is not None and core_deferred is None)
         features_damage = find_features_damage(lake)
+        features_would_rebuild = False
         if features_damage is not None or lake.load_features_state() is not None:
             feat_reason = features_needs_rebuild(lake, after_recovery=True)
             if feat_reason is not None:
                 print(f"features: would rebuild ({feat_reason})")
+                features_would_rebuild = True
             elif core_would_rebuild:
                 print("features: would rebuild if the core build changes a file of a core table they are built from")
+                features_would_rebuild = True
             elif features_damage is not None:
                 print("features: up to date once update puts back features/ from _features_backup/")
             else:
                 print("features: up to date")
+        projections_damage = find_projections_damage(lake)
+        if projections_damage is not None or lake.load_projections_state() is not None:
+            proj_reason = projections_needs_rebuild(lake, after_recovery=True)
+            if proj_reason is not None:
+                print(f"projections: would rebuild ({proj_reason})")
+            elif features_would_rebuild:
+                print("projections: would rebuild if the feature build changes a feature file they are built from")
+            elif projections_damage is not None:
+                print("projections: up to date once update puts back projections/ from _projections_backup/")
+            else:
+                print("projections: up to date")
         _exit_after_sync(update_errors, core_deferred)
         return
 
@@ -556,6 +616,19 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             _print_build_summary(features_summary, "features", "feature table")
         else:
             print("features: up to date")
+    if find_projections_damage(lake) is not None or lake.load_projections_state() is not None:
+        proj_reason = projections_needs_rebuild(lake)
+        if proj_reason is not None:
+            print(f"projections: rebuilding ({proj_reason})")
+            try:
+                projections_summary = build_projection_tables(lake)
+            except ProjectionsBuildFailed as proj_error:
+                _exit_with_errors(
+                    update_errors + proj_error.errors + ["nothing was published; the projections layer is unchanged"]
+                )
+            _print_build_summary(projections_summary, "projections", "projection table")
+        else:
+            print("projections: up to date")
     _exit_after_sync(update_errors, core_deferred)
 
 
@@ -581,9 +654,16 @@ def _cmd_verify(args: argparse.Namespace) -> None:
                 feat_checked_count, feat_errors = verify_feature_tables(target_lake, deep=args.deep, snapshot=True)
                 checked_file_count += feat_checked_count
                 errors.extend(feat_errors)
-        elif args.datasets is not None and (target_lake.core_dir.exists() or target_lake.features_dir.exists()):
+            if not errors:
+                proj_checked_count, proj_errors = verify_projection_tables(target_lake, deep=args.deep, snapshot=True)
+                checked_file_count += proj_checked_count
+                errors.extend(proj_errors)
+        elif args.datasets is not None and (
+            target_lake.core_dir.exists() or target_lake.features_dir.exists() or target_lake.projections_dir.exists()
+        ):
             print(
-                "NOTE core and feature tables skipped because --datasets was given; run `verify` without --datasets to check them",
+                "NOTE core, feature, and projection tables skipped because --datasets was given; run `verify` without "
+                "--datasets to check them",
                 file=sys.stderr,
             )
         if errors:
@@ -607,9 +687,16 @@ def _cmd_verify(args: argparse.Namespace) -> None:
             feat_checked_count, feat_errors = verify_feature_tables(lake, deep=args.deep)
             checked_file_count += feat_checked_count
             errors.extend(feat_errors)
-    elif args.datasets is not None and (lake.core_dir.exists() or lake.features_dir.exists()):
+        if not errors:
+            proj_checked_count, proj_errors = verify_projection_tables(lake, deep=args.deep)
+            checked_file_count += proj_checked_count
+            errors.extend(proj_errors)
+    elif args.datasets is not None and (
+        lake.core_dir.exists() or lake.features_dir.exists() or lake.projections_dir.exists()
+    ):
         print(
-            "NOTE core and feature tables skipped because --datasets was given; run `verify` without --datasets to check them",
+            "NOTE core, feature, and projection tables skipped because --datasets was given; run `verify` without "
+            "--datasets to check them",
             file=sys.stderr,
         )
     if errors:
@@ -755,10 +842,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Build and check the feature tables, show what would change against the published ones, and publish nothing.",
     )
 
+    build_projections_parser = add_command(
+        "build-projections",
+        _cmd_build_projections,
+        "Build the walk-forward pre-kickoff Classic projection tables into data/projections/, publishing only if every check passes.",
+    )
+    build_projections_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build and check the projection tables, show what would change against the published ones, and publish nothing.",
+    )
+
     sync_parser = add_command(
         "sync",
         _cmd_sync,
-        "Run update, then build-core (and build-features when initialized) when inputs changed or tables need repair.",
+        "Run update, then build-core (and build-features / build-projections when initialized) when inputs changed or tables need repair.",
         uses_catalog=True,
     )
     sync_parser.add_argument(
@@ -774,7 +872,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Show what update, build-core and build-features would do, and change nothing.",
+        help="Show what update, build-core, build-features, and build-projections would do, and change nothing.",
     )
     sync_parser.add_argument("--workers", type=_parse_workers, default=8, help="Parallel downloads (1-16).")
 
@@ -815,7 +913,7 @@ def _build_parser() -> argparse.ArgumentParser:
     query_parser = add_command(
         "query",
         _cmd_query,
-        "Run a read-only SQL SELECT query against the lake's core, features, clean, and set_aside views.",
+        "Run a read-only SQL SELECT query against the lake's core, features, projections, clean, and set_aside views.",
     )
     query_source_group = query_parser.add_mutually_exclusive_group(required=True)
     query_source_group.add_argument("sql", nargs="?", help="Inline SQL query to run.")

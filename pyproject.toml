@@ -12,6 +12,7 @@ dependencies = [
     "duckdb>=2.0,<3",
     # Time zone database. Windows has none, and polars needs one to return time-zone-aware timestamps.
     "tzdata>=2026.1",
+    "numpy>=2.5,<3",
 ]
 
 [dependency-groups]

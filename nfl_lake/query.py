@@ -24,7 +24,7 @@ from .store import LakeStore
 
 OutputFormat = Literal["table", "csv", "json"]
 
-_LAKE_SCHEMAS = ("core", "features", "clean", "set_aside")
+_LAKE_SCHEMAS = ("core", "features", "projections", "clean", "set_aside")
 _STATS_BATCH_SIZE = 60
 _DISTINCT_BATCH_SIZE = 3
 _NUMERIC_BASE_TYPES = frozenset(
@@ -109,6 +109,7 @@ def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore)
 
     _register_model_layer_views(connection, "core", lake.core_dir)
     _register_model_layer_views(connection, "features", lake.features_dir)
+    _register_model_layer_views(connection, "projections", lake.projections_dir)
 
     for schema, layer_dir in (("clean", lake.clean_dir), ("set_aside", lake.set_aside_dir)):
         if not layer_dir.is_dir():
@@ -152,7 +153,7 @@ class LakeConnection:
 
 
 def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = None) -> LakeConnection:
-    """Open a read-only UTC DuckDB connection with `core`, `features`, `clean`, and `set_aside` views registered."""
+    """Open a read-only UTC DuckDB connection with `core`, `features`, `projections`, `clean`, and `set_aside` views registered."""
     lake = LakeStore(Path(root_dir or os.getenv("NFL_LAKE_ROOT") or "data").resolve())
     if not lake.root_dir.is_dir():
         raise FileNotFoundError(f"lake directory not found: {lake.root_dir}")
@@ -171,7 +172,7 @@ def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = N
             write_conn.close()
         read_conn = duckdb.connect(str(catalog_path), read_only=True)
         read_conn.execute("SET TimeZone = 'UTC'")
-        read_conn.execute("SET search_path = 'core,features,clean,set_aside'")
+        read_conn.execute("SET search_path = 'core,features,projections,clean,set_aside'")
     except BaseException:
         if read_conn is not None:
             read_conn.close()
@@ -206,7 +207,7 @@ def _resolve_table(connection: duckdb.DuckDBPyConnection | LakeConnection, table
         SELECT schema_name, view_name
         FROM duckdb_views()
         WHERE NOT internal
-          AND schema_name IN ('core', 'features', 'clean', 'set_aside')
+          AND schema_name IN ('core', 'features', 'projections', 'clean', 'set_aside')
         ORDER BY schema_name, view_name
         """
     ).fetchall()

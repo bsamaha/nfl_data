@@ -61,6 +61,7 @@ from .store import (
     CoreTableRecord,
     FeaturesState,
     LakeStore,
+    ProjectionsState,
     QualityReport,
     TableChangeRecord,
     TableQualityRecord,
@@ -202,7 +203,7 @@ def _clean_injury_label_sql(column_expr: str) -> str:
 
 
 class BuildFailed(Exception):
-    """A build stopped before publishing anything; `layer` names the layer, `core` or `features`."""
+    """A build stopped before publishing anything; `layer` names the layer, `core`, `features`, or `projections`."""
 
     layer: str
 
@@ -1430,7 +1431,8 @@ def core_was_built_by_this_code(core_state: CoreState) -> bool:
     """False when other core code or DraftKings rules built the published core tables, so a build now could publish
     other tables or fail other checks.
 
-    The core code is every `nfl_lake` module but `features.py`, which only the feature build runs.
+    The core code is every `nfl_lake` module but `features.py` and `projections.py`, which only the feature and
+    projection builds run.
     """
     return core_state.code_sha256 == hash_core_code()
 
@@ -1496,8 +1498,8 @@ def publish_staged_tables(
     Windows refuses to move a folder while a file in it is open, so a published file that is open in another
     program fails the first move, before anything has changed. The previous folder sits in `backup_dir`, outside
     `_staging/`, until `save_state` has recorded the new one. If the run dies before that, the next run puts back
-    whichever of the two folders the state file records (`recover_interrupted_core_publish` and
-    `recover_interrupted_features_publish`).
+    whichever of the two folders the state file records (`recover_interrupted_core_publish`,
+    `recover_interrupted_features_publish`, and `recover_interrupted_projections_publish`).
     """
     layer = published_dir.name
     shutil.rmtree(backup_dir, ignore_errors=True)
@@ -1825,7 +1827,7 @@ def find_layer_damage(
     specs: Sequence[TableSpec],
     published_dir: Path,
     backup_dir: Path,
-    load_state: Callable[[], CoreState | FeaturesState | None],
+    load_state: Callable[[], CoreState | FeaturesState | ProjectionsState | None],
 ) -> str | None:
     """Return a short reason when `published_dir` is not the files its state file records, or None when it is.
 
@@ -1880,7 +1882,7 @@ def verify_layer_files(
     lake: LakeStore,
     specs: Sequence[TableSpec],
     published_dir: Path,
-    state: CoreState | FeaturesState | None,
+    state: CoreState | FeaturesState | ProjectionsState | None,
     *,
     deep: bool,
     build_command: str,
@@ -1936,7 +1938,7 @@ def verify_layer_rows(
     connection: duckdb.DuckDBPyConnection,
     specs: Sequence[TableSpec],
     published_dir: Path,
-    state: CoreState | FeaturesState,
+    state: CoreState | FeaturesState | ProjectionsState,
     build_command: str,
 ) -> list[str]:
     """An error for each published table whose rows are not the count `state` records, or that cannot be read."""
