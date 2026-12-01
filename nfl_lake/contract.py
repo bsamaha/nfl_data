@@ -153,6 +153,10 @@ def _enforce_key_rules(raw_frame: pl.DataFrame, dataset: Dataset) -> tuple[pl.Da
     return clean_frame.sort(key_columns), set_aside_frame, dropped_duplicate_row_count, resolved_key_conflict_count
 
 
+def _canonical_dtype_for_comparison(dtype_text: str) -> str:
+    return dtype_text.replace("time_zone='Etc/UTC'", "time_zone='UTC'")
+
+
 def _guard_against_previous(
     row_count: int,
     column_schema: list[ColumnNameAndDtype],
@@ -174,7 +178,9 @@ def _guard_against_previous(
     retyped_columns = [
         f"{col_name} {previous_column_types[col_name]} -> {current_column_types[col_name]}"
         for col_name in current_column_types
-        if col_name in previous_column_types and previous_column_types[col_name] != current_column_types[col_name]
+        if col_name in previous_column_types
+        and _canonical_dtype_for_comparison(previous_column_types[col_name])
+        != _canonical_dtype_for_comparison(current_column_types[col_name])
     ]
     added_columns = [col_name for col_name in current_column_types if col_name not in previous_column_types]
 
