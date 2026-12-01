@@ -44,6 +44,7 @@ from nfl_lake.ingest import run_update
 from nfl_lake.query import connect_lake, profile_table, run_read_only_query
 from nfl_lake.source import LocalFolderSource
 from nfl_lake.store import LakeStore, compute_file_sha256, list_snapshots
+from nfl_lake.vocabulary import audit_lake_vocabulary
 
 
 def _populate_multiweek_lake(lake: LakeStore) -> None:
@@ -1293,7 +1294,7 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
             .remove(kcs_next_game_but_its_quarterbacks)
         )
         a_backups_row_whose_windows_hold_no_game = broken_rows.filter(
-            ~pl.col("is_listed_starter") & ~pl.col("is_expected_starting_qb") & (pl.col("prior_offense_games_l8") == 0)
+            ~pl.col("is_listed_starter") & ~pl.col("is_projected_starting_qb") & (pl.col("prior_offense_games_l8") == 0)
         ).head(1)
         with_a_row_twice = pl.concat([broken_rows, a_backups_row_whose_windows_hold_no_game])
         with_a_row_twice.write_parquet(player_path)
@@ -1358,24 +1359,24 @@ def test_a_team_row_holding_the_total_line_of_a_later_weeks_game_publishes_nothi
     assert ("team_game_features", "total_line") in _columns_named_by(errors["features_known_before_kickoff"])
 
 
-def test_a_team_row_counting_its_expected_quarterbacks_starts_twice_publishes_nothing(
+def test_a_team_row_counting_its_projected_quarterbacks_starts_twice_publishes_nothing(
     league_build: LeagueBuild, tmp_path: Path
 ):
     lake = _lake_with_the_league_core(league_build, tmp_path)
     team_spec, player_spec = FEATURE_TABLE_SPECS
 
-    def build_team_rows_counting_the_expected_quarterbacks_starts_twice(
+    def build_team_rows_counting_the_projected_quarterbacks_starts_twice(
         connection, core_dir: Path, staged_dir: Path
     ) -> int:
         row_count = team_spec.build(connection, core_dir, staged_dir)
         team_path = staged_dir / "team_game_features.parquet"
         pl.read_parquet(team_path).with_columns(
-            expected_qb_prior_starts_l16=2 * pl.col("expected_qb_prior_starts_l16")
+            projected_qb_prior_starts_l16=2 * pl.col("projected_qb_prior_starts_l16")
         ).write_parquet(team_path)
         return row_count
 
     misbehaving_specs = (
-        replace(team_spec, build=build_team_rows_counting_the_expected_quarterbacks_starts_twice),
+        replace(team_spec, build=build_team_rows_counting_the_projected_quarterbacks_starts_twice),
         player_spec,
     )
     with pytest.raises(FeaturesBuildFailed) as failure:
@@ -1385,9 +1386,9 @@ def test_a_team_row_counting_its_expected_quarterbacks_starts_twice_publishes_no
     outcome = errors["features_windows_hold_their_games"]
     rows = [dict(zip(outcome.columns, row, strict=True)) for row in outcome.sample_rows]
     assert {(row["table_name"], *row["columns_that_differ"]) for row in rows} == {
-        ("team_game_features", "expected_qb_prior_starts_l16")
+        ("team_game_features", "projected_qb_prior_starts_l16")
     }
-    starts = read_features(league_build.lake, "team_game_features")["expected_qb_prior_starts_l16"]
+    starts = read_features(league_build.lake, "team_game_features")["projected_qb_prior_starts_l16"]
     assert outcome.failure_count == (starts > 0).sum()
 
 
@@ -1644,17 +1645,17 @@ def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league
     teams = read_features(league_build.lake, "team_game_features").filter(pl.col("game_id") == game.game_id)
     team_row = teams.filter(pl.col("team") == case["team"]).row(0, named=True)
     opponent_row = teams.filter(pl.col("team") == game.opponent_of(case["team"])).row(0, named=True)
-    assert (team_row["expected_starting_qb_id"], team_row["is_expected_qb_change"]) == (case["backup"], True)
-    assert opponent_row["opp_is_expected_qb_change"] is True
+    assert (team_row["projected_starting_qb_id"], team_row["is_projected_qb_change"]) == (case["backup"], True)
+    assert opponent_row["opponent_is_projected_qb_change"] is True
 
     quarterbacks = read_features(league_build.lake, "player_game_features").filter(
         (pl.col("game_id") == game.game_id) & (pl.col("team") == case["team"]) & (pl.col("classic_position") == "QB")
     )
     starter = quarterbacks.filter(pl.col("gsis_id") == case["starter"]).row(0, named=True)
     backup = quarterbacks.filter(pl.col("gsis_id") == case["backup"]).row(0, named=True)
-    assert (starter["in_player_game"], starter["target_draftkings_offense_points"]) == (False, 0.0)
+    assert (starter["in_player_game"], starter["realized_draftkings_offense_points"]) == (False, 0.0)
     assert [starter[name] for name in VACATED_SHARE_COLUMNS] == [0.0] * len(VACATED_SHARE_COLUMNS)
-    assert backup["is_expected_starting_qb"] is True
+    assert backup["is_projected_starting_qb"] is True
     assert backup["higher_ranked_teammate_out_or_doubtful"] is True
     assert backup["same_position_vacated_snap_share_l4"] == pytest.approx(
         _share_of_the_snaps_at_his_position("QB1", "QB"), abs=0.01
@@ -1689,7 +1690,7 @@ def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and
     his_row = team_rows.filter(pl.col("gsis_id") == case["player"]).row(0, named=True)
     his_points = fake_league.team_game(game, case["team"]).lines[case["player"]]["fantasy_points_ppr"]
     assert (his_row["on_active_roster"], his_row["in_player_game"]) == (False, True)
-    assert his_row["target_draftkings_offense_points"] == pytest.approx(his_points)
+    assert his_row["realized_draftkings_offense_points"] == pytest.approx(his_points)
     assert [his_row[name] for name in VACATED_SHARE_COLUMNS] == [0.0] * len(VACATED_SHARE_COLUMNS)
 
     teammates = team_rows.filter(pl.col("gsis_id") != case["player"])
@@ -1741,7 +1742,7 @@ def test_a_game_day_inactive_is_on_the_active_roster_and_scores_nothing(league_b
     )
     assert inactive_rows.height == played_team_games_with_rosters
     assert inactive_rows["on_active_roster"].all()
-    outcomes = inactive_rows.select(pl.col("in_player_game"), pl.col("^target_.*$")).cast(pl.Float64)
+    outcomes = inactive_rows.select(pl.col("in_player_game"), pl.col("^realized_.*$")).cast(pl.Float64)
     assert [name for name in outcomes.columns if outcomes[name].ne_missing(0.0).any()] == []
 
 
@@ -1750,7 +1751,9 @@ def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(
     next_week = config.played_weeks + 1
     for table_name in FEATURE_TABLE_NAMES:
         unplayed = read_features(league_build.lake, table_name).filter(~pl.col("is_played"))
-        outcome_columns = [name for name in unplayed.columns if name.startswith("target_") or name == "in_player_game"]
+        outcome_columns = [
+            name for name in unplayed.columns if name.startswith("realized_") or name == "in_player_game"
+        ]
         assert unplayed.select(pl.col(outcome_columns).is_null().all()).row(0) == (True,) * len(outcome_columns)
         next_week_teams = set(unplayed.filter((pl.col("season") == season) & (pl.col("week") == next_week))["team"])
         assert next_week_teams == set(fake_league.TEAMS) - fake_league.teams_on_bye(season, next_week)
@@ -1928,11 +1931,13 @@ def test_each_opponent_column_of_a_player_row_holds_one_unit(league_build: Leagu
         .then(pl.col("TE"))
     )
     mismatched = rows.filter(
-        ~pl.col("opp_def_same_position_targets_allowed_per_game_l8").eq_missing(targets_allowed_at_the_position)
-        | ~pl.col("opp_def_rb_rushing_yards_allowed_per_game_l8").eq_missing(pl.col("rushing_yards_allowed"))
+        ~pl.col("opponent_def_same_position_targets_allowed_per_game_l8").eq_missing(targets_allowed_at_the_position)
+        | ~pl.col("opponent_def_rb_rushing_yards_allowed_per_game_l8").eq_missing(pl.col("rushing_yards_allowed"))
     )
     assert (rows.height, mismatched.select("game_id", "gsis_id").rows()) == (player_rows.height, [])
-    targets_filled = rows.group_by(position).agg(pl.col("opp_def_same_position_targets_allowed_per_game_l8").count())
+    targets_filled = rows.group_by(position).agg(
+        pl.col("opponent_def_same_position_targets_allowed_per_game_l8").count()
+    )
     filled = dict(targets_filled.rows())
     assert filled["QB"] == 0 and min(filled["RB"], filled["WR"], filled["TE"]) > 0
 
@@ -1998,7 +2003,7 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
     roles = fake_league.roles_for(case["season"], case["week"], team)
     quarterback, running_back, tight_end = roles["QB1"], roles["RB1"], roles["TE1"]
     team_row = rows_of_next_game("team_game_features", team).row(0, named=True)
-    assert team_row["expected_starting_qb_id"] == quarterback
+    assert team_row["projected_starting_qb_id"] == quarterback
     expected_team = {
         "off_plays_per_game_season": len(plays),
         "off_epa_per_play_season": sum(play["epa"] for play in plays) / len(plays),
@@ -2008,8 +2013,8 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
         "off_dropbacks_per_game_season": sum(play["qb_dropback"] for play in plays),
         "off_pass_epa_per_dropback_l8": epa_per_dropback(counted),
         "off_sack_rate_suffered_l8": sack_rate,
-        "expected_qb_pass_epa_per_dropback_l8": epa_per_dropback(counted),
-        "expected_qb_sack_rate_l8": sack_rate,
+        "projected_qb_pass_epa_per_dropback_l8": epa_per_dropback(counted),
+        "projected_qb_sack_rate_l8": sack_rate,
         "off_turnovers_per_game_l8": (interceptions + fumbles_lost_on_offense) / len(window),
     }
     assert {column: team_row[column] for column in expected_team} == pytest.approx(expected_team)
@@ -2057,7 +2062,7 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
         .iter_rows(named=True)
     }
     in_that_game = his_rows[game.game_id]
-    assert (in_that_game["in_player_game"], in_that_game["target_played_offense_snap"]) == (True, False)
+    assert (in_that_game["in_player_game"], in_that_game["realized_played_offense_snap"]) == (True, False)
     after_it = his_rows[next_game_of(team).game_id]
     assert (
         after_it["prior_offense_games_l8"],
@@ -2097,7 +2102,7 @@ def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiwee
     playoff_game = player_features.filter(pl.col("game_id") == "2025_19_BUF_KC")
     assert playoff_game.height > 0
     assert set(playoff_game["game_type"].to_list()) == {"WC"}
-    assert playoff_game["target_draftkings_offense_points"].null_count() == playoff_game.height
+    assert playoff_game["realized_draftkings_offense_points"].null_count() == playoff_game.height
 
 
 def test_quarterback_traded_before_his_old_team_redraws_its_chart_is_not_its_expected_starter(
@@ -2114,8 +2119,8 @@ def test_quarterback_traded_before_his_old_team_redraws_its_chart_is_not_its_exp
     team_features = pl.read_parquet(multiweek_lake.features_dir / "team_game_features.parquet")
     player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
     buf_game = (pl.col("game_id") == "2025_19_BUF_KC") & (pl.col("team") == "BUF")
-    assert team_features.filter(buf_game)["expected_starting_qb_id"].to_list() == ["00-BUFQB2"]
-    assert player_features.filter(buf_game & pl.col("is_expected_starting_qb"))["gsis_id"].to_list() == ["00-BUFQB2"]
+    assert team_features.filter(buf_game)["projected_starting_qb_id"].to_list() == ["00-BUFQB2"]
+    assert player_features.filter(buf_game & pl.col("is_projected_starting_qb"))["gsis_id"].to_list() == ["00-BUFQB2"]
 
 
 def test_team_whose_charted_quarterbacks_are_all_on_reserve_has_no_expected_starter(multiweek_lake: LakeStore):
@@ -2130,8 +2135,8 @@ def test_team_whose_charted_quarterbacks_are_all_on_reserve_has_no_expected_star
     team_features = pl.read_parquet(multiweek_lake.features_dir / "team_game_features.parquet")
     player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
     buf_game = (pl.col("game_id") == "2025_19_BUF_KC") & (pl.col("team") == "BUF")
-    assert team_features.filter(buf_game)["expected_starting_qb_id"].to_list() == [None]
-    assert player_features.filter(buf_game & pl.col("is_expected_starting_qb")).height == 0
+    assert team_features.filter(buf_game)["projected_starting_qb_id"].to_list() == [None]
+    assert player_features.filter(buf_game & pl.col("is_projected_starting_qb")).height == 0
 
 
 def test_fullback_listed_beside_the_halfback_ranks_behind_him(multiweek_lake: LakeStore):
@@ -2360,7 +2365,7 @@ def test_a_published_feature_build_verifies_and_can_be_queried(
             table_name: run_read_only_query(connection, f"SELECT count(*) FROM features.{table_name}").rows[0][0]
             for table_name in FEATURE_TABLE_NAMES
         }
-        profile = profile_table(connection, "features.player_game_features", ["target_draftkings_offense_points"])
+        profile = profile_table(connection, "features.player_game_features", ["realized_draftkings_offense_points"])
     assert row_counts == {table_name: record.rows for table_name, record in lake.load_features_state().tables.items()}
     seasons = sorted(read_features(lake, "player_game_features")["season"].unique())
     assert [entry.season for entry in profile.entries] == seasons
@@ -2609,10 +2614,10 @@ def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_wai
     "edited_column",
     [
         pl.col("total_line") * (1 + 1e-15),
-        pl.when(pl.col("target_dst_safeties") == 0)
+        pl.when(pl.col("realized_dst_safeties") == 0)
         .then(-0.0)
-        .otherwise(pl.col("target_dst_safeties"))
-        .alias("target_dst_safeties"),
+        .otherwise(pl.col("realized_dst_safeties"))
+        .alias("realized_dst_safeties"),
     ],
     ids=["one_unit_in_the_last_place", "the_sign_of_a_zero"],
 )
@@ -2670,3 +2675,12 @@ def test_a_change_to_only_the_core_tables_the_features_do_not_read_leaves_them_c
         name: compute_file_sha256(multiweek_lake.features_dir / f"{name}.parquet") for name in FEATURE_TABLE_NAMES
     }
     assert rebuilt == published
+
+
+def test_feature_tables_pass_the_vocabulary_audit_with_no_baseline_entries(league_build: LeagueBuild):
+    report = audit_lake_vocabulary(league_build.lake.root_dir, schemas=("features",))
+    assert report.passed
+    assert report.findings == ()
+    assert report.unexpected == ()
+    assert report.baseline == ()
+    assert report.stale_baseline == ()

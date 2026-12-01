@@ -667,6 +667,16 @@ def test_repo_vocabulary_loads_and_refuses_invalid_entries():
     } <= set(vocab.contexts)
     assert {"game_id", "gsis_id", "slate_id", "draftable_id", "lineup_id", "entry_id"} <= set(vocab.canonical_keys)
     assert len(vocab.retired_terms) == 16
+    all_baseline_entries = (
+        *vocab.known_baseline.homographs,
+        *vocab.known_baseline.bare_homographs,
+        *vocab.known_baseline.abbreviation_drift,
+        *vocab.known_baseline.type_drift,
+        *vocab.known_baseline.time_boundary_violations,
+        *vocab.known_baseline.retired_terms,
+        *vocab.known_baseline.code_fields,
+    )
+    assert not any(entry.startswith("features.") for entry in all_baseline_entries)
 
     base = yaml.safe_load(DEFAULT_VOCABULARY_PATH.read_text(encoding="utf-8"))
 
