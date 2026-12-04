@@ -11,9 +11,8 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from nfl_lake.core import build_core_tables
-from nfl_lake.store import LakeStore
-from nfl_lake.vocabulary import (
+from nfl_lake.platform.store import LakeStore
+from nfl_lake.platform.vocabulary import (
     DEFAULT_VOCABULARY_PATH,
     VocabularyContract,
     analyze_schema_tokens,
@@ -26,6 +25,7 @@ from nfl_lake.vocabulary import (
     load_vocabulary,
     main,
 )
+from nfl_lake.silver.nfl.core import build_core_tables
 
 GAME_1 = "2025_01_KC_OAK"
 GAME_2 = "2025_22_LAR_BUF"
@@ -657,15 +657,34 @@ def _populate_valid_clean_lake(lake: LakeStore) -> None:
 def test_repo_vocabulary_loads_and_refuses_invalid_entries():
     vocab = load_vocabulary(DEFAULT_VOCABULARY_PATH)
     assert {
-        "clean",
-        "core",
-        "features",
+        "bronze_nflverse",
+        "bronze_markets",
+        "silver",
+        "gold",
         "projections",
         "draftkings_contest",
         "simulation",
         "lineup_optimizer",
     } <= set(vocab.contexts)
-    assert {"game_id", "gsis_id", "slate_id", "draftable_id", "lineup_id", "entry_id"} <= set(vocab.canonical_keys)
+    assert {
+        "game_id",
+        "gsis_id",
+        "slate_id",
+        "draftable_id",
+        "lineup_id",
+        "entry_id",
+        "captured_at_utc",
+        "source_name",
+        "market_type",
+        "american_odds",
+        "decimal_odds",
+        "implied_probability",
+        "vig_free_probability",
+        "line_value",
+        "bid_price",
+        "ask_price",
+        "settlement_value",
+    } <= set(vocab.canonical_keys)
     assert len(vocab.retired_terms) == 16
     all_baseline_entries = (
         *vocab.known_baseline.homographs,
@@ -676,7 +695,7 @@ def test_repo_vocabulary_loads_and_refuses_invalid_entries():
         *vocab.known_baseline.retired_terms,
         *vocab.known_baseline.code_fields,
     )
-    assert not any(entry.startswith("features.") for entry in all_baseline_entries)
+    assert not any(entry.startswith(("features.", "gold.")) for entry in all_baseline_entries)
 
     base = yaml.safe_load(DEFAULT_VOCABULARY_PATH.read_text(encoding="utf-8"))
 
@@ -1158,17 +1177,17 @@ def test_python_ast_model_audit_and_live_package(tmp_path: Path):
     assert live_report.unexpected == ()
     assert live_report.stale_baseline == ()
     assert [item.key for item in live_report.baseline] == [
-        "draftkings.PointsAllowedBracket.points",
-        "draftkings.YardageBonus.points",
+        "platform.draftkings.PointsAllowedBracket.points",
+        "platform.draftkings.YardageBonus.points",
     ]
 
 
 def test_token_discovery_surfaces_short_rare_pairs_and_excludes_pass_through():
     vocab = load_vocabulary(DEFAULT_VOCABULARY_PATH)
     schemas = {
-        ("core", "play"): {"sentinelxyz_metric": "DOUBLE", "play_id": "INTEGER"},
-        ("core", "player_game"): {"rushing_yards": "INTEGER", "touchdown": "INTEGER"},
-        ("features", "player_game_features"): {
+        ("silver", "play"): {"sentinelxyz_metric": "DOUBLE", "play_id": "INTEGER"},
+        ("silver", "player_game"): {"rushing_yards": "INTEGER", "touchdown": "INTEGER"},
+        ("gold", "player_game_features"): {
             "exp_points_l8": "DOUBLE",
             "expected_points_l8": "DOUBLE",
             "touchdowns_l8": "DOUBLE",
@@ -1203,7 +1222,7 @@ def test_cli_and_lake_audit_on_core_tables(tmp_path: Path, capsys: pytest.Captur
     summary = build_core_tables(lake)
     assert summary.report.passed
 
-    report = audit_lake_vocabulary(lake.root_dir, schemas=("core",))
+    report = audit_lake_vocabulary(lake.root_dir, schemas=("silver",))
     assert report.passed
     assert report.tables_audited == 9
     assert report.unexpected == ()
@@ -1216,7 +1235,7 @@ def test_cli_and_lake_audit_on_core_tables(tmp_path: Path, capsys: pytest.Captur
     assert parsed["tables_audited"] == 9
     assert parsed["unexpected"] == []
 
-    assert main(["--root", str(lake.root_dir), "--schemas", "core", "--json"]) == 0
+    assert main(["--root", str(lake.root_dir), "--schemas", "silver", "--json"]) == 0
     schema_payload = json.loads(capsys.readouterr().out)
     assert schema_payload["passed"] is True
     assert len(schema_payload["baseline"]) == 10
@@ -1226,12 +1245,12 @@ def test_cli_and_lake_audit_on_core_tables(tmp_path: Path, capsys: pytest.Captur
     assert code_payload["passed"] is True
     assert len(code_payload["baseline"]) == 2
 
-    assert main(["--root", str(lake.root_dir), "--schemas", "core", "--code", "--json"]) == 0
+    assert main(["--root", str(lake.root_dir), "--schemas", "silver", "--code", "--json"]) == 0
     combined_payload = json.loads(capsys.readouterr().out)
     assert combined_payload["passed"] is True
     assert len(combined_payload["baseline"]) == 12
 
-    assert main(["--root", str(lake.root_dir), "--schemas", "core", "--tokens", "--json"]) == 0
+    assert main(["--root", str(lake.root_dir), "--schemas", "silver", "--tokens", "--json"]) == 0
     token_payload = json.loads(capsys.readouterr().out)
     assert token_payload["tables_analyzed"] == 8
 

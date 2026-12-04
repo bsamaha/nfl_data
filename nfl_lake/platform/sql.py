@@ -1,4 +1,4 @@
-"""Shared DuckDB helpers and domain constants for building, checking and querying the core and feature tables."""
+"""Shared DuckDB helpers and domain constants for building, checking and querying the Silver and Gold tables."""
 
 from __future__ import annotations
 
@@ -87,7 +87,7 @@ def write_cleaned_text_parquet(connection: duckdb.DuckDBPyConnection, query: str
     """Write the rows of `query` to `dest_path` with every text column cleaned by `clean_text_sql`.
 
     Upstream pads a few values (`'grass '`, a line break as a practice status) and writes `''` for some empty ones,
-    and either splits one value into two groups, so no core or feature table holds them.
+    and either splits one value into two groups, so no Silver or Gold table holds them.
     """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     relation = connection.sql(query)

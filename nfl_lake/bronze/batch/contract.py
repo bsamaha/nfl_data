@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 import polars as pl
 
-from .catalog import Dataset
+from nfl_lake.bronze.batch.catalog import Dataset
 
 CLEAN_BUILD_VERSION = 1
 ColumnNameAndDtype = list[str]

@@ -1,15 +1,15 @@
-"""Build the pre-kickoff Classic feature and target tables into `data/features/`, gated by publish-time checks.
+"""Build the pre-kickoff Classic feature and target tables into `data/gold/features/`, gated by publish-time checks.
 
-Tables built from `data/core/` (`2015` lookback buffer + `2016+` published rows) and `catalog/draftkings.yml`:
+Tables built from `data/silver/nfl/` (`2015` lookback buffer + `2016+` published rows) and `catalog/draftkings.yml`:
 - `team_game_features.parquet`    key: game_id, team (2 rows per played 2016+ game and per game not yet played whose
   two teams' weekly rosters for its week are published; Classic DST + team/matchup context)
 - `player_game_features.parquet`  key: game_id, gsis_id (pre-kickoff 53-man + depth-chart QB/RB/WR/TE candidates of
   the games whose two teams' weekly rosters for their week are published)
 
-Every table is built into `_staging/<run_id>/features/` first. Only if every `error` check passes is that folder
-published, by two renames (`features/` to `_features_backup/`, then the staged folder to `features/`), and recorded in
-`manifest/features_state.json`, with the checksums of the files of the core tables the build reads and of the
-DraftKings rule file, and in `manifest/features_quality_report.json`.
+Every table is built into `_staging/<run_id>/gold_features/` first. Only if every `error` check passes is that
+folder published, by two renames (`gold/features/` to `_gold_features_backup/`, then the staged folder to
+`gold/features/`), and recorded in `manifest/features_state.json`, with the checksums of the files of the
+silver/nfl tables the build reads and of the DraftKings rule file, and in `manifest/features_quality_report.json`.
 """
 
 from __future__ import annotations
@@ -25,32 +25,15 @@ from typing import NamedTuple
 
 import duckdb
 
-from .changes import SAME_FLOAT_TOLERANCE, floats_differ_sql, format_table_change
-from .checks import DataCheck, format_check_outcome, run_checks
-from .core import (
-    CORE_TABLE_SPECS,
-    BuildFailed,
-    BuildSummary,
-    TableSpec,
-    assemble_quality_report,
-    build_tables,
-    compare_with_published,
-    find_core_damage,
-    find_layer_damage,
-    profile_tables,
-    publish_staged_tables,
-    record_tables,
-    verify_layer_files,
-    verify_layer_rows,
-)
-from .draftkings import (
+from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql, format_table_change
+from nfl_lake.platform.draftkings import (
     DEFAULT_DRAFTKINGS_PATH,
     dst_points_sql,
     dst_touchdowns_sql,
     load_draftkings_rules,
     offense_points_sql,
 )
-from .sql import (
+from nfl_lake.platform.sql import (
     STRICT_MIN_SEASON,
     open_utc_duckdb,
     quote_name,
@@ -58,7 +41,7 @@ from .sql import (
     sql_path,
     write_cleaned_text_parquet,
 )
-from .store import (
+from nfl_lake.platform.store import (
     FeaturesState,
     LakeStore,
     compute_file_sha256,
@@ -68,6 +51,23 @@ from .store import (
     recover_interrupted_features_publish,
     recovery_restores_recorded_features,
     utc_now,
+)
+from nfl_lake.silver.nfl.checks import DataCheck, format_check_outcome, run_checks
+from nfl_lake.silver.nfl.core import (
+    CORE_TABLE_SPECS,
+    BuildFailed,
+    BuildSummary,
+    TableSpec,
+    assemble_quality_report,
+    build_tables,
+    compare_with_published,
+    find_layer_damage,
+    find_silver_nfl_damage,
+    profile_tables,
+    publish_staged_tables,
+    record_tables,
+    verify_layer_files,
+    verify_layer_rows,
 )
 
 logger = logging.getLogger("nfl_lake")
@@ -85,7 +85,7 @@ _CORE_TABLES_READ = (
 
 
 class FeaturesBuildFailed(BuildFailed):
-    layer = "features"
+    layer = "gold/features"
 
 
 def _depth_chart_listing_is_candidate_sql(*, listing: str, season: str, week: str) -> str:
@@ -382,7 +382,7 @@ def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, de
 
 
 def _require_core_inputs(lake: LakeStore) -> None:
-    core_dir = lake.core_dir
+    core_dir = lake.silver_nfl_dir
     missing: list[str] = []
     for spec in CORE_TABLE_SPECS:
         if spec.name not in _CORE_TABLES_READ:
@@ -391,7 +391,7 @@ def _require_core_inputs(lake: LakeStore) -> None:
             missing.append(spec.name)
     if missing:
         raise FeaturesBuildFailed(
-            [f"missing core table(s) needed to build features: {', '.join(missing)}; run build-core first"]
+            [f"missing silver/nfl table(s) needed to build features: {', '.join(missing)}; run silver build nfl first"]
         )
 
 
@@ -411,7 +411,7 @@ def _hash_core_inputs(lake: LakeStore) -> dict[str, str]:
         lake.relative_posix_path(file_path): compute_file_sha256(file_path)
         for spec in CORE_TABLE_SPECS
         if spec.name in _CORE_TABLES_READ
-        for file_path in spec.list_files(lake.core_dir)
+        for file_path in spec.list_files(lake.silver_nfl_dir)
     }
 
 
@@ -2055,7 +2055,7 @@ def build_feature_validation_checks(
     connection: duckdb.DuckDBPyConnection,
     rebuilt_before_kickoff: Sequence[FeaturesRebuiltBeforeKickoff] = (),
 ) -> list[DataCheck]:
-    """Publish-time validation and anti-leakage checks on staged or published `data/features/` tables.
+    """Publish-time validation and anti-leakage checks on staged or published `data/gold/features/` tables.
 
     `features_known_before_kickoff` compares the tables with `rebuilt_before_kickoff`, so it runs only when a build
     passes those rebuilds.
@@ -2582,7 +2582,7 @@ def build_feature_validation_checks(
                 "season is compared with itself and its second with the first two. A _season window "
                 f"is held to the band from the week whose every team played {_SEASON_WINDOW_GAMES_HELD_TO_THE_BAND} "
                 f"games earlier that season. The {len(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN)} columns of "
-                "_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN in nfl_lake/features.py are not held to the band, as "
+                "_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN in nfl_lake/gold/features/builder.py are not held to the band, as "
                 "their weekly ratio to the reference did not stay 4 standard deviations inside it when measured, or "
                 "would not in the lake states measured (docs/DATA_VERIFICATION.md 3.4); "
                 "features_per_game_league_means_four_sd_inside_the_band lists a held column whose ratio no longer does"
@@ -2758,21 +2758,22 @@ def build_feature_tables(
     build_started = time.monotonic()
     started_at = utc_now()
     run_id = f"feat_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
-    staged_features_dir = lake.staging_dir / run_id / "features"
+    run_staging_dir = lake.staging_dir / run_id
+    staged_features_dir = run_staging_dir / "gold_features"
 
-    with lake.acquire_lock():
+    with lake.acquire_lock("gold_features"):
         if not dry_run:
             recover_interrupted_features_publish(lake)
-        core_damage = find_core_damage(lake)
+        core_damage = find_silver_nfl_damage(lake)
         if core_damage is not None:
             raise FeaturesBuildFailed(
-                [f"data/core needs repair before building features ({core_damage}); run build-core"]
+                [f"data/silver/nfl needs repair before building features ({core_damage}); run silver build nfl"]
             )
         _require_core_inputs(lake)
         core_state = lake.load_core_state()
         core_run_id = core_state.run_id if core_state is not None else ""
         published_state = lake.load_features_state() if find_features_damage(lake) is None else None
-        shutil.rmtree(lake.staging_dir, ignore_errors=True)
+        shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
             core_inputs = _hash_core_inputs(lake)
             draftkings_sha256 = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
@@ -2786,13 +2787,13 @@ def build_feature_tables(
             connection = open_utc_duckdb()
             try:
                 row_counts = build_tables(
-                    connection, table_specs, lake.core_dir, staged_features_dir, FeaturesBuildFailed
+                    connection, table_specs, lake.silver_nfl_dir, staged_features_dir, FeaturesBuildFailed
                 )
                 rebuilt_before_kickoff = _rebuild_before_kickoffs(
-                    connection, lake.core_dir, staged_features_dir.parent, table_specs
+                    connection, lake.silver_nfl_dir, run_staging_dir, table_specs
                 )
                 feature_checks = build_feature_validation_checks(
-                    staged_features_dir, lake.core_dir, connection, rebuilt_before_kickoff
+                    staged_features_dir, lake.silver_nfl_dir, connection, rebuilt_before_kickoff
                 )
                 logger.info("running %d feature check(s)", len(feature_checks))
                 checks_started = time.monotonic()
@@ -2807,15 +2808,18 @@ def build_feature_tables(
                     compare_with_published(
                         connection,
                         table_specs,
-                        lake.features_dir,
+                        lake.gold_features_dir,
                         staged_features_dir,
                         float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
+                        layer_label="gold/features",
                     )
                     if report.passed
                     else None
                 )
                 table_profiles = (
-                    profile_tables(connection, table_specs, staged_features_dir, FeaturesBuildFailed)
+                    profile_tables(
+                        connection, table_specs, staged_features_dir, FeaturesBuildFailed, layer_label="gold/features"
+                    )
                     if report.passed
                     else None
                 )
@@ -2830,7 +2834,7 @@ def build_feature_tables(
             if rebuilt_from_published_inputs and changed_tables:
                 raise FeaturesBuildFailed(
                     [
-                        "the published feature tables were built from the same core files with the same code, "
+                        "the published feature tables were built from the same silver/nfl files with the same code, "
                         "DraftKings rules and DuckDB version, so a rebuild must change nothing, but: "
                         + "; ".join(" ".join(format_table_change(change).split()) for change in changed_tables)
                     ]
@@ -2845,96 +2849,121 @@ def build_feature_tables(
                 core_run_id=core_run_id,
                 core_inputs=core_inputs,
                 draftkings_sha256=draftkings_sha256,
-                tables=record_tables(lake, table_specs, staged_features_dir, lake.features_dir, row_counts),
+                tables=record_tables(lake, table_specs, staged_features_dir, lake.gold_features_dir, row_counts),
                 code_sha256=code_sha256,
                 duckdb_version=duckdb.__version__,
             )
             quality_report = assemble_quality_report(run_id, report, table_profiles or {}, table_changes)
             publish_staged_tables(
                 staged_features_dir,
-                lake.features_dir,
-                lake.features_backup_dir,
+                lake.gold_features_dir,
+                lake.gold_features_backup_dir,
                 lambda: lake.save_features_state(features_state),
                 lambda: lake.save_features_quality_report(quality_report),
                 FeaturesBuildFailed,
+                layer_label="gold/features",
+                state_filename="features_state.json",
             )
             logger.info("%s published feature tables in %.1fs", run_id, time.monotonic() - build_started)
             return BuildSummary(run_id, row_counts, report, published=True, changes=table_changes)
         finally:
-            shutil.rmtree(lake.staging_dir, ignore_errors=True)
+            shutil.rmtree(run_staging_dir, ignore_errors=True)
 
 
 def find_features_damage(lake: LakeStore) -> str | None:
-    """Return a short reason when `data/features/` does not match `features_state.json`, or None when intact.
+    """Return a short reason when `data/gold/features/` does not match `features_state.json`, or None when intact.
 
-    Unlike a core folder, a features folder that holds feature files without a `features_state.json` is damaged.
+    Unlike a silver/nfl folder, a gold/features folder that holds feature files without a `features_state.json` is
+    damaged.
     """
     damage = find_layer_damage(
-        lake, FEATURE_TABLE_SPECS, lake.features_dir, lake.features_backup_dir, lake.load_features_state
+        lake,
+        FEATURE_TABLE_SPECS,
+        lake.gold_features_dir,
+        lake.gold_features_backup_dir,
+        lake.load_features_state,
+        layer_label="gold/features",
+        state_filename="features_state.json",
     )
     if (
         damage is None
         and lake.load_features_state() is None
-        and lake.features_dir.exists()
-        and any(lake.features_dir.rglob("*.parquet"))
+        and lake.gold_features_dir.exists()
+        and any(lake.gold_features_dir.rglob("*.parquet"))
     ):
-        return "features/ holds files not recorded in manifest/features_state.json"
+        return "gold/features/ holds files not recorded in manifest/features_state.json"
     return damage
 
 
 def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
-    """Return a short reason why `data/features/` needs rebuilding, or None when intact and current.
+    """Return a short reason why `data/gold/features/` needs rebuilding, or None when intact and current.
 
-    With `after_recovery`, damage that `recover_interrupted_features_publish` repairs is no reason, since `update`,
-    and so `sync`, runs that recovery before it looks. While `data/core/` needs repair (`find_core_damage`, with the
-    same `after_recovery`) the core inputs are not compared: `build-core` repairs the core first, and the features are
-    judged against the record it writes.
+    With `after_recovery`, damage that `recover_interrupted_features_publish` repairs is no reason, since `sync` runs
+    that recovery before it looks. While `data/silver/nfl/` needs repair (`find_silver_nfl_damage`, with the same
+    `after_recovery`) the silver/nfl inputs are not compared: `silver build nfl` repairs them first, and the features
+    are judged against the record it writes.
     """
     damage = find_features_damage(lake)
     if damage is not None and not (after_recovery and recovery_restores_recorded_features(lake)):
         return damage
     features_state = lake.load_features_state()
     if features_state is None:
-        return "feature tables have not been built yet"
-    core_needs_repair = find_core_damage(lake, after_recovery=after_recovery) is not None
+        return "gold/features tables have not been built yet"
+    core_needs_repair = find_silver_nfl_damage(lake, after_recovery=after_recovery) is not None
     changed_core = [] if core_needs_repair else list_changed_core_inputs(lake, features_state)
     if changed_core:
-        return f"{len(changed_core)} core input file(s) changed"
+        return f"{len(changed_core)} silver/nfl input file(s) changed"
     if not features_was_built_by_this_code(features_state):
-        return "features was built by other nfl_lake code or DraftKings rules"
+        return "gold/features was built by other nfl_lake code or DraftKings rules"
     return None
 
 
 def verify_feature_tables(lake: LakeStore, *, deep: bool = False, snapshot: bool = False) -> tuple[int, list[str]]:
-    """Verify published `data/features/` tables against `features_state.json`, `data/core/`, and feature checks.
+    """Verify published `data/gold/features/` tables against `features_state.json`, `data/silver/nfl/`, and checks.
 
     Tables that other `nfl_lake` code or DraftKings rules built are an error unless `snapshot` is set.
     """
     features_state = lake.load_features_state()
     checked_files, errors = verify_layer_files(
-        lake, FEATURE_TABLE_SPECS, lake.features_dir, features_state, deep=deep, build_command="build-features"
+        lake,
+        FEATURE_TABLE_SPECS,
+        lake.gold_features_dir,
+        features_state,
+        deep=deep,
+        build_command="gold build features",
+        layer_label="gold/features",
+        state_filename="features_state.json",
     )
     if errors or features_state is None:
         return checked_files, errors
 
     connection = open_utc_duckdb()
     try:
-        errors = verify_layer_rows(connection, FEATURE_TABLE_SPECS, lake.features_dir, features_state, "build-features")
+        errors = verify_layer_rows(
+            connection,
+            FEATURE_TABLE_SPECS,
+            lake.gold_features_dir,
+            features_state,
+            "gold build features",
+            layer_label="gold/features",
+        )
         if errors:
             return checked_files, errors
         changed_core = list_changed_core_inputs(lake, features_state)
         if changed_core:
-            built_from_earlier_core = f"features was built at {features_state.built_at} from an earlier core layer"
-            return checked_files, [f"{built_from_earlier_core}, such as {changed_core[0]}; run build-features"]
+            built_from_earlier_core = (
+                f"gold/features was built at {features_state.built_at} from an earlier silver/nfl layer"
+            )
+            return checked_files, [f"{built_from_earlier_core}, such as {changed_core[0]}; run gold build features"]
         if not snapshot and not features_was_built_by_this_code(features_state):
             built_by_other_code = (
-                f"features was built at {features_state.built_at} by other nfl_lake code or DraftKings rules than "
+                f"gold/features was built at {features_state.built_at} by other nfl_lake code or DraftKings rules than "
                 "this checkout's"
             )
-            return checked_files, [f"{built_by_other_code}; run build-features"]
+            return checked_files, [f"{built_by_other_code}; run gold build features"]
         report = run_checks(
             connection,
-            build_feature_validation_checks(lake.features_dir, lake.core_dir, connection),
+            build_feature_validation_checks(lake.gold_features_dir, lake.silver_nfl_dir, connection),
         )
     finally:
         connection.close()

@@ -1,4 +1,4 @@
-"""Tests for `nfl_lake.draftkings` and the DraftKings core validation checks."""
+"""Tests for `nfl_lake.platform.draftkings` and the DraftKings Silver NFL validation checks."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from nfl_lake.checks import build_core_validation_checks, run_checks
-from nfl_lake.core import CORE_TABLE_KEYS
-from nfl_lake.draftkings import (
+from nfl_lake.platform.draftkings import (
     DEFAULT_DRAFTKINGS_PATH,
     dst_points_sql,
     load_draftkings_rules,
     offense_points_sql,
 )
+from nfl_lake.silver.nfl.checks import build_core_validation_checks, run_checks
+from nfl_lake.silver.nfl.core import CORE_TABLE_KEYS
 
 STAT_KEYS_OFFENSE = (
     "passing_yards",
@@ -229,9 +229,9 @@ def test_section_5_anchor_scores():
 def _write_draftkings_synthetic_lake(
     root: Path, *, include_anchors: bool = True, season_override: int | None = None
 ) -> None:
-    core_dir = root / "core"
-    clean_dir = root / "clean"
-    set_aside_dir = root / "set_aside"
+    core_dir = root / "silver" / "nfl"
+    clean_dir = root / "bronze" / "nflverse" / "clean"
+    set_aside_dir = root / "bronze" / "nflverse" / "set_aside"
     core_dir.mkdir(parents=True, exist_ok=True)
     (core_dir / "play").mkdir(parents=True, exist_ok=True)
     set_aside_dir.mkdir(parents=True, exist_ok=True)
@@ -452,9 +452,9 @@ def _run_draftkings_report(root: Path):
     connection = duckdb.connect(":memory:")
     try:
         checks = build_core_validation_checks(
-            root / "core",
-            root / "clean",
-            root / "set_aside",
+            root / "silver" / "nfl",
+            root / "bronze" / "nflverse" / "clean",
+            root / "bronze" / "nflverse" / "set_aside",
             CORE_TABLE_KEYS,
             connection=connection,
         )
@@ -484,7 +484,7 @@ def test_draftkings_core_checks_pass_when_no_2016_or_anchor_games(tmp_path: Path
 
 def test_draftkings_core_checks_detect_ppr_and_anchor_tampering(tmp_path: Path):
     _write_draftkings_synthetic_lake(tmp_path, include_anchors=True)
-    pg_path = tmp_path / "core" / "player_game.parquet"
+    pg_path = tmp_path / "silver" / "nfl" / "player_game.parquet"
     pg = pl.read_parquet(pg_path)
     pg_tampered = pg.with_columns(
         pl.when((pl.col("game_id") == "2024_09_JAX_PHI") & (pl.col("gsis_id") == "00-0034844"))
@@ -494,7 +494,7 @@ def test_draftkings_core_checks_detect_ppr_and_anchor_tampering(tmp_path: Path):
     )
     pg_tampered.write_parquet(pg_path)
 
-    tg_path = tmp_path / "core" / "team_game.parquet"
+    tg_path = tmp_path / "silver" / "nfl" / "team_game.parquet"
     tg = pl.read_parquet(tg_path)
     tg.with_columns(
         pl.when(pl.col("team") == "CLE")
@@ -515,7 +515,7 @@ def test_draftkings_checks_fail_loudly_on_dropped_scoring_columns(tmp_path: Path
     ):
         lake_dir = tmp_path / f"drop_{dropped_col}"
         _write_draftkings_synthetic_lake(lake_dir, include_anchors=True)
-        parquet_path = lake_dir / "core" / table_file
+        parquet_path = lake_dir / "silver" / "nfl" / table_file
         pl.read_parquet(parquet_path).drop(dropped_col).write_parquet(parquet_path)
 
         report = _run_draftkings_report(lake_dir)
@@ -530,7 +530,7 @@ def test_draftkings_checks_fail_loudly_on_dropped_scoring_columns(tmp_path: Path
 
 def test_draftkings_checks_fail_loudly_on_corrupt_player_game(tmp_path: Path):
     _write_draftkings_synthetic_lake(tmp_path, include_anchors=True)
-    (tmp_path / "core" / "player_game.parquet").write_bytes(b"not a parquet file")
+    (tmp_path / "silver" / "nfl" / "player_game.parquet").write_bytes(b"not a parquet file")
 
     with pytest.raises(duckdb.Error):
         _run_draftkings_report(tmp_path)

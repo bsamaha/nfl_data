@@ -16,9 +16,15 @@ from email.message import Message
 import pytest
 from conftest import make_catalog
 
+from nfl_lake.bronze.batch.source import (
+    FetchResult,
+    GitHubReleasesSource,
+    ReleaseRoutedSource,
+    SourceError,
+    UpstreamFile,
+)
 from nfl_lake.cli import open_source
-from nfl_lake.source import FetchResult, GitHubReleasesSource, ReleaseRoutedSource, SourceError, UpstreamFile
-from nfl_lake.store import LakeStore
+from nfl_lake.platform.store import LakeStore
 
 SAMPLE_UPDATED_AT = "2026-11-21T16:46:06Z"
 SAMPLE_PARQUET_BYTES = b"PAR1 bytes"

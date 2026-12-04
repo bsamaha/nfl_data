@@ -40,3 +40,4 @@ testpaths = ["tests"]
 # Tests import `nfl_lake` from the repo root.
 pythonpath = ["."]
 addopts = "-n 8 --dist worksteal"
+markers = ["slow: marks full-lake or heavy property tests skipped in pre-commit"]

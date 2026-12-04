@@ -1,0 +1,810 @@
+"""Tests for Bronze stream configuration catalogs, injectable HTTP transport, and JSON structural drift."""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import io
+import json
+import urllib.error
+import zlib
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from email.message import Message
+from email.utils import format_datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from hypothesis import given
+from hypothesis import strategies as st
+from pydantic import ValidationError
+
+from nfl_lake.bronze.streams.config import (
+    CadenceConfig,
+    EndpointConfig,
+    StreamDefaultsConfig,
+    StreamsCatalog,
+    StreamSourceConfig,
+    WatchlistCatalog,
+    load_streams_catalog,
+    load_watchlist_catalog,
+)
+from nfl_lake.bronze.streams.drift import (
+    detect_schema_drift,
+    extract_schema_signature,
+    is_empty_payload,
+    schema_fingerprint,
+)
+from nfl_lake.bronze.streams.transport import (
+    HttpTransport,
+    InMemoryTransportStateStore,
+    TransportError,
+    parse_retry_after,
+    truncate_utf8_snippet,
+)
+
+
+class FakeClock:
+    """Deterministic monotonic and UTC clock with sleep recording for transport tests."""
+
+    def __init__(self, start_mono: float = 100.0, start_utc: datetime | None = None) -> None:
+        self.mono = start_mono
+        self.utc = start_utc or datetime(2026, 12, 4, 15, 0, 0, tzinfo=UTC)
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.mono
+
+    def utc_now(self) -> datetime:
+        return self.utc
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.advance(seconds)
+
+    def advance(self, seconds: float) -> None:
+        self.mono += seconds
+        self.utc = self.utc + timedelta(seconds=seconds)
+
+
+class FakeHttpResponse(io.BytesIO):
+    """In-memory HTTP response stream with status code and headers."""
+
+    def __init__(self, body: bytes, *, status: int = 200, headers: dict[str, str] | None = None) -> None:
+        super().__init__(body)
+        self.status = status
+        self.headers = dict(headers or {})
+
+
+def make_http_error(
+    url: str, status: int, body: bytes = b"", headers: dict[str, str] | None = None
+) -> urllib.error.HTTPError:
+    message = Message()
+    for key, value in (headers or {}).items():
+        message[key] = value
+    return urllib.error.HTTPError(url, status, f"HTTP {status}", message, io.BytesIO(body))
+
+
+def gzip_bytes(raw: bytes) -> bytes:
+    compressor = zlib.compressobj(level=9, wbits=16 + zlib.MAX_WBITS)
+    return compressor.compress(raw) + compressor.flush()
+
+
+def request_headers_lower(request: Any) -> dict[str, str]:
+    return {key.lower(): value for key, value in request.header_items()}
+
+
+def make_test_streams_catalog(
+    *,
+    rate_limit_rps: float = 100.0,
+    burst_capacity: int = 10,
+    max_retries: int = 2,
+    backoff_base_seconds: float = 1.0,
+    backoff_max_seconds: float = 8.0,
+    cloudflare_403_cooldown_seconds: int = 1800,
+    circuit_breaker_failure_threshold: int = 3,
+    circuit_breaker_cooldown_seconds: int = 600,
+    dlq_snippet_bytes: int = 2048,
+    max_response_bytes: int = 65536,
+) -> StreamsCatalog:
+    return StreamsCatalog.model_validate(
+        {
+            "defaults": {
+                "user_agent": "test-streams/1.0",
+                "timeout_seconds": 5.0,
+                "max_retries": max_retries,
+                "backoff_base_seconds": backoff_base_seconds,
+                "backoff_max_seconds": backoff_max_seconds,
+                "cloudflare_403_cooldown_seconds": cloudflare_403_cooldown_seconds,
+                "circuit_breaker_failure_threshold": circuit_breaker_failure_threshold,
+                "circuit_breaker_cooldown_seconds": circuit_breaker_cooldown_seconds,
+                "dlq_snippet_bytes": dlq_snippet_bytes,
+                "max_response_bytes": max_response_bytes,
+            },
+            "sources": {
+                "alpha": {
+                    "enabled": True,
+                    "base_url": "https://alpha.example.test",
+                    "secondary_base_urls": {"clob": "https://clob.example.test"},
+                    "rate_limit_rps": rate_limit_rps,
+                    "burst_capacity": burst_capacity,
+                    "headers": {"Accept": "application/json"},
+                    "endpoints": {
+                        "items": {"path": "/items", "method": "GET", "params": {"active": True}},
+                        "detail": {"path": "/items/{ticker}/detail", "method": "GET"},
+                        "batch_post": {"path": "/books", "method": "POST", "base_url_key": "clob", "batch_size": 50},
+                    },
+                },
+                "beta": {
+                    "enabled": True,
+                    "base_url": "https://beta.example.test",
+                    "rate_limit_rps": rate_limit_rps,
+                    "burst_capacity": burst_capacity,
+                    "endpoints": {
+                        "ping": {"path": "/ping", "method": "GET"},
+                    },
+                },
+            },
+        }
+    )
+
+
+def make_opener(handler: Callable[[int, Any], Any]) -> tuple[Callable[..., Any], list[Any]]:
+    recorded: list[Any] = []
+
+    def open_url(request: Any, timeout: float) -> Any:
+        recorded.append(request)
+        return handler(len(recorded), request)
+
+    return open_url, recorded
+
+
+def test_repo_streams_and_watchlist_catalogs_validate_and_resolve_urls(tmp_path: Path) -> None:
+    streams = load_streams_catalog()
+    watchlist = load_watchlist_catalog()
+
+    assert set(streams.sources) == {"bovada", "kalshi", "polymarket"}
+    assert watchlist.sport == "nfl"
+    assert watchlist.kalshi.series_prefixes == ("KXNFL",)
+    assert watchlist.kalshi.exclude_prefixes == ("KXMVE",)
+    assert watchlist.polymarket.books_batch_size == 50
+
+    kalshi = streams.get_source("kalshi")
+    orderbook_url = kalshi.resolve_endpoint_url("orderbook", path_params={"ticker": "KXNFL/A B"})
+    assert orderbook_url == "https://api.elections.kalshi.com/trade-api/v2/markets/KXNFL%2FA%20B/orderbook"
+
+    polymarket = streams.get_source("polymarket")
+    assert polymarket.base_url_for_endpoint("books") == "https://clob.polymarket.com"
+    events_url = polymarket.resolve_endpoint_url(
+        "events", query_params={"active": True, "closed": False, "tag_slug": "nfl"}
+    )
+    assert events_url == "https://gamma-api.polymarket.com/events?active=true&closed=false&tag_slug=nfl"
+
+    custom_streams = tmp_path / "streams.yml"
+    custom_streams.write_text(
+        yaml.safe_dump(streams.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )
+    assert load_streams_catalog(custom_streams) == streams
+
+
+def test_streams_and_watchlist_catalogs_reject_extra_fields_and_invalid_bounds(tmp_path: Path) -> None:
+    streams_data = load_streams_catalog().model_dump(mode="json")
+    streams_data["unexpected_root_key"] = 1
+    bad_streams = tmp_path / "bad_streams.yml"
+    bad_streams.write_text(yaml.safe_dump(streams_data), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_streams_catalog(bad_streams)
+
+    watchlist_data = load_watchlist_catalog().model_dump(mode="json")
+    watchlist_data["kalshi"]["unexpected_field"] = True
+    bad_watchlist = tmp_path / "bad_watchlist.yml"
+    bad_watchlist.write_text(yaml.safe_dump(watchlist_data), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_watchlist_catalog(bad_watchlist)
+
+    with pytest.raises(ValidationError):
+        CadenceConfig(catalog_interval_seconds=60, extra_field=True)  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        StreamDefaultsConfig(user_agent="ua", backoff_base_seconds=10.0, backoff_max_seconds=5.0)
+    with pytest.raises(ValidationError):
+        EndpointConfig(path="relative/path")
+    with pytest.raises(ValidationError):
+        StreamSourceConfig(
+            base_url="ftp://invalid.example.test",
+            rate_limit_rps=1.0,
+            endpoints={"e": EndpointConfig(path="/ok")},
+        )
+    with pytest.raises(ValidationError):
+        StreamSourceConfig(
+            base_url="https://valid.example.test",
+            rate_limit_rps=1.0,
+            endpoints={"e": EndpointConfig(path="/ok", base_url_key="missing")},
+        )
+    with pytest.raises(ValidationError):
+        WatchlistCatalog(sport="nba")  # type: ignore[arg-type]
+
+
+def test_token_bucket_rate_limiting_uses_burst_then_sleeps_deterministically() -> None:
+    catalog = make_test_streams_catalog(rate_limit_rps=2.0, burst_capacity=2)
+    clock = FakeClock()
+    open_url, requests = make_opener(lambda idx, req: FakeHttpResponse(b"{}"))
+    transport = HttpTransport(
+        catalog,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+
+    transport.request("alpha", "items")
+    transport.request("alpha", "items")
+    assert clock.sleeps == []
+
+    transport.request("alpha", "items")
+    assert len(clock.sleeps) == 1
+    assert clock.sleeps[0] == pytest.approx(0.5)
+
+    clock.advance(1.0)
+    transport.request("alpha", "items")
+    assert len(clock.sleeps) == 1
+    assert len(requests) == 4
+
+
+def test_wire_byte_tracking_gzip_streaming_and_max_response_bytes_enforcement() -> None:
+    raw_payload = json.dumps({"ok": True, "padding": "x" * 1500}).encode("utf-8")
+    compressed = gzip_bytes(raw_payload)
+    assert len(compressed) < len(raw_payload)
+
+    catalog = make_test_streams_catalog(max_response_bytes=len(raw_payload) + 100)
+    clock = FakeClock()
+    open_url, _ = make_opener(
+        lambda idx, req: FakeHttpResponse(compressed, headers={"Content-Encoding": "gzip", "ETag": '"gz1"'})
+    )
+    transport = HttpTransport(
+        catalog,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+    record = transport.request("alpha", "items")
+    assert record.wire_bytes == len(compressed)
+    assert record.raw_byte_length == len(raw_payload)
+    assert record.payload_bytes == raw_payload
+    assert record.payload_sha256 == hashlib.sha256(raw_payload).hexdigest()
+
+    tight_catalog = make_test_streams_catalog(max_response_bytes=1024)
+    bomb_raw = b'{"z":"' + (b"a" * 4000) + b'"}'
+    bomb_gzip = gzip_bytes(bomb_raw)
+    assert len(bomb_gzip) < 1024 < len(bomb_raw)
+
+    store = InMemoryTransportStateStore()
+    bomb_open_url, _ = make_opener(lambda idx, req: FakeHttpResponse(bomb_gzip, headers={"Content-Encoding": "gzip"}))
+    tight_transport = HttpTransport(
+        tight_catalog,
+        state_store=store,
+        open_url=bomb_open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+    with pytest.raises(TransportError) as exc_info:
+        tight_transport.request("alpha", "items")
+    assert exc_info.value.error_kind == "response_too_large"
+    assert len(store.dlq_entries) == 1
+    assert store.dlq_entries[0].error_kind == "response_too_large"
+
+    oversized_raw_open_url, _ = make_opener(lambda idx, req: FakeHttpResponse(b"a" * 2048))
+    raw_transport = HttpTransport(
+        tight_catalog,
+        open_url=oversized_raw_open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+    with pytest.raises(TransportError) as raw_exc:
+        raw_transport.request("alpha", "items")
+    assert raw_exc.value.error_kind == "response_too_large"
+
+    header_too_big_open_url, _ = make_opener(
+        lambda idx, req: FakeHttpResponse(b"{}", headers={"Content-Length": "4096"})
+    )
+    hdr_transport = HttpTransport(
+        tight_catalog,
+        open_url=header_too_big_open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+    with pytest.raises(TransportError) as hdr_exc:
+        hdr_transport.request("alpha", "items")
+    assert hdr_exc.value.error_kind == "response_too_large"
+
+
+def test_conditional_get_304_heartbeat_and_post_suppresses_if_none_match() -> None:
+    catalog = make_test_streams_catalog()
+    clock = FakeClock()
+    store = InMemoryTransportStateStore()
+    body = b'{"events":[{"id":"1"}]}'
+    expected_sha = hashlib.sha256(body).hexdigest()
+
+    def handler(attempt: int, request: Any) -> Any:
+        headers = request_headers_lower(request)
+        if request.get_method() == "POST":
+            assert "if-none-match" not in headers
+            assert "if-modified-since" not in headers
+            return FakeHttpResponse(b"[]", headers={"ETag": '"post-etag"'})
+        if attempt == 1:
+            assert "if-none-match" not in headers
+            return FakeHttpResponse(
+                body,
+                headers={"ETag": '"etag-1"', "Last-Modified": "Fri, 04 Dec 2026 14:00:00 GMT"},
+            )
+        assert headers.get("if-none-match") == '"etag-1"'
+        assert headers.get("if-modified-since") == "Fri, 04 Dec 2026 14:00:00 GMT"
+        raise make_http_error(request.full_url, 304, headers={"ETag": '"etag-1"'})
+
+    open_url, requests = make_opener(handler)
+    transport = HttpTransport(
+        catalog,
+        state_store=store,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+
+    first = transport.request("alpha", "items")
+    assert first.http_status == 200
+    assert not first.not_modified
+    assert first.payload_sha256 == expected_sha
+    assert first.wire_bytes == len(body)
+
+    clock.advance(5.0)
+    second = transport.request("alpha", "items")
+    assert second.http_status == 304
+    assert second.not_modified is True
+    assert second.payload_sha256 == expected_sha
+    assert second.previous_sha256 == expected_sha
+    assert second.wire_bytes == 0
+    assert second.raw_byte_length == 0
+    assert second.payload_bytes == b""
+
+    transport.request("alpha", "batch_post", json_body=[{"token_id": "t1"}], request_key="batch_1")
+    transport.request("alpha", "batch_post", json_body=[{"token_id": "t1"}], request_key="batch_1")
+    assert len(requests) == 4
+
+
+def test_cloudflare_403_triggers_source_wide_cooldown_without_retry_and_isolates_other_sources() -> None:
+    catalog = make_test_streams_catalog(cloudflare_403_cooldown_seconds=1800, max_retries=3)
+    clock = FakeClock()
+    store = InMemoryTransportStateStore()
+
+    def handler(attempt: int, request: Any) -> Any:
+        if "alpha.example.test" in request.full_url:
+            raise make_http_error(request.full_url, 403, b"Cloudflare block")
+        return FakeHttpResponse(b'{"pong":true}')
+
+    open_url, requests = make_opener(handler)
+    transport = HttpTransport(
+        catalog,
+        state_store=store,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+
+    with pytest.raises(TransportError) as err_403:
+        transport.request("alpha", "items")
+    assert err_403.value.error_kind == "cloudflare_403"
+    assert err_403.value.http_status == 403
+    assert err_403.value.retryable is False
+    assert len(requests) == 1
+    assert clock.sleeps == []
+    assert len(store.dlq_entries) == 1
+    assert store.dlq_entries[0].http_status == 403
+
+    with pytest.raises(TransportError) as err_cooldown:
+        transport.request("alpha", "detail", path_params={"ticker": "KXNFL-1"})
+    assert err_cooldown.value.error_kind == "source_cooldown"
+    assert len(requests) == 1
+
+    beta_resp = transport.request("beta", "ping")
+    assert beta_resp.http_status == 200
+    assert len(requests) == 2
+
+    clock.advance(1801.0)
+    with pytest.raises(TransportError) as after_expiry:
+        transport.request("alpha", "items")
+    assert after_expiry.value.error_kind == "cloudflare_403"
+    assert len(requests) == 3
+
+
+def test_circuit_breaker_closed_open_half_open_probe_transitions() -> None:
+    catalog = make_test_streams_catalog(
+        max_retries=0,
+        circuit_breaker_failure_threshold=2,
+        circuit_breaker_cooldown_seconds=300,
+    )
+    clock = FakeClock()
+    store = InMemoryTransportStateStore()
+    mode = {"items": "fail"}
+
+    def handler(attempt: int, request: Any) -> Any:
+        if "/items/T1/detail" in request.full_url:
+            return FakeHttpResponse(b'{"detail":1}')
+        if mode["items"] == "fail":
+            raise make_http_error(request.full_url, 503, b"unavailable")
+        return FakeHttpResponse(b'{"ok":true}')
+
+    open_url, requests = make_opener(handler)
+    transport = HttpTransport(
+        catalog,
+        state_store=store,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+
+    for _ in range(2):
+        with pytest.raises(TransportError) as err:
+            transport.request("alpha", "items")
+        assert err.value.error_kind == "http_server_error"
+
+    breaker = store.get_circuit_breaker("alpha", "items")
+    assert breaker is not None
+    assert breaker.state == "open"
+    assert breaker.consecutive_failures == 2
+
+    with pytest.raises(TransportError) as open_err:
+        transport.request("alpha", "items")
+    assert open_err.value.error_kind == "circuit_open"
+    assert len(requests) == 2
+
+    other_endpoint = transport.request("alpha", "detail", path_params={"ticker": "T1"})
+    assert other_endpoint.http_status == 200
+    assert len(requests) == 3
+
+    clock.advance(301.0)
+    with pytest.raises(TransportError) as canary_fail:
+        transport.request("alpha", "items")
+    assert canary_fail.value.error_kind == "http_server_error"
+    assert len(requests) == 4
+    reopened = store.get_circuit_breaker("alpha", "items")
+    assert reopened is not None and reopened.state == "open"
+
+    with pytest.raises(TransportError) as blocked_again:
+        transport.request("alpha", "items")
+    assert blocked_again.value.error_kind == "circuit_open"
+    assert len(requests) == 4
+
+    clock.advance(301.0)
+    mode["items"] = "ok"
+    recovered = transport.request("alpha", "items")
+    assert recovered.http_status == 200
+    assert len(requests) == 5
+    closed = store.get_circuit_breaker("alpha", "items")
+    assert closed is not None
+    assert closed.state == "closed"
+    assert closed.consecutive_failures == 0
+    assert closed.open_until_utc is None
+
+
+def test_429_retry_after_and_5xx_exponential_backoff_and_non_retry_4xx() -> None:
+    catalog = make_test_streams_catalog(max_retries=3, backoff_base_seconds=1.0, backoff_max_seconds=6.0)
+    clock = FakeClock()
+    store = InMemoryTransportStateStore()
+    http_date = format_datetime(clock.utc + timedelta(seconds=4), usegmt=True)
+
+    def handler(attempt: int, request: Any) -> Any:
+        if attempt == 1:
+            raise make_http_error(request.full_url, 429, headers={"Retry-After": "2.5"})
+        if attempt == 2:
+            raise make_http_error(request.full_url, 429, headers={"Retry-After": http_date})
+        if attempt == 3:
+            raise make_http_error(request.full_url, 502)
+        return FakeHttpResponse(b'{"recovered":true}')
+
+    open_url, requests = make_opener(handler)
+    transport = HttpTransport(
+        catalog,
+        state_store=store,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+    resp = transport.request("alpha", "items")
+    assert resp.http_status == 200
+    assert len(requests) == 4
+    assert clock.sleeps[0] == pytest.approx(2.5)
+    assert clock.sleeps[1] == pytest.approx(1.5)
+    assert clock.sleeps[2] == pytest.approx(4.0)
+
+    assert parse_retry_after("999", now_utc=clock.utc, max_seconds=6.0) == 6.0
+    assert (
+        parse_retry_after(
+            format_datetime(clock.utc - timedelta(seconds=10), usegmt=True), now_utc=clock.utc, max_seconds=6.0
+        )
+        == 0.0
+    )
+    assert parse_retry_after("not-a-date", now_utc=clock.utc, max_seconds=6.0) is None
+
+    net_clock = FakeClock()
+    net_open_url, net_requests = make_opener(
+        lambda idx, req: (
+            (_ for _ in ()).throw(http.client.RemoteDisconnected("drop")) if idx <= 2 else FakeHttpResponse(b"{}")
+        )
+    )
+    net_transport = HttpTransport(
+        catalog,
+        open_url=net_open_url,
+        clock=net_clock.monotonic,
+        utc_clock=net_clock.utc_now,
+        sleep_fn=net_clock.sleep,
+    )
+    assert net_transport.request("alpha", "items").http_status == 200
+    assert len(net_requests) == 3
+    assert net_clock.sleeps == [1.0, 2.0]
+
+    for status_code in (400, 401, 404):
+        err_store = InMemoryTransportStateStore()
+        err_clock = FakeClock()
+        err_open, err_reqs = make_opener(
+            lambda idx, req, code=status_code: (_ for _ in ()).throw(make_http_error(req.full_url, code, b"bad"))
+        )
+        err_transport = HttpTransport(
+            catalog,
+            state_store=err_store,
+            open_url=err_open,
+            clock=err_clock.monotonic,
+            utc_clock=err_clock.utc_now,
+            sleep_fn=err_clock.sleep,
+        )
+        with pytest.raises(TransportError) as exc_info:
+            err_transport.request("alpha", "items")
+        assert exc_info.value.http_status == status_code
+        assert exc_info.value.retryable is False
+        assert len(err_reqs) == 1
+        assert err_clock.sleeps == []
+        assert len(err_store.dlq_entries) == 1
+        assert err_store.get_circuit_breaker("alpha", "items") is None
+
+
+def test_dlq_truncation_is_utf8_safe_and_bounded_to_2kb() -> None:
+    prefix = "a" * 2046
+    emoji_text = prefix + "\U0001f3c8" + "trailing"
+    truncated = truncate_utf8_snippet(emoji_text, 2048)
+    encoded = truncated.encode("utf-8")
+    assert len(encoded) <= 2048
+    assert encoded.decode("utf-8") == truncated
+    assert truncated == prefix
+
+    cjk_text = "\u4e2d" * 1000
+    cjk_truncated = truncate_utf8_snippet(cjk_text.encode("utf-8"), 2048)
+    assert len(cjk_truncated.encode("utf-8")) <= 2048
+    assert cjk_truncated.encode("utf-8").decode("utf-8") == cjk_truncated
+
+    catalog = make_test_streams_catalog(max_retries=0, dlq_snippet_bytes=2048)
+    clock = FakeClock()
+    store = InMemoryTransportStateStore()
+    bad_json = b"{" + b'"x":"' + ("\U0001f3c8" * 900).encode("utf-8")
+    open_url, _ = make_opener(lambda idx, req: FakeHttpResponse(bad_json))
+    transport = HttpTransport(
+        catalog,
+        state_store=store,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+    with pytest.raises(TransportError) as exc_info:
+        transport.request("alpha", "items")
+    assert exc_info.value.error_kind == "invalid_json"
+    assert len(store.dlq_entries) == 1
+    dlq_entry = store.dlq_entries[0]
+    assert dlq_entry.cycle_id is None
+    assert len(dlq_entry.body_snippet.encode("utf-8")) <= 2048
+
+    # Invalid raw bytes <= max_bytes must still remain <= 2048 UTF-8 bytes after replacement decoding.
+    invalid_all_ff = truncate_utf8_snippet(b"\xff" * 2048, 2048)
+    assert len(invalid_all_ff.encode("utf-8")) <= 2048
+    assert invalid_all_ff.encode("utf-8").decode("utf-8") == invalid_all_ff
+
+    trailing_incomplete = truncate_utf8_snippet((b"a" * 2047) + b"\xc3", 2048)
+    assert len(trailing_incomplete.encode("utf-8")) <= 2048
+    assert trailing_incomplete == "a" * 2047
+
+    err_store = InMemoryTransportStateStore()
+    err_open, _ = make_opener(
+        lambda idx, req: (_ for _ in ()).throw(make_http_error(req.full_url, 400, b"\xff" * 2048))
+    )
+    err_transport = HttpTransport(
+        catalog,
+        state_store=err_store,
+        open_url=err_open,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+    with pytest.raises(TransportError):
+        err_transport.request("alpha", "items")
+    assert len(err_store.dlq_entries) == 1
+    assert len(err_store.dlq_entries[0].body_snippet.encode("utf-8")) <= 2048
+
+
+def test_drift_detection_rules_numbers_bools_arrays_nullability_and_empty_baseline() -> None:
+    sig_one = extract_schema_signature({"events": [{"id": 1, "price": 10, "live": False, "note": "a"}]})
+    sig_two = extract_schema_signature(
+        {
+            "events": [
+                {"id": 2, "price": 12.5, "live": True, "note": None},
+                {"id": 3, "price": 9.25, "live": False, "note": "b"},
+            ]
+        }
+    )
+    assert sig_one["$.events[*].price"] == ["number"]
+    assert sig_one["$.events[*].live"] == ["bool"]
+    assert sig_two["$.events[*].note"] == ["null", "str"]
+    assert detect_schema_drift(sig_one, sig_two).has_drift is False
+    assert detect_schema_drift(sig_two, sig_one).has_drift is False
+
+    sig_bool_to_num = extract_schema_signature({"events": [{"id": 1, "price": 10, "live": 1, "note": "a"}]})
+    bool_drift = detect_schema_drift(sig_one, sig_bool_to_num)
+    assert bool_drift.has_drift is True
+    assert bool_drift.type_changes == {"$.events[*].live": (("bool",), ("number",))}
+
+    sig_only_null = extract_schema_signature({"events": [{"id": 1, "price": 10, "live": False, "note": None}]})
+    null_to_str_drift = detect_schema_drift(sig_only_null, sig_one)
+    assert null_to_str_drift.has_drift is True
+    assert null_to_str_drift.type_changes == {"$.events[*].note": (("null",), ("str",))}
+
+    sig_added_removed = extract_schema_signature({"events": [{"id": 1, "price": 10, "extra": "x"}]})
+    path_drift = detect_schema_drift(sig_one, sig_added_removed)
+    assert path_drift.added_paths == ("$.events[*].extra",)
+    assert path_drift.removed_paths == ("$.events[*].live", "$.events[*].note")
+
+    assert is_empty_payload({}) and is_empty_payload([])
+    empty_sig = extract_schema_signature({})
+    assert detect_schema_drift(sig_one, empty_sig, is_empty_valid=True).has_drift is False
+    assert detect_schema_drift(sig_one, empty_sig, is_empty_valid=False).has_drift is True
+
+
+json_primitives = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(min_value=-10000, max_value=10000),
+    st.floats(min_value=-10000.0, max_value=10000.0, allow_nan=False, allow_infinity=False),
+    st.text(alphabet="abc012_", max_size=8),
+)
+
+json_values = st.recursive(
+    json_primitives,
+    lambda children: st.one_of(
+        st.lists(children, min_size=1, max_size=4),
+        st.dictionaries(st.text(alphabet="abcxyz", min_size=1, max_size=5), children, min_size=1, max_size=4),
+    ),
+    max_leaves=15,
+)
+
+
+def _repeat_nonempty_lists(value: object, multiplier: int) -> object:
+    if isinstance(value, list):
+        transformed = [_repeat_nonempty_lists(item, multiplier) for item in value]
+        return transformed * multiplier
+    if isinstance(value, dict):
+        return {key: _repeat_nonempty_lists(item, multiplier) for key, item in reversed(list(value.items()))}
+    return value
+
+
+def _ints_to_floats(value: object) -> object:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return float(value) + 0.5
+    if isinstance(value, list):
+        return [_ints_to_floats(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _ints_to_floats(item) for key, item in value.items()}
+    return value
+
+
+@given(payload=json_values, multiplier=st.integers(min_value=1, max_value=4))
+def test_schema_signature_and_fingerprint_invariant_to_array_length_and_key_order(
+    payload: object, multiplier: int
+) -> None:
+    base_sig = extract_schema_signature(payload)
+    repeated_sig = extract_schema_signature(_repeat_nonempty_lists(payload, multiplier))
+    float_sig = extract_schema_signature(_ints_to_floats(payload))
+
+    assert base_sig == repeated_sig
+    assert schema_fingerprint(base_sig) == schema_fingerprint(repeated_sig)
+    assert base_sig == float_sig
+    assert schema_fingerprint(base_sig) == schema_fingerprint(float_sig)
+    assert all(types == sorted(set(types)) and len(types) >= 1 for types in base_sig.values())
+
+
+@given(
+    payload=st.dictionaries(
+        st.text(alphabet="abcdef", min_size=1, max_size=4),
+        st.one_of(
+            st.booleans(),
+            st.integers(-100, 100),
+            st.text(alphabet="xyz", max_size=5),
+        ),
+        min_size=1,
+        max_size=5,
+    ),
+    null_flags=st.lists(st.booleans(), min_size=5, max_size=5),
+)
+def test_nullability_oscillation_never_triggers_drift_for_typed_fields(
+    payload: dict[str, object], null_flags: list[bool]
+) -> None:
+    baseline_sig = extract_schema_signature([payload])
+    toggled = {key: (None if flag else val) for (key, val), flag in zip(payload.items(), null_flags, strict=False)}
+    combined_sig = extract_schema_signature([payload, toggled])
+    assert detect_schema_drift(baseline_sig, combined_sig).has_drift is False
+    assert detect_schema_drift(combined_sig, baseline_sig).has_drift is False
+
+
+def test_drift_deeply_nested_arrays_with_alternating_null_int_float_bool() -> None:
+    inner_a: object = [{"v": [1, None, 2.5]}, {"v": [None, 3]}, {"flag": [True, None, False]}]
+    inner_b: object = [{"v": [None, 4.0]}, {"flag": [False, True]}]
+    for _ in range(25):
+        inner_a = [inner_a]
+        inner_b = [inner_b]
+
+    sig_a = extract_schema_signature(inner_a)
+    sig_b = extract_schema_signature(inner_b)
+    assert detect_schema_drift(sig_a, sig_b).has_drift is False
+    assert detect_schema_drift(sig_b, sig_a).has_drift is False
+
+    inner_c: object = [{"v": [True, 1]}]
+    for _ in range(25):
+        inner_c = [inner_c]
+    drift_ac = detect_schema_drift(sig_a, extract_schema_signature(inner_c))
+    assert drift_ac.has_drift is True
+
+
+def test_circuit_breaker_half_open_canary_failure_advances_open_until_in_spool(tmp_path: Path) -> None:
+    from nfl_lake.bronze.streams.spool import StreamSpool
+    from nfl_lake.platform.store import LakeStore
+
+    catalog = make_test_streams_catalog(
+        max_retries=0,
+        circuit_breaker_failure_threshold=2,
+        circuit_breaker_cooldown_seconds=120,
+    )
+    clock = FakeClock()
+    spool = StreamSpool(LakeStore(tmp_path / "lake"))
+    open_url, _ = make_opener(lambda idx, req: (_ for _ in ()).throw(make_http_error(req.full_url, 503, b"down")))
+    transport = HttpTransport(
+        catalog,
+        state_store=spool,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+
+    for _ in range(2):
+        with pytest.raises(TransportError):
+            transport.request("alpha", "items")
+    first_breaker = spool.get_circuit_breaker("alpha", "items")
+    assert first_breaker is not None and first_breaker.state == "open"
+    assert first_breaker.open_until_utc is not None
+
+    clock.advance(121.0)
+    with pytest.raises(TransportError) as err:
+        transport.request("alpha", "items")
+    assert err.value.error_kind == "http_server_error"
+    reopened = spool.get_circuit_breaker("alpha", "items")
+    assert reopened is not None
+    assert reopened.state == "open"
+    assert reopened.open_until_utc is not None
+    assert reopened.open_until_utc > first_breaker.open_until_utc

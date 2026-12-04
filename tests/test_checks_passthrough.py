@@ -8,9 +8,9 @@ import duckdb
 import polars as pl
 from conftest import filler, write_clean
 
-from nfl_lake.checks import CheckOutcome, build_core_validation_checks, run_checks
-from nfl_lake.core import CORE_TABLE_KEYS, build_core_tables
-from nfl_lake.store import LakeStore
+from nfl_lake.platform.store import LakeStore
+from nfl_lake.silver.nfl.checks import CheckOutcome, build_core_validation_checks, run_checks
+from nfl_lake.silver.nfl.core import CORE_TABLE_KEYS, build_core_tables
 
 GAME_1 = "2025_01_KC_OAK"
 GAME_2 = "2025_22_LAR_BUF"

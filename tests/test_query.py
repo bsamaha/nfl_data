@@ -13,7 +13,7 @@ import duckdb
 import polars as pl
 import pytest
 
-from nfl_lake.query import (
+from nfl_lake.platform.query import (
     LakeConnection,
     QueryResult,
     TableProfileResult,
@@ -23,7 +23,7 @@ from nfl_lake.query import (
     profile_table,
     run_read_only_query,
 )
-from nfl_lake.store import LakeStore, SnapshotFileEntry, SnapshotRecord, compute_file_sha256
+from nfl_lake.platform.store import LakeStore, SnapshotFileEntry, SnapshotRecord, compute_file_sha256
 
 
 def _write_sample_lake(root_dir: Path) -> LakeStore:
@@ -78,7 +78,7 @@ def _write_sample_lake(root_dir: Path) -> LakeStore:
 def _write_sample_snapshot(lake: LakeStore, snapshot_id: str, game_frame: pl.DataFrame) -> None:
     snapshot_dir = lake.snapshots_dir / snapshot_id
     _write_sample_lake(snapshot_dir)
-    game_frame.write_parquet(snapshot_dir / "core" / "game.parquet")
+    game_frame.write_parquet(snapshot_dir / "silver" / "nfl" / "game.parquet")
     entries = [
         SnapshotFileEntry(
             relative_path=path.relative_to(snapshot_dir).as_posix(),
@@ -91,6 +91,7 @@ def _write_sample_snapshot(lake: LakeStore, snapshot_id: str, game_frame: pl.Dat
     record = SnapshotRecord(
         snapshot_id=snapshot_id,
         created_at="2026-01-01T00:00:00Z",
+        snapshot_format="legacy_full",
         file_count=len(entries),
         total_bytes=sum(entry.size_bytes for entry in entries),
         files=entries,
@@ -114,20 +115,20 @@ def test_connect_lake_registers_views_enforces_utc_read_only_and_cleans_temp_cat
     tz = run_read_only_query(conn, "SELECT current_setting('TimeZone') AS tz")
     assert tz.rows == (("UTC",),)
 
-    play_count = run_read_only_query(conn, "SELECT count(*) AS n FROM core.play")
+    play_count = run_read_only_query(conn, "SELECT count(*) AS n FROM silver.play")
     assert play_count.rows == ((2,),)
 
-    stats_rows = run_read_only_query(conn, "SELECT season, air_yards FROM clean.stats ORDER BY season")
+    stats_rows = run_read_only_query(conn, "SELECT season, air_yards FROM bronze_nflverse.stats ORDER BY season")
     assert stats_rows.rows == ((2023, None), (2024, 120.0))
 
     unqualified_stats = run_read_only_query(conn, "SELECT count(*) AS n FROM stats")
     assert unqualified_stats.rows == ((2,),)
 
-    set_aside_rows = run_read_only_query(conn, "SELECT count(*) AS n FROM set_aside.stats")
+    set_aside_rows = run_read_only_query(conn, "SELECT count(*) AS n FROM bronze_nflverse_set_aside.stats")
     assert set_aside_rows.rows == ((1,),)
 
     with pytest.raises(duckdb.Error):
-        conn.execute("CREATE TABLE core.hack (x INTEGER)")
+        conn.execute("CREATE TABLE silver.hack (x INTEGER)")
     with pytest.raises(duckdb.Error):
         conn.execute("CREATE TABLE hack (x INTEGER)")
 
@@ -147,7 +148,7 @@ def test_connect_lake_resolves_relative_root_and_cleans_on_context_exit_and_gc(
         catalog_dir = _catalog_dir(conn)
         assert catalog_dir.is_dir()
         monkeypatch.chdir(other_dir)
-        assert run_read_only_query(conn, "SELECT count(*) FROM core.game").rows == ((2,),)
+        assert run_read_only_query(conn, "SELECT count(*) FROM silver.game").rows == ((2,),)
     assert not catalog_dir.exists()
 
     dangling = connect_lake(lake.root_dir)
@@ -180,7 +181,7 @@ def test_connect_lake_rejects_missing_root_core_name_collision_and_bad_snapshots
         pl.DataFrame({"game_id": ["snap_only"], "season": [2025], "home_score": [17]}),
     )
     with connect_lake(clean_lake.root_dir, snapshot="snap_2026") as conn:
-        result = run_read_only_query(conn, "SELECT game_id FROM core.game")
+        result = run_read_only_query(conn, "SELECT game_id FROM silver.game")
         assert result.rows == (("snap_only",),)
 
 
@@ -190,10 +191,10 @@ def test_run_read_only_query_blocks_writes_and_multi_statement_sql(tmp_path: Pat
     attach_target = tmp_path / "other.duckdb"
 
     with connect_lake(lake.root_dir) as conn:
-        cte_result = run_read_only_query(conn, "WITH g AS (SELECT game_id FROM core.game) SELECT count(*) FROM g")
+        cte_result = run_read_only_query(conn, "WITH g AS (SELECT game_id FROM silver.game) SELECT count(*) FROM g")
         assert cte_result.rows == ((2,),)
 
-        describe_result = run_read_only_query(conn, "DESCRIBE core.game")
+        describe_result = run_read_only_query(conn, "DESCRIBE silver.game")
         assert "game_id" in [row[0] for row in describe_result.rows]
 
         blocked_queries = [
@@ -204,8 +205,8 @@ def test_run_read_only_query_blocks_writes_and_multi_statement_sql(tmp_path: Pat
             f"COPY (SELECT 1 AS a) TO '{copy_target.as_posix()}'",
             "CREATE TABLE t (a INT)",
             "CREATE TEMP TABLE t AS SELECT 1 AS a",
-            "INSERT INTO core.game VALUES ('x', 2024, 1, DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00Z')",
-            "DROP VIEW core.game",
+            "INSERT INTO silver.game VALUES ('x', 2024, 1, DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00Z')",
+            "DROP VIEW silver.game",
             f"ATTACH '{attach_target.as_posix()}' AS other",
             "SET TimeZone = 'EST'",
             "PRAGMA version",
@@ -221,7 +222,7 @@ def test_run_read_only_query_blocks_writes_and_multi_statement_sql(tmp_path: Pat
         with pytest.raises(duckdb.Error):
             run_read_only_query(conn, "SELECT FROM")
         with pytest.raises(duckdb.Error):
-            run_read_only_query(conn, "SELECT * FROM core.no_such_table")
+            run_read_only_query(conn, "SELECT * FROM silver.no_such_table")
 
 
 def test_profile_table_handles_season_types_non_finite_floats_empty_and_wide_tables(tmp_path: Path):
@@ -264,8 +265,8 @@ def test_profile_table_handles_season_types_non_finite_floats_empty_and_wide_tab
     pl.DataFrame(wide_data).write_parquet(lake.core_dir / "wide.parquet")
 
     with connect_lake(lake.root_dir) as conn:
-        injuries_profile = profile_table(conn, "clean.injuries", ["team", "season", "team"])
-        assert injuries_profile.table == "clean.injuries"
+        injuries_profile = profile_table(conn, "bronze_nflverse.injuries", ["team", "season", "team"])
+        assert injuries_profile.table == "bronze_nflverse.injuries"
         assert injuries_profile.has_season is True
         assert [
             (e.season, e.column, e.row_count, e.non_null_count, e.distinct_count) for e in injuries_profile.entries
@@ -288,7 +289,7 @@ def test_profile_table_handles_season_types_non_finite_floats_empty_and_wide_tab
         assert nan_entry.max_value is None
 
         player_profile = profile_table(conn, "player", ["full_name"])
-        assert player_profile.table == "core.player"
+        assert player_profile.table == "silver.player"
         assert player_profile.has_season is False
         assert len(player_profile.entries) == 1
         entry = player_profile.entries[0]
@@ -298,17 +299,17 @@ def test_profile_table_handles_season_types_non_finite_floats_empty_and_wide_tab
         assert entry.null_rate == 0.5
         assert entry.distinct_count == 1
 
-        empty_seasoned = profile_table(conn, "clean.empty_seasoned")
+        empty_seasoned = profile_table(conn, "bronze_nflverse.empty_seasoned")
         assert empty_seasoned.has_season is True
         assert empty_seasoned.entries == ()
 
-        empty_unseasoned = profile_table(conn, "clean.empty_unseasoned")
+        empty_unseasoned = profile_table(conn, "bronze_nflverse.empty_unseasoned")
         assert empty_unseasoned.has_season is False
         assert len(empty_unseasoned.entries) == 1
         assert empty_unseasoned.entries[0].row_count == 0
         assert empty_unseasoned.entries[0].null_rate == 0.0
 
-        wide_profile = profile_table(conn, "core.wide")
+        wide_profile = profile_table(conn, "silver.wide")
         assert len(wide_profile.entries) == 71
         last_metric = wide_profile.entries[-1]
         assert last_metric.column == "metric_69"
@@ -316,11 +317,11 @@ def test_profile_table_handles_season_types_non_finite_floats_empty_and_wide_tab
         assert last_metric.median_value == 70.0
         assert last_metric.max_value == 71.0
 
-        for bad_table in ("", "missing", "core.missing", "core.a.b", "main.game"):
+        for bad_table in ("", "missing", "silver.missing", "silver.a.b", "main.game"):
             with pytest.raises(ValueError):
                 profile_table(conn, bad_table)
         with pytest.raises(ValueError):
-            profile_table(conn, "core.game", ["no_such_col"])
+            profile_table(conn, "silver.game", ["no_such_col"])
 
 
 def test_formatting_handles_dates_decimals_and_non_finite_floats():
@@ -344,9 +345,9 @@ def test_formatting_handles_dates_decimals_and_non_finite_floats():
     assert "2024-09-08" in table_text
     assert "NULL" in table_text
 
-    empty_profile = TableProfileResult(table="clean.empty", has_season=True, entries=())
+    empty_profile = TableProfileResult(table="bronze_nflverse.empty", has_season=True, entries=())
     assert json.loads(format_table_profile(empty_profile, "json")) == {
-        "table": "clean.empty",
+        "table": "bronze_nflverse.empty",
         "has_season": True,
         "entries": [],
     }
@@ -356,9 +357,9 @@ def test_formatting_handles_dates_decimals_and_non_finite_floats():
 def test_cli_query_and_profile_commands_and_error_exit_codes(tmp_path: Path, run_cli):
     lake = _write_sample_lake(tmp_path / "lake")
     sql_file = tmp_path / "query.sql"
-    sql_file.write_text("SELECT game_id, home_score FROM core.game ORDER BY season", encoding="utf-8")
+    sql_file.write_text("SELECT game_id, home_score FROM silver.game ORDER BY season", encoding="utf-8")
 
-    code, out, err = run_cli(lake.root_dir, "query", "SELECT count(*) AS n FROM core.play", "--format", "json")
+    code, out, err = run_cli(lake.root_dir, "query", "SELECT count(*) AS n FROM silver.play", "--format", "json")
     assert code == 0 and err == ""
     assert json.loads(out) == [{"n": 2}]
 
@@ -370,18 +371,18 @@ def test_cli_query_and_profile_commands_and_error_exit_codes(tmp_path: Path, run
         ["2024_01_BUF_MIA", "31"],
     ]
 
-    code, out, _ = run_cli(lake.root_dir, "profile", "core.game", "home_score", "--format", "json")
+    code, out, _ = run_cli(lake.root_dir, "profile", "silver.game", "home_score", "--format", "json")
     assert code == 0
     profile_payload = json.loads(out)
-    assert profile_payload["table"] == "core.game"
+    assert profile_payload["table"] == "silver.game"
     assert [entry["season"] for entry in profile_payload["entries"]] == [2023, 2024]
 
-    code, out, _ = run_cli(lake.root_dir, "profile", "clean.stats", "--format", "table")
+    code, out, _ = run_cli(lake.root_dir, "profile", "bronze_nflverse.stats", "--format", "table")
     assert code == 0
-    assert "clean.stats" in out
+    assert "bronze_nflverse.stats" in out
     assert "air_yards" in out
 
-    code, out, _ = run_cli(lake.root_dir, "profile", "clean.stats", "yards", "--format", "csv")
+    code, out, _ = run_cli(lake.root_dir, "profile", "bronze_nflverse.stats", "yards", "--format", "csv")
     assert code == 0
     profile_csv = list(csv.reader(io.StringIO(out)))
     assert profile_csv[0] == [
@@ -404,11 +405,11 @@ def test_cli_query_and_profile_commands_and_error_exit_codes(tmp_path: Path, run
         pl.DataFrame({"game_id": ["snap_game"], "season": [2025], "home_score": [27]}),
     )
     code, out, _ = run_cli(
-        lake.root_dir, "query", "SELECT game_id FROM core.game", "--snapshot", "frozen_1", "--format", "json"
+        lake.root_dir, "query", "SELECT game_id FROM silver.game", "--snapshot", "frozen_1", "--format", "json"
     )
     assert code == 0 and json.loads(out) == [{"game_id": "snap_game"}]
     code, out, _ = run_cli(
-        lake.root_dir, "profile", "core.game", "home_score", "--snapshot", "frozen_1", "--format", "json"
+        lake.root_dir, "profile", "silver.game", "home_score", "--snapshot", "frozen_1", "--format", "json"
     )
     assert code == 0 and [entry["season"] for entry in json.loads(out)["entries"]] == [2025]
 
@@ -419,8 +420,8 @@ def test_cli_query_and_profile_commands_and_error_exit_codes(tmp_path: Path, run
         ("query", "SELECT FROM"),
         ("query", "--file", str(tmp_path / "missing.sql")),
         ("query", "SELECT 1", "--snapshot", "missing_snap"),
-        ("profile", "core.no_such_table"),
-        ("profile", "core.game", "no_such_col"),
+        ("profile", "silver.no_such_table"),
+        ("profile", "silver.game", "no_such_col"),
     ):
         code, _, err = run_cli(lake.root_dir, *bad_args)
         assert code == 1
@@ -431,7 +432,7 @@ def test_cli_query_and_profile_commands_and_error_exit_codes(tmp_path: Path, run
         ("query",),
         ("query", "SELECT 1", "--file", str(sql_file)),
         ("query", "SELECT 1", "--format", "xml"),
-        ("profile", "core.game", "--format", "xml"),
+        ("profile", "silver.game", "--format", "xml"),
     ):
         code, _, _ = run_cli(lake.root_dir, *arg_error)
         assert code == 2

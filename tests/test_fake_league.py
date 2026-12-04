@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from conftest import LeagueBuild
 
-from nfl_lake.checks import CheckReport
+from nfl_lake.silver.nfl.checks import CheckReport
 
 
 def failing_or_warning(report: CheckReport) -> list[str]:

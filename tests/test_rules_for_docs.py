@@ -7,7 +7,7 @@ A reader has not seen the chat, so "Strategy 1" or "the checkbook" tells them no
 import re
 from pathlib import Path
 
-from nfl_lake.vocabulary import load_vocabulary
+from nfl_lake.platform.vocabulary import load_vocabulary
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 CHAT_WORDS = re.compile(
@@ -24,8 +24,9 @@ CHECKED_FILES = (
     ".agents/skills/*/*.md",
     ".claude/skills/*/*.md",
     "catalog/*.yml",
-    "nfl_lake/*.py",
-    "tests/*.py",
+    "nfl_lake/**/*.py",
+    "scripts/*.ps1",
+    "tests/**/*.py",
     "pyproject.toml",
     ".githooks/*",
 )
@@ -45,10 +46,10 @@ def find_forbidden_terms(text: str, *, include_retired: bool = True) -> list[tup
 
 
 def test_code_and_docs_name_what_things_do():
+    checked_paths = sorted({path for pattern in CHECKED_FILES for path in REPO_DIR.glob(pattern)})
     findings = [
         f"{path.relative_to(REPO_DIR).as_posix()}:{line_number}: {word}"
-        for pattern in CHECKED_FILES
-        for path in sorted(REPO_DIR.glob(pattern))
+        for path in checked_paths
         if path.is_file() and path.name not in WHERE_THE_RULE_LIVES
         for line_number, word in find_forbidden_terms(
             path.read_text(encoding="utf-8"),

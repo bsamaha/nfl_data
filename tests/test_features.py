@@ -30,21 +30,21 @@ from conftest import (
     write_clean,
 )
 
-from nfl_lake.catalog import load_catalog
-from nfl_lake.checks import CheckOutcome
-from nfl_lake.core import BuildSummary, build_core_tables
-from nfl_lake.features import (
+from nfl_lake.bronze.batch.catalog import load_catalog
+from nfl_lake.bronze.batch.ingest import run_update
+from nfl_lake.bronze.batch.source import LocalFolderSource
+from nfl_lake.gold.features.builder import (
     FEATURE_TABLE_NAMES,
     FEATURE_TABLE_SPECS,
     FeaturesBuildFailed,
     build_feature_tables,
     features_needs_rebuild,
 )
-from nfl_lake.ingest import run_update
-from nfl_lake.query import connect_lake, profile_table, run_read_only_query
-from nfl_lake.source import LocalFolderSource
-from nfl_lake.store import LakeStore, compute_file_sha256, list_snapshots
-from nfl_lake.vocabulary import audit_lake_vocabulary
+from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
+from nfl_lake.platform.store import LakeStore, compute_file_sha256, list_snapshots
+from nfl_lake.platform.vocabulary import audit_lake_vocabulary
+from nfl_lake.silver.nfl.checks import CheckOutcome
+from nfl_lake.silver.nfl.core import BuildSummary, build_core_tables
 
 
 def _populate_multiweek_lake(lake: LakeStore) -> None:
@@ -2333,7 +2333,7 @@ def test_a_dry_run_of_build_features_publishes_nothing(
 ):
     lake = lake_before_features.lake
     files_before = checksums_of_files_under(lake.root_dir)
-    assert run_cli(lake.root_dir, "build-features", "--dry-run").exit_code == 0
+    assert run_cli(lake.root_dir, "gold", "build", "features", "--dry-run").exit_code == 0
     assert checksums_of_files_under(lake.root_dir) == files_before
     assert not lake.features_dir.exists()
 
@@ -2353,7 +2353,7 @@ def test_a_published_feature_build_verifies_and_can_be_queried(
     lake_before_features: IngestedLake, run_cli: Callable[..., CliResult]
 ):
     lake, catalog_option = lake_before_features.lake, lake_before_features.catalog_option
-    assert run_cli(lake.root_dir, "build-features").exit_code == 0
+    assert run_cli(lake.root_dir, "gold", "build", "features").exit_code == 0
     assert features_needs_rebuild(lake) is None
     status = run_cli(lake.root_dir, "status", *catalog_option)
     assert status.exit_code == 0
@@ -2362,10 +2362,10 @@ def test_a_published_feature_build_verifies_and_can_be_queried(
 
     with connect_lake(lake.root_dir) as connection:
         row_counts = {
-            table_name: run_read_only_query(connection, f"SELECT count(*) FROM features.{table_name}").rows[0][0]
+            table_name: run_read_only_query(connection, f"SELECT count(*) FROM gold.{table_name}").rows[0][0]
             for table_name in FEATURE_TABLE_NAMES
         }
-        profile = profile_table(connection, "features.player_game_features", ["realized_draftkings_offense_points"])
+        profile = profile_table(connection, "gold.player_game_features", ["realized_draftkings_offense_points"])
     assert row_counts == {table_name: record.rows for table_name, record in lake.load_features_state().tables.items()}
     seasons = sorted(read_features(lake, "player_game_features")["season"].unique())
     assert [entry.season for entry in profile.entries] == seasons
@@ -2376,7 +2376,7 @@ def test_a_feature_rebuild_from_the_same_core_writes_the_same_files(
 ):
     lake = ingested_lake.lake
     published = checksums_of_files_under(lake.features_dir)
-    assert run_cli(lake.root_dir, "build-features").exit_code == 0
+    assert run_cli(lake.root_dir, "gold", "build", "features").exit_code == 0
     assert checksums_of_files_under(lake.features_dir) == published
 
 
@@ -2390,10 +2390,10 @@ def test_build_core_puts_back_a_damaged_core_file_and_the_features_stay_current(
     pl.read_parquet(game_path).write_parquet(game_path, compression="uncompressed")
     assert compute_file_sha256(game_path) != recorded_game_sha256
     assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 1
-    assert "core/game.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
+    assert "silver/nfl/game.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
     assert features_needs_rebuild(lake) is None
 
-    assert run_cli(lake.root_dir, "build-core").exit_code == 0
+    assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 0
     assert compute_file_sha256(game_path) == recorded_game_sha256
     assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 0
     assert run_cli(lake.root_dir, "snapshot", "create").exit_code == 0
@@ -2406,11 +2406,11 @@ def test_features_behind_core_fail_verify_and_snapshot_until_sync_rebuilds_them(
 ):
     lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
     _change_a_total_line_upstream(upstream_dir)
-    assert run_cli(lake.root_dir, "update", *catalog_option, source_dir=upstream_dir).exit_code == 0
-    assert run_cli(lake.root_dir, "build-core").exit_code == 0
+    assert run_cli(lake.root_dir, "bronze", "ingest", *catalog_option, source_dir=upstream_dir).exit_code == 0
+    assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 0
     assert features_needs_rebuild(lake) is not None
     assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 1
-    assert "core/game.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
+    assert "silver/nfl/game.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
     assert run_cli(lake.root_dir, "snapshot", "create").exit_code == 1
     assert list_snapshots(lake).records == []
 
@@ -2422,29 +2422,29 @@ def test_features_behind_core_fail_verify_and_snapshot_until_sync_rebuilds_them(
 def test_an_interrupted_feature_publish_is_put_back(ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]):
     lake = ingested_lake.lake
     published = checksums_of_files_under(lake.features_dir)
-    features_run_id = lake.load_features_state().run_id
     shutil.move(lake.features_dir, lake.features_backup_dir)
     sync = run_cli(lake.root_dir, "sync", *ingested_lake.catalog_option, source_dir=ingested_lake.upstream_dir)
     assert sync.exit_code == 0
     assert checksums_of_files_under(lake.features_dir) == published
     assert not lake.features_backup_dir.exists()
-    assert lake.load_features_state().run_id == features_run_id
-    assert any(lake.features_backup_dir.name in note for note in lake.load_run_records()[-1]["notes"])
+    assert any(lake.features_backup_dir.name in line for line in sync.stderr.splitlines())
 
 
 def test_a_dry_run_of_sync_after_an_interrupted_core_publish_says_update_puts_it_back_and_exits_as_sync_does(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
     lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
-    run_ids = (lake.load_core_state().run_id, lake.load_features_state().run_id)
+    features_run_id = lake.load_features_state().run_id
     shutil.move(lake.core_dir, lake.core_backup_dir)
     files_before = checksums_of_files_under(lake.root_dir)
     dry_run = run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir)
     assert dry_run.exit_code == 0
     assert lake.core_backup_dir.name in dry_run.stdout
     assert checksums_of_files_under(lake.root_dir) == files_before
-    assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 0
-    assert (lake.load_core_state().run_id, lake.load_features_state().run_id) == run_ids
+    sync_run = run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir)
+    assert sync_run.exit_code == 0
+    assert not lake.core_backup_dir.exists()
+    assert lake.load_features_state().run_id == features_run_id
 
     _add_a_game_played_today_missing_from_feeds(upstream_dir)
     assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
@@ -2482,7 +2482,7 @@ def test_status_says_both_layers_need_repair_when_their_records_cannot_be_read(
     assert features_needs_rebuild(lake, after_recovery=True) is None
     lake.save_features_state(lake.load_features_state().model_copy(update={"code_sha256": "a" * 64}))
     status_with_features_of_other_code = run_cli(lake.root_dir, "status", *ingested_lake.catalog_option)
-    assert "build-features" not in status_with_features_of_other_code.stdout
+    assert "--dry-run" not in status_with_features_of_other_code.stdout
     (lake.manifest_dir / "features_state.json").write_text("{", encoding="utf-8")
     status = run_cli(lake.root_dir, "status", *ingested_lake.catalog_option)
     assert status.exit_code == 0
@@ -2494,8 +2494,8 @@ def test_sync_keeps_the_features_current_while_the_core_build_waits_for_a_recent
 ):
     lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
     _change_a_total_line_upstream(upstream_dir)
-    assert run_cli(lake.root_dir, "update", *catalog_option, source_dir=upstream_dir).exit_code == 0
-    assert run_cli(lake.root_dir, "build-core").exit_code == 0
+    assert run_cli(lake.root_dir, "bronze", "ingest", *catalog_option, source_dir=upstream_dir).exit_code == 0
+    assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 0
     assert features_needs_rebuild(lake) is not None
     _add_a_game_played_today_missing_from_feeds(upstream_dir)
     assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
@@ -2503,7 +2503,7 @@ def test_sync_keeps_the_features_current_while_the_core_build_waits_for_a_recent
     assert run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir).exit_code == 3
 
     (lake.features_dir / "team_game_features.parquet").write_bytes(b"damaged")
-    assert "features/team_game_features.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
+    assert "gold/features/team_game_features.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
     assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
     assert features_needs_rebuild(lake) is None
 
@@ -2517,7 +2517,7 @@ def test_a_damaged_core_blocks_the_feature_build(ingested_lake: IngestedLake, ru
     player_game_path = lake.core_dir / "player_game.parquet"
     player_games = pl.read_parquet(player_game_path)
     player_games.head(player_games.height - 1).write_parquet(player_game_path)
-    assert run_cli(lake.root_dir, "build-features").exit_code == 1
+    assert run_cli(lake.root_dir, "gold", "build", "features").exit_code == 1
     assert published_features(lake) == published
 
 
@@ -2533,7 +2533,7 @@ def test_a_snapshot_records_the_code_each_layer_was_built_by(
     verify = run_cli(lake.root_dir, "verify", *ingested_lake.catalog_option, "--snapshot", "both_layers", "--deep")
     assert verify.exit_code == 0
     with connect_lake(lake.root_dir, snapshot="both_layers") as connection:
-        counted = run_read_only_query(connection, "SELECT count(*) FROM features.player_game_features").rows
+        counted = run_read_only_query(connection, "SELECT count(*) FROM gold.player_game_features").rows
     assert counted == ((features_state.tables["player_game_features"].rows,),)
 
 
@@ -2548,7 +2548,7 @@ def test_verify_refuses_feature_tables_other_code_or_draftkings_rules_built_unti
         assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 1, recorded
     assert run_cli(lake.root_dir, "snapshot", "create", "--name", "of_other_rules").exit_code == 0
     assert run_cli(lake.root_dir, "verify", *catalog_option, "--snapshot", "of_other_rules").exit_code == 0
-    assert run_cli(lake.root_dir, "build-features").exit_code == 0
+    assert run_cli(lake.root_dir, "gold", "build", "features").exit_code == 0
     assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 0
 
 
@@ -2678,7 +2678,7 @@ def test_a_change_to_only_the_core_tables_the_features_do_not_read_leaves_them_c
 
 
 def test_feature_tables_pass_the_vocabulary_audit_with_no_baseline_entries(league_build: LeagueBuild):
-    report = audit_lake_vocabulary(league_build.lake.root_dir, schemas=("features",))
+    report = audit_lake_vocabulary(league_build.lake.root_dir, schemas=("gold",))
     assert report.passed
     assert report.findings == ()
     assert report.unexpected == ()

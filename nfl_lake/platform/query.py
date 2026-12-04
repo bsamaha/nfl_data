@@ -24,7 +24,8 @@ from .store import LakeStore
 
 OutputFormat = Literal["table", "csv", "json"]
 
-_LAKE_SCHEMAS = ("core", "features", "projections", "clean", "set_aside")
+_LAKE_SCHEMAS = ("silver", "gold", "bronze_nflverse", "bronze_nflverse_set_aside", "bronze_markets")
+_SCHEMA_SQL_LIST = ", ".join(f"'{schema}'" for schema in _LAKE_SCHEMAS)
 _STATS_BATCH_SIZE = 60
 _DISTINCT_BATCH_SIZE = 3
 _NUMERIC_BASE_TYPES = frozenset(
@@ -47,6 +48,117 @@ _NUMERIC_BASE_TYPES = frozenset(
 )
 _FLOAT_BASE_TYPES = frozenset({"FLOAT", "DOUBLE", "REAL"})
 _ASCII_DIGITS = re.compile(r"^[0-9]+$")
+
+_BRONZE_MARKETS_TABLE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "observations": (
+        ("observation_id", "VARCHAR"),
+        ("cycle_id", "VARCHAR"),
+        ("source_name", "VARCHAR"),
+        ("endpoint_name", "VARCHAR"),
+        ("job_name", "VARCHAR"),
+        ("request_url", "VARCHAR"),
+        ("request_key", "VARCHAR"),
+        ("captured_at_utc", "TIMESTAMP WITH TIME ZONE"),
+        ("utc_hour", "VARCHAR"),
+        ("http_status", "INTEGER"),
+        ("not_modified", "BOOLEAN"),
+        ("payload_sha256", "VARCHAR"),
+        ("previous_sha256", "VARCHAR"),
+        ("wire_bytes", "BIGINT"),
+        ("raw_byte_length", "BIGINT"),
+        ("elapsed_ms", "DOUBLE"),
+        ("completeness_status", "VARCHAR"),
+        ("completeness_detail", "VARCHAR"),
+        ("item_count", "BIGINT"),
+        ("schema_fingerprint", "VARCHAR"),
+        ("etag", "VARCHAR"),
+        ("last_modified", "VARCHAR"),
+        ("source", "VARCHAR"),
+        ("dt", "VARCHAR"),
+        ("hr", "VARCHAR"),
+    ),
+    "blobs": (
+        ("payload_sha256", "VARCHAR"),
+        ("raw_byte_length", "BIGINT"),
+        ("zstd_byte_length", "BIGINT"),
+        ("first_seen_utc", "TIMESTAMP WITH TIME ZONE"),
+        ("utc_hour", "VARCHAR"),
+        ("source_name", "VARCHAR"),
+        ("endpoint_name", "VARCHAR"),
+        ("payload_zstd", "BLOB"),
+        ("source", "VARCHAR"),
+        ("dt", "VARCHAR"),
+        ("hr", "VARCHAR"),
+    ),
+    "cycles": (
+        ("cycle_id", "VARCHAR"),
+        ("source_name", "VARCHAR"),
+        ("job_name", "VARCHAR"),
+        ("started_at_utc", "TIMESTAMP WITH TIME ZONE"),
+        ("finished_at_utc", "TIMESTAMP WITH TIME ZONE"),
+        ("utc_hour", "VARCHAR"),
+        ("cycle_status", "VARCHAR"),
+        ("request_count", "BIGINT"),
+        ("ok_count", "BIGINT"),
+        ("not_modified_count", "BIGINT"),
+        ("error_count", "BIGINT"),
+        ("total_wire_bytes", "BIGINT"),
+        ("completeness_status", "VARCHAR"),
+        ("detail", "VARCHAR"),
+        ("source", "VARCHAR"),
+        ("dt", "VARCHAR"),
+        ("hr", "VARCHAR"),
+    ),
+    "backfill": (
+        ("backfill_id", "VARCHAR"),
+        ("source_name", "VARCHAR"),
+        ("entity_key", "VARCHAR"),
+        ("endpoint_name", "VARCHAR"),
+        ("window_start_utc", "TIMESTAMP WITH TIME ZONE"),
+        ("window_end_utc", "TIMESTAMP WITH TIME ZONE"),
+        ("captured_at_utc", "TIMESTAMP WITH TIME ZONE"),
+        ("utc_hour", "VARCHAR"),
+        ("payload_sha256", "VARCHAR"),
+        ("completeness_status", "VARCHAR"),
+        ("item_count", "BIGINT"),
+        ("cursor_value", "VARCHAR"),
+        ("source", "VARCHAR"),
+        ("dt", "VARCHAR"),
+        ("hr", "VARCHAR"),
+    ),
+    "dlq": (
+        ("dlq_id", "VARCHAR"),
+        ("cycle_id", "VARCHAR"),
+        ("source_name", "VARCHAR"),
+        ("endpoint_name", "VARCHAR"),
+        ("request_url", "VARCHAR"),
+        ("captured_at_utc", "TIMESTAMP WITH TIME ZONE"),
+        ("utc_hour", "VARCHAR"),
+        ("error_kind", "VARCHAR"),
+        ("http_status", "INTEGER"),
+        ("error_message", "VARCHAR"),
+        ("body_snippet", "VARCHAR"),
+        ("source", "VARCHAR"),
+        ("dt", "VARCHAR"),
+        ("hr", "VARCHAR"),
+    ),
+    "drift": (
+        ("drift_id", "VARCHAR"),
+        ("cycle_id", "VARCHAR"),
+        ("source_name", "VARCHAR"),
+        ("endpoint_name", "VARCHAR"),
+        ("detected_at_utc", "TIMESTAMP WITH TIME ZONE"),
+        ("utc_hour", "VARCHAR"),
+        ("previous_fingerprint", "VARCHAR"),
+        ("current_fingerprint", "VARCHAR"),
+        ("added_paths_json", "VARCHAR"),
+        ("removed_paths_json", "VARCHAR"),
+        ("type_changes_json", "VARCHAR"),
+        ("source", "VARCHAR"),
+        ("dt", "VARCHAR"),
+        ("hr", "VARCHAR"),
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -83,10 +195,34 @@ def _register_parquet_view(connection: duckdb.DuckDBPyConnection, schema: str, n
     )
 
 
-def _register_model_layer_views(connection: duckdb.DuckDBPyConnection, schema: str, layer_dir: Path) -> None:
+def _register_hive_parquet_view(
+    connection: duckdb.DuckDBPyConnection, schema: str, name: str, parquet_glob: Path
+) -> None:
+    connection.execute(
+        f"CREATE VIEW {quote_name(schema)}.{quote_name(name)} AS "
+        f"SELECT * FROM read_parquet('{sql_path(parquet_glob)}', "
+        "hive_partitioning=true, union_by_name=true, hive_types_autocast=false)"
+    )
+
+
+def _register_empty_typed_view(
+    connection: duckdb.DuckDBPyConnection,
+    schema: str,
+    name: str,
+    columns: Sequence[tuple[str, str]],
+) -> None:
+    selects = ", ".join(f"CAST(NULL AS {dtype}) AS {quote_name(col)}" for col, dtype in columns)
+    connection.execute(f"CREATE VIEW {quote_name(schema)}.{quote_name(name)} AS SELECT {selects} WHERE false")
+
+
+def _register_model_layer_views(
+    connection: duckdb.DuckDBPyConnection,
+    schema: str,
+    layer_dir: Path,
+    registered: set[str],
+) -> None:
     if not layer_dir.is_dir():
         return
-    registered: set[str] = set()
     for parquet_file in sorted(layer_dir.glob("*.parquet")):
         if parquet_file.is_file():
             view_name = parquet_file.stem
@@ -107,16 +243,28 @@ def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore)
     for schema in _LAKE_SCHEMAS:
         connection.execute(f"CREATE SCHEMA {quote_name(schema)}")
 
-    _register_model_layer_views(connection, "core", lake.core_dir)
-    _register_model_layer_views(connection, "features", lake.features_dir)
-    _register_model_layer_views(connection, "projections", lake.projections_dir)
+    silver_registered: set[str] = set()
+    _register_model_layer_views(connection, "silver", lake.silver_nfl_dir, silver_registered)
+    _register_model_layer_views(connection, "silver", lake.silver_markets_dir, silver_registered)
 
-    for schema, layer_dir in (("clean", lake.clean_dir), ("set_aside", lake.set_aside_dir)):
+    gold_registered: set[str] = set()
+    _register_model_layer_views(connection, "gold", lake.gold_features_dir, gold_registered)
+    _register_model_layer_views(connection, "gold", lake.gold_projections_dir, gold_registered)
+
+    for schema, layer_dir in (("bronze_nflverse", lake.clean_dir), ("bronze_nflverse_set_aside", lake.set_aside_dir)):
         if not layer_dir.is_dir():
             continue
         for subdir in sorted(layer_dir.iterdir()):
             if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet")):
                 _register_parquet_view(connection, schema, subdir.name, subdir / "*.parquet")
+
+    if lake.markets_dir.is_dir():
+        for table_name, columns in _BRONZE_MARKETS_TABLE_COLUMNS.items():
+            table_dir = lake.markets_dir / table_name
+            if table_dir.is_dir() and any(path.is_file() for path in table_dir.rglob("*.parquet")):
+                _register_hive_parquet_view(connection, "bronze_markets", table_name, table_dir / "**" / "*.parquet")
+            else:
+                _register_empty_typed_view(connection, "bronze_markets", table_name, columns)
 
 
 def _cleanup_catalog(connection: duckdb.DuckDBPyConnection, catalog_dir: Path) -> None:
@@ -153,7 +301,7 @@ class LakeConnection:
 
 
 def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = None) -> LakeConnection:
-    """Open a read-only UTC DuckDB connection with `core`, `features`, `projections`, `clean`, and `set_aside` views registered."""
+    """Open a read-only UTC DuckDB connection with medallion lake schemas registered."""
     lake = LakeStore(Path(root_dir or os.getenv("NFL_LAKE_ROOT") or "data").resolve())
     if not lake.root_dir.is_dir():
         raise FileNotFoundError(f"lake directory not found: {lake.root_dir}")
@@ -172,7 +320,7 @@ def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = N
             write_conn.close()
         read_conn = duckdb.connect(str(catalog_path), read_only=True)
         read_conn.execute("SET TimeZone = 'UTC'")
-        read_conn.execute("SET search_path = 'core,features,projections,clean,set_aside'")
+        read_conn.execute("SET search_path = 'silver,gold,bronze_nflverse,bronze_nflverse_set_aside,bronze_markets'")
     except BaseException:
         if read_conn is not None:
             read_conn.close()
@@ -203,11 +351,11 @@ def _resolve_table(connection: duckdb.DuckDBPyConnection | LakeConnection, table
     if not table or not table.strip():
         raise ValueError("table name must not be empty")
     rows = connection.execute(
-        """
+        f"""
         SELECT schema_name, view_name
         FROM duckdb_views()
         WHERE NOT internal
-          AND schema_name IN ('core', 'features', 'projections', 'clean', 'set_aside')
+          AND schema_name IN ({_SCHEMA_SQL_LIST})
         ORDER BY schema_name, view_name
         """
     ).fetchall()

@@ -20,8 +20,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .query import connect_lake
 
-DEFAULT_VOCABULARY_PATH = Path(__file__).resolve().parent.parent / "catalog" / "vocabulary.yml"
-DEFAULT_AUDIT_SCHEMAS = ("core", "features", "projections")
+DEFAULT_VOCABULARY_PATH = Path(__file__).resolve().parent.parent.parent / "catalog" / "vocabulary.yml"
+DEFAULT_AUDIT_SCHEMAS = ("silver", "gold", "bronze_markets")
 
 ContextTimeBoundary = Literal[
     "upstream_as_published",
@@ -186,6 +186,7 @@ class KnownBaseline(_StrictModel):
 
 class VocabularyContract(_StrictModel):
     contexts: dict[str, ContextSpec]
+    table_contexts: dict[str, str] = Field(default_factory=dict)
     canonical_keys: dict[str, KeySpec]
     prefixes: dict[str, PrefixSpec]
     bare_homographs: tuple[str, ...] = ()
@@ -198,6 +199,14 @@ class VocabularyContract(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_references(self) -> VocabularyContract:
+        for table_key, context_name in self.table_contexts.items():
+            parts = table_key.split(".", 1)
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise ValueError(f"table_contexts key {table_key!r} must be formatted as 'schema.table'")
+            if parts[0] not in self.contexts:
+                raise ValueError(f"table_contexts key {table_key!r} references unknown context {parts[0]!r}")
+            if context_name not in self.contexts:
+                raise ValueError(f"table_contexts[{table_key!r}] references unknown context {context_name!r}")
         for prefix, spec in self.prefixes.items():
             unknown = [schema for schema in spec.allowed_schemas if schema not in self.contexts]
             if unknown:
@@ -395,11 +404,12 @@ def audit_schemas(
     columns_audited = 0
 
     for (schema, table), cols in sorted(table_columns.items()):
-        context = vocab.contexts.get(schema)
+        effective_schema = vocab.table_contexts.get(f"{schema}.{table}", schema)
+        context = vocab.contexts.get(effective_schema)
         is_strict = context is not None and context.strict_column_audit
         check_bare = is_strict or (context is not None and table not in context.pass_through_tables)
         owned_prefixes = context.owned_column_prefixes if context is not None else ()
-        enforce_time_boundary = schema in enforced_schemas
+        enforce_time_boundary = effective_schema in enforced_schemas
 
         for rule, compiled in compiled_retired:
             if compiled.search(table):
@@ -420,14 +430,14 @@ def audit_schemas(
                 _add_finding(merged, "homographs", fq_name, vocab.overloaded_columns[fq_name])
 
             for prefix, spec in vocab.prefixes.items():
-                if col.startswith(prefix) and schema not in spec.allowed_schemas:
+                if col.startswith(prefix) and effective_schema not in spec.allowed_schemas:
                     _add_finding(
                         merged,
                         "homographs",
                         fq_name,
-                        f"prefix {prefix!r} is disallowed in {schema} ({spec.meaning})",
+                        f"prefix {prefix!r} is disallowed in {effective_schema} ({spec.meaning})",
                     )
-                if is_strict or schema in spec.allowed_schemas:
+                if is_strict or effective_schema in spec.allowed_schemas:
                     for pattern_text, compiled in compiled_prefix_patterns[prefix]:
                         if compiled.search(col):
                             _add_finding(
@@ -468,14 +478,14 @@ def audit_schemas(
                         merged,
                         "time_boundary_violations",
                         fq_name,
-                        f"post-kickoff-only column {col!r} exposed in {schema}",
+                        f"post-kickoff-only column {col!r} exposed in {effective_schema}",
                     )
                 if col in today_snapshot_only:
                     _add_finding(
                         merged,
                         "time_boundary_violations",
                         fq_name,
-                        f"today-snapshot-only column {col!r} exposed in {schema}",
+                        f"today-snapshot-only column {col!r} exposed in {effective_schema}",
                     )
                 if col in dynamic_post_kickoff:
                     sources = ", ".join(dynamic_post_kickoff[col])
@@ -491,7 +501,7 @@ def audit_schemas(
                             merged,
                             "time_boundary_violations",
                             fq_name,
-                            f"prefix {prefix!r} in {schema} requires lookback suffix",
+                            f"prefix {prefix!r} in {effective_schema} requires lookback suffix",
                         )
 
     for col, occurrences in sorted(type_occurrences.items()):
@@ -561,6 +571,18 @@ def _is_classvar_annotation(annotation: ast.AST) -> bool:
     return name in {"ClassVar", "typing.ClassVar"}
 
 
+def _resolve_relative_module(current_module: str, level: int, mod: str) -> str:
+    pkg_parts = current_module.split(".")[:-1]
+    ascend = level - 1
+    if ascend > len(pkg_parts):
+        base_parts: list[str] = []
+    else:
+        base_parts = pkg_parts[: len(pkg_parts) - ascend]
+    if mod:
+        return ".".join([*base_parts, mod])
+    return ".".join(base_parts)
+
+
 def _module_symbol_map(module_name: str, tree: ast.Module, package_prefix: str = "nfl_lake") -> dict[str, Any]:
     symbols: dict[str, Any] = {}
     for stmt in tree.body:
@@ -570,10 +592,11 @@ def _module_symbol_map(module_name: str, tree: ast.Module, package_prefix: str =
                 symbols[local] = alias.name
         elif isinstance(stmt, ast.ImportFrom):
             mod = stmt.module or ""
-            if stmt.level == 1:
+            if stmt.level >= 1:
+                target_mod = _resolve_relative_module(module_name, stmt.level, mod)
                 for alias in stmt.names:
                     local = alias.asname or alias.name
-                    symbols[local] = (mod, alias.name) if mod else alias.name
+                    symbols[local] = (target_mod, alias.name) if target_mod else alias.name
             elif stmt.level == 0 and mod == package_prefix:
                 for alias in stmt.names:
                     local = alias.asname or alias.name
@@ -656,7 +679,7 @@ def extract_python_model_fields(source_by_module: Mapping[str, str]) -> tuple[Py
             for base in cls.bases:
                 resolved = _resolve_symbol(base, key[0], symbols)
                 if isinstance(resolved, str) and "." in resolved:
-                    head_mod, _, cls_name = resolved.partition(".")
+                    head_mod, _, cls_name = resolved.rpartition(".")
                     resolved = (head_mod, cls_name)
                 if isinstance(resolved, tuple) and resolved in kinds:
                     kinds[key] = kinds[resolved]
@@ -703,12 +726,14 @@ def audit_python_models(
 ) -> VocabularyAuditReport:
     """Audit Python model fields across `nfl_lake/` via AST without importing modules."""
     vocab = _load_default_vocabulary() if vocabulary is None else vocabulary
-    target_dir = Path(__file__).resolve().parent if package_dir is None else Path(package_dir)
+    target_dir = Path(__file__).resolve().parent.parent if package_dir is None else Path(package_dir)
     if not target_dir.is_dir():
         raise FileNotFoundError(f"package directory not found: {target_dir}")
 
     source_by_module = {
-        path.stem: path.read_text(encoding="utf-8") for path in sorted(target_dir.glob("*.py")) if path.is_file()
+        ".".join(path.relative_to(target_dir).with_suffix("").parts): path.read_text(encoding="utf-8")
+        for path in sorted(target_dir.rglob("*.py"))
+        if path.is_file()
     }
     fields = extract_python_model_fields(source_by_module)
     infra_modules = frozenset(vocab.python_audit.infrastructure_modules)
@@ -799,7 +824,7 @@ def audit_python_models(
     stale_baseline: list[str] = []
     if check_stale_baseline:
         for key in sorted(code_baseline):
-            module = key.split(".", 1)[0]
+            module = key.rsplit(".", 2)[0] if key.count(".") >= 2 else key.split(".", 1)[0]
             if module in audited_modules and key not in active_keys:
                 stale_baseline.append(f"code_fields:{key}")
 
@@ -867,13 +892,14 @@ def analyze_schema_tokens(
     token_examples: dict[str, list[str]] = defaultdict(list)
     leading_counts: dict[str, int] = defaultdict(int)
     trailing_counts: dict[str, int] = defaultdict(int)
-    core_tokens: set[str] = set()
+    silver_tokens: set[str] = set()
     strict_tokens: set[str] = set()
     tables_analyzed = 0
     columns_analyzed = 0
 
     for (schema, table), cols in sorted(table_columns.items()):
-        context = vocab.contexts.get(schema)
+        effective_schema = vocab.table_contexts.get(f"{schema}.{table}", schema)
+        context = vocab.contexts.get(effective_schema)
         is_pass_through = context is not None and table in context.pass_through_tables
         if not include_pass_through and is_pass_through:
             continue
@@ -891,8 +917,8 @@ def analyze_schema_tokens(
                 token_counts[tok] += 1
                 if len(token_examples[tok]) < 3 and fq_name not in token_examples[tok]:
                     token_examples[tok].append(fq_name)
-                if schema == "core" and not is_pass_through:
-                    core_tokens.add(tok)
+                if schema == "silver" and not is_pass_through:
+                    silver_tokens.add(tok)
                 if is_strict:
                     strict_tokens.add(tok)
 
@@ -969,7 +995,7 @@ def analyze_schema_tokens(
 
     leading_sorted = sorted(leading_counts, key=lambda tok: (-leading_counts[tok], tok))
     trailing_sorted = sorted(trailing_counts, key=lambda tok: (-trailing_counts[tok], tok))
-    cross_only_sorted = sorted(strict_tokens - core_tokens, key=lambda tok: (-token_counts[tok], tok))
+    cross_only_sorted = sorted(strict_tokens - silver_tokens, key=lambda tok: (-token_counts[tok], tok))
 
     return TokenAnalysisReport(
         tables_analyzed=tables_analyzed,
@@ -1127,7 +1153,7 @@ def format_audit_report(report: VocabularyAuditReport, *, as_json: bool = False)
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m nfl_lake.vocabulary",
+        prog="python -m nfl_lake.platform.vocabulary",
         description="Audit lake schemas and Python models against catalog/vocabulary.yml.",
     )
     parser.add_argument("--root", default=None, help="Lake directory (defaults to NFL_LAKE_ROOT or data)")

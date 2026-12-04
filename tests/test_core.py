@@ -20,10 +20,17 @@ import pytest
 import yaml
 from conftest import LeagueBuild, filler, words, write_clean
 
-from nfl_lake.changes import TableChange, format_table_change
-from nfl_lake.checks import build_core_validation_checks, run_checks
 from nfl_lake.cli import EXIT_DEFERRED
-from nfl_lake.core import (
+from nfl_lake.platform.changes import TableChange, format_table_change
+from nfl_lake.platform.store import (
+    LakeLocked,
+    LakeStore,
+    compute_file_sha256,
+    hash_core_code,
+    recover_interrupted_core_publish,
+)
+from nfl_lake.silver.nfl.checks import build_core_validation_checks, run_checks
+from nfl_lake.silver.nfl.core import (
     CORE_TABLE_KEYS,
     CORE_TABLE_NAMES,
     CORE_TABLE_SPECS,
@@ -35,7 +42,6 @@ from nfl_lake.core import (
     core_was_built_by_this_code,
     verify_core_tables,
 )
-from nfl_lake.store import LakeLocked, LakeStore, compute_file_sha256, hash_core_code, recover_interrupted_core_publish
 
 GAME_1 = "2025_01_KC_OAK"
 GAME_2 = "2025_22_LAR_BUF"
@@ -614,7 +620,7 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
 
     assert summary.report.passed
     assert not summary.report.warnings
-    assert not lake.staging_dir.exists()
+    assert not list(lake.staging_dir.iterdir())
     assert summary.row_counts_by_table == {
         "game": 2,
         "team_game": 4,
@@ -718,8 +724,8 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
 def test_dry_run_reports_what_a_build_would_change_and_publishes_nothing(lake: LakeStore, run_cli):
     _populate_valid_clean_lake(lake)
 
-    assert run_cli(lake.root_dir, "build-core", "--dry-run").exit_code == 0
-    assert not lake.core_dir.exists() and lake.load_core_state() is None and not lake.staging_dir.exists()
+    assert run_cli(lake.root_dir, "silver", "build", "nfl", "--dry-run").exit_code == 0
+    assert not lake.core_dir.exists() and lake.load_core_state() is None and not list(lake.staging_dir.iterdir())
 
     build_core_tables(lake)
     published = _hash_core_files(lake)
@@ -1307,7 +1313,7 @@ def test_build_core_blocks_publish_when_a_check_fails(lake: LakeStore):
     failed_names = {outcome.name for outcome in exc_info.value.report.errors}
     assert "core_player_sums_equal_team" in failed_names
     assert _hash_core_files(lake) == published
-    assert not lake.staging_dir.exists()
+    assert not list(lake.staging_dir.iterdir())
 
 
 def test_build_core_blocks_duplicate_pfr_bridge_id(lake: LakeStore):
@@ -1359,7 +1365,7 @@ def test_clean_file_that_core_cannot_read_fails_the_build_without_publishing(lak
     ngs_path = lake.clean_file_path("ngs_passing", "ngs_passing.parquet")
     pl.read_parquet(ngs_path).drop("avg_air_distance").write_parquet(ngs_path)
 
-    assert run_cli(lake.root_dir, "build-core").exit_code == 1
+    assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 1
     assert not lake.core_dir.exists()
 
 
@@ -1436,8 +1442,8 @@ def test_build_core_requires_clean_inputs_and_respects_lock(lake: LakeStore):
     with pytest.raises(CoreBuildFailed):
         build_core_tables(lake)
 
-    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lake.lock_path.write_text("{}")
+    lake.lock_path("silver_nfl").parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path("silver_nfl").write_text("{}")
     with pytest.raises(LakeLocked):
         build_core_tables(lake)
 
@@ -1445,13 +1451,13 @@ def test_build_core_requires_clean_inputs_and_respects_lock(lake: LakeStore):
 def test_cli_build_core_exits_0_when_healthy_and_1_when_blocked(lake: LakeStore, run_cli):
     _populate_valid_clean_lake(lake)
 
-    assert run_cli(lake.root_dir, "build-core").exit_code == 0
+    assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 0
     assert (lake.core_dir / "game.parquet").exists()
     assert lake.load_core_state() is not None
 
     _rewrite_clean(lake, "schedules", "games.parquet", pl.lit(99).alias("home_score"))
 
-    assert run_cli(lake.root_dir, "build-core").exit_code == 1
+    assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 1
 
 
 @pytest.mark.usefixtures("built_lake")
@@ -1467,7 +1473,7 @@ def test_a_core_built_by_other_code_is_told_apart(lake: LakeStore):
 def test_core_state_in_the_form_an_earlier_build_core_wrote_is_refused(lake: LakeStore):
     lake.manifest_dir.mkdir(parents=True, exist_ok=True)
     (lake.manifest_dir / "core_state.json").write_text(
-        '{"game": {"rows": 2, "files": {"core/game.parquet": "abc"}, "built_at": "2026-11-24T18:17:54Z"}}',
+        '{"game": {"rows": 2, "files": {"silver/nfl/game.parquet": "abc"}, "built_at": "2026-11-24T18:17:54Z"}}',
         encoding="utf-8",
     )
     with pytest.raises(ValueError):
@@ -2201,7 +2207,7 @@ def test_missing_profiled_column_blocks_core_build(lake: LakeStore):
 
 @pytest.mark.usefixtures("built_lake")
 def test_build_core_logs_elapsed_progress_for_checks_tables_and_diffs(lake: LakeStore, run_cli):
-    dry_run = run_cli(lake.root_dir, "build-core", "--dry-run")
+    dry_run = run_cli(lake.root_dir, "silver", "build", "nfl", "--dry-run")
     assert dry_run.exit_code == 0
     progress_lines = dry_run.stderr.splitlines()
 
@@ -2210,7 +2216,7 @@ def test_build_core_logs_elapsed_progress_for_checks_tables_and_diffs(lake: Lake
     )
     timed_lines = [line for line in progress_lines if re.search(r"\d+\.\d+s", line)]
     for spec in CORE_TABLE_SPECS:
-        assert any(f"core/{spec.name}" in line and re.search(r"\d+\.\d+s", line) for line in timed_lines)
+        assert any(f"silver_nfl/{spec.name}" in line and re.search(r"\d+\.\d+s", line) for line in timed_lines)
     assert len(timed_lines) >= len(CORE_TABLE_SPECS) + 4
 
 
@@ -2224,12 +2230,12 @@ def test_status_names_changed_clean_inputs_and_core_recovery_returns_note(lake: 
     core_files = [path for path in lake.core_dir.rglob("*.parquet")]
     shutil.copytree(lake.core_dir, lake.core_backup_dir)
     leftover_note = recover_interrupted_core_publish(lake)
-    assert leftover_note is not None and "_core_backup" in leftover_note and not lake.core_backup_dir.exists()
+    assert leftover_note is not None and "_silver_nfl_backup" in leftover_note and not lake.core_backup_dir.exists()
 
     shutil.copytree(lake.core_dir, lake.core_backup_dir)
     core_files[0].write_bytes(b"corrupted")
     restored_note = recover_interrupted_core_publish(lake)
-    assert restored_note is not None and "_core_backup" in restored_note and not lake.core_backup_dir.exists()
+    assert restored_note is not None and "_silver_nfl_backup" in restored_note and not lake.core_backup_dir.exists()
 
     inj_path = lake.clean_file_path("injuries", "injuries_2025.parquet")
     injuries = pl.read_parquet(inj_path)
@@ -2237,7 +2243,7 @@ def test_status_names_changed_clean_inputs_and_core_recovery_returns_note(lake: 
 
     status = run_cli(lake.root_dir, "status", "--catalog", str(catalog_path))
     assert status.exit_code == 0
-    assert "clean/injuries/injuries_2025.parquet" in status.stdout
+    assert "bronze/nflverse/clean/injuries/injuries_2025.parquet" in status.stdout
 
 
 @pytest.mark.usefixtures("built_lake")
@@ -2273,8 +2279,8 @@ def test_sync_publishes_core_after_partial_update_failure_and_logs_recovery_note
 
     exited = subprocess.Popen([sys.executable, "-c", "pass"])
     exited.wait()
-    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lake.lock_path.write_text(
+    lake.lock_path("nflverse").parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path("nflverse").write_text(
         json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
     )
     shutil.copytree(lake.core_dir, lake.core_backup_dir)
@@ -2284,9 +2290,10 @@ def test_sync_publishes_core_after_partial_update_failure_and_logs_recovery_note
     run_record = lake.load_run_records()[-1]
     assert run_record["status"] == "failed"
     assert "schedules/games.parquet" in run_record["published_files"]
-    assert len(run_record["notes"]) == 2
+    assert len(run_record["notes"]) == 1
     assert any(str(exited.pid) in note for note in run_record["notes"])
-    assert any("_core_backup" in note for note in run_record["notes"])
+    assert any("_silver_nfl_backup" in line for line in sync.stderr.splitlines())
+    assert not lake.core_backup_dir.exists()
     assert run_record["run_id"] in sync.stdout and str(exited.pid) in sync.stdout
     assert pl.read_parquet(lake.core_dir / "game.parquet")["stadium"].unique().to_list() == ["Updated Stadium"]
     assert verify_core_tables(lake) == (9, [])

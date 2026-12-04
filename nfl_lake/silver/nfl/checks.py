@@ -19,8 +19,8 @@ from typing import Literal
 
 import duckdb
 
-from .draftkings import dst_points_sql, load_draftkings_rules, offense_points_sql
-from .sql import (
+from nfl_lake.platform.draftkings import dst_points_sql, load_draftkings_rules, offense_points_sql
+from nfl_lake.platform.sql import (
     NFL_FRANCHISE_CODES,
     NGS_WEEK_AS_SCHEDULE_WEEK,
     STRICT_MIN_SEASON,
@@ -174,7 +174,7 @@ def format_check_outcome(outcome: CheckOutcome) -> str:
 
 
 def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = None) -> list[DataCheck]:
-    """Readiness checks across the datasets in `data/clean/`."""
+    """Readiness checks across the datasets in `data/bronze/nflverse/clean/`."""
     today = as_of_date or datetime.now(UTC).date()
     cutoff_sql = (today - timedelta(days=2)).isoformat()
     ftn_cutoff_sql = (today - timedelta(days=_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME)).isoformat()
@@ -460,10 +460,13 @@ def build_core_validation_checks(
     table_keys: Mapping[str, Sequence[str]],
     *,
     connection: duckdb.DuckDBPyConnection,
+    include_clean_cross_checks: bool = True,
 ) -> list[DataCheck]:
-    """The checks a core build must pass, run against staged or published `core/` tables.
+    """The checks a silver/nfl build must pass, run against staged or published `silver/nfl/` tables.
 
-    `set_aside_dir` holds the rows ingest set aside, which some checks count with the core tables.
+    `set_aside_dir` holds the rows ingest set aside, which some checks count with the silver/nfl tables.
+    When `include_clean_cross_checks` is False (e.g. verifying a lean medallion snapshot without Bronze files),
+    only self-contained `silver/nfl/` checks run.
     """
     game = sql_path(core_dir / "game.parquet")
     team_game = sql_path(core_dir / "team_game.parquet")
@@ -488,26 +491,34 @@ def build_core_validation_checks(
     if set(table_keys) != set(table_paths):
         raise ValueError(f"table_keys {sorted(table_keys)} does not match {sorted(table_paths)}")
 
-    clean_schedules = sql_path(clean_dir / "schedules" / "games.parquet")
-    clean_players = sql_path(clean_dir / "players" / "players.parquet")
-    clean_depth = sql_path(clean_dir / "depth_charts_snapshot" / "*.parquet")
-    clean_depth_week = sql_path(clean_dir / "depth_charts_week" / "*.parquet")
-    clean_pbp = sql_path(clean_dir / "pbp" / "*.parquet")
-    clean_player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
-    clean_snaps = sql_path(clean_dir / "snap_counts" / "*.parquet")
-    clean_ftn = sql_path(clean_dir / "ftn_charting" / "*.parquet")
-    clean_ngs_pass = sql_path(clean_dir / "ngs_passing" / "ngs_passing.parquet")
-    clean_ngs_rush = sql_path(clean_dir / "ngs_rushing" / "ngs_rushing.parquet")
-    clean_ngs_rec = sql_path(clean_dir / "ngs_receiving" / "ngs_receiving.parquet")
     player_game_float_columns = _float_columns(connection, player_game)
     play_float_columns = _float_columns(connection, play, union_by_name=True)
-    participation_seasons = sorted(
-        int(match.group(1))
-        for path in (clean_dir / "pbp_participation").glob("*.parquet")
-        if (match := re.fullmatch(r"pbp_participation_(\d{4})", path.stem)) is not None
-    )
+    if include_clean_cross_checks:
+        clean_schedules = sql_path(clean_dir / "schedules" / "games.parquet")
+        clean_players = sql_path(clean_dir / "players" / "players.parquet")
+        clean_depth = sql_path(clean_dir / "depth_charts_snapshot" / "*.parquet")
+        clean_depth_week = sql_path(clean_dir / "depth_charts_week" / "*.parquet")
+        clean_pbp = sql_path(clean_dir / "pbp" / "*.parquet")
+        clean_player_stats = sql_path(clean_dir / "stats_player_week" / "*.parquet")
+        clean_snaps = sql_path(clean_dir / "snap_counts" / "*.parquet")
+        clean_ftn = sql_path(clean_dir / "ftn_charting" / "*.parquet")
+        clean_ngs_pass = sql_path(clean_dir / "ngs_passing" / "ngs_passing.parquet")
+        clean_ngs_rush = sql_path(clean_dir / "ngs_rushing" / "ngs_rushing.parquet")
+        clean_ngs_rec = sql_path(clean_dir / "ngs_receiving" / "ngs_receiving.parquet")
+        participation_seasons = sorted(
+            int(match.group(1))
+            for path in (clean_dir / "pbp_participation").glob("*.parquet")
+            if (match := re.fullmatch(r"pbp_participation_(\d{4})", path.stem)) is not None
+        )
+        has_expected_points = any((clean_dir / "expected_fantasy_points_week").glob("*.parquet"))
+    else:
+        participation_seasons = []
+        has_expected_points = bool(
+            connection.sql(
+                f"SELECT 1 FROM read_parquet('{player_game}') WHERE expected_total_fantasy_points IS NOT NULL LIMIT 1"
+            ).fetchall()
+        )
     participation_seasons_sql = ", ".join(str(season) for season in participation_seasons)
-    has_expected_points = any((clean_dir / "expected_fantasy_points_week").glob("*.parquet"))
     expected_points_coverage_sql = (
         "\n                       OR count(pg.expected_total_fantasy_points) < 0.15 * count(*)"
         if has_expected_points
@@ -532,58 +543,6 @@ def build_core_validation_checks(
                 """
                 for table_name, key_columns in table_keys.items()
             ),
-        ),
-        DataCheck(
-            name="core_zero_join_fanout",
-            severity="error",
-            description="Core tables hold exactly the rows of their sources (zero fan-out or accidental row drops)",
-            query=f"""
-                WITH row_counts AS (
-                    SELECT 'game' AS table_name,
-                           (SELECT count(*) FROM read_parquet('{game}')) AS core_rows,
-                           (SELECT count(*) FROM read_parquet('{clean_schedules}')) AS source_rows
-                    UNION ALL
-                    SELECT 'player',
-                           (SELECT count(*) FROM read_parquet('{player}')),
-                           (SELECT count(*) FROM read_parquet('{clean_players}'))
-                    UNION ALL
-                    SELECT 'player_game_stat_lines',
-                           (SELECT count(*) FROM read_parquet('{player_game}') WHERE has_stat_line),
-                           (SELECT count(*) FROM read_parquet('{clean_player_stats}'))
-                    UNION ALL
-                    -- every stat line, plus every snap_counts row whose player can be named and has no stat line there
-                    SELECT 'player_game',
-                           (SELECT count(*) FROM read_parquet('{player_game}')),
-                           (SELECT count(*) FROM (
-                                SELECT game_id, player_id FROM read_parquet('{clean_player_stats}')
-                                UNION
-                                SELECT game_id, player_id FROM ({snap_counts_with_player_sql(clean_dir, core_dir)})
-                                WHERE player_id IS NOT NULL
-                           ))
-                    UNION ALL
-                    SELECT 'play',
-                           (SELECT count(*) FROM read_parquet('{play}')),
-                           (SELECT count(*) FROM read_parquet('{clean_pbp}'))
-                    UNION ALL
-                    SELECT 'depth_chart_snapshot',
-                           (SELECT count(*) FROM read_parquet('{depth}')),
-                           (SELECT count(*) FROM read_parquet('{clean_depth}'))
-                    UNION ALL
-                    -- a player listed twice in one slot at one depth, once with no slot named, has one row
-                    SELECT 'depth_chart_week',
-                           (SELECT count(*) FROM read_parquet('{depth_week}')),
-                           (SELECT count(*) FROM (
-                                SELECT DISTINCT season, week, game_type, club_code, gsis_id, formation, depth_team,
-                                       {depth_chart_slot_sql("depth_position", "position")}
-                                FROM read_parquet('{clean_depth_week}')
-                           ))
-                    UNION ALL
-                    SELECT 'team_game_strict_era',
-                           (SELECT count(*) FROM read_parquet('{team_game}') WHERE season >= {STRICT_MIN_SEASON}),
-                           2 * (SELECT count(*) FROM read_parquet('{game}') WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NOT NULL)
-                )
-                SELECT table_name, core_rows, source_rows FROM row_counts WHERE core_rows != source_rows
-            """,
         ),
         # Upstream gives a few PFR ids to another player of the same name (section 2.8 of docs/DATA_VERIFICATION.md).
         DataCheck(
@@ -751,27 +710,6 @@ def build_core_validation_checks(
             """,
         ),
         DataCheck(
-            name="core_weather_text_agrees_with_schedule",
-            severity="error",
-            description="Where the schedule has a temperature, the weather text has one for at least half of the games and agrees within 3 degrees F for at least 95% of those",
-            query=f"""
-                WITH both_sources AS (
-                    SELECT s.temp AS schedule_temp,
-                           TRY_CAST(regexp_extract(w.weather, '{TEMPERATURE_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_temp
-                    FROM read_parquet('{clean_schedules}') s
-                    JOIN (SELECT game_id, min(weather) AS weather FROM read_parquet('{clean_pbp}') GROUP BY game_id) w
-                      USING (game_id)
-                    WHERE s.temp IS NOT NULL
-                )
-                SELECT count(*) AS games_with_schedule_temp, count(text_temp) AS with_text_temp,
-                       count(*) FILTER (WHERE abs(schedule_temp - text_temp) <= 3) AS within_3_degrees
-                FROM both_sources
-                HAVING count(*) >= 100
-                   AND (count(text_temp) < 0.5 * count(*)
-                        OR count(*) FILTER (WHERE abs(schedule_temp - text_temp) <= 3) < 0.95 * count(text_temp))
-            """,
-        ),
-        DataCheck(
             name="core_box_scores_add_up_except_known_games",
             severity="error",
             description=(
@@ -859,30 +797,6 @@ def build_core_validation_checks(
                 SELECT 'player_game.gsis_id', pg.gsis_id
                 FROM read_parquet('{player_game}') pg LEFT JOIN read_parquet('{player}') p ON pg.gsis_id = p.gsis_id
                 WHERE pg.season >= {STRICT_MIN_SEASON} AND p.gsis_id IS NULL
-            """,
-        ),
-        DataCheck(
-            name="core_snap_join_coverage",
-            severity="error",
-            description=f"At least 99.5% of {STRICT_MIN_SEASON}+ skill-position snap_counts rows resolve to player.gsis_id",
-            query=f"""
-                WITH mapped AS (
-                    SELECT game_id, pfr_id, player_id
-                    FROM ({snap_counts_with_player_sql(clean_dir, core_dir)})
-                ),
-                stats AS (
-                    SELECT count(*) AS total_rows,
-                           count(*) FILTER (WHERE m.player_id IS NOT NULL) AS matched_rows
-                    FROM read_parquet('{clean_snaps}') sn
-                    LEFT JOIN mapped m
-                      ON m.game_id = sn.game_id AND m.pfr_id = NULLIF(sn.pfr_player_id, '')
-                    WHERE sn.season >= {STRICT_MIN_SEASON}
-                      AND sn.position IN ('QB', 'RB', 'WR', 'TE')
-                      AND coalesce(sn.offense_snaps, 0) + coalesce(sn.defense_snaps, 0) + coalesce(sn.st_snaps, 0) > 0
-                )
-                SELECT total_rows, matched_rows, round(100.0 * matched_rows / NULLIF(total_rows, 0), 3) AS match_pct
-                FROM stats
-                WHERE total_rows > 0 AND 1.0 * matched_rows / total_rows < 0.995
             """,
         ),
         DataCheck(
@@ -1201,20 +1115,6 @@ def build_core_validation_checks(
                   AND (attempts IS NULL OR targets IS NULL OR attempts - targets < 0 OR attempts - targets > 15)
             """,
         ),
-        DataCheck(
-            name="core_snap_teams_consistent_within_game",
-            severity="error",
-            description="Within a game, snap_counts lists every player who has a stat line for one team under one team",
-            query=f"""
-                SELECT s.game_id, s.team, count(DISTINCT sn.team) AS snap_count_teams
-                FROM read_parquet('{clean_player_stats}') s
-                JOIN read_parquet('{player}') p ON p.gsis_id = s.player_id
-                JOIN read_parquet('{clean_snaps}') sn
-                  ON sn.game_id = s.game_id AND NULLIF(sn.pfr_player_id, '') = NULLIF(p.pfr_id, '')
-                GROUP BY s.game_id, s.team
-                HAVING count(DISTINCT sn.team) > 1
-            """,
-        ),
         # Guards against upstream snap_counts listing players under the opposing team in Super Bowls (section 2.6 of docs/DATA_VERIFICATION.md).
         DataCheck(
             name="core_full_time_offense_one_snap_count",
@@ -1227,32 +1127,6 @@ def build_core_validation_checks(
                 WHERE offense_pct = 1
                 GROUP BY game_id, team
                 HAVING min(offense_snaps) != max(offense_snaps)
-            """,
-        ),
-        DataCheck(
-            name="core_snap_11_player_physics",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, sum(offense_snaps)/max(offense_snaps) per team-game stays within [10.0, 12.0]",
-            query=f"""
-                SELECT game_id, team,
-                       round(sum(offense_snaps) / NULLIF(max(offense_snaps), 0), 3) AS snap_ratio
-                FROM read_parquet('{clean_snaps}')
-                WHERE season >= {STRICT_MIN_SEASON}
-                GROUP BY game_id, team
-                HAVING max(offense_snaps) > 0
-                   AND (sum(offense_snaps) / max(offense_snaps) < 10.0 OR sum(offense_snaps) / max(offense_snaps) > 12.0)
-            """,
-        ),
-        DataCheck(
-            name="core_snap_pct_11_player_warn",
-            severity="warn",
-            description=f"For {STRICT_MIN_SEASON}+, sum(offense_pct) per team-game outside [10.5, 11.5] (e.g. PFR denominator quirks)",
-            query=f"""
-                SELECT game_id, team, round(sum(coalesce(offense_pct, 0)), 3) AS offense_pct_sum
-                FROM read_parquet('{clean_snaps}')
-                WHERE season >= {STRICT_MIN_SEASON}
-                GROUP BY game_id, team
-                HAVING sum(coalesce(offense_pct, 0)) < 10.5 OR sum(coalesce(offense_pct, 0)) > 11.5
             """,
         ),
         DataCheck(
@@ -1306,26 +1180,6 @@ def build_core_validation_checks(
             """,
         ),
         DataCheck(
-            name="core_rest_days_agree_with_schedule",
-            severity="error",
-            description="In every season, home_rest and away_rest equal the schedule's own rest for at least 95% of team-games (the build recounts them, and the schedule is wrong only after Saturday and moved games)",
-            query=f"""
-                WITH team_games AS (
-                    SELECT g.season, g.home_rest AS built_rest, s.home_rest AS listed_rest
-                    FROM read_parquet('{game}') g JOIN read_parquet('{clean_schedules}') s USING (game_id)
-                    UNION ALL
-                    SELECT g.season, g.away_rest, s.away_rest
-                    FROM read_parquet('{game}') g JOIN read_parquet('{clean_schedules}') s USING (game_id)
-                )
-                SELECT season, count(*) AS team_games,
-                       count(*) FILTER (WHERE built_rest IS DISTINCT FROM listed_rest) AS differ_from_schedule
-                FROM team_games
-                GROUP BY season
-                HAVING count(*) >= 100
-                   AND count(*) FILTER (WHERE built_rest IS DISTINCT FROM listed_rest) > 0.05 * count(*)
-            """,
-        ),
-        DataCheck(
             name="core_weather_bounds_valid",
             severity="error",
             description="Every game's temp lies in [-25, 125] F and wind lies in [0, 55] mph",
@@ -1334,27 +1188,6 @@ def build_core_validation_checks(
                 FROM read_parquet('{game}')
                 WHERE (temp IS NOT NULL AND temp NOT BETWEEN -25 AND 125)
                    OR (wind IS NOT NULL AND wind NOT BETWEEN 0 AND 55)
-            """,
-        ),
-        DataCheck(
-            name="core_wind_text_agrees_with_schedule",
-            severity="error",
-            description="Where the schedule has a valid wind, the weather text has one for at least 75% of games and agrees within 5 mph for at least 95% of those",
-            query=f"""
-                WITH both_sources AS (
-                    SELECT s.wind AS schedule_wind,
-                           TRY_CAST(regexp_extract(w.weather, '{WIND_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_wind
-                    FROM read_parquet('{clean_schedules}') s
-                    JOIN (SELECT game_id, min(weather) AS weather FROM read_parquet('{clean_pbp}') GROUP BY game_id) w
-                      USING (game_id)
-                    WHERE s.wind IS NOT NULL AND s.wind BETWEEN 0 AND 55
-                )
-                SELECT count(*) AS games_with_schedule_wind, count(text_wind) AS with_text_wind,
-                       count(*) FILTER (WHERE abs(schedule_wind - text_wind) <= 5) AS within_5_mph
-                FROM both_sources
-                HAVING count(*) >= 100
-                   AND (count(text_wind) < 0.75 * count(*)
-                        OR count(*) FILTER (WHERE abs(schedule_wind - text_wind) <= 5) < 0.95 * count(text_wind))
             """,
         ),
         # Stadiums occasionally replace surfaces mid-season and upstream mislabels isolated games, so this warns without blocking (section 2.13 of docs/DATA_VERIFICATION.md).
@@ -1842,8 +1675,193 @@ def build_core_validation_checks(
         ),
     ]
 
+    if include_clean_cross_checks:
+        checks.extend(
+            [
+                DataCheck(
+                    name="core_zero_join_fanout",
+                    severity="error",
+                    description="Core tables hold exactly the rows of their sources (zero fan-out or accidental row drops)",
+                    query=f"""
+                        WITH row_counts AS (
+                            SELECT 'game' AS table_name,
+                                   (SELECT count(*) FROM read_parquet('{game}')) AS core_rows,
+                                   (SELECT count(*) FROM read_parquet('{clean_schedules}')) AS source_rows
+                            UNION ALL
+                            SELECT 'player',
+                                   (SELECT count(*) FROM read_parquet('{player}')),
+                                   (SELECT count(*) FROM read_parquet('{clean_players}'))
+                            UNION ALL
+                            SELECT 'player_game_stat_lines',
+                                   (SELECT count(*) FROM read_parquet('{player_game}') WHERE has_stat_line),
+                                   (SELECT count(*) FROM read_parquet('{clean_player_stats}'))
+                            UNION ALL
+                            -- every stat line, plus every snap_counts row whose player can be named and has no stat line there
+                            SELECT 'player_game',
+                                   (SELECT count(*) FROM read_parquet('{player_game}')),
+                                   (SELECT count(*) FROM (
+                                        SELECT game_id, player_id FROM read_parquet('{clean_player_stats}')
+                                        UNION
+                                        SELECT game_id, player_id FROM ({snap_counts_with_player_sql(clean_dir, core_dir)})
+                                        WHERE player_id IS NOT NULL
+                                   ))
+                            UNION ALL
+                            SELECT 'play',
+                                   (SELECT count(*) FROM read_parquet('{play}')),
+                                   (SELECT count(*) FROM read_parquet('{clean_pbp}'))
+                            UNION ALL
+                            SELECT 'depth_chart_snapshot',
+                                   (SELECT count(*) FROM read_parquet('{depth}')),
+                                   (SELECT count(*) FROM read_parquet('{clean_depth}'))
+                            UNION ALL
+                            -- a player listed twice in one slot at one depth, once with no slot named, has one row
+                            SELECT 'depth_chart_week',
+                                   (SELECT count(*) FROM read_parquet('{depth_week}')),
+                                   (SELECT count(*) FROM (
+                                        SELECT DISTINCT season, week, game_type, club_code, gsis_id, formation, depth_team,
+                                               {depth_chart_slot_sql("depth_position", "position")}
+                                        FROM read_parquet('{clean_depth_week}')
+                                   ))
+                            UNION ALL
+                            SELECT 'team_game_strict_era',
+                                   (SELECT count(*) FROM read_parquet('{team_game}') WHERE season >= {STRICT_MIN_SEASON}),
+                                   2 * (SELECT count(*) FROM read_parquet('{game}') WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NOT NULL)
+                        )
+                        SELECT table_name, core_rows, source_rows FROM row_counts WHERE core_rows != source_rows
+                    """,
+                ),
+                DataCheck(
+                    name="core_weather_text_agrees_with_schedule",
+                    severity="error",
+                    description="Where the schedule has a temperature, the weather text has one for at least half of the games and agrees within 3 degrees F for at least 95% of those",
+                    query=f"""
+                        WITH both_sources AS (
+                            SELECT s.temp AS schedule_temp,
+                                   TRY_CAST(regexp_extract(w.weather, '{TEMPERATURE_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_temp
+                            FROM read_parquet('{clean_schedules}') s
+                            JOIN (SELECT game_id, min(weather) AS weather FROM read_parquet('{clean_pbp}') GROUP BY game_id) w
+                              USING (game_id)
+                            WHERE s.temp IS NOT NULL
+                        )
+                        SELECT count(*) AS games_with_schedule_temp, count(text_temp) AS with_text_temp,
+                               count(*) FILTER (WHERE abs(schedule_temp - text_temp) <= 3) AS within_3_degrees
+                        FROM both_sources
+                        HAVING count(*) >= 100
+                           AND (count(text_temp) < 0.5 * count(*)
+                                OR count(*) FILTER (WHERE abs(schedule_temp - text_temp) <= 3) < 0.95 * count(text_temp))
+                    """,
+                ),
+                DataCheck(
+                    name="core_snap_join_coverage",
+                    severity="error",
+                    description=f"At least 99.5% of {STRICT_MIN_SEASON}+ skill-position snap_counts rows resolve to player.gsis_id",
+                    query=f"""
+                        WITH mapped AS (
+                            SELECT game_id, pfr_id, player_id
+                            FROM ({snap_counts_with_player_sql(clean_dir, core_dir)})
+                        ),
+                        stats AS (
+                            SELECT count(*) AS total_rows,
+                                   count(*) FILTER (WHERE m.player_id IS NOT NULL) AS matched_rows
+                            FROM read_parquet('{clean_snaps}') sn
+                            LEFT JOIN mapped m
+                              ON m.game_id = sn.game_id AND m.pfr_id = NULLIF(sn.pfr_player_id, '')
+                            WHERE sn.season >= {STRICT_MIN_SEASON}
+                              AND sn.position IN ('QB', 'RB', 'WR', 'TE')
+                              AND coalesce(sn.offense_snaps, 0) + coalesce(sn.defense_snaps, 0) + coalesce(sn.st_snaps, 0) > 0
+                        )
+                        SELECT total_rows, matched_rows, round(100.0 * matched_rows / NULLIF(total_rows, 0), 3) AS match_pct
+                        FROM stats
+                        WHERE total_rows > 0 AND 1.0 * matched_rows / total_rows < 0.995
+                    """,
+                ),
+                DataCheck(
+                    name="core_snap_teams_consistent_within_game",
+                    severity="error",
+                    description="Within a game, snap_counts lists every player who has a stat line for one team under one team",
+                    query=f"""
+                        SELECT s.game_id, s.team, count(DISTINCT sn.team) AS snap_count_teams
+                        FROM read_parquet('{clean_player_stats}') s
+                        JOIN read_parquet('{player}') p ON p.gsis_id = s.player_id
+                        JOIN read_parquet('{clean_snaps}') sn
+                          ON sn.game_id = s.game_id AND NULLIF(sn.pfr_player_id, '') = NULLIF(p.pfr_id, '')
+                        GROUP BY s.game_id, s.team
+                        HAVING count(DISTINCT sn.team) > 1
+                    """,
+                ),
+                DataCheck(
+                    name="core_snap_11_player_physics",
+                    severity="error",
+                    description=f"For {STRICT_MIN_SEASON}+, sum(offense_snaps)/max(offense_snaps) per team-game stays within [10.0, 12.0]",
+                    query=f"""
+                        SELECT game_id, team,
+                               round(sum(offense_snaps) / NULLIF(max(offense_snaps), 0), 3) AS snap_ratio
+                        FROM read_parquet('{clean_snaps}')
+                        WHERE season >= {STRICT_MIN_SEASON}
+                        GROUP BY game_id, team
+                        HAVING max(offense_snaps) > 0
+                           AND (sum(offense_snaps) / max(offense_snaps) < 10.0 OR sum(offense_snaps) / max(offense_snaps) > 12.0)
+                    """,
+                ),
+                DataCheck(
+                    name="core_snap_pct_11_player_warn",
+                    severity="warn",
+                    description=f"For {STRICT_MIN_SEASON}+, sum(offense_pct) per team-game outside [10.5, 11.5] (e.g. PFR denominator quirks)",
+                    query=f"""
+                        SELECT game_id, team, round(sum(coalesce(offense_pct, 0)), 3) AS offense_pct_sum
+                        FROM read_parquet('{clean_snaps}')
+                        WHERE season >= {STRICT_MIN_SEASON}
+                        GROUP BY game_id, team
+                        HAVING sum(coalesce(offense_pct, 0)) < 10.5 OR sum(coalesce(offense_pct, 0)) > 11.5
+                    """,
+                ),
+                DataCheck(
+                    name="core_rest_days_agree_with_schedule",
+                    severity="error",
+                    description="In every season, home_rest and away_rest equal the schedule's own rest for at least 95% of team-games (the build recounts them, and the schedule is wrong only after Saturday and moved games)",
+                    query=f"""
+                        WITH team_games AS (
+                            SELECT g.season, g.home_rest AS built_rest, s.home_rest AS listed_rest
+                            FROM read_parquet('{game}') g JOIN read_parquet('{clean_schedules}') s USING (game_id)
+                            UNION ALL
+                            SELECT g.season, g.away_rest, s.away_rest
+                            FROM read_parquet('{game}') g JOIN read_parquet('{clean_schedules}') s USING (game_id)
+                        )
+                        SELECT season, count(*) AS team_games,
+                               count(*) FILTER (WHERE built_rest IS DISTINCT FROM listed_rest) AS differ_from_schedule
+                        FROM team_games
+                        GROUP BY season
+                        HAVING count(*) >= 100
+                           AND count(*) FILTER (WHERE built_rest IS DISTINCT FROM listed_rest) > 0.05 * count(*)
+                    """,
+                ),
+                DataCheck(
+                    name="core_wind_text_agrees_with_schedule",
+                    severity="error",
+                    description="Where the schedule has a valid wind, the weather text has one for at least 75% of games and agrees within 5 mph for at least 95% of those",
+                    query=f"""
+                        WITH both_sources AS (
+                            SELECT s.wind AS schedule_wind,
+                                   TRY_CAST(regexp_extract(w.weather, '{WIND_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_wind
+                            FROM read_parquet('{clean_schedules}') s
+                            JOIN (SELECT game_id, min(weather) AS weather FROM read_parquet('{clean_pbp}') GROUP BY game_id) w
+                              USING (game_id)
+                            WHERE s.wind IS NOT NULL AND s.wind BETWEEN 0 AND 55
+                        )
+                        SELECT count(*) AS games_with_schedule_wind, count(text_wind) AS with_text_wind,
+                               count(*) FILTER (WHERE abs(schedule_wind - text_wind) <= 5) AS within_5_mph
+                        FROM both_sources
+                        HAVING count(*) >= 100
+                           AND (count(text_wind) < 0.75 * count(*)
+                                OR count(*) FILTER (WHERE abs(schedule_wind - text_wind) <= 5) < 0.95 * count(text_wind))
+                    """,
+                ),
+            ]
+        )
+
     if (
-        (clean_dir / "ngs_passing" / "ngs_passing.parquet").exists()
+        include_clean_cross_checks
+        and (clean_dir / "ngs_passing" / "ngs_passing.parquet").exists()
         and (clean_dir / "ngs_rushing" / "ngs_rushing.parquet").exists()
         and (clean_dir / "ngs_receiving" / "ngs_receiving.parquet").exists()
     ):
@@ -1873,9 +1891,8 @@ def build_core_validation_checks(
         )
 
     # expected_fantasy_points_week comes from ffverse's independent play-by-play build (section 2.14 of docs/DATA_VERIFICATION.md).
-    expected_points_dir = clean_dir / "expected_fantasy_points_week"
-    if any(expected_points_dir.glob("*.parquet")):
-        clean_expected_points = sql_path(expected_points_dir / "*.parquet")
+    if include_clean_cross_checks and has_expected_points:
+        clean_expected_points = sql_path(clean_dir / "expected_fantasy_points_week" / "*.parquet")
         checks += [
             DataCheck(
                 name="core_expected_points_rows_in_player_game",
@@ -1903,6 +1920,9 @@ def build_core_validation_checks(
                     HAVING count(*) FILTER (WHERE ep.receptions IS DISTINCT FROM pg.receptions) > 0.005 * count(*)
                 """,
             ),
+        ]
+    if has_expected_points:
+        checks.append(
             DataCheck(
                 name="core_expected_points_actual_agrees_with_ppr",
                 severity="error",
@@ -1920,12 +1940,12 @@ def build_core_validation_checks(
                     GROUP BY season
                     HAVING count(*) FILTER (WHERE agrees_with_ppr IS NOT TRUE) > 0.05 * count(*)
                 """,
-            ),
-        ]
+            )
+        )
 
     # From 2001 upstream records team-credited stats (such as penalty safeties) on a null-player row in one game that week, which ingest sets aside (section 2.17 of docs/DATA_VERIFICATION.md).
     set_aside_player_stats_dir = set_aside_dir / "stats_player_week"
-    if any(set_aside_player_stats_dir.glob("*.parquet")):
+    if include_clean_cross_checks and any(set_aside_player_stats_dir.glob("*.parquet")):
         set_aside_player_stats = sql_path(set_aside_player_stats_dir / "*.parquet")
         checks.append(
             DataCheck(
@@ -2071,12 +2091,12 @@ def build_core_validation_checks(
             ]
         )
 
-    if any((clean_dir / "ftn_charting").glob("*.parquet")):
+    if include_clean_cross_checks and any((clean_dir / "ftn_charting").glob("*.parquet")):
         checks.append(
             DataCheck(
                 name="core_play_ftn_coverage_since_2023",
                 severity="error",
-                description="From 2023 onward, games in clean/ftn_charting fill FTN play-action, hash, and QB location on every eligible play and read_thrown on every pass",
+                description="From 2023 onward, games in bronze/nflverse/clean/ftn_charting fill FTN play-action, hash, and QB location on every eligible play and read_thrown on every pass",
                 query=f"""
                     WITH charted_games AS (
                         SELECT DISTINCT nflverse_game_id AS game_id

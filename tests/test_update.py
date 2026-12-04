@@ -23,10 +23,10 @@ from conftest import (
 )
 from polars.testing import assert_frame_equal
 
-from nfl_lake.contract import CLEAN_BUILD_VERSION
-from nfl_lake.ingest import UpdateFailed, run_update, verify_lake
-from nfl_lake.source import FetchResult, LocalFolderSource, ReleaseRoutedSource, SourceError
-from nfl_lake.store import LakeLocked, LakeStore, recover_interrupted_core_publish
+from nfl_lake.bronze.batch.contract import CLEAN_BUILD_VERSION
+from nfl_lake.bronze.batch.ingest import UpdateFailed, run_update, verify_lake
+from nfl_lake.bronze.batch.source import FetchResult, LocalFolderSource, ReleaseRoutedSource, SourceError
+from nfl_lake.platform.store import LakeLocked, LakeStore, recover_interrupted_core_publish
 
 
 def read_clean_frame(lake, dataset_name="stats", filename=STATS_FILENAME) -> pl.DataFrame:
@@ -121,7 +121,9 @@ def test_bad_file_fails_the_run_and_keeps_the_published_version(upstream, lake):
     assert failure.value.published_file_count == 0 and published_targets(lake) == 8
     last_run = lake.load_run_records()[-1]
     assert (last_run["status"], last_run["published"]) == ("failed", 0)
-    assert not lake.lock_path.exists() and not lake.staging_dir.exists()
+    assert not lake.lock_path().exists()
+    assert leftover_staging_dir.is_dir()
+    assert not (lake.staging_dir / last_run["run_id"]).exists()
 
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame(10))
     run_update(catalog, upstream.source, lake)
@@ -750,16 +752,17 @@ def test_failed_clean_publish_restores_previous_set_aside_file(upstream, lake):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move a folder that holds an open file")
-def test_locked_core_backup_records_a_note_without_stopping_clean_update(upstream, lake):
-    lake.core_backup_dir.mkdir(parents=True)
-    (lake.core_backup_dir / "game.parquet").write_bytes(b"locked")
+def test_locked_silver_nfl_backup_is_not_touched_by_clean_update(upstream, lake):
+    lake.silver_nfl_backup_dir.mkdir(parents=True)
+    (lake.silver_nfl_backup_dir / "game.parquet").write_bytes(b"locked")
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
 
-    with open(lake.core_backup_dir / "game.parquet", "rb"):
+    with open(lake.silver_nfl_backup_dir / "game.parquet", "rb"):
         summary = run_update(make_catalog(stats=STATS_DATASET_SPEC), upstream.source, lake)
 
     assert summary.published_file_ids == [STATS_FILE_ID]
-    assert len(summary.notes) == 1
+    assert summary.notes == []
+    assert lake.silver_nfl_backup_dir.is_dir()
     assert lake.load_run_records()[-1]["status"] == "ok"
 
 
@@ -859,12 +862,12 @@ def test_runs_jsonl_records_published_files_nonempty_set_aside_and_recovery_note
 
     exited = subprocess.Popen([sys.executable, "-c", "pass"])
     exited.wait()
-    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lake.lock_path.write_text(
+    lake.lock_path().parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path().write_text(
         json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
     )
-    lake.core_backup_dir.mkdir(parents=True)
-    (lake.core_backup_dir / "game.parquet").write_bytes(b"backup")
+    lake.silver_nfl_backup_dir.mkdir(parents=True)
+    (lake.silver_nfl_backup_dir / "game.parquet").write_bytes(b"backup")
 
     upstream.put(
         "stats_player",
@@ -874,10 +877,9 @@ def test_runs_jsonl_records_published_files_nonempty_set_aside_and_recovery_note
     )
     second_summary = run_update(catalog, upstream.source, lake)
     second_record = lake.load_run_records()[-1]
-    assert lake.core_dir.exists() and not lake.core_backup_dir.exists()
-    assert len(second_summary.notes) == 2
+    assert lake.silver_nfl_backup_dir.exists()
+    assert len(second_summary.notes) == 1
     assert any(str(exited.pid) in note for note in second_summary.notes)
-    assert any("_core_backup" in note for note in second_summary.notes)
     assert second_record["notes"] == second_summary.notes
     assert second_record["published_files"] == []
     assert second_record["refreshed_files"] == ["stats/stats_player_week_2025.parquet"]
@@ -890,8 +892,8 @@ def test_partial_failure_attaches_summary_with_run_id_and_notes(upstream, lake):
     upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
     exited = subprocess.Popen([sys.executable, "-c", "pass"])
     exited.wait()
-    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lake.lock_path.write_text(
+    lake.lock_path().parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path().write_text(
         json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
     )
 
@@ -912,17 +914,14 @@ def test_source_error_after_recovery_still_persists_notes_in_runs_jsonl(tmp_path
     catalog = make_catalog(games=GAMES_DATASET_SPEC)
     exited = subprocess.Popen([sys.executable, "-c", "pass"])
     exited.wait()
-    lake.lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lake.lock_path.write_text(
+    lake.lock_path().parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path().write_text(
         json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
     )
-    lake.core_backup_dir.mkdir(parents=True)
-    (lake.core_backup_dir / "game.parquet").write_bytes(b"backup")
 
     with pytest.raises(SourceError):
         run_update(catalog, LocalFolderSource(tmp_path / "missing_upstream"), lake)
     run_record = lake.load_run_records()[-1]
     assert run_record["status"] == "failed"
-    assert len(run_record["notes"]) == 2
+    assert len(run_record["notes"]) == 1
     assert any(str(exited.pid) in note for note in run_record["notes"])
-    assert any("_core_backup" in note for note in run_record["notes"])

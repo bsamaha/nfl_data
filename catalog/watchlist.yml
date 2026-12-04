@@ -1,0 +1,37 @@
+# NFL-only market stream discovery and filtering rules.
+# Unknown settings are refused when loaded.
+
+sport: nfl
+
+bovada:
+  coupon_path: "/football/nfl"
+  query_params:
+    marketFilterId: "all"
+    preMatchOnly: "true"
+    lang: "en"
+  pinned_event_ids: []
+
+kalshi:
+  series_category: "Sports"
+  series_prefixes:
+    - "KXNFL"
+  exclude_prefixes:
+    - "KXMVE"
+  pinned_series_tickers: []
+  pinned_market_tickers: []
+  max_depth_markets: 200
+  candlestick_period_interval_minutes: 60
+  backfill_lookback_days: 7
+
+polymarket:
+  gamma_tag_slug: "nfl"
+  require_active: true
+  require_closed: false
+  require_enable_order_book: true
+  books_batch_size: 50
+  pinned_event_ids: []
+  pinned_token_ids: []
+  prices_history_interval: "1h"
+  prices_history_fidelity: 60
+  backfill_lookback_days: 7
+  data_api_version: "v2"

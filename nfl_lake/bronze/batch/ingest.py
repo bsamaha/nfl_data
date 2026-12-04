@@ -7,8 +7,8 @@ Each dataset goes through three phases on its own, so one that fails does not ho
    copy is damaged is rebuilt from its stored raw snapshot instead.
 2. Stage. Each file's clean contract is applied into staging. A file whose rows did not change (upstream often
    republishes one with only a new build time) is not rewritten; only its manifest record is refreshed.
-3. Publish. Only if every file of the dataset passed are its staged files moved into raw/ (for `raw_history: all`),
-   set_aside/, and clean/, file by file.
+3. Publish. Only if every file of the dataset passed are its staged files moved into bronze/nflverse/raw/ (for
+   `raw_history: all`), bronze/nflverse/set_aside/, and bronze/nflverse/clean/, file by file.
 
 A dataset that fails to fetch or pass its contract leaves its raw/, clean/ and set_aside/ untouched. A failure while
 publishing can leave some of its files published; the next run finishes the rest. Either way the other datasets still
@@ -31,16 +31,18 @@ from typing import Literal, NamedTuple, TypedDict
 
 import polars as pl
 
-from .catalog import Catalog, Dataset
-from .contract import ContractError, apply_clean_contract, count_key_violations, dataset_clean_contract
-from .source import SourceError, UpstreamFile, UpstreamListing, UpstreamSource
-from .store import (
+from nfl_lake.bronze.batch.catalog import Catalog, Dataset
+from nfl_lake.bronze.batch.contract import (
+    ContractError,
+    apply_clean_contract,
+    count_key_violations,
+    dataset_clean_contract,
+)
+from nfl_lake.bronze.batch.source import SourceError, UpstreamFile, UpstreamListing, UpstreamSource
+from nfl_lake.platform.store import (
     LakeStore,
     compute_file_sha256,
     format_utc_iso,
-    recover_interrupted_core_publish,
-    recover_interrupted_features_publish,
-    recover_interrupted_projections_publish,
     replace_with_retry,
     utc_now,
 )
@@ -50,8 +52,8 @@ MAX_LISTING_WAITS_PER_RUN = 2
 LISTING_RECHECKS_PER_DATASET = 1 + MAX_LISTING_WAITS_PER_RUN
 # PanicException is not an Exception subclass.
 UNREADABLE_PARQUET_ERRORS = (pl.exceptions.PolarsError, pl.exceptions.PanicException, OSError)
-_REPAIR_ADVICE = "run update to rebuild it"
-_OLD_SNAPSHOT_ADVICE = "if it is not the newest snapshot of its file, delete it; update replaces the newest"
+_REPAIR_ADVICE = "run bronze ingest to rebuild it"
+_OLD_SNAPSHOT_ADVICE = "if it is not the newest snapshot of its file, delete it; bronze ingest replaces the newest"
 
 
 class ListingMismatch(SourceError):
@@ -239,7 +241,8 @@ def plan_ingest_targets(
             errors.append(
                 f"{dataset.name}: {format_name_sample(deselected_published_filenames)} is published but the catalog "
                 "no longer selects it (its seasons or file_pattern changed); restore the catalog entry, or delete the "
-                "file from clean/ and set_aside/ and its entry from manifest/ingest_manifest.json"
+                "file from bronze/nflverse/clean/ and bronze/nflverse/set_aside/ and its entry from "
+                "manifest/ingest_manifest.json"
             )
             continue
         for upstream_file, season in sorted(matched_files, key=lambda pair: pair[0].filename):
@@ -531,7 +534,7 @@ def _stage_one_target(
         if fetched is not None:
             advice = "the downloaded file cannot be read; skip the dataset with --skip until upstream replaces it"
         else:
-            advice = f"raw file {source_raw_path} cannot be read; delete it and run update to fetch it again"
+            advice = f"raw file {source_raw_path} cannot be read; delete it and run bronze ingest to fetch it again"
         raise ContractError(f"{advice} ({type(error).__name__})") from error
 
     if fetched is not None and target.dataset.raw_history != "all":
@@ -629,7 +632,7 @@ def _publish_staged_files(
     summary: UpdateSummary,
     published_at: str,
 ) -> None:
-    """Phase 3: move staged files into raw/ (for `raw_history: all`), set_aside/, and clean/."""
+    """Phase 3: move staged files into bronze/nflverse/raw/ (for `raw_history: all`), set_aside/, and clean/."""
     manifest_updated = False
     try:
         for staged_file in staged_files:
@@ -839,40 +842,10 @@ def run_update(
         execute()
         return summary
 
-    with lake.acquire_lock() as lock_note:
+    with lake.acquire_lock("nflverse") as lock_note:
         if lock_note is not None:
             summary.notes.append(lock_note)
-        try:
-            core_recovery_note = recover_interrupted_core_publish(lake)
-            if core_recovery_note is not None:
-                summary.notes.append(core_recovery_note)
-        except OSError as error:
-            _note_damage(
-                summary,
-                f"{lake.core_backup_dir} could not be moved back to {lake.core_dir} ({error.strerror or error}); "
-                "close any program using a file in it and run build-core",
-            )
-        try:
-            features_recovery_note = recover_interrupted_features_publish(lake)
-            if features_recovery_note is not None:
-                summary.notes.append(features_recovery_note)
-        except OSError as error:
-            _note_damage(
-                summary,
-                f"{lake.features_backup_dir} could not be moved back to {lake.features_dir} "
-                f"({error.strerror or error}); close any program using a file in it and run build-features",
-            )
-        try:
-            projections_recovery_note = recover_interrupted_projections_publish(lake)
-            if projections_recovery_note is not None:
-                summary.notes.append(projections_recovery_note)
-        except OSError as error:
-            _note_damage(
-                summary,
-                f"{lake.projections_backup_dir} could not be moved back to {lake.projections_dir} "
-                f"({error.strerror or error}); close any program using a file in it and run build-projections",
-            )
-        shutil.rmtree(lake.staging_dir, ignore_errors=True)
+        shutil.rmtree(staging_dir, ignore_errors=True)
         try:
             execute()
         except UpdateFailed as error:
@@ -894,7 +867,7 @@ def run_update(
         else:
             record_run("ok", [])
         finally:
-            shutil.rmtree(lake.staging_dir, ignore_errors=True)
+            shutil.rmtree(staging_dir, ignore_errors=True)
     return summary
 
 
@@ -931,8 +904,9 @@ def verify_lake(
             if dataset_names is None:
                 errors.append(
                     f"{file_id}: published, but dataset {published_entry['dataset']} is not in the catalog; restore "
-                    "the entry, or delete the dataset's folders under clean/, set_aside/ and raw/ and its entries "
-                    "in manifest/ingest_manifest.json"
+                    "the entry, or delete the dataset's folders under bronze/nflverse/clean/, "
+                    "bronze/nflverse/set_aside/ and bronze/nflverse/raw/ and its entries in "
+                    "manifest/ingest_manifest.json"
                 )
             continue
         checked_file_count += 1
@@ -940,7 +914,7 @@ def verify_lake(
         if not clean_path.exists():
             errors.append(f"{file_id}: clean file is missing")
         elif published_entry["contract"] != dataset_clean_contract(dataset):
-            errors.append(f"{file_id}: published under an older contract; run update to republish it")
+            errors.append(f"{file_id}: published under an older contract; run bronze ingest to republish it")
         else:
             try:
                 key_frame = pl.read_parquet(clean_path, columns=dataset.key)
@@ -962,7 +936,7 @@ def verify_lake(
         set_aside_path = lake.set_aside_file_path(dataset.name, published_entry["filename"])
         recorded_set_aside_sha256 = published_entry.get("set_aside_sha256")
         if (published_entry["set_aside_rows"] or recorded_set_aside_sha256) and not set_aside_path.exists():
-            errors.append(f"{file_id}: set-aside file is missing; run update to rebuild it")
+            errors.append(f"{file_id}: set-aside file is missing; run bronze ingest to rebuild it")
         elif deep and recorded_set_aside_sha256:
             _verify_file_checksum(set_aside_path, recorded_set_aside_sha256, f"{file_id}: set-aside file", errors)
         if deep and published_entry.get("raw_path") and not _has_stored_raw(published_entry, lake):

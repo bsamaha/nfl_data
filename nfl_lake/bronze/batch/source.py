@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple, Protocol, TypeVar
 
-from .store import compute_file_sha256, format_utc_iso
+from nfl_lake.platform.store import compute_file_sha256, format_utc_iso
 
 logger = logging.getLogger("nfl_lake")
 USER_AGENT = "nfl-lake-ingest"

@@ -1,0 +1,93 @@
+# Bronze market polling stream sources, rate limits, circuit breakers, and cadence defaults.
+# Unknown settings are refused when loaded.
+
+defaults:
+  user_agent: "nfl-lake-streams/1.0"
+  timeout_seconds: 20.0
+  max_retries: 3
+  backoff_base_seconds: 1.0
+  backoff_max_seconds: 30.0
+  cloudflare_403_cooldown_seconds: 1800
+  circuit_breaker_failure_threshold: 5
+  circuit_breaker_cooldown_seconds: 600
+  dlq_snippet_bytes: 2048
+  max_response_bytes: 67108864
+  cadence:
+    catalog_interval_seconds: 21600
+    snapshot_far_interval_seconds: 7200
+    snapshot_gameday_interval_seconds: 1800
+    snapshot_prekick_interval_seconds: 600
+    prekick_window_minutes: 90
+    gameday_window_hours: 24
+    fallback_interval_seconds: 1800
+    backfill_interval_seconds: 86400
+
+sources:
+  bovada:
+    enabled: true
+    base_url: "https://www.bovada.lv/services/sports/event/coupon/events/A/description"
+    rate_limit_rps: 0.5
+    burst_capacity: 1
+    cloudflare_403_cooldown_seconds: 1800
+    headers:
+      Accept: "application/json"
+      Accept-Language: "en-US,en;q=0.9"
+    endpoints:
+      coupon:
+        path: "/football/nfl"
+        method: "GET"
+        params:
+          marketFilterId: "all"
+          preMatchOnly: "true"
+          lang: "en"
+
+  kalshi:
+    enabled: true
+    base_url: "https://api.elections.kalshi.com/trade-api/v2"
+    rate_limit_rps: 2.5
+    burst_capacity: 2
+    headers:
+      Accept: "application/json"
+    endpoints:
+      series:
+        path: "/series"
+        method: "GET"
+        params:
+          category: "Sports"
+      markets:
+        path: "/markets"
+        method: "GET"
+      orderbook:
+        path: "/markets/{ticker}/orderbook"
+        method: "GET"
+      candlesticks:
+        path: "/series/{series_ticker}/markets/{ticker}/candlesticks"
+        method: "GET"
+
+  polymarket:
+    enabled: true
+    base_url: "https://gamma-api.polymarket.com"
+    secondary_base_urls:
+      clob: "https://clob.polymarket.com"
+      data_api: "https://data-api.polymarket.com"
+    rate_limit_rps: 4.0
+    burst_capacity: 4
+    headers:
+      Accept: "application/json"
+    endpoints:
+      events:
+        path: "/events"
+        method: "GET"
+      books:
+        path: "/books"
+        method: "POST"
+        base_url_key: "clob"
+        batch_size: 50
+      prices_history:
+        path: "/prices-history"
+        method: "GET"
+        base_url_key: "clob"
+      data_api_v2:
+        path: "/v2/trades"
+        method: "GET"
+        base_url_key: "data_api"

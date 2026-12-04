@@ -19,13 +19,13 @@ import pytest
 import yaml
 from hypothesis import settings
 
-from nfl_lake.catalog import Catalog, load_catalog
+from nfl_lake.bronze.batch.catalog import Catalog, load_catalog
+from nfl_lake.bronze.batch.ingest import run_update
+from nfl_lake.bronze.batch.source import LocalFolderSource
 from nfl_lake.cli import main
-from nfl_lake.core import BuildSummary, build_core_tables
-from nfl_lake.features import build_feature_tables
-from nfl_lake.ingest import run_update
-from nfl_lake.source import LocalFolderSource
-from nfl_lake.store import LakeStore, compute_file_sha256
+from nfl_lake.gold.features.builder import build_feature_tables
+from nfl_lake.platform.store import LakeStore, compute_file_sha256
+from nfl_lake.silver.nfl.core import BuildSummary, build_core_tables
 
 # Hypothesis fails an example that runs long. The first polars call in a process does, so the limit is off.
 settings.register_profile("nfl_lake", deadline=None)
