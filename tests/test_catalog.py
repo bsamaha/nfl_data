@@ -4,9 +4,9 @@ import pytest
 from conftest import STATS_DATASET_SPEC, make_catalog
 from pydantic import ValidationError
 
-from nfl_lake.catalog import Catalog, load_catalog
+from nfl_lake.bronze.batch.catalog import Catalog, load_catalog
 from nfl_lake.cli import MAX_SEASON
-from nfl_lake.core import OPTIONAL_CLEAN_DATASETS, REQUIRED_CLEAN_DATASETS
+from nfl_lake.silver.nfl.core import OPTIONAL_CLEAN_DATASETS, REQUIRED_CLEAN_DATASETS
 
 SINGLE_FILE_SPEC = {"release": "r", "file_pattern": "f.parquet", "key": ["a"]}
 

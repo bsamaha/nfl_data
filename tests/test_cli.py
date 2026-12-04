@@ -22,11 +22,11 @@ from conftest import (
     make_stats_frame,
 )
 
+from nfl_lake.bronze.batch.ingest import run_update
 from nfl_lake.cli import main
-from nfl_lake.ingest import run_update
-from nfl_lake.store import LakeLocked, LakeStore
+from nfl_lake.platform.store import LakeLocked, LakeStore
 
-CATALOG_COMMANDS = {"update", "sync", "status", "verify"}
+SINGLE_WORD_CATALOG_COMMANDS = {"sync", "status", "verify"}
 
 
 @pytest.fixture
@@ -44,8 +44,10 @@ def make_cli(tmp_path, upstream, lake, monkeypatch, capsys):
             capsys.readouterr()
             exit_code = 0
             cli_args = list(args)
-            if cli_args and cli_args[0] in CATALOG_COMMANDS and "--catalog" not in cli_args:
+            if cli_args and cli_args[0] in SINGLE_WORD_CATALOG_COMMANDS and "--catalog" not in cli_args:
                 cli_args = [cli_args[0], "--catalog", str(catalog_path), *cli_args[1:]]
+            elif len(cli_args) >= 2 and cli_args[:2] == ["bronze", "ingest"] and "--catalog" not in cli_args:
+                cli_args = [*cli_args[:2], "--catalog", str(catalog_path), *cli_args[2:]]
             try:
                 main(cli_args)
             except SystemExit as exit_signal:
@@ -73,12 +75,12 @@ def command_refused(result: CliResult, exit_code: int = 1) -> bool:
 
 def test_update_publishes_where_the_readme_says_and_a_dry_run_writes_nothing(cli, upstream, lake):
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
-    assert command_succeeded(cli("update", "--dry-run")) and not lake.root_dir.exists()
+    assert command_succeeded(cli("bronze", "ingest", "--dry-run")) and not lake.root_dir.exists()
 
-    for command in (("update",), ("update",), ("status",), ("verify", "--deep")):
+    for command in (("bronze", "ingest"), ("bronze", "ingest"), ("status",), ("verify", "--deep")):
         result = cli(*command)
         assert command_succeeded(result), result.output
-    assert (lake.root_dir / "clean" / "stats" / STATS_FILENAME).exists()
+    assert (lake.root_dir / "bronze" / "nflverse" / "clean" / "stats" / STATS_FILENAME).exists()
     assert [run["fetched"] for run in lake.load_run_records()] == [1, 0]
 
 
@@ -86,7 +88,7 @@ def test_progress_still_reaches_stderr_after_a_command_has_finished(cli, upstrea
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
     temporary_stderr = io.StringIO()
     with contextlib.redirect_stderr(temporary_stderr):
-        assert command_succeeded(cli("update", "--dry-run"))
+        assert command_succeeded(cli("bronze", "ingest", "--dry-run"))
     temporary_stderr.close()
 
     run_update(make_catalog(stats=STATS_DATASET_SPEC), upstream.source, lake)
@@ -97,7 +99,7 @@ def test_progress_still_reaches_stderr_after_a_command_has_finished(cli, upstrea
 
 def test_failed_update_exits_1_and_status_still_exits_0(cli, upstream, lake, monkeypatch):
     upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
-    result = cli("update")
+    result = cli("bronze", "ingest")
     assert command_refused(result), result.output
     assert not lake.clean_dir.exists()
 
@@ -109,11 +111,11 @@ def test_failed_update_exits_1_and_status_still_exits_0(cli, upstream, lake, mon
 
 def test_run_log_line_cut_short_by_a_kill_costs_only_that_line(cli, upstream, lake):
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
-    assert command_succeeded(cli("update"))
+    assert command_succeeded(cli("bronze", "ingest"))
     with open(lake.manifest_dir / "runs.jsonl", "a") as run_log:
         run_log.write('{"run_id": "run_cut_short", "status": "o')
 
-    assert command_succeeded(cli("update")) and command_succeeded(cli("status"))
+    assert command_succeeded(cli("bronze", "ingest")) and command_succeeded(cli("status"))
     assert [run["fetched"] for run in lake.load_run_records()] == [1, 0]
 
 
@@ -122,9 +124,9 @@ def test_ingest_manifest_of_the_wrong_shape_is_refused_by_every_command_that_rea
     cli, upstream, lake, damaged_manifest
 ):
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
-    assert command_succeeded(cli("update"))
+    assert command_succeeded(cli("bronze", "ingest"))
     (lake.manifest_dir / "ingest_manifest.json").write_text(damaged_manifest)
-    for command in (("status",), ("verify",), ("update", "--dry-run"), ("update",)):
+    for command in (("status",), ("verify",), ("bronze", "ingest", "--dry-run"), ("bronze", "ingest")):
         result = cli(*command)
         assert command_refused(result), (command, result.output)
 
@@ -135,35 +137,35 @@ def test_selection_that_matches_nothing_is_an_error_not_a_success(make_cli, upst
     upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["g1"]}))
     assert command_refused(cli("verify"))
     for dry_run_option in ((), ("--dry-run",)):
-        assert command_refused(cli("update", "--seasons", "2062", *dry_run_option))
-        assert command_refused(cli("update", "--datasets", "games", "--seasons", "2024", *dry_run_option))
+        assert command_refused(cli("bronze", "ingest", "--seasons", "2062", *dry_run_option))
+        assert command_refused(cli("bronze", "ingest", "--datasets", "games", "--seasons", "2024", *dry_run_option))
     assert not lake.clean_dir.exists()
 
 
 def test_dry_run_exits_1_when_a_dataset_cannot_be_planned(make_cli, upstream, lake):
     cli = make_cli(stats=STATS_DATASET_SPEC, games=GAMES_DATASET_SPEC)
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
-    assert command_refused(cli("update", "--dry-run")) and not lake.root_dir.exists()
+    assert command_refused(cli("bronze", "ingest", "--dry-run")) and not lake.root_dir.exists()
 
 
 def test_bad_arguments_are_refused(cli, upstream, lake):
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
     invalid_invocations = [
         (),
-        ("update", "--dry"),
-        ("update", "--seasons", "last-year"),
-        ("update", "--datasets", ","),
-        ("update", "--skip", " "),
-        ("update", "--workers", "0"),
+        ("bronze", "ingest", "--dry"),
+        ("bronze", "ingest", "--seasons", "last-year"),
+        ("bronze", "ingest", "--datasets", ","),
+        ("bronze", "ingest", "--skip", " "),
+        ("bronze", "ingest", "--workers", "0"),
         ("verify", "--datasets", ","),
-        ("build-core", "--catalog", "catalog/datasets.yml"),
+        ("silver", "build", "nfl", "--catalog", "catalog/datasets.yml"),
         ("unlock", "--catalog", "catalog/datasets.yml"),
     ]
     for args in invalid_invocations:
         result = cli(*args)
         assert command_refused(result, exit_code=2), (args, result.output)
 
-    result = cli("update", "--datasets", "nope")
+    result = cli("bronze", "ingest", "--datasets", "nope")
     assert command_refused(result), result.output
     assert lake.load_run_records() == [] and not lake.clean_dir.exists()
 
@@ -171,7 +173,7 @@ def test_bad_arguments_are_refused(cli, upstream, lake):
 def test_seasons_option_limits_the_run(cli, upstream, lake):
     for season in (2023, 2024, 2025):
         upstream.put("stats_player", f"stats_player_week_{season}.parquet", make_stats_frame())
-    result = cli("update", "--seasons", "2023,2025")
+    result = cli("bronze", "ingest", "--seasons", "2023,2025")
     assert command_succeeded(result), result.output
     published_filenames = {path.name for path in (lake.clean_dir / "stats").iterdir()}
     assert published_filenames == {"stats_player_week_2023.parquet", "stats_player_week_2025.parquet"}
@@ -186,38 +188,38 @@ def test_datasets_and_skip_options_limit_the_run(make_cli, upstream, lake):
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame(targets=8))
     upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["g1", "g1"]}))
 
-    assert command_refused(cli("update", "--skip", "games,stats")) and not lake.clean_dir.exists()
-    result = cli("update", "--skip", "games")
+    assert command_refused(cli("bronze", "ingest", "--skip", "games,stats")) and not lake.clean_dir.exists()
+    result = cli("bronze", "ingest", "--skip", "games")
     assert command_succeeded(result), result.output
     assert published_datasets() == ["stats"]
 
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame(targets=10))
-    assert command_refused(cli("update"))
+    assert command_refused(cli("bronze", "ingest"))
     assert published_datasets() == ["stats"]
     clean_stats = pl.read_parquet(lake.clean_file_path("stats", STATS_FILENAME))
     assert clean_stats.filter(pl.col("player_id") == "00-001")["targets"].item() == 10
 
     upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["g1"]}))
     upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
-    result = cli("update", "--datasets", "games")
+    result = cli("bronze", "ingest", "--datasets", "games")
     assert command_succeeded(result), result.output
     assert published_datasets() == ["games", "stats"]
 
 
 def test_schema_change_needs_the_accept_option(cli, upstream, lake):
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
-    assert command_succeeded(cli("update"))
+    assert command_succeeded(cli("bronze", "ingest"))
 
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame().with_columns(pl.col("targets").cast(pl.Float64)))
-    assert command_refused(cli("update"))
-    result = cli("update", "--accept-schema-change")
+    assert command_refused(cli("bronze", "ingest"))
+    result = cli("bronze", "ingest", "--accept-schema-change")
     assert command_succeeded(result), result.output
     assert pl.read_parquet_schema(lake.clean_file_path("stats", STATS_FILENAME))["targets"] == pl.Float64
 
 
 def test_verify_exits_1_on_damage(cli, upstream, lake):
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
-    assert command_succeeded(cli("update"))
+    assert command_succeeded(cli("bronze", "ingest"))
     make_stats_frame(targets=99).sort("player_id", "game_id").write_parquet(
         lake.clean_file_path("stats", STATS_FILENAME)
     )
@@ -240,36 +242,36 @@ def test_verify_exits_1_on_damage(cli, upstream, lake):
 def test_unreadable_catalog_stops_every_command_that_reads_it(make_cli, tmp_path, lake, damaged_catalog):
     cli = make_cli(stats=STATS_DATASET_SPEC)
     damaged_catalog(tmp_path / "datasets.yml")
-    for command in ("update", "status", "verify"):
-        result = cli(command)
+    for command in (("bronze", "ingest"), ("status",), ("verify",)):
+        result = cli(*command)
         assert command_refused(result), (command, result.output)
 
-    lake.lock_path.parent.mkdir()
-    lake.lock_path.write_text("{}")
+    lake.lock_path("nflverse").parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path("nflverse").write_text("{}")
     result = cli("unlock")
     assert command_succeeded(result), result.output
-    assert not lake.lock_path.exists()
+    assert not lake.lock_path("nflverse").exists()
 
 
 def test_stale_lock_stops_an_update_until_unlock(cli, upstream, lake):
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
-    lake.lock_path.parent.mkdir()
-    lake.lock_path.write_text("{}")
+    lake.lock_path("nflverse").parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path("nflverse").write_text("{}")
 
-    assert command_refused(cli("update")) and not lake.clean_dir.exists()
-    assert command_succeeded(cli("unlock")) and not lake.lock_path.exists()
-    result = cli("update")
+    assert command_refused(cli("bronze", "ingest")) and not lake.clean_dir.exists()
+    assert command_succeeded(cli("unlock", "--resource", "nflverse")) and not lake.lock_path("nflverse").exists()
+    result = cli("bronze", "ingest")
     assert command_succeeded(result), result.output
 
 
 def test_missing_source_folder_is_an_error_and_a_relative_one_works(cli, upstream, lake, tmp_path, monkeypatch):
-    assert command_refused(cli("update", "--dry-run")) and command_refused(cli("update"))
+    assert command_refused(cli("bronze", "ingest", "--dry-run")) and command_refused(cli("bronze", "ingest"))
     assert [run["status"] for run in lake.load_run_records()] == ["failed"]
 
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("NFL_LAKE_SOURCE_DIR", upstream.root_dir.name)
-    result = cli("update", "--dry-run")
+    result = cli("bronze", "ingest", "--dry-run")
     assert command_succeeded(result), result.output
 
 
@@ -280,7 +282,7 @@ import signal
 import sys
 from pathlib import Path
 
-from nfl_lake.store import LakeStore
+from nfl_lake.platform.store import LakeStore
 
 with LakeStore(Path(sys.argv[1])).acquire_lock():
     os.kill(os.getpid(), signal.SIGTERM)
@@ -289,7 +291,7 @@ with LakeStore(Path(sys.argv[1])).acquire_lock():
 
 def kill_a_process_holding_the_lock(lake: LakeStore) -> int:
     subprocess.run([sys.executable, "-c", DIE_HOLDING_THE_LOCK, str(lake.root_dir)], cwd=REPO_DIR, check=False)
-    return json.loads(lake.lock_path.read_text())["pid"]
+    return json.loads(lake.lock_path().read_text())["pid"]
 
 
 def test_lock_of_an_exited_process_is_cleared_and_a_running_one_is_kept(lake: LakeStore):
@@ -298,19 +300,19 @@ def test_lock_of_an_exited_process_is_cleared_and_a_running_one_is_kept(lake: La
     with lake.acquire_lock():
         with pytest.raises(LakeLocked), LakeStore(lake.root_dir).acquire_lock():
             pass
-        assert lake.lock_path.exists()
-    assert not lake.lock_path.exists()
+        assert lake.lock_path().exists()
+    assert not lake.lock_path().exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="a process's start time is recorded on Windows only")
 def test_lock_whose_process_id_went_to_another_program_is_cleared(lake: LakeStore):
     with lake.acquire_lock():
-        own_lock = json.loads(lake.lock_path.read_text())
-    lake.lock_path.write_text(json.dumps(own_lock | {"process_created_100ns": own_lock["process_created_100ns"] - 1}))
+        own_lock = json.loads(lake.lock_path().read_text())
+    lake.lock_path().write_text(json.dumps(own_lock | {"process_created_100ns": own_lock["process_created_100ns"] - 1}))
 
     with lake.acquire_lock() as lock_note:
         assert lock_note is not None and str(own_lock["pid"]) in lock_note
-        assert json.loads(lake.lock_path.read_text())["process_created_100ns"] == own_lock["process_created_100ns"]
+        assert json.loads(lake.lock_path().read_text())["process_created_100ns"] == own_lock["process_created_100ns"]
 
 
 def test_sync_dry_run_succeeds_and_continues_past_single_dataset_failure(make_cli, upstream, lake):
@@ -333,13 +335,13 @@ def test_sync_dry_run_succeeds_and_continues_past_single_dataset_failure(make_cl
 
 def test_stderr_logs_and_errors_carry_full_utc_timestamps(cli, upstream):
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
-    ok_result = cli("update")
+    ok_result = cli("bronze", "ingest")
     assert command_succeeded(ok_result), ok_result.output
     info_lines = [line for line in ok_result.stderr.splitlines() if line]
     assert info_lines and all(re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[INFO\] ", line) for line in info_lines)
 
     upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
-    fail_result = cli("update")
+    fail_result = cli("bronze", "ingest")
     assert command_refused(fail_result)
     assert any(
         re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ERROR ", line) for line in fail_result.stderr.splitlines()
@@ -352,7 +354,7 @@ def test_partial_failure_reports_run_id_and_notes_on_update_and_sync(make_cli, u
     upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
 
     update_pid = kill_a_process_holding_the_lock(lake)
-    update_result = cli("update")
+    update_result = cli("bronze", "ingest")
     assert command_refused(update_result)
     assert "[WARNING]" in update_result.stderr
     update_run = lake.load_run_records()[-1]
@@ -382,7 +384,7 @@ def test_status_shows_scope_notes_and_refresh_verification_time(make_cli, upstre
     upstream.put("stats_player", "stats_player_week_2025.parquet", frame)
     upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["g1"]}))
 
-    assert command_succeeded(cli("update", "--datasets", "stats", "--seasons", "2024"))
+    assert command_succeeded(cli("bronze", "ingest", "--datasets", "stats", "--seasons", "2024"))
     scoped_status = cli("status")
     assert command_succeeded(scoped_status)
     last_run_line = next(line for line in scoped_status.stdout.splitlines() if line.startswith("last run "))
@@ -393,7 +395,7 @@ def test_status_shows_scope_notes_and_refresh_verification_time(make_cli, upstre
     )
     future_epoch = 4_102_444_800
     os.utime(refreshed_path, (future_epoch, future_epoch))
-    assert command_succeeded(cli("update", "--datasets", "stats", "--seasons", "2024"))
+    assert command_succeeded(cli("bronze", "ingest", "--datasets", "stats", "--seasons", "2024"))
 
     refreshed_at = lake.load_ingest_manifest()[STATS_FILE_ID]["refreshed_at"]
     refreshed_status = cli("status")
@@ -402,7 +404,7 @@ def test_status_shows_scope_notes_and_refresh_verification_time(make_cli, upstre
     assert refreshed_at in stats_line and "(refreshed" in stats_line
 
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame(targets=99))
-    assert command_succeeded(cli("update", "--datasets", "stats", "--seasons", "2024"))
+    assert command_succeeded(cli("bronze", "ingest", "--datasets", "stats", "--seasons", "2024"))
     assert lake.load_ingest_manifest()[STATS_FILE_ID].get("refreshed_at") is None
     republished_status = cli("status")
     stats_after_publish = next(line for line in republished_status.stdout.splitlines() if line.startswith("stats "))
@@ -434,7 +436,7 @@ def test_python_module_entrypoint_runs_cli(tmp_path, lake, upstream):
     env["NFL_LAKE_SOURCE_DIR"] = str(upstream.root_dir)
 
     proc = subprocess.run(
-        [sys.executable, "-m", "nfl_lake", "update", "--catalog", str(catalog_path)],
+        [sys.executable, "-m", "nfl_lake", "bronze", "ingest", "--catalog", str(catalog_path)],
         cwd=REPO_DIR,
         env=env,
         capture_output=True,
@@ -442,4 +444,4 @@ def test_python_module_entrypoint_runs_cli(tmp_path, lake, upstream):
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert (lake.root_dir / "clean" / "stats" / STATS_FILENAME).exists()
+    assert (lake.root_dir / "bronze" / "nflverse" / "clean" / "stats" / STATS_FILENAME).exists()

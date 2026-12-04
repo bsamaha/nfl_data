@@ -2,11 +2,15 @@
 # Unknown settings are refused when loaded.
 
 contexts:
-  clean:
+  bronze_nflverse:
     time_boundary: upstream_as_published
     strict_column_audit: false
     pass_through_tables: []
-  core:
+  bronze_markets:
+    time_boundary: upstream_as_published
+    strict_column_audit: false
+    pass_through_tables: []
+  silver:
     time_boundary: mixed_fact
     strict_column_audit: false
     pass_through_tables: [play]
@@ -23,7 +27,7 @@ contexts:
       - career_
       - depth_
       - points_allowed_
-  features:
+  gold:
     time_boundary: pre_kickoff_and_outcome
     strict_column_audit: true
     pass_through_tables: []
@@ -44,13 +48,17 @@ contexts:
     strict_column_audit: true
     pass_through_tables: []
 
+table_contexts:
+  gold.team_game_projections: projections
+  gold.player_game_projections: projections
+
 canonical_keys:
   game_id:
     data_type: VARCHAR
     description: Schedule game identifier (`{season}_{week}_{away}_{home}`).
   gsis_id:
     data_type: VARCHAR
-    description: Canonical NFL player identifier across core, features, and projections (null for team DST).
+    description: Canonical NFL player identifier across silver, gold, and projections (null for team DST).
   team:
     data_type: VARCHAR
     description: Current 32 NFL franchise codes (`LV`, `LAC`, `LA`).
@@ -114,12 +122,45 @@ canonical_keys:
   trial_index:
     data_type: INTEGER
     description: Draw index within a simulation_run_id.
+  captured_at_utc:
+    data_type: TIMESTAMP WITH TIME ZONE
+    description: UTC timestamp when a market stream observation, DLQ record, or backfill payload was captured.
+  source_name:
+    data_type: VARCHAR
+    description: Canonical market stream source identifier (`bovada`, `kalshi`, `polymarket`).
+  market_type:
+    data_type: VARCHAR
+    description: Normalized market category identifier (`moneyline`, `spread`, `total`, `player_prop`, `future`, `binary_contract`).
+  american_odds:
+    data_type: INTEGER
+    description: American odds integer quote (e.g. `-110`, `+150`).
+  decimal_odds:
+    data_type: DOUBLE
+    description: Decimal payout multiplier (`>= 1.0`).
+  implied_probability:
+    data_type: DOUBLE
+    description: Raw market-implied probability including bookmaker or exchange vig (`[0.0, 1.0]`).
+  vig_free_probability:
+    data_type: DOUBLE
+    description: De-vigged market-implied probability (`[0.0, 1.0]`).
+  line_value:
+    data_type: DOUBLE
+    description: Numeric handicap, total, or proposition threshold line value.
+  bid_price:
+    data_type: DOUBLE
+    description: Normalized best bid price (`[0.0, 1.0]` for binary contracts).
+  ask_price:
+    data_type: DOUBLE
+    description: Normalized best ask price (`[0.0, 1.0]` for binary contracts).
+  settlement_value:
+    data_type: DOUBLE
+    description: Realized market settlement outcome value.
 
 prefixes:
   expected_:
     meaning: ffopportunity play-level expected stats model and trailing averages of it
     time_boundary: post_play_model
-    allowed_schemas: [core, features]
+    allowed_schemas: [silver, gold]
     forbidden_patterns:
       - "(^|_)expected_(starting_)?qb_"
       - "(^|_)expected_(ownership|points|value|salary|payout)"
@@ -132,19 +173,19 @@ prefixes:
   projected_:
     meaning: pre-kickoff model forecast, starter attribute, or projected field ownership
     time_boundary: pre_kickoff
-    allowed_schemas: [features, projections, lineup_optimizer]
+    allowed_schemas: [gold, projections, lineup_optimizer]
   is_projected_:
     meaning: pre-kickoff boolean forecast or projected starter flag
     time_boundary: pre_kickoff
-    allowed_schemas: [features, projections, lineup_optimizer]
+    allowed_schemas: [gold, projections, lineup_optimizer]
   implied_:
     meaning: pre-kickoff betting-market or salary-implied expectation
     time_boundary: pre_kickoff
-    allowed_schemas: [core, features, projections, draftkings_contest, lineup_optimizer]
+    allowed_schemas: [silver, gold, projections, draftkings_contest, lineup_optimizer]
   realized_:
     meaning: post-game or post-contest realized ground-truth outcome (null when unplayed or unsettled)
     time_boundary: post_game
-    allowed_schemas: [features, draftkings_contest]
+    allowed_schemas: [gold, draftkings_contest]
   simulated_:
     meaning: Monte Carlo simulated draw value or distribution statistic across pre-lock slate trials
     time_boundary: pre_slate_lock
@@ -158,7 +199,7 @@ prefixes:
   target_:
     meaning: football pass-target stat only; never use as a post-game ML label prefix (use realized_*)
     time_boundary: mixed_fact
-    allowed_schemas: [core]
+    allowed_schemas: [silver]
 
 bare_homographs:
   - position
@@ -197,7 +238,7 @@ bare_homographs:
   - ceiling
 
 overloaded_columns:
-  core.game_depth_chart.depth_rank: weekly source holds depth_team (1-3) while snapshot source holds within-slot rank
+  silver.game_depth_chart.depth_rank: weekly source holds depth_team (1-3) while snapshot source holds within-slot rank
 
 forbidden_abbreviations:
   - pattern: dk
@@ -226,10 +267,10 @@ forbidden_abbreviations:
     description: Spell out fumble_recovery in full.
   - pattern: pfr_pass_pressured_pct
     canonical: pfr_pass_times_pressured_pct
-    description: Match core.player_game.pfr_pass_times_pressured_pct spelling.
+    description: Match silver.player_game.pfr_pass_times_pressured_pct spelling.
   - pattern: expected_total_touchdowns
     canonical: expected_total_touchdown
-    description: Match core.player_game.expected_total_touchdown spelling.
+    description: Match silver.player_game.expected_total_touchdown spelling.
   - pattern: rush_yac
     canonical: rush_yards_after_contact
     description: Avoid overloading receiving yac (yards after catch) with rushing yards after contact.
@@ -321,7 +362,7 @@ forbidden_abbreviations:
 
 time_boundary_rules:
   enforced_schemas:
-    - features
+    - gold
     - projections
     - simulation
     - lineup_optimizer
@@ -376,7 +417,7 @@ time_boundary_rules:
     - headshot_url
     - position
   post_kickoff_source_tables:
-    core.team_game:
+    silver.team_game:
       pre_kickoff_columns:
         - game_id
         - team
@@ -398,7 +439,7 @@ time_boundary_rules:
         - opponent_rest
         - div_game
         - surface
-    core.player_game:
+    silver.player_game:
       pre_kickoff_columns:
         - game_id
         - gsis_id
@@ -430,10 +471,10 @@ retired_terms:
     replacement: data/set_aside
     reason: Quarantined rows live under set_aside.
   - pattern: 'pipeline\.py'
-    replacement: nfl_lake/ingest.py
+    replacement: nfl_lake/bronze/batch/ingest.py
     reason: Removed module name.
   - pattern: '\bnfl_lake\.pipeline\b'
-    replacement: nfl_lake.ingest
+    replacement: nfl_lake.bronze.batch.ingest
     reason: Removed module import path.
   - pattern: 'from \.pipeline\b'
     replacement: from .ingest
@@ -471,31 +512,56 @@ retired_terms:
 
 python_audit:
   infrastructure_modules:
-    - catalog
-    - changes
-    - checks
+    - __init__
+    - __main__
     - cli
-    - contract
-    - core
-    - features
-    - ingest
-    - projections
-    - query
-    - source
-    - sql
-    - store
-    - vocabulary
+    - bronze.__init__
+    - bronze.batch.__init__
+    - bronze.batch.catalog
+    - bronze.batch.contract
+    - bronze.batch.ingest
+    - bronze.batch.source
+    - bronze.streams.__init__
+    - bronze.streams.cadence
+    - bronze.streams.compact
+    - bronze.streams.config
+    - bronze.streams.drift
+    - bronze.streams.runner
+    - bronze.streams.spool
+    - bronze.streams.transport
+    - bronze.streams.sources.__init__
+    - bronze.streams.sources.base
+    - bronze.streams.sources.bovada
+    - bronze.streams.sources.kalshi
+    - bronze.streams.sources.polymarket
+    - platform.__init__
+    - platform.changes
+    - platform.migrate
+    - platform.query
+    - platform.sql
+    - platform.store
+    - platform.vocabulary
+    - silver.__init__
+    - silver.markets.__init__
+    - silver.nfl.__init__
+    - silver.nfl.checks
+    - silver.nfl.core
+    - gold.__init__
+    - gold.features.__init__
+    - gold.features.builder
+    - gold.projections.__init__
+    - gold.projections.builder
   module_contexts:
-    draftkings: draftkings_contest
+    platform.draftkings: draftkings_contest
 
 known_baseline:
   homographs:
-    - core.game_depth_chart.depth_rank
+    - silver.game_depth_chart.depth_rank
   bare_homographs:
-    - core.depth_chart_week.position
-    - core.game.result
-    - core.game.total
-    - core.player.status
+    - silver.depth_chart_week.position
+    - silver.game.result
+    - silver.game.total
+    - silver.player.status
   abbreviation_drift: []
   type_drift:
     - jersey_number
@@ -506,5 +572,5 @@ known_baseline:
   time_boundary_violations: []
   retired_terms: []
   code_fields:
-    - draftkings.YardageBonus.points
-    - draftkings.PointsAllowedBracket.points
+    - platform.draftkings.YardageBonus.points
+    - platform.draftkings.PointsAllowedBracket.points

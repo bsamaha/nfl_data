@@ -1,1 +1,1 @@
-"""Ingest of nflverse and ffverse release files into a local lake, with a contract per dataset."""
+"""NFL-only Bronze / Silver / Gold Medallion data lake for nflverse, ffopportunity, and market streams."""

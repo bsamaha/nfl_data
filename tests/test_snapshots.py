@@ -13,20 +13,22 @@ import pytest
 import yaml
 from conftest import IngestedLake, filler, words
 
-from nfl_lake.catalog import load_catalog
-from nfl_lake.core import build_core_tables
-from nfl_lake.ingest import run_update
-from nfl_lake.query import connect_lake, run_read_only_query
-from nfl_lake.source import LocalFolderSource
-from nfl_lake.store import (
+from nfl_lake.bronze.batch.catalog import load_catalog
+from nfl_lake.bronze.batch.ingest import run_update
+from nfl_lake.bronze.batch.source import LocalFolderSource
+from nfl_lake.platform.query import connect_lake, run_read_only_query
+from nfl_lake.platform.store import (
     LakeStore,
+    SnapshotFileEntry,
     SnapshotRecord,
+    compute_file_sha256,
     create_snapshot,
     list_snapshots,
     snapshot_store,
     validate_snapshot_id,
     verify_snapshot,
 )
+from nfl_lake.silver.nfl.core import build_core_tables
 
 GAME_1 = "2025_01_KC_OAK"
 GAME_2 = "2025_22_LAR_BUF"
@@ -702,17 +704,19 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(mirrored_lake
     snapshots = lake.list_snapshots().records
     assert len(snapshots) == 2
     baseline_record = next(item for item in snapshots if item.snapshot_id == "baseline")
+    assert baseline_record.snapshot_format == "medallion_lean"
     assert baseline_record.note == "pre-mutation baseline"
     assert baseline_record.core_run_id is not None
     assert baseline_record.file_count == len(baseline_record.files)
+    assert baseline_record.bronze_clean_checksums
+    assert baseline_record.bronze_set_aside_checksums
+    assert not (lake_root / "snapshots" / "baseline" / "bronze").exists()
     assert not (lake_root / "snapshots" / "baseline" / "raw").exists()
     assert_snapshot_files_writable(lake.snapshot_dir("baseline"))
 
     queries_by_format = (
-        ("json", "SELECT game_id, stadium FROM core.game ORDER BY game_id"),
-        ("csv", "SELECT game_id, play_id, epa FROM core.play ORDER BY game_id, play_id"),
-        ("table", "SELECT count(*) AS ep_count FROM clean.expected_fantasy_points_week"),
-        ("json", "SELECT count(*) AS sa_count FROM set_aside.expected_fantasy_points_week"),
+        ("json", "SELECT game_id, stadium FROM silver.game ORDER BY game_id"),
+        ("csv", "SELECT game_id, play_id, epa FROM silver.play ORDER BY game_id, play_id"),
     )
     baseline_query_outputs = []
     for output_format, sql in queries_by_format:
@@ -720,24 +724,22 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(mirrored_lake
         assert code == 0 and q_err == "", q_err
         baseline_query_outputs.append(q_out)
 
-    baseline_profiles = []
-    for table_name in ("core.play", "clean.expected_fantasy_points_week", "set_aside.expected_fantasy_points_week"):
-        code, p_out, p_err = run_cli(lake_root, "profile", table_name, "--snapshot", "baseline", "--format", "json")
-        assert code == 0 and p_err == "", p_err
-        baseline_profiles.append(p_out)
+    code, p_out, p_err = run_cli(lake_root, "profile", "silver.play", "--snapshot", "baseline", "--format", "json")
+    assert code == 0 and p_err == "", p_err
+    baseline_profile = p_out
 
     with connect_lake(lake_root, snapshot="baseline") as conn:
         baseline_direct = run_read_only_query(
             conn,
             "SELECT g.stadium, count(*) AS plays, avg(p.epa) AS avg_epa "
-            "FROM core.game AS g JOIN core.play AS p USING (game_id) "
+            "FROM silver.game AS g JOIN silver.play AS p USING (game_id) "
             "GROUP BY g.stadium ORDER BY g.stadium",
         )
 
     mutate_upstream_mirror(upstream_dir)
-    code, _, err = run_cli(lake_root, "update", "--catalog", str(catalog_path), source_dir=upstream_dir)
+    code, _, err = run_cli(lake_root, "bronze", "ingest", "--catalog", str(catalog_path), source_dir=upstream_dir)
     assert code == 0, err
-    code, _, err = run_cli(lake_root, "build-core")
+    code, _, err = run_cli(lake_root, "silver", "build", "nfl")
     assert code == 0, err
 
     live_query_outputs = []
@@ -748,25 +750,30 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(mirrored_lake
 
     assert live_query_outputs != baseline_query_outputs
     assert json.loads(live_query_outputs[0])[0]["stadium"] == "Mutated Stadium"
-    assert json.loads(live_query_outputs[3]) == [{"sa_count": 2}]
+    code, live_sa_out, live_sa_err = run_cli(
+        lake_root,
+        "query",
+        "SELECT count(*) AS sa_count FROM bronze_nflverse_set_aside.expected_fantasy_points_week",
+        "--format",
+        "json",
+    )
+    assert code == 0 and live_sa_err == ""
+    assert json.loads(live_sa_out) == [{"sa_count": 2}]
 
     for index, (output_format, sql) in enumerate(queries_by_format):
         code, q_out, q_err = run_cli(lake_root, "query", sql, "--snapshot", "baseline", "--format", output_format)
         assert code == 0 and q_err == "", q_err
         assert q_out == baseline_query_outputs[index]
 
-    for index, table_name in enumerate(
-        ("core.play", "clean.expected_fantasy_points_week", "set_aside.expected_fantasy_points_week")
-    ):
-        code, p_out, p_err = run_cli(lake_root, "profile", table_name, "--snapshot", "baseline", "--format", "json")
-        assert code == 0 and p_err == "", p_err
-        assert p_out == baseline_profiles[index]
+    code, p_out, p_err = run_cli(lake_root, "profile", "silver.play", "--snapshot", "baseline", "--format", "json")
+    assert code == 0 and p_err == "", p_err
+    assert p_out == baseline_profile
 
     with connect_lake(lake_root, snapshot="baseline") as conn:
         after_direct = run_read_only_query(
             conn,
             "SELECT g.stadium, count(*) AS plays, avg(p.epa) AS avg_epa "
-            "FROM core.game AS g JOIN core.play AS p USING (game_id) "
+            "FROM silver.game AS g JOIN silver.play AS p USING (game_id) "
             "GROUP BY g.stadium ORDER BY g.stadium",
         )
         assert after_direct == baseline_direct
@@ -782,10 +789,14 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(mirrored_lake
     for verify_args in (
         ("verify", "--catalog", str(catalog_path), "--snapshot", "baseline"),
         ("verify", "--catalog", str(catalog_path), "--snapshot", "baseline", "--deep"),
-        ("verify", "--catalog", str(catalog_path), "--snapshot", "baseline", "--datasets", "schedules"),
     ):
         code, _, v_err = run_cli(lake_root, *verify_args)
         assert code == 0, v_err
+
+    code, _, ds_err = run_cli(
+        lake_root, "verify", "--catalog", str(catalog_path), "--snapshot", "baseline", "--datasets", "schedules"
+    )
+    assert code == 1 and "ERROR" in ds_err
 
 
 def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_bad_manifests(
@@ -800,10 +811,9 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
     assert lake.verify_snapshot("target").valid
 
     tamper_targets = [
-        snap_dir / "core" / "game.parquet",
-        snap_dir / "clean" / "schedules" / "games.parquet",
-        snap_dir / "set_aside" / "expected_fantasy_points_week" / "ep_weekly_2025.parquet",
+        snap_dir / "silver" / "nfl" / "game.parquet",
         snap_dir / "manifest" / "core_state.json",
+        snap_dir / "manifest" / "ingest_manifest.json",
     ]
     for target_file in tamper_targets:
         original_bytes = target_file.read_bytes()
@@ -824,7 +834,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
 
     assert verify_snapshot(lake, "target").valid
 
-    deleted_target = snap_dir / "core" / "player.parquet"
+    deleted_target = snap_dir / "silver" / "nfl" / "player.parquet"
     deleted_bytes = deleted_target.read_bytes()
     deleted_target.unlink()
     try:
@@ -834,7 +844,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
     finally:
         deleted_target.write_bytes(deleted_bytes)
 
-    extra_file = snap_dir / "core" / "rogue.parquet"
+    extra_file = snap_dir / "silver" / "nfl" / "rogue.parquet"
     extra_file.write_bytes(b"rogue")
     try:
         assert not verify_snapshot(lake, "target").valid
@@ -878,20 +888,22 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
         assert not verify_snapshot(lake, "target").valid
 
         base_manifest = json.loads(original_manifest)
-        clean_entry = next(entry for entry in base_manifest["files"] if entry["relative_path"].startswith("clean/"))
-        core_game_entry = next(
-            entry for entry in base_manifest["files"] if entry["relative_path"] == "core/game.parquet"
+        manifest_entry = next(
+            entry for entry in base_manifest["files"] if entry["relative_path"] == "manifest/ingest_manifest.json"
         )
-        clean_rel = clean_entry["relative_path"]
-        clean_dir_prefix, clean_leaf = clean_rel.split("/", 1)
+        core_game_entry = next(
+            entry for entry in base_manifest["files"] if entry["relative_path"] == "silver/nfl/game.parquet"
+        )
+        manifest_rel = manifest_entry["relative_path"]
+        manifest_dir_prefix, manifest_leaf = manifest_rel.split("/", 1)
         duplicate_alias_paths = (
-            f"{clean_dir_prefix}/./{clean_leaf}",
-            f"{clean_dir_prefix}//{clean_leaf}",
-            f"{clean_rel}/",
-            "CORE/game.parquet",
+            f"{manifest_dir_prefix}/./{manifest_leaf}",
+            f"{manifest_dir_prefix}//{manifest_leaf}",
+            f"{manifest_rel}/",
+            "SILVER/nfl/game.parquet",
         )
         for alias_path in duplicate_alias_paths:
-            base_entry = core_game_entry if alias_path == "CORE/game.parquet" else clean_entry
+            base_entry = core_game_entry if alias_path == "SILVER/nfl/game.parquet" else manifest_entry
             mutated = json.loads(original_manifest)
             mutated["files"].append(
                 {
@@ -908,8 +920,8 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
             assert code == 1 and "ERROR" in err and "Traceback" not in err
 
         for replacement_path, target_rel in (
-            ("CORE/game.parquet", "core/game.parquet"),
-            (f"{clean_rel}/", clean_rel),
+            ("SILVER/nfl/game.parquet", "silver/nfl/game.parquet"),
+            (f"{manifest_rel}/", manifest_rel),
         ):
             mutated = json.loads(original_manifest)
             for item in mutated["files"]:
@@ -965,7 +977,7 @@ def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(m
 
     lake = LakeStore(lake_root)
     with connect_lake(lake_root, snapshot="target") as conn:
-        assert run_read_only_query(conn, "SELECT count(*) FROM core.game").rows == ((2,),)
+        assert run_read_only_query(conn, "SELECT count(*) FROM silver.game").rows == ((2,),)
     assert lake.snapshot_store("target").read_only is True
 
     manifest_path = lake.snapshot_dir("target") / "snapshot.json"
@@ -981,7 +993,7 @@ def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(m
     assert list(list_snapshots(lake).unreadable) == ["target"]
     for cmd in (
         ("query", "SELECT 1", "--snapshot", "target"),
-        ("profile", "core.game", "--snapshot", "target"),
+        ("profile", "silver.game", "--snapshot", "target"),
         ("snapshot", "verify", "target"),
         ("snapshot", "list"),
     ):
@@ -1091,7 +1103,7 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
             ("snapshot", "verify", bad_id),
             ("verify", "--catalog", str(catalog_path), "--snapshot", bad_id),
             ("query", "SELECT 1", "--snapshot", bad_id),
-            ("profile", "core.game", "--snapshot", bad_id),
+            ("profile", "silver.game", "--snapshot", bad_id),
         ):
             code, _, err = run_cli(lake_root, *cli_cmd)
             assert code == 1 and "ERROR" in err and "Traceback" not in err
@@ -1105,7 +1117,7 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
         ("snapshot", "verify", "missing"),
         ("verify", "--catalog", str(catalog_path), "--snapshot", "missing"),
         ("query", "SELECT 1", "--snapshot", "missing"),
-        ("profile", "core.game", "--snapshot", "missing"),
+        ("profile", "silver.game", "--snapshot", "missing"),
     ):
         code, _, err = run_cli(lake_root, *cli_cmd)
         assert code == 1 and "ERROR" in err and "Traceback" not in err
@@ -1184,7 +1196,12 @@ def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_an
         sa_file.write_bytes(clean_bytes)
 
     stale_core_state = custom_core_state.model_copy(
-        update={"clean_inputs": {**custom_core_state.clean_inputs, "clean/schedules/games.parquet": "f" * 64}}
+        update={
+            "clean_inputs": {
+                **custom_core_state.clean_inputs,
+                "bronze/nflverse/clean/schedules/games.parquet": "f" * 64,
+            }
+        }
     )
     lake.save_core_state(stale_core_state)
     with pytest.raises(ValueError):
@@ -1204,3 +1221,66 @@ def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_an
     run_end = lines[1].index(created.core_run_id) + len(created.core_run_id)
     assert lines[1][run_end:].startswith("  ")
     assert lines[1].endswith("snapshot_note")
+
+
+def test_legacy_full_snapshot_with_bronze_on_disk_verifies_datasets_and_queries(mirrored_lake: IngestedLake, run_cli):
+    import shutil
+
+    lake_root, catalog_path = mirrored_lake.lake.root_dir, mirrored_lake.catalog_path
+    lake = LakeStore(lake_root)
+    snap_dir = lake.snapshots_dir / "legacy_full_v1"
+    shutil.copytree(lake.bronze_nflverse_dir, snap_dir / "bronze" / "nflverse")
+    shutil.copytree(lake.silver_dir, snap_dir / "silver")
+    (snap_dir / "manifest").mkdir(parents=True, exist_ok=True)
+    for manifest_name in ("ingest_manifest.json", "core_state.json", "quality_report.json"):
+        src_manifest = lake.manifest_dir / manifest_name
+        if src_manifest.is_file():
+            shutil.copyfile(src_manifest, snap_dir / "manifest" / manifest_name)
+
+    entries = [
+        SnapshotFileEntry(
+            relative_path=path.relative_to(snap_dir).as_posix(),
+            size_bytes=path.stat().st_size,
+            sha256=compute_file_sha256(path),
+        )
+        for path in sorted(snap_dir.rglob("*"))
+        if path.is_file()
+    ]
+    core_state = lake.load_core_state()
+    assert core_state is not None
+    record = SnapshotRecord(
+        snapshot_id="legacy_full_v1",
+        created_at="2026-01-01T00:00:00Z",
+        snapshot_format="legacy_full",
+        core_run_id=core_state.run_id,
+        core_built_at=core_state.built_at,
+        code_sha256=core_state.code_sha256,
+        bronze_clean_checksums={
+            path: sha for path, sha in core_state.clean_inputs.items() if path.startswith("bronze/nflverse/clean/")
+        },
+        file_count=len(entries),
+        total_bytes=sum(entry.size_bytes for entry in entries),
+        files=entries,
+    )
+    (snap_dir / "snapshot.json").write_text(record.model_dump_json(indent=1), encoding="utf-8")
+
+    assert verify_snapshot(lake, "legacy_full_v1").valid
+    for verify_args in (
+        ("verify", "--catalog", str(catalog_path), "--snapshot", "legacy_full_v1"),
+        ("verify", "--catalog", str(catalog_path), "--snapshot", "legacy_full_v1", "--deep"),
+        ("verify", "--catalog", str(catalog_path), "--snapshot", "legacy_full_v1", "--datasets", "schedules"),
+    ):
+        code, _, err = run_cli(lake_root, *verify_args)
+        assert code == 0, (verify_args, err)
+
+    code, out, err = run_cli(
+        lake_root,
+        "query",
+        "SELECT count(*) AS n FROM bronze_nflverse.expected_fantasy_points_week",
+        "--snapshot",
+        "legacy_full_v1",
+        "--format",
+        "json",
+    )
+    assert code == 0 and err == ""
+    assert json.loads(out)[0]["n"] > 0

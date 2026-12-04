@@ -10,7 +10,7 @@ import polars as pl
 import pytest
 from conftest import CliResult, LeagueBuild
 
-from nfl_lake.projections import (
+from nfl_lake.gold.projections.builder import (
     MODEL_ID,
     PROJECTION_MIN_SEASON,
     PROJECTION_TABLE_NAMES,
@@ -21,9 +21,9 @@ from nfl_lake.projections import (
     run_walk_forward_projection_model,
     verify_projection_tables,
 )
-from nfl_lake.query import connect_lake, profile_table, run_read_only_query
-from nfl_lake.store import compute_file_sha256, recover_interrupted_projections_publish
-from nfl_lake.vocabulary import audit_lake_vocabulary
+from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
+from nfl_lake.platform.store import compute_file_sha256, recover_interrupted_projections_publish
+from nfl_lake.platform.vocabulary import audit_lake_vocabulary
 
 
 def _failed_check_names(error: ProjectionsBuildFailed) -> set[str]:
@@ -46,7 +46,7 @@ def test_build_projections_dry_run_publish_determinism_and_vocabulary(league_bui
     assert summary.report.passed
     assert set(summary.row_counts_by_table) == set(PROJECTION_TABLE_NAMES)
     assert lake.projections_dir.is_dir()
-    assert not lake.staging_dir.exists()
+    assert not list(lake.staging_dir.iterdir())
     assert not lake.projections_backup_dir.exists()
 
     state = lake.load_projections_state()
@@ -100,7 +100,7 @@ def test_build_projections_dry_run_publish_determinism_and_vocabulary(league_bui
     assert len(unplayed_rows) > 0
     assert unplayed_rows.filter(pl.col("projected_draftkings_offense_points") > 0.0).height > 0
 
-    vocab_report = audit_lake_vocabulary(lake.root_dir, schemas=("features", "projections"))
+    vocab_report = audit_lake_vocabulary(lake.root_dir, schemas=("gold",))
     assert vocab_report.passed
     assert vocab_report.findings == ()
     assert vocab_report.unexpected == ()
@@ -493,7 +493,7 @@ def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
     copy = league_build.copy_to(tmp_path)
     lake = copy.lake
 
-    res: CliResult = run_cli(lake.root_dir, "build-projections")
+    res: CliResult = run_cli(lake.root_dir, "gold", "build", "projections")
     assert res.exit_code == 0
 
     status_res: CliResult = run_cli(lake.root_dir, "status", *copy.catalog_option)
@@ -510,12 +510,12 @@ def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
     with connect_lake(lake.root_dir) as conn:
         query_result = run_read_only_query(
             conn,
-            "SELECT count(*) AS n, min(season) AS min_s FROM projections.player_game_projections",
+            "SELECT count(*) AS n, min(season) AS min_s FROM gold.player_game_projections",
         )
         assert int(query_result.rows[0][0]) > 0
         assert int(query_result.rows[0][1]) >= PROJECTION_MIN_SEASON
-        profile_result = profile_table(conn, "projections.team_game_projections", ["projected_draftkings_dst_points"])
-        assert profile_result.table == "projections.team_game_projections"
+        profile_result = profile_table(conn, "gold.team_game_projections", ["projected_draftkings_dst_points"])
+        assert profile_result.table == "gold.team_game_projections"
         assert len(profile_result.entries) >= 1
 
     snap_res: CliResult = run_cli(lake.root_dir, "snapshot", "create", "--name", "proj_snap_v1")
@@ -527,7 +527,7 @@ def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
         "query",
         "--snapshot",
         "proj_snap_v1",
-        "SELECT count(*) FROM projections.team_game_projections",
+        "SELECT count(*) FROM gold.team_game_projections",
     )
     assert snap_query.exit_code == 0
 

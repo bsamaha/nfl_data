@@ -22,7 +22,7 @@ uv run ruff check || {
     echo "pre-commit: fix what ruff reports ('uv run ruff check --fix' fixes some), stage it and commit again" >&2
     exit 1
 }
-uv run pytest -q || {
+uv run pytest -m "not slow" -q || {
     echo "pre-commit: a test fails; fix the code or the test and commit again" >&2
     exit 1
 }

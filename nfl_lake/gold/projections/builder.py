@@ -1,18 +1,18 @@
-"""Build strictly point-in-time, walk-forward DraftKings Classic projection tables into `data/projections/`.
+"""Build strictly point-in-time, walk-forward DraftKings Classic projection tables into `data/gold/projections/`.
 
-Tables built solely from `data/features/` (`team_game_features.parquet`, `player_game_features.parquet`), with the
-checksum of `catalog/draftkings.yml` recorded in `manifest/projections_state.json` for invalidation:
+Tables built solely from `data/gold/features/` (`team_game_features.parquet`, `player_game_features.parquet`), with
+the checksum of `catalog/draftkings.yml` recorded in `manifest/projections_state.json` for invalidation:
 - `team_game_projections.parquet`    key: game_id, team (2018+ played games and unplayed next-game rows; Classic DST
   projections, quantiles, and Vegas-reconciled team skill totals)
 - `player_game_projections.parquet`  key: game_id, gsis_id (2018+ played games and unplayed next-game rows; two-stage
   participation probability, conditional expected DraftKings offense points, Vegas-reconciled mean, and mixture
   quantiles for QB, RB, WR, and TE candidates)
 
-Every table is built into `_staging/<run_id>/projections/` first and verified against publish-time checks (including
-before-kickoff rebuilds on cut copies of `data/features/` and an out-of-sample walk-forward gate against a trailing
-baseline). Only if every `error` check passes is that folder published, by two renames (`projections/` to
-`_projections_backup/`, then the staged folder to `projections/`), and recorded in `manifest/projections_state.json`
-and `manifest/projections_quality_report.json`.
+Every table is built into `_staging/<run_id>/gold_projections/` first and verified against publish-time checks
+(including before-kickoff rebuilds on cut copies of `data/gold/features/` and an out-of-sample walk-forward gate
+against a trailing baseline). Only if every `error` check passes is that folder published, by two renames
+(`gold/projections/` to `_gold_projections_backup/`, then the staged folder to `gold/projections/`), and recorded in
+`manifest/projections_state.json` and `manifest/projections_quality_report.json`.
 """
 
 from __future__ import annotations
@@ -31,9 +31,23 @@ import duckdb
 import numpy as np
 import polars as pl
 
-from .changes import SAME_FLOAT_TOLERANCE, floats_differ_sql, format_table_change
-from .checks import DataCheck, format_check_outcome, run_checks
-from .core import (
+from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql, format_table_change
+from nfl_lake.platform.draftkings import DEFAULT_DRAFTKINGS_PATH
+from nfl_lake.platform.sql import open_utc_duckdb, quote_name, sql_path
+from nfl_lake.platform.store import (
+    LakeStore,
+    ProjectionsState,
+    compute_file_sha256,
+    format_utc_iso,
+    hash_projections_code,
+    list_changed_features_inputs,
+    recover_interrupted_projections_publish,
+    recovery_restores_recorded_features,
+    recovery_restores_recorded_projections,
+    utc_now,
+)
+from nfl_lake.silver.nfl.checks import DataCheck, format_check_outcome, run_checks
+from nfl_lake.silver.nfl.core import (
     BuildFailed,
     BuildSummary,
     TableSpec,
@@ -45,20 +59,6 @@ from .core import (
     record_tables,
     verify_layer_files,
     verify_layer_rows,
-)
-from .draftkings import DEFAULT_DRAFTKINGS_PATH
-from .sql import open_utc_duckdb, quote_name, sql_path
-from .store import (
-    LakeStore,
-    ProjectionsState,
-    compute_file_sha256,
-    format_utc_iso,
-    hash_projections_code,
-    list_changed_features_inputs,
-    recover_interrupted_projections_publish,
-    recovery_restores_recorded_features,
-    recovery_restores_recorded_projections,
-    utc_now,
 )
 
 logger = logging.getLogger("nfl_lake")
@@ -312,7 +312,7 @@ ProjectionModelRunner = Callable[[Path, Path, str, str], dict[str, int]]
 
 
 class ProjectionsBuildFailed(BuildFailed):
-    layer = "projections"
+    layer = "gold/projections"
 
 
 def _col_float(df: pl.DataFrame, name: str, fill: float | None = None) -> np.ndarray:
@@ -1013,27 +1013,28 @@ def _deterministic_projection_run_id(
 def _find_features_input_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
     if after_recovery and recovery_restores_recorded_features(lake):
         return None
-    if not lake.features_dir.exists() and lake.features_backup_dir.exists():
-        return "an interrupted features swap needs recovery"
+    if not lake.gold_features_dir.exists() and lake.gold_features_backup_dir.exists():
+        return "an interrupted gold/features swap needs recovery"
     try:
         features_state = lake.load_features_state()
     except ValueError:
         return "manifest/features_state.json is damaged"
     if features_state is None:
-        if lake.features_dir.exists() and any(lake.features_dir.rglob("*.parquet")):
-            return "features/ holds files not recorded in manifest/features_state.json"
+        if lake.gold_features_dir.exists() and any(lake.gold_features_dir.rglob("*.parquet")):
+            return "gold/features/ holds files not recorded in manifest/features_state.json"
         return None
     expected_root_files = {
-        lake.relative_posix_path(lake.features_dir / f"{table_name}.parquet") for table_name in _FEATURES_TABLES_READ
+        lake.relative_posix_path(lake.gold_features_dir / f"{table_name}.parquet")
+        for table_name in _FEATURES_TABLES_READ
     }
-    if lake.features_dir.exists():
-        for root_parquet in sorted(lake.features_dir.glob("*.parquet")):
+    if lake.gold_features_dir.exists():
+        for root_parquet in sorted(lake.gold_features_dir.glob("*.parquet")):
             if lake.relative_posix_path(root_parquet) not in expected_root_files:
-                return f"untracked file features/{root_parquet.name}"
+                return f"untracked file gold/features/{root_parquet.name}"
     for table_name in _FEATURES_TABLES_READ:
         record = features_state.tables.get(table_name)
         if record is None or not record.files:
-            return f"features/{table_name} is missing from features_state.json"
+            return f"gold/features/{table_name} is missing from features_state.json"
         for rel_path, expected_sha in sorted(record.files.items()):
             try:
                 actual_sha = compute_file_sha256(lake.root_dir / rel_path)
@@ -1047,10 +1048,15 @@ def _find_features_input_damage(lake: LakeStore, *, after_recovery: bool = False
 def _hash_features_inputs(lake: LakeStore) -> dict[str, str]:
     inputs: dict[str, str] = {}
     for table_name in _FEATURES_TABLES_READ:
-        path = lake.features_dir / f"{table_name}.parquet"
+        path = lake.gold_features_dir / f"{table_name}.parquet"
         if not path.is_file():
             raise ProjectionsBuildFailed(
-                [f"missing feature table needed for projections: {lake.relative_posix_path(path)}; run build-features"]
+                [
+                    (
+                        f"missing feature table needed for projections: {lake.relative_posix_path(path)}; "
+                        "run gold build features"
+                    )
+                ]
             )
         inputs[lake.relative_posix_path(path)] = compute_file_sha256(path)
     return inputs
@@ -1186,7 +1192,7 @@ def build_projection_validation_checks(
     *,
     rebuilt_before_kickoff: Sequence[tuple[str, Path, int, int]] = (),
 ) -> list[DataCheck]:
-    """Return every publish-time and `verify` check for `data/projections/`."""
+    """Return every publish-time and `verify` check for `data/gold/projections/`."""
     team_proj = sql_path(projections_dir / "team_game_projections.parquet")
     player_proj = sql_path(projections_dir / "player_game_projections.parquet")
     team_feat = sql_path(features_dir / "team_game_features.parquet")
@@ -1605,7 +1611,7 @@ def build_projection_validation_checks(
                 name="projections_known_before_kickoff",
                 severity="error",
                 description=(
-                    f"Rebuilt from copies of data/features/ cut before the earliest kickoff of {weeks_desc} "
+                    f"Rebuilt from copies of data/gold/features/ cut before the earliest kickoff of {weeks_desc} "
                     "(later weeks dropped; each cut week's is_played set false and realized_* / in_player_game nulled), "
                     "every row of each cut week and every earlier week matches this build bit for bit on every column "
                     "except projection_run_id"
@@ -1624,36 +1630,42 @@ def projections_was_built_by_this_code(projections_state: ProjectionsState) -> b
 
 
 def find_projections_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
-    """Return a short reason when `data/projections/` does not match `projections_state.json`, or None when intact."""
+    """Return a short reason when `data/gold/projections/` does not match `projections_state.json`, or None when intact."""
     if after_recovery and recovery_restores_recorded_projections(lake):
         return None
     damage = find_layer_damage(
-        lake, PROJECTION_TABLE_SPECS, lake.projections_dir, lake.projections_backup_dir, lake.load_projections_state
+        lake,
+        PROJECTION_TABLE_SPECS,
+        lake.gold_projections_dir,
+        lake.gold_projections_backup_dir,
+        lake.load_projections_state,
+        layer_label="gold/projections",
+        state_filename="projections_state.json",
     )
     if (
         damage is None
         and lake.load_projections_state() is None
-        and lake.projections_dir.exists()
-        and any(lake.projections_dir.rglob("*.parquet"))
+        and lake.gold_projections_dir.exists()
+        and any(lake.gold_projections_dir.rglob("*.parquet"))
     ):
-        return "projections/ holds files not recorded in manifest/projections_state.json"
+        return "gold/projections/ holds files not recorded in manifest/projections_state.json"
     return damage
 
 
 def projections_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
-    """Return a short reason why `data/projections/` needs rebuilding, or None when intact and current."""
+    """Return a short reason why `data/gold/projections/` needs rebuilding, or None when intact and current."""
     damage = find_projections_damage(lake, after_recovery=after_recovery)
     if damage is not None:
         return damage
     projections_state = lake.load_projections_state()
     if projections_state is None:
-        return "projection tables have not been built yet"
+        return "gold/projections tables have not been built yet"
     features_needs_repair = _find_features_input_damage(lake, after_recovery=after_recovery) is not None
     changed_features = [] if features_needs_repair else list_changed_features_inputs(lake, projections_state)
     if changed_features:
         return f"{len(changed_features)} feature input file(s) changed"
     if not projections_was_built_by_this_code(projections_state):
-        return "projections was built by other nfl_lake code or DraftKings rules"
+        return "gold/projections was built by other nfl_lake code or DraftKings rules"
     return None
 
 
@@ -1668,24 +1680,35 @@ def build_projection_tables(
     build_started = time.monotonic()
     started_at = utc_now()
     run_id = f"proj_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
-    staged_projections_dir = lake.staging_dir / run_id / "projections"
+    run_staging_dir = lake.staging_dir / run_id
+    staged_projections_dir = run_staging_dir / "gold_projections"
 
-    with lake.acquire_lock():
+    with lake.acquire_lock("gold_projections"):
         if not dry_run:
             recover_interrupted_projections_publish(lake)
         features_damage = _find_features_input_damage(lake)
         if features_damage is not None:
             raise ProjectionsBuildFailed(
-                [f"data/features needs repair before building projections ({features_damage}); run build-features"]
+                [
+                    (
+                        f"data/gold/features needs repair before building projections ({features_damage}); "
+                        "run gold build features"
+                    )
+                ]
             )
         features_state = lake.load_features_state()
         if features_state is None:
             raise ProjectionsBuildFailed(
-                ["data/features has not been built yet (manifest/features_state.json is missing); run build-features"]
+                [
+                    (
+                        "data/gold/features has not been built yet (manifest/features_state.json is missing); "
+                        "run gold build features"
+                    )
+                ]
             )
         features_run_id = features_state.run_id
         published_state = lake.load_projections_state() if find_projections_damage(lake) is None else None
-        shutil.rmtree(lake.staging_dir, ignore_errors=True)
+        shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
             features_inputs = _hash_features_inputs(lake)
             draftkings_sha256 = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
@@ -1702,10 +1725,10 @@ def build_projection_tables(
             ) == (features_inputs, code_sha256, draftkings_sha256, model_id, np.__version__)
 
             try:
-                row_counts = model_runner(lake.features_dir, staged_projections_dir, projection_run_id, model_id)
+                row_counts = model_runner(lake.gold_features_dir, staged_projections_dir, projection_run_id, model_id)
                 rebuilt_before_kickoff = _rebuild_before_kickoffs(
-                    lake.features_dir,
-                    staged_projections_dir.parent,
+                    lake.gold_features_dir,
+                    run_staging_dir,
                     model_runner,
                     f"{projection_run_id}_cut",
                     model_id,
@@ -1717,7 +1740,7 @@ def build_projection_tables(
             try:
                 projection_checks = build_projection_validation_checks(
                     staged_projections_dir,
-                    lake.features_dir,
+                    lake.gold_features_dir,
                     connection,
                     rebuilt_before_kickoff=rebuilt_before_kickoff,
                 )
@@ -1734,15 +1757,22 @@ def build_projection_tables(
                     compare_with_published(
                         connection,
                         PROJECTION_TABLE_SPECS,
-                        lake.projections_dir,
+                        lake.gold_projections_dir,
                         staged_projections_dir,
                         float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
+                        layer_label="gold/projections",
                     )
                     if report.passed
                     else None
                 )
                 table_profiles = (
-                    profile_tables(connection, PROJECTION_TABLE_SPECS, staged_projections_dir, ProjectionsBuildFailed)
+                    profile_tables(
+                        connection,
+                        PROJECTION_TABLE_SPECS,
+                        staged_projections_dir,
+                        ProjectionsBuildFailed,
+                        layer_label="gold/projections",
+                    )
                     if report.passed
                     else None
                 )
@@ -1775,7 +1805,7 @@ def build_projection_tables(
                 model_id=model_id,
                 projection_run_id=projection_run_id,
                 tables=record_tables(
-                    lake, PROJECTION_TABLE_SPECS, staged_projections_dir, lake.projections_dir, row_counts
+                    lake, PROJECTION_TABLE_SPECS, staged_projections_dir, lake.gold_projections_dir, row_counts
                 ),
                 code_sha256=code_sha256,
                 numpy_version=np.__version__,
@@ -1783,28 +1813,32 @@ def build_projection_tables(
             quality_report = assemble_quality_report(run_id, report, table_profiles or {}, table_changes)
             publish_staged_tables(
                 staged_projections_dir,
-                lake.projections_dir,
-                lake.projections_backup_dir,
+                lake.gold_projections_dir,
+                lake.gold_projections_backup_dir,
                 lambda: lake.save_projections_state(projections_state),
                 lambda: lake.save_projections_quality_report(quality_report),
                 ProjectionsBuildFailed,
+                layer_label="gold/projections",
+                state_filename="projections_state.json",
             )
             logger.info("%s published projection tables in %.1fs", run_id, time.monotonic() - build_started)
             return BuildSummary(run_id, row_counts, report, published=True, changes=table_changes)
         finally:
-            shutil.rmtree(lake.staging_dir, ignore_errors=True)
+            shutil.rmtree(run_staging_dir, ignore_errors=True)
 
 
 def verify_projection_tables(lake: LakeStore, *, deep: bool = False, snapshot: bool = False) -> tuple[int, list[str]]:
-    """Verify published `data/projections/` tables against `projections_state.json`, `data/features/`, and checks."""
+    """Verify published `data/gold/projections/` tables against `projections_state.json`, `data/gold/features/`, and checks."""
     projections_state = lake.load_projections_state()
     checked_files, errors = verify_layer_files(
         lake,
         PROJECTION_TABLE_SPECS,
-        lake.projections_dir,
+        lake.gold_projections_dir,
         projections_state,
         deep=deep,
-        build_command="build-projections",
+        build_command="gold build projections",
+        layer_label="gold/projections",
+        state_filename="projections_state.json",
     )
     if errors or projections_state is None:
         return checked_files, errors
@@ -1812,27 +1846,32 @@ def verify_projection_tables(lake: LakeStore, *, deep: bool = False, snapshot: b
     connection = open_utc_duckdb()
     try:
         errors = verify_layer_rows(
-            connection, PROJECTION_TABLE_SPECS, lake.projections_dir, projections_state, "build-projections"
+            connection,
+            PROJECTION_TABLE_SPECS,
+            lake.gold_projections_dir,
+            projections_state,
+            "gold build projections",
+            layer_label="gold/projections",
         )
         if errors:
             return checked_files, errors
         changed_features = list_changed_features_inputs(lake, projections_state)
         if changed_features:
             built_from_earlier_features = (
-                f"projections was built at {projections_state.built_at} from an earlier features layer"
+                f"gold/projections was built at {projections_state.built_at} from an earlier gold/features layer"
             )
             return checked_files, [
-                f"{built_from_earlier_features}, such as {changed_features[0]}; run build-projections"
+                f"{built_from_earlier_features}, such as {changed_features[0]}; run gold build projections"
             ]
         if not snapshot and not projections_was_built_by_this_code(projections_state):
             built_by_other_code = (
-                f"projections was built at {projections_state.built_at} by other nfl_lake code or DraftKings rules "
+                f"gold/projections was built at {projections_state.built_at} by other nfl_lake code or DraftKings rules "
                 "than this checkout's"
             )
-            return checked_files, [f"{built_by_other_code}; run build-projections"]
+            return checked_files, [f"{built_by_other_code}; run gold build projections"]
         report = run_checks(
             connection,
-            build_projection_validation_checks(lake.projections_dir, lake.features_dir, connection),
+            build_projection_validation_checks(lake.gold_projections_dir, lake.gold_features_dir, connection),
         )
     finally:
         connection.close()

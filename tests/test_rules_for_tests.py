@@ -51,7 +51,7 @@ def find_broken_rules(source: str) -> list[tuple[int, str]]:
 def test_every_test_file_keeps_the_rules_for_tests():
     findings = [
         f"{test_path.name}:{line}: {finding}"
-        for test_path in sorted(Path(__file__).parent.glob("*.py"))
+        for test_path in sorted(Path(__file__).parent.rglob("*.py"))
         for line, finding in find_broken_rules(test_path.read_text(encoding="utf-8"))
     ]
     assert not findings, "\n" + "\n".join(findings)
@@ -63,7 +63,7 @@ from unittest import mock
 from nfl_lake.cli import _open_lake
 
 def test_update_says_so(monkeypatch, caplog, source):
-    monkeypatch.setattr("nfl_lake.ingest.run_update", fake_run)
+    monkeypatch.setattr("nfl_lake.bronze.batch.ingest.run_update", fake_run)
     with pytest.raises(ValueError, match="nothing to update"):
         run()
     assert "nothing was published" in result.stderr

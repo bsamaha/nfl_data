@@ -1,6 +1,6 @@
-# nflverse source inventory
+# NFL Medallion source inventory
 
-Checked on 21 Nov 2026 (week 11 of the 2026 season) against the public `nflverse/nflverse-data` releases: what each source provides, at what grain, with which key, and where it breaks. Counts of what the lake ingests were measured again on its clean layer of 29 Nov 2026, `data/clean/` after that day's update run (the 2026 season through the games of 27 Nov in week 12), and are as of then; other counts and dates are as of 21 Nov 2026, unless their sentence or section says otherwise.
+Checked on 21 Nov 2026 (week 11 of the 2026 season) against the public `nflverse/nflverse-data` releases: what each source provides, at what grain, with which key, and where it breaks. Counts of what the lake ingests were measured again on its clean layer of 29 Nov 2026, `data/bronze/nflverse/clean/` after that day's ingest run (the 2026 season through the games of 27 Nov in week 12), and are as of then; other counts and dates are as of 21 Nov 2026, unless their sentence or section says otherwise.
 
 ## How this was checked
 
@@ -13,7 +13,7 @@ The file listing comes from the GitHub releases API. Schemas come from the Parqu
 3. **`gsis_id` is the player key.** Snap counts and PFR advanced stats carry only a PFR ID. The weekly roster and `players.pfr_id` translate it, and `players` gives a few PFR IDs to the wrong player of the same name.
 4. **Two sources changed layout in 2025.** Depth charts became timestamped snapshots with no season or week. Injuries lost `date_modified`.
 5. **Participation is the only source that cannot be used in-season.** It has no 2026 file. FTN charting is published in-season and covers part of the same ground.
-6. **The upstream data is small.** On an empty lake, `update --dry-run` says how much the first run would fetch.
+6. **The upstream data is small.** On an empty lake, `bronze ingest --dry-run` says how much the first run would fetch.
 
 ## Datasets at a glance
 
@@ -135,7 +135,7 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Participation:** one row per play with formation, personnel, players on the field, coverage and pressure. Key `nflverse_game_id, play_id`, unique, and every game from 2016 to 2025 is covered. There is no 2026 file; the last update was February 2026, after the postseason.
 - **Personnel format changed in 2023.** Through 2022 the common value is `1 RB, 1 TE, 3 WR` and 24% of plays are null. From 2023 it is `1 C, 2 G, 1 QB, 1 RB, 2 T, 1 TE, 3 WR` and no plays are null, and special-teams plays have personnel too. `play_id` also changed from integer to double in 2023. The `play` table adds counts that read both formats alike (`offense_rb_count` and the rest).
 - **Other fields changed meaning in 2023.** `was_pressure` and `number_of_pass_rushers` are filled on run plays from 2023 and on dropbacks only before; `play` keeps `was_pressure`, `ftn_read_thrown` and the two coverage columns on `play_type = 'pass'` only, and `number_of_pass_rushers`, `time_to_throw` and `route` on dropbacks (`qb_dropback = 1`) only. `offense_formation` is `SHOTGUN`, `SINGLEBACK`, `I_FORM`, `EMPTY`, `PISTOL`, `JUMBO` or `WILDCAT` through 2022 and `SHOTGUN`, `UNDER CENTER` or `PISTOL` from 2023; `route` uses other words from 2023 too: `HITCH`, `IN` and `OUT` through 2022, and `HITCH/CURL`, `IN/DIG`, `QUICK OUT`, `DEEP OUT` and `SWING` among others from 2023. `play` passes both vocabularies through.
-- **FTN charting:** one row per play with play action, motion, screen, RPO, blitzers and similar flags. Key `nflverse_game_id, nflverse_play_id`, unique. Covers 2022–2026 and is published in-season; the 2026 file already had week 11. Upstream pulled 2026's week 1 from FTN as late as 52.5 days after kickoff, so `build-core` fails only on a game played more than 60 days ago that FTN still lacks (`docs/DATA_VERIFICATION.md` Section 2.20).
+- **FTN charting:** one row per play with play action, motion, screen, RPO, blitzers and similar flags. Key `nflverse_game_id, nflverse_play_id`, unique. Covers 2022–2026 and is published in-season; the 2026 file already had week 11. Upstream pulled 2026's week 1 from FTN as late as 52.5 days after kickoff, so `silver build nfl` fails only on a game played more than 60 days ago that FTN still lacks (`docs/DATA_VERIFICATION.md` Section 2.20).
 
 ### PFR advanced stats
 
@@ -203,9 +203,9 @@ Seasons compared across the other sources: 2015, 2019 and 2025. In 2019 the same
 - Season type is `REG` or `POST` in most sources, and the five-value `game_type` in schedules, rosters, injuries and snap counts.
 - Kickoff comes from the schedule in Eastern time. Convert it once and use it as the cutoff for every as-of join.
 
-## Core tables
+## Silver NFL tables (`data/silver/nfl/`)
 
-Built into `data/core/` by `python -m nfl_lake build-core`, gated by publish-time checks (`docs/DATA_VERIFICATION.md`). A published build records its check results, all-era (`null_rates`), 2016+ (`null_rates_since_2016`), and latest-season (`latest_season`, `null_rates_latest_season`) empty-value shares in selected columns (the last two only for a table with a `season` column, so not for `player` or `depth_chart_snapshot`), and what it changed in `data/manifest/quality_report.json`, which `python -m nfl_lake status` reads. Tables across `core`, `clean`, and `set_aside` can be queried and profiled via `connect_lake`, `python -m nfl_lake query`, and `python -m nfl_lake profile`, or pinned as immutable consumer snapshots via `python -m nfl_lake snapshot create|list|verify` and `--snapshot`:
+Built into `data/silver/nfl/` by `python -m nfl_lake silver build nfl`, gated by publish-time checks (`docs/DATA_VERIFICATION.md`). A published build records its check results, all-era (`null_rates`), 2016+ (`null_rates_since_2016`), and latest-season (`latest_season`, `null_rates_latest_season`) empty-value shares in selected columns (the last two only for a table with a `season` column, so not for `player` or `depth_chart_snapshot`), and what it changed in `data/manifest/quality_report.json`, which `python -m nfl_lake status` reads. Tables across `silver`, `gold`, `bronze_nflverse`, `bronze_nflverse_set_aside`, and `bronze_markets` can be queried and profiled via `connect_lake`, `python -m nfl_lake query`, and `python -m nfl_lake profile`, or pinned as immutable consumer snapshots via `python -m nfl_lake snapshot create|list|verify` and `--snapshot`:
 
 | Table | Key | Built from |
 |---|---|---|
@@ -223,14 +223,14 @@ In every core table, text has no spaces or line breaks around it and empty text 
 
 Week-based depth charts before 2016 were not measured, and weekly rosters before 2016 need a deduplication rule before they can be loaded. Decide whether they are worth it once the first features exist.
 
-## Feature tables
+## Gold feature tables (`data/gold/features/`)
 
-Built into `data/features/` by `python -m nfl_lake build-features` from `data/core/` (`2015` lookback buffer + `2016+` published rows) and `catalog/draftkings.yml`, gated by publish-time checks (`docs/DATA_VERIFICATION.md` Section 3.4) and recorded in `data/manifest/features_state.json` and `data/manifest/features_quality_report.json`. Among other rules, the checks hold each table to one row per key (`features_one_row_per_key`) and, when 18 or more teams have a next game, the rows of those games to fill every column but the outcomes, `report_status`, `practice_status` and the betting lines nearly as often as the played games of the same week numbers in earlier seasons (`features_next_games_filled_like_past_games`): on a share at most 10 points lower where the earlier games fill it on half their rows or more, and on at least half their share where they fill it on 5% to half of them, each less two standard errors of the next games' share, which is how far a share of that few rows moves by chance; `depth_source_kind`, which only the candidates on the game's depth chart have, on at least half its earlier share at each `classic_position`, with no such allowance; and some of each table's next-game rows must list `favored_by` or `total_line`. Exposed under the `features` schema in `connect_lake`, `query`, and `profile`, and frozen inside consumer snapshots when present:
+Built into `data/gold/features/` by `python -m nfl_lake gold build features` from `data/silver/nfl/` (`2015` lookback buffer + `2016+` published rows) and `catalog/draftkings.yml`, gated by publish-time checks (`docs/DATA_VERIFICATION.md` Section 3.4) and recorded in `data/manifest/features_state.json` and `data/manifest/features_quality_report.json`. Among other rules, the checks hold each table to one row per key (`features_one_row_per_key`) and, when 18 or more teams have a next game, the rows of those games to fill every column but the outcomes, `report_status`, `practice_status` and the betting lines nearly as often as the played games of the same week numbers in earlier seasons (`features_next_games_filled_like_past_games`): on a share at most 10 points lower where the earlier games fill it on half their rows or more, and on at least half their share where they fill it on 5% to half of them, each less two standard errors of the next games' share, which is how far a share of that few rows moves by chance; `depth_source_kind`, which only the candidates on the game's depth chart have, on at least half its earlier share at each `classic_position`, with no such allowance; and some of each table's next-game rows must list `favored_by` or `total_line`. Exposed under the `gold` schema in `connect_lake`, `query`, and `profile`, and frozen inside consumer snapshots when present:
 
 | Table | Key | Built from |
 |---|---|---|
-| `team_game_features.parquet` | `game_id, team` | Every played `2016+` game in `core.game`, and each game not yet played once both teams' weekly rosters for its week are in `player_week_availability`, so, as inferred from one week of roster files ([Rosters](#rosters)), only those of the week in progress (`2` rows per game): pre-kickoff venue (`is_neutral_site`, surface, and `roof_type`: the stadium's `dome`, `outdoors` or `retractable`, never whether a retractable roof was open or closed), rest, and Vegas market context, whether the team's injury report of that week gives game statuses yet (`injury_report_has_game_statuses`), pre-kickoff `projected_starting_qb_id` resolved from `game_depth_chart` and `player_week_availability` among the team's `player_game_features` candidates (`is_projected_qb_change` and trailing QB EPA/sack/INT rates), strict `ASOF` `< kickoff_utc` `l3`/`l8`/`season` team offense pace/pass-rate/red-zone/EPA/protection rates (no pressure rates until participation has a file for the current season), team defense/DST rates and positional (`QB`, `RB`, `WR`, `TE`; by `roster_position`, and by `snap_count_position` for `2015`, which has none) points and volume allowed, opponent offense vulnerability, and realized `realized_*` DST columns (`NULL` when `NOT is_played`) |
-| `player_game_features.parquet` | `game_id, gsis_id` | Every `2016+` pre-kickoff Classic skill candidate (`QB`, `RB`, `WR`, `TE`) of a game in `team_game_features` whose two teams' weekly rosters for its week are in `player_week_availability` (every played game's are) on the active roster (`player_week_availability.roster_status IN ('ACT', 'INA')` merged into `on_active_roster`, most often `53` players a team-week in 2016–2019, `54` in 2020 and `55` from 2021, measured on the core layer of 26 Nov 2026; a team-week whose roster lists `64` or more players `ACT` or `INA`, pulled before the cut to 53, takes none from it) or Offense `game_depth_chart` (unless that week's roster has him active on another team, and, outside 2016, unless it gives him another status; a 2016 depth-chart player with another status is a candidate with `on_active_roster` false unless he is ruled `Out`, and then has no row), at most one row per player a week: static bio (`age_years`, `seasons_since_rookie`, `draft_round`, `draft_pick`), availability and practice status (and the team's `injury_report_has_game_statuses`), depth-chart rank (`position_order_rank`: the chart's depth rank, then halfback before fullback, then prior `offense_snap_share_l8`) and the starters it gives (`is_listed_starter`: QB1, RB1, WR1–3 and TE1 among the players the chart lists), vacated `l4` teammate target/air-yards/carry/snap shares, strict `ASOF` `< kickoff_utc` `l1`/`l3`/`l8`/`season`/EWMA usage over the player's offensive games, red-zone/goal-line opportunities, expected fantasy points and the points over them (`player_game.total_fantasy_points_over_expected`, so both sides are ffopportunity's), Next Gen Stats, PFR efficiency, joined `team_game_features` team and opponent context, and realized `realized_*` Classic offense columns (`NULL` when `NOT is_played`, `0` when played and absent from `core.player_game`) |
+| `team_game_features.parquet` | `game_id, team` | Every played `2016+` game in `silver.game`, and each game not yet played once both teams' weekly rosters for its week are in `player_week_availability`, so, as inferred from one week of roster files ([Rosters](#rosters)), only those of the week in progress (`2` rows per game): pre-kickoff venue (`is_neutral_site`, surface, and `roof_type`: the stadium's `dome`, `outdoors` or `retractable`, never whether a retractable roof was open or closed), rest, and Vegas market context, whether the team's injury report of that week gives game statuses yet (`injury_report_has_game_statuses`), pre-kickoff `projected_starting_qb_id` resolved from `game_depth_chart` and `player_week_availability` among the team's `player_game_features` candidates (`is_projected_qb_change` and trailing QB EPA/sack/INT rates), strict `ASOF` `< kickoff_utc` `l3`/`l8`/`season` team offense pace/pass-rate/red-zone/EPA/protection rates (no pressure rates until participation has a file for the current season), team defense/DST rates and positional (`QB`, `RB`, `WR`, `TE`; by `roster_position`, and by `snap_count_position` for `2015`, which has none) points and volume allowed, opponent offense vulnerability, and realized `realized_*` DST columns (`NULL` when `NOT is_played`) |
+| `player_game_features.parquet` | `game_id, gsis_id` | Every `2016+` pre-kickoff Classic skill candidate (`QB`, `RB`, `WR`, `TE`) of a game in `team_game_features` whose two teams' weekly rosters for its week are in `player_week_availability` (every played game's are) on the active roster (`player_week_availability.roster_status IN ('ACT', 'INA')` merged into `on_active_roster`, most often `53` players a team-week in 2016–2019, `54` in 2020 and `55` from 2021, measured on the Silver NFL layer of 26 Nov 2026; a team-week whose roster lists `64` or more players `ACT` or `INA`, pulled before the cut to 53, takes none from it) or Offense `game_depth_chart` (unless that week's roster has him active on another team, and, outside 2016, unless it gives him another status; a 2016 depth-chart player with another status is a candidate with `on_active_roster` false unless he is ruled `Out`, and then has no row), at most one row per player a week: static bio (`age_years`, `seasons_since_rookie`, `draft_round`, `draft_pick`), availability and practice status (and the team's `injury_report_has_game_statuses`), depth-chart rank (`position_order_rank`: the chart's depth rank, then halfback before fullback, then prior `offense_snap_share_l8`) and the starters it gives (`is_listed_starter`: QB1, RB1, WR1–3 and TE1 among the players the chart lists), vacated `l4` teammate target/air-yards/carry/snap shares, strict `ASOF` `< kickoff_utc` `l1`/`l3`/`l8`/`season`/EWMA usage over the player's offensive games, red-zone/goal-line opportunities, expected fantasy points and the points over them (`player_game.total_fantasy_points_over_expected`, so both sides are ffopportunity's), Next Gen Stats, PFR efficiency, joined `team_game_features` team and opponent context, and realized `realized_*` Classic offense columns (`NULL` when `NOT is_played`, `0` when played and absent from `silver.player_game`) |
 
 ### Reading the column lists
 
@@ -254,7 +254,7 @@ The names spell out their words, apart from these short forms:
 - `epa`: expected points added, the change a play makes to the offense's expected points, from play-by-play.
 - `td`, `tds`: touchdown, touchdowns.
 - `ngs_`, `pfr_`: values from Next Gen Stats and Pro Football Reference, through the `player_game` columns that start with them.
-- `id`: identifier (`gsis_id` is the NFL's player ID, the key of `core.player`). `utc`: Coordinated Universal Time. `vig`: the bookmaker's margin, which `team_vig_free_win_probability` takes out of the moneylines (the betting odds on the winner).
+- `id`: identifier (`gsis_id` is the NFL's player ID, the key of `silver.player`). `utc`: Coordinated Universal Time. `vig`: the bookmaker's margin, which `team_vig_free_win_probability` takes out of the moneylines (the betting odds on the winner).
 
 Terms the meanings use:
 
@@ -268,7 +268,7 @@ Terms the meanings use:
 
 | Column | Windows | Meaning |
 |---|---|---|
-| `game_id` | - | The game, as `core.game` names it |
+| `game_id` | - | The game, as `silver.game` names it |
 | `team` | - | The team the row describes |
 | `opponent` | - | The other team in the game |
 | `season` | - | The game's season |
@@ -279,9 +279,9 @@ Terms the meanings use:
 | `is_designated_home` | - | The team is the schedule's home team, also at a neutral site |
 | `is_neutral_site` | - | The schedule lists the game at a neutral site (`location` `Neutral`): every Super Bowl, even the two that Tampa Bay (2020 season) and the Rams (2021) played in their own stadiums, and the games played away from both teams' stadiums, abroad or moved, such as the 49ers' three home games of 2020 in Arizona; the same on both rows of a game, so a row is a home game for its team when `is_designated_home` is true and `is_neutral_site` false |
 | `is_division_game` | - | The two teams play in the same division (the schedule's `div_game`) |
-| `roof_type` | - | The stadium's roof from `core.game.roof`: `dome` or `outdoors` as listed there, and `retractable` where it lists `open`, `closed` or nothing, as the schedule leaves a retractable roof empty until the game is played (`docs/DATA_VERIFICATION.md` Section 2.13 says how `core.game` sets the roof of a game abroad) |
-| `surface` | - | `core.game.surface`, the playing surface, such as `grass` or `fieldturf`; empty for some games abroad: those the schedule lists with no surface, such as `2022_10_SEA_TB` in Munich, and those it files under the home team's own stadium, whose surface `core.game` leaves out (`docs/DATA_VERIFICATION.md` Section 2.13) |
-| `team_rest_days` | - | Days since the team's previous game of the season (`core.game`'s `home_rest` or `away_rest`, the schedule's figure for its first game) |
+| `roof_type` | - | The stadium's roof from `silver.game.roof`: `dome` or `outdoors` as listed there, and `retractable` where it lists `open`, `closed` or nothing, as the schedule leaves a retractable roof empty until the game is played (`docs/DATA_VERIFICATION.md` Section 2.13 says how `silver.game` sets the roof of a game abroad) |
+| `surface` | - | `silver.game.surface`, the playing surface, such as `grass` or `fieldturf`; empty for some games abroad: those the schedule lists with no surface, such as `2022_10_SEA_TB` in Munich, and those it files under the home team's own stadium, whose surface `silver.game` leaves out (`docs/DATA_VERIFICATION.md` Section 2.13) |
+| `team_rest_days` | - | Days since the team's previous game of the season (`silver.game`'s `home_rest` or `away_rest`, the schedule's figure for its first game) |
 | `opponent_rest_days` | - | The same for the opponent |
 | `rest_days_advantage` | - | `team_rest_days` minus `opponent_rest_days` |
 | `is_short_week` | - | `team_rest_days` is 5 or fewer |
@@ -356,7 +356,7 @@ Terms the meanings use:
 |---|---|---|
 | `game_id` | - | The game |
 | `gsis_id` | - | The player |
-| `full_name` | - | His name in `core.player`, else on the game's depth chart; empty when neither names him |
+| `full_name` | - | His name in `silver.player`, else on the game's depth chart; empty when neither names him |
 | `season` | - | The game's season |
 | `week` | - | The game's week |
 | `game_type` | - | The game's type, as in `team_game_features` |
@@ -493,9 +493,9 @@ Terms the meanings use:
 | `realized_hit_100_receiving_yards` | - | 100 or more receiving yards |
 | `realized_draftkings_offense_points` | - | DraftKings Classic offense points |
 
-## Projection tables (`data/projections/`)
+## Gold projection tables (`data/gold/projections/`)
 
-`build-projections` reads solely from `data/features/` and `catalog/draftkings.yml` and writes two strictly pre-kickoff walk-forward DraftKings Classic projection tables covering `2018+` played games and all unplayed next-game rows (`2016–2017` serve strictly as initial training warm-up). Every column passes `catalog/vocabulary.yml` strict `projections` schema audit with zero baseline exceptions.
+`gold build projections` reads solely from `data/gold/features/` and `catalog/draftkings.yml` and writes two strictly pre-kickoff walk-forward DraftKings Classic projection tables covering `2018+` played games and all unplayed next-game rows (`2016–2017` serve strictly as initial training warm-up), exposed under the `gold` schema in `connect_lake`, `query`, and `profile`. Every column passes `catalog/vocabulary.yml` strict `projections` schema audit with zero baseline exceptions.
 
 ### Columns of `team_game_projections` (`key: game_id, team`)
 
@@ -557,8 +557,134 @@ Terms the meanings use:
 | `projected_draftkings_offense_points_p90` | `DOUBLE` | Unconditional 90th percentile |
 | `projected_draftkings_offense_points_standard_deviation` | `DOUBLE` | Unconditional predictive standard deviation via the law of total variance |
 
+## Bronze market streams (`data/bronze/markets/`)
+
+Configured in `catalog/streams.yml` and `catalog/watchlist.yml`, captured into `data/bronze/markets/_spool/capture.sqlite` and `_spool/blobs/<sha[:2]>/<sha>.zst`, and compacted atomically per UTC hour by `python -m nfl_lake bronze compact` into Hive-partitioned Zstd Parquet under `data/bronze/markets/<table>/source=<src>/dt=<YYYY-MM-DD>/hr=<HH>/part_<run_id>.parquet` (`bronze_markets.*` in DuckDB with `hive_partitioning=true, union_by_name=true`, plus typed empty fallback views when no Parquet parts exist yet).
+
+### Stream sources
+
+| Source | Endpoints & Base URLs | Rate Limit | NFL-Only Scope & Job Behavior |
+|---|---|---|---|
+| `bovada` | `GET /football/nfl` (`https://www.bovada.lv/services/sports/event/coupon/events/A/description`, `marketFilterId=all&preMatchOnly=true&lang=en`) | `0.5` req/s (`burst_capacity: 1`) | Prematch NFL coupon. Empty `{}` / `[]` is valid (`complete`, `item_count=0`); non-empty responses validate event list and non-empty `displayGroups`. In `--auto`, shares one fetch when `snapshot` and `depth` are both due. `backfill` is a clean no-op. |
+| `kalshi` | `GET /series`, `GET /markets`, `GET /markets/{ticker}/orderbook_fp`, `GET /series/{series_ticker}/markets/{ticker}/candlesticks` (`https://api.elections.kalshi.com/trade-api/v2`) | `2.5` req/s (`burst_capacity: 2`) | `catalog` discovers `category=Sports` series matching `KXNFL*` (excluding `KXMVE*` parlays) + `pinned_series_tickers`. `snapshot` paginates `status=open` markets (`limit=1000`). `depth` fetches `orderbook_fp` up to `max_depth_markets` (`200`). `backfill` fetches incremental `60m` `/candlesticks` (`backfill_lookback_days: 7`) + `status=settled` markets. |
+| `polymarket` | Gamma `GET /events` (`https://gamma-api.polymarket.com`), CLOB `POST /books` and `GET /prices-history` (`https://clob.polymarket.com`), Data API `GET /v2/markets` (`https://data-api.polymarket.com`) | `4.0` req/s (`burst_capacity: 4`) | `catalog` / `snapshot` paginate Gamma `tag_slug=nfl`, `active=true`, `closed=false`, `enableOrderBook=true` + pinned events/tokens. `depth` batches `clobTokenIds` in chunks of `50` via `POST /books` (no `If-None-Match` on `POST`). `backfill` fetches `1h` `prices-history` (`fidelity: 60`), `data-api/v2` pinned queries, and `closed=true` Gamma sweeps. |
+
+### Tables of `bronze_markets`
+
+Every `bronze_markets.*` table also exposes the three Hive partition columns `source` (`VARCHAR`), `dt` (`VARCHAR`, `YYYY-MM-DD`), and `hr` (`VARCHAR`, `HH`). All `*_utc` timestamp columns are stored as `pl.Datetime("us", "UTC")` (`TIMESTAMP WITH TIME ZONE` in DuckDB).
+
+#### `bronze_markets.observations`
+
+| Column | DuckDB Type | Meaning |
+|---|---|---|
+| `observation_id` | `VARCHAR` | Unique observation identifier (`obs_<hex>`) |
+| `cycle_id` | `VARCHAR` | Identifier of the capture cycle that emitted the observation |
+| `source_name` | `VARCHAR` | Stream source (`bovada`, `kalshi`, `polymarket`) |
+| `endpoint_name` | `VARCHAR` | Endpoint key from `catalog/streams.yml` |
+| `job_name` | `VARCHAR` | Capture job (`catalog`, `snapshot`, `depth`) |
+| `request_url` | `VARCHAR` | Full HTTP request URL |
+| `request_key` | `VARCHAR` | Stable validator/state key (URL for `GET`, deterministic hash for batched `POST`) |
+| `captured_at_utc` | `TIMESTAMP WITH TIME ZONE` | UTC timestamp when the HTTP response completed |
+| `utc_hour` | `VARCHAR` | UTC hour key (`YYYY-MM-DDTHH`) |
+| `http_status` | `INTEGER` | HTTP status code (`200`, `304`, etc.) |
+| `not_modified` | `BOOLEAN` | True on `304 Not Modified` conditional-GET heartbeats |
+| `payload_sha256` | `VARCHAR` | SHA-256 hex digest of raw decompressed payload bytes (`previous_sha256` on `304`) |
+| `previous_sha256` | `VARCHAR` | Prior payload SHA-256 recorded for this `(source_name, endpoint_name, request_key)` |
+| `wire_bytes` | `BIGINT` | Exact HTTP wire bytes received (`0` on `304`) |
+| `raw_byte_length` | `BIGINT` | Decompressed payload byte length (`0` on `304` heartbeats) |
+| `elapsed_ms` | `DOUBLE` | Request duration in milliseconds |
+| `completeness_status` | `VARCHAR` | `'complete'` or `'partial'` |
+| `completeness_detail` | `VARCHAR` | Optional diagnostic detail for partial or empty responses |
+| `item_count` | `BIGINT` | Parsed NFL items/events/markets/books count |
+| `schema_fingerprint` | `VARCHAR` | Structural JSON schema SHA-256 from `drift.py` |
+| `etag` | `VARCHAR` | Response `ETag` validator header |
+| `last_modified` | `VARCHAR` | Response `Last-Modified` validator header |
+
+#### `bronze_markets.blobs`
+
+Content-addressed globally across sources by `payload_sha256` (so duplicate payloads such as empty `{}` store one blob row at first sight).
+
+| Column | DuckDB Type | Meaning |
+|---|---|---|
+| `payload_sha256` | `VARCHAR` | SHA-256 hex digest of raw uncompressed payload bytes |
+| `raw_byte_length` | `BIGINT` | Uncompressed payload length in bytes |
+| `zstd_byte_length` | `BIGINT` | Zstd-compressed payload length in bytes |
+| `first_seen_utc` | `TIMESTAMP WITH TIME ZONE` | UTC timestamp when this digest was first stored |
+| `utc_hour` | `VARCHAR` | UTC hour key (`YYYY-MM-DDTHH`) |
+| `source_name` | `VARCHAR` | First source that observed this digest |
+| `endpoint_name` | `VARCHAR` | First endpoint that observed this digest |
+| `payload_zstd` | `BLOB` | Zstd-compressed raw payload bytes |
+
+#### `bronze_markets.cycles`
+
+| Column | DuckDB Type | Meaning |
+|---|---|---|
+| `cycle_id` | `VARCHAR` | Unique cycle identifier |
+| `source_name` | `VARCHAR` | Stream source (`bovada`, `kalshi`, `polymarket`) |
+| `job_name` | `VARCHAR` | Capture job (`catalog`, `snapshot`, `depth`, `backfill`) |
+| `started_at_utc` | `TIMESTAMP WITH TIME ZONE` | UTC cycle start timestamp |
+| `finished_at_utc` | `TIMESTAMP WITH TIME ZONE` | UTC cycle completion timestamp |
+| `utc_hour` | `VARCHAR` | UTC hour key (`YYYY-MM-DDTHH`) |
+| `cycle_status` | `VARCHAR` | Cycle outcome status |
+| `request_count` | `BIGINT` | Total HTTP requests attempted in the cycle |
+| `ok_count` | `BIGINT` | Successful `2xx` payload responses |
+| `not_modified_count` | `BIGINT` | `304 Not Modified` heartbeats |
+| `error_count` | `BIGINT` | Failed requests in the cycle |
+| `total_wire_bytes` | `BIGINT` | Sum of HTTP wire bytes received in the cycle |
+| `completeness_status` | `VARCHAR` | `'complete'` or `'partial'` |
+| `detail` | `VARCHAR` | Optional summary or error detail |
+
+#### `bronze_markets.backfill`
+
+| Column | DuckDB Type | Meaning |
+|---|---|---|
+| `backfill_id` | `VARCHAR` | Unique backfill record identifier (`bf_<hex>`) |
+| `source_name` | `VARCHAR` | Stream source (`kalshi`, `polymarket`) |
+| `entity_key` | `VARCHAR` | Market/series/token/event identifier backfilled |
+| `endpoint_name` | `VARCHAR` | Endpoint key (`candlesticks`, `markets`, `prices_history`, `data_api_v2`, `events`) |
+| `window_start_utc` | `TIMESTAMP WITH TIME ZONE` | Backfill window start in UTC |
+| `window_end_utc` | `TIMESTAMP WITH TIME ZONE` | Backfill window end in UTC |
+| `captured_at_utc` | `TIMESTAMP WITH TIME ZONE` | UTC capture timestamp |
+| `utc_hour` | `VARCHAR` | UTC hour key (`YYYY-MM-DDTHH`) |
+| `payload_sha256` | `VARCHAR` | SHA-256 hex digest linking to `bronze_markets.blobs` |
+| `completeness_status` | `VARCHAR` | `'complete'` or `'partial'` |
+| `item_count` | `BIGINT` | Number of historical points/records returned |
+| `cursor_value` | `VARCHAR` | Pagination cursor or lookback watermark |
+
+#### `bronze_markets.dlq`
+
+| Column | DuckDB Type | Meaning |
+|---|---|---|
+| `dlq_id` | `VARCHAR` | Unique dead-letter record identifier (`dlq_<hex>`) |
+| `cycle_id` | `VARCHAR` | Cycle identifier (nullable for transport failures outside a cycle) |
+| `source_name` | `VARCHAR` | Stream source |
+| `endpoint_name` | `VARCHAR` | Endpoint key |
+| `request_url` | `VARCHAR` | Failed request URL |
+| `captured_at_utc` | `TIMESTAMP WITH TIME ZONE` | UTC failure timestamp |
+| `utc_hour` | `VARCHAR` | UTC hour key (`YYYY-MM-DDTHH`) |
+| `error_kind` | `VARCHAR` | Failure category (`http_429`, `http_server_error`, `http_client_error`, `cloudflare_403`, `network_error`, `invalid_json`, `response_too_large`, `gzip_decode_error`) |
+| `http_status` | `INTEGER` | HTTP status code when available (nullable) |
+| `error_message` | `VARCHAR` | Concise error description |
+| `body_snippet` | `VARCHAR` | UTF-8-safe response body snippet capped at `dlq_snippet_bytes` (`2048` bytes) |
+
+#### `bronze_markets.drift`
+
+| Column | DuckDB Type | Meaning |
+|---|---|---|
+| `drift_id` | `VARCHAR` | Unique schema drift record identifier (`drift_<hex>`) |
+| `cycle_id` | `VARCHAR` | Cycle identifier that detected the drift |
+| `source_name` | `VARCHAR` | Stream source |
+| `endpoint_name` | `VARCHAR` | Endpoint key |
+| `detected_at_utc` | `TIMESTAMP WITH TIME ZONE` | UTC detection timestamp |
+| `utc_hour` | `VARCHAR` | UTC hour key (`YYYY-MM-DDTHH`) |
+| `previous_fingerprint` | `VARCHAR` | Previous structural JSON schema SHA-256 (nullable) |
+| `current_fingerprint` | `VARCHAR` | Current structural JSON schema SHA-256 |
+| `added_paths_json` | `VARCHAR` | JSON array of newly observed JSON paths |
+| `removed_paths_json` | `VARCHAR` | JSON array of missing JSON paths |
+| `type_changes_json` | `VARCHAR` | JSON object mapping changed paths to `[previous_types, current_types]` (ignoring nullability oscillation) |
+
 ## Open questions
 
-- Exact DraftKings rules: resolved and implemented in `nfl_lake/draftkings.py`, `catalog/draftkings.yml`, `nfl_lake/checks.py`, and Section 4 of `docs/DATA_VERIFICATION.md` (verified on 26 Nov 2026 against the `2016–2026` lake). Covers Classic offense (using `fumbles_lost_total`) and DST (using `team_def_sacks` and `fumble_recovery_tds - offensive_fumble_recovery_tds` directly on `team_game`, plus `points_allowed_excluding_offense`).
+- Exact DraftKings rules: resolved and implemented in `nfl_lake/platform/draftkings.py`, `catalog/draftkings.yml`, `nfl_lake/silver/nfl/checks.py`, and Section 4 of `docs/DATA_VERIFICATION.md` (verified on 26 Nov 2026 against the `2016–2026` lake). Covers Classic offense (using `fumbles_lost_total`) and DST (using `team_def_sacks` and `fumble_recovery_tds - offensive_fumble_recovery_tds` directly on `team_game`, plus `points_allowed_excluding_offense`).
 - What update schedule to rely on. On 21 Nov 2026 files were updated between 14:00 and 17:00 UTC and again after 22:00 UTC. The schedule nflverse states was not checked.
 - How far back the training window should go. Five sources start between 2013 and 2022 (see the table), and `docs/DATA_VERIFICATION.md` shows `2016–2026` is 100% clean across every cross-source total while `1999–2015` has upstream gaps (missing `1999` gametimes, three `1999–2000` play-less games, missing `2001–2002` JAX team rows, and `2002–2008` missing targets).

@@ -20,11 +20,17 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import nfl_lake
-from nfl_lake.checks import DataCheck, run_checks
+from nfl_lake.bronze.batch.contract import ContractError, apply_clean_contract, count_key_violations
 from nfl_lake.cli import parse_season_filter
-from nfl_lake.contract import ContractError, apply_clean_contract, count_key_violations
-from nfl_lake.store import hash_core_code, hash_features_code, hash_projections_code, validate_snapshot_id
-from nfl_lake.vocabulary import VocabularyContract, analyze_schema_tokens, audit_schemas
+from nfl_lake.platform.store import (
+    hash_core_code,
+    hash_features_code,
+    hash_projections_code,
+    hash_silver_nfl_code,
+    validate_snapshot_id,
+)
+from nfl_lake.platform.vocabulary import VocabularyContract, analyze_schema_tokens, audit_schemas
+from nfl_lake.silver.nfl.checks import DataCheck, run_checks
 
 KEY_COLUMNS = ["player_id", "game_id"]
 player_ids = st.sampled_from(["a", "b", "c", "", None])
@@ -263,44 +269,75 @@ def test_a_checks_sample_rows_follow_its_own_order_or_else_do_not_depend_on_the_
     assert by_number_descending == sorted(rows, reverse=True)[: len(by_number_descending)]
 
 
-def _imports_module(node: ast.AST, module_name: str) -> bool:
+def _imports_module_target(node: ast.AST, target_parts: tuple[str, ...]) -> bool:
+    dotted = ".".join(target_parts)
     if isinstance(node, ast.Import):
-        return any(alias.name == f"nfl_lake.{module_name}" for alias in node.names)
+        return any(alias.name == f"nfl_lake.{dotted}" for alias in node.names)
     if isinstance(node, ast.ImportFrom):
-        module = "." * node.level + (node.module or "")
-        if module in {f".{module_name}", f"nfl_lake.{module_name}"}:
-            return True
-        return module in {".", "nfl_lake"} and any(alias.name == module_name for alias in node.names)
+        module = node.module or ""
+        if node.level == 0:
+            if module == f"nfl_lake.{dotted}":
+                return True
+            if module == "nfl_lake." + ".".join(target_parts[:-1]):
+                return any(alias.name == target_parts[-1] for alias in node.names)
+        elif node.level >= 1:
+            if module == dotted or module.endswith(f".{dotted}"):
+                return True
+            if module == ".".join(target_parts[:-1]) and any(alias.name == target_parts[-1] for alias in node.names):
+                return True
     return False
 
 
-def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_every_module_but_features_and_projections_py(
+def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_layer_modules(
     tmp_path: Path,
 ):
     package_dir = Path(nfl_lake.__file__).parent
     package_copy = tmp_path / "nfl_lake"
     shutil.copytree(package_dir, package_copy, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(package_dir.parent / "catalog", tmp_path / "catalog")
-    for edited_file in sorted([*package_copy.glob("*.py"), *(tmp_path / "catalog").glob("*.yml")]):
+    silver_platform_files = {
+        "nfl_lake/platform/sql.py",
+        "nfl_lake/platform/store.py",
+        "nfl_lake/platform/changes.py",
+        "nfl_lake/platform/draftkings.py",
+    }
+    for edited_file in sorted([*package_copy.rglob("*.py"), *(tmp_path / "catalog").glob("*.yml")]):
         original = edited_file.read_bytes()
         edited_file.write_bytes(original + b"\n# edited\n")
-        changes_core = edited_file.name not in {"features.py", "projections.py", "datasets.yml", "vocabulary.yml"}
-        assert (hash_core_code(package_copy) != hash_core_code()) == changes_core, edited_file.name
-        if edited_file.suffix == ".py":
-            changes_features = edited_file.name != "projections.py"
-            assert (hash_features_code(package_copy) != hash_features_code()) == changes_features, edited_file.name
-            assert hash_projections_code(package_copy) != hash_projections_code(), edited_file.name
+        rel = edited_file.relative_to(tmp_path).as_posix()
+        is_silver_py = rel.startswith("nfl_lake/silver/nfl/") or rel in silver_platform_files
+        is_features_py = is_silver_py or rel.startswith("nfl_lake/gold/features/")
+        is_projections_py = is_features_py or rel.startswith("nfl_lake/gold/projections/")
+        changes_silver = is_silver_py or rel == "catalog/draftkings.yml"
+        assert hash_core_code(package_copy) == hash_silver_nfl_code(package_copy)
+        assert (hash_silver_nfl_code(package_copy) != hash_silver_nfl_code()) == changes_silver, rel
+        assert (hash_features_code(package_copy) != hash_features_code()) == is_features_py, rel
+        assert (hash_projections_code(package_copy) != hash_projections_code()) == is_projections_py, rel
         edited_file.write_bytes(original)
+
+    extra_stream = package_copy / "bronze" / "streams" / "extra_stream_probe.py"
+    extra_stream.write_text("VALUE = 1\n", encoding="utf-8")
+    assert hash_silver_nfl_code(package_copy) == hash_silver_nfl_code()
+    assert hash_features_code(package_copy) == hash_features_code()
+    assert hash_projections_code(package_copy) == hash_projections_code()
+    extra_stream.unlink()
+
     modules_importing_features = {
-        module.name
-        for module in package_dir.glob("*.py")
-        if any(_imports_module(node, "features") for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))))
+        module.relative_to(package_dir).as_posix()
+        for module in package_dir.rglob("*.py")
+        if any(
+            _imports_module_target(node, ("gold", "features", "builder"))
+            for node in ast.walk(ast.parse(module.read_text(encoding="utf-8")))
+        )
     }
     assert modules_importing_features == {"cli.py"}
     modules_importing_projections = {
-        module.name
-        for module in package_dir.glob("*.py")
-        if any(_imports_module(node, "projections") for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))))
+        module.relative_to(package_dir).as_posix()
+        for module in package_dir.rglob("*.py")
+        if any(
+            _imports_module_target(node, ("gold", "projections", "builder"))
+            for node in ast.walk(ast.parse(module.read_text(encoding="utf-8")))
+        )
     }
     assert modules_importing_projections == {"cli.py"}
 

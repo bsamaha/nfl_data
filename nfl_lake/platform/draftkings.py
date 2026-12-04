@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-DEFAULT_DRAFTKINGS_PATH = Path(__file__).resolve().parent.parent / "catalog" / "draftkings.yml"
+DEFAULT_DRAFTKINGS_PATH = Path(__file__).resolve().parent.parent.parent / "catalog" / "draftkings.yml"
 
 _SINGLE_PA_PATTERN = re.compile(r"^(\d+)$")
 _RANGE_PA_PATTERN = re.compile(r"^(\d+)-(\d+)$")
