@@ -28,6 +28,7 @@ sources:
     base_url: "https://www.bovada.lv/services/sports/event/coupon/events/A/description"
     rate_limit_rps: 0.5
     burst_capacity: 1
+    max_workers: 1
     cloudflare_403_cooldown_seconds: 1800
     headers:
       Accept: "application/json"
@@ -44,8 +45,9 @@ sources:
   kalshi:
     enabled: true
     base_url: "https://api.elections.kalshi.com/trade-api/v2"
-    rate_limit_rps: 2.5
-    burst_capacity: 2
+    rate_limit_rps: 6.0
+    burst_capacity: 6
+    max_workers: 4
     headers:
       Accept: "application/json"
     endpoints:
@@ -70,8 +72,9 @@ sources:
     secondary_base_urls:
       clob: "https://clob.polymarket.com"
       data_api: "https://data-api.polymarket.com"
-    rate_limit_rps: 4.0
-    burst_capacity: 4
+    rate_limit_rps: 8.0
+    burst_capacity: 8
+    max_workers: 4
     headers:
       Accept: "application/json"
     endpoints:
@@ -82,7 +85,7 @@ sources:
         path: "/books"
         method: "POST"
         base_url_key: "clob"
-        batch_size: 50
+        batch_size: 200
       prices_history:
         path: "/prices-history"
         method: "GET"

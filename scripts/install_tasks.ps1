@@ -25,8 +25,10 @@ Register-ScheduledTask `
     -Description "Capture NFL market streams on kickoff-aware cadence" `
     -Force | Out-Null
 
+$CompactBuildCmd = '& ".\.venv\Scripts\python.exe" -m nfl_lake bronze compact; $cc = $LASTEXITCODE; if ($cc -ne 0) { exit $cc }; if (Test-Path -LiteralPath "data\bronze\markets\observations") { & ".\.venv\Scripts\python.exe" -m nfl_lake silver build markets; $sm = $LASTEXITCODE; if ($sm -ne 0) { exit $sm }; & ".\.venv\Scripts\python.exe" -m nfl_lake gold build market-signals; $gm = $LASTEXITCODE; if ($gm -ne 0) { exit $gm } }; exit 0'
+$EncodedCompactBuildCmd = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($CompactBuildCmd))
 $CompactTrigger = New-ScheduledTaskTrigger -Once -At ($TodayMidnight.AddMinutes(5)) -RepetitionInterval (New-TimeSpan -Hours 1)
-$CompactAction = New-ScheduledTaskAction -Execute $PythonExe -Argument "-m nfl_lake bronze compact" -WorkingDirectory $RepoRoot
+$CompactAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -EncodedCommand $EncodedCompactBuildCmd" -WorkingDirectory $RepoRoot
 $CompactSettings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew `
     -StartWhenAvailable `
@@ -39,7 +41,7 @@ Register-ScheduledTask `
     -Trigger $CompactTrigger `
     -Action $CompactAction `
     -Settings $CompactSettings `
-    -Description "Compact closed-hour market spool rows into Parquet partitions" `
+    -Description "Compact closed-hour market spool rows and rebuild Silver/Gold market tables" `
     -Force | Out-Null
 
 $BackfillSyncCmd = '& ".\.venv\Scripts\python.exe" -m nfl_lake bronze backfill; $bf = $LASTEXITCODE; & ".\.venv\Scripts\python.exe" -m nfl_lake sync; $sc = $LASTEXITCODE; if ($bf -ne 0) { exit $bf }; if ($sc -eq 3) { exit 0 }; exit $sc'

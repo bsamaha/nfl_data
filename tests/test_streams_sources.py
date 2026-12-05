@@ -525,10 +525,17 @@ def test_polymarket_filtering_token_parsing_chunked_books_post_and_backfill(lake
     ]
     router.polymarket_books_etag = '"books-etag-1"'
 
+    watchlist_chunk = load_watchlist_catalog().model_dump(mode="json")
+    watchlist_chunk["polymarket"]["books_batch_size"] = 50
+    watchlist_chunk["polymarket"]["depth_yes_token_only"] = False
+    watchlist_chunk_path = tmp_path / "watchlist_chunk50.yml"
+    watchlist_chunk_path.write_text(yaml.safe_dump(watchlist_chunk), encoding="utf-8")
+
     depth_summary = run_capture(
         lake,
         job="depth",
         sources=["polymarket"],
+        watchlist_path=watchlist_chunk_path,
         open_url=router.open_url,
         clock=clock.monotonic,
         utc_clock=clock.utc_now,
@@ -543,12 +550,12 @@ def test_polymarket_filtering_token_parsing_chunked_books_post_and_backfill(lake
         tokens_sent = [item["token_id"] for item in json.loads((post_req.body or b"[]").decode("utf-8"))]
         assert "tok_should_not_appear" not in tokens_sent
 
-    # Repeat depth run: even though ETag was returned on POST /books, If-None-Match MUST NEVER be sent on POST.
     clock.advance(60.0)
     repeat_depth = run_capture(
         lake,
         job="depth",
         sources=["polymarket"],
+        watchlist_path=watchlist_chunk_path,
         open_url=router.open_url,
         clock=clock.monotonic,
         utc_clock=clock.utc_now,
@@ -900,3 +907,154 @@ def test_kalshi_and_polymarket_preserve_cursor_on_500_and_propagate_discovery_er
     assert poly_snap_500.outcomes[0].capture_status == "error"
     assert poly_snap_500.outcomes[0].completeness_status == "partial"
     assert poly_snap_500.outcomes[0].error_count >= 1
+
+
+def test_kalshi_snapshot_series_scoping_and_volume_ranked_depth_and_polymarket_yes_only(
+    lake: LakeStore, tmp_path: Path
+) -> None:
+    router = InMemoryMarketRouter()
+    clock = FakeClock(datetime(2026, 12, 4, 18, 0, 0, tzinfo=UTC))
+
+    router.kalshi_series = [
+        {"ticker": "KXNFLGAME", "category": "Sports"},
+        {"ticker": "KXNFLRECYDS", "category": "Sports"},
+        {"ticker": "KXNFLRECYDSPROT", "category": "Sports"},
+        {"ticker": "KXNFLWPMOTY", "category": "Sports"},
+    ]
+    router.kalshi_open_markets = {
+        "KXNFLGAME": [
+            {
+                "ticker": "KXNFLGAME-26DEC06CINCLE-CIN",
+                "series_ticker": "KXNFLGAME",
+                "volume_24h_fp": "1250.5",
+                "volume_fp": "5000.0",
+                "close_time": "2026-12-06T18:00:00Z",
+            },
+            {
+                "ticker": "KXNFLGAME-26DEC06DETATL-DET",
+                "series_ticker": "KXNFLGAME",
+                "volume_24h_fp": "0.0",
+                "volume_fp": "0.0",
+                "close_time": "2026-12-06T18:00:00Z",
+            },
+            {
+                "ticker": "KXNFLGAME-27JAN10FUTURE-KC",
+                "series_ticker": "KXNFLGAME",
+                "volume_24h_fp": "9999.0",
+                "volume_fp": "9999.0",
+                "close_time": "2027-01-10T18:00:00Z",
+            },
+        ],
+        "KXNFLRECYDS": [
+            {
+                "ticker": "KXNFLRECYDS-26DEC06CINCLE-CHASE-100",
+                "series_ticker": "KXNFLRECYDS",
+                "volume_24h_fp": "4200.0",
+                "volume_fp": "6000.0",
+                "close_time": "2026-12-06T18:00:00Z",
+            },
+        ],
+        "KXNFLRECYDSPROT": [
+            {
+                "ticker": "KXNFLRECYDSPROT-26DEC06CINCLE-CHASE-100",
+                "series_ticker": "KXNFLRECYDSPROT",
+                "volume_24h_fp": "9000.0",
+                "volume_fp": "9000.0",
+                "close_time": "2026-12-06T18:00:00Z",
+            },
+        ],
+        "KXNFLWPMOTY": [
+            {
+                "ticker": "KXNFLWPMOTY-27-TKELCE87",
+                "series_ticker": "KXNFLWPMOTY",
+                "volume_24h_fp": "800.0",
+                "volume_fp": "800.0",
+                "close_time": "2028-02-28T15:00:00Z",
+            },
+        ],
+    }
+
+    router.polymarket_open_events = [
+        {
+            "id": "pm_w13_game",
+            "slug": "nfl-cin-cle-2026-12-06",
+            "startTime": "2026-12-06T18:00:00Z",
+            "active": True,
+            "closed": False,
+            "markets": [
+                {
+                    "conditionId": "c_liq",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "volumeNum": 24000.0,
+                    "bestBid": 0.75,
+                    "bestAsk": 0.76,
+                    "clobTokenIds": ["tok_yes_liq", "tok_no_liq"],
+                },
+                {
+                    "conditionId": "c_zero_vol",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "volumeNum": 0.0,
+                    "bestBid": 0.0,
+                    "bestAsk": 1.0,
+                    "clobTokenIds": ["tok_yes_dead", "tok_no_dead"],
+                },
+            ],
+        },
+        {
+            "id": "pm_season_future",
+            "slug": "pro-football-2026-27-coach-of-the-year",
+            "endDate": "2027-02-15T00:00:00Z",
+            "active": True,
+            "closed": False,
+            "markets": [
+                {
+                    "conditionId": "c_future",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "volumeNum": 50000.0,
+                    "bestBid": 0.40,
+                    "bestAsk": 0.42,
+                    "clobTokenIds": ["tok_future_yes", "tok_future_no"],
+                }
+            ],
+        },
+    ]
+
+    summary = run_capture(
+        lake,
+        job="depth",
+        sources=["kalshi", "polymarket"],
+        open_url=router.open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+        parallel=True,
+    )
+    assert not summary.has_errors
+
+    kalshi_market_series = {
+        r.query.get("series_ticker", [""])[0]
+        for r in router.requests
+        if r.host == "api.elections.kalshi.com" and r.path.endswith("/markets")
+    }
+    assert kalshi_market_series == {"KXNFLGAME", "KXNFLRECYDS"}
+
+    kalshi_ob_tickers = [
+        r.path.split("/")[-2]
+        for r in router.requests
+        if r.host == "api.elections.kalshi.com" and r.path.endswith("/orderbook")
+    ]
+    assert kalshi_ob_tickers == [
+        "KXNFLRECYDS-26DEC06CINCLE-CHASE-100",
+        "KXNFLGAME-26DEC06CINCLE-CIN",
+    ]
+
+    pm_books_reqs = [r for r in router.requests if r.host == "clob.polymarket.com" and r.path == "/books"]
+    assert len(pm_books_reqs) == 1
+    sent_tokens = [item["token_id"] for item in json.loads((pm_books_reqs[0].body or b"[]").decode("utf-8"))]
+    assert sent_tokens == ["tok_yes_liq"]

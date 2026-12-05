@@ -43,6 +43,16 @@ from .gold.features.builder import (
     find_features_damage,
     verify_feature_tables,
 )
+from .gold.market_signals import (
+    GOLD_MARKET_SIGNAL_TABLE_NAMES,
+    MarketSignalsBuildFailed,
+    MarketSignalsBuildSummary,
+    build_market_signals_tables,
+    find_market_signals_damage,
+    market_signals_needs_rebuild,
+    market_signals_was_built_by_this_code,
+    verify_market_signals_tables,
+)
 from .gold.projections.builder import (
     PROJECTION_TABLE_NAMES,
     ProjectionsBuildFailed,
@@ -66,12 +76,24 @@ from .platform.store import (
     FeaturesState,
     LakeLocked,
     LakeStore,
+    MarketSignalsState,
+    MarketsSilverState,
     ProjectionsState,
     QualityReport,
     format_utc_iso,
     list_changed_core_inputs,
     list_changed_features_inputs,
     utc_now,
+)
+from .silver.markets import (
+    SILVER_MARKET_TABLE_NAMES,
+    SilverMarketsBuildFailed,
+    SilverMarketsBuildSummary,
+    build_silver_markets_tables,
+    find_silver_markets_damage,
+    silver_markets_needs_rebuild,
+    silver_markets_was_built_by_this_code,
+    verify_silver_markets_tables,
 )
 from .silver.nfl.checks import format_check_outcome
 from .silver.nfl.core import (
@@ -248,6 +270,10 @@ def _handle_cli_errors() -> Iterator[None]:
         _exit_with_errors(error.errors + [publish_outcome])
     except BuildFailed as error:
         _exit_with_errors(error.errors + [f"nothing was published; the {error.layer} layer is unchanged"])
+    except SilverMarketsBuildFailed as error:
+        _exit_with_errors([str(error), "nothing was published; the silver/markets layer is unchanged"])
+    except MarketSignalsBuildFailed as error:
+        _exit_with_errors([str(error), "nothing was published; the gold/market_signals layer is unchanged"])
     except (
         LakeLocked,
         SourceError,
@@ -644,12 +670,75 @@ def _cmd_status(args: argparse.Namespace) -> None:
             lake.manifest_dir / "projections_quality_report.json",
         )
 
+    try:
+        markets_silver_state = lake.load_markets_silver_state()
+    except ValueError:
+        markets_silver_state = None
+    markets_silver_damage = find_silver_markets_damage(lake)
+    if markets_silver_state is not None:
+        _print_layer_tables("silver/markets", "silver/markets table", SILVER_MARKET_TABLE_NAMES, markets_silver_state)
+    elif markets_silver_damage is not None:
+        print()
+    if markets_silver_damage is not None:
+        print(f"silver/markets needs repair: {markets_silver_damage}; run silver build markets")
+    if markets_silver_state is not None:
+        if not silver_markets_was_built_by_this_code(markets_silver_state):
+            print(
+                "silver/markets was built by other nfl_lake code than this checkout's; "
+                "silver build markets --dry-run shows what changes"
+            )
+        else:
+            mkt_reason = silver_markets_needs_rebuild(lake)
+            if mkt_reason is not None and markets_silver_damage is None:
+                print(f"silver/markets is behind bronze/markets: {mkt_reason}; run silver build markets")
+        _print_layer_quality(
+            "silver/markets",
+            "silver build markets",
+            markets_silver_state.run_id,
+            lake.load_markets_quality_report,
+            lake.manifest_dir / "markets_quality_report.json",
+        )
+
+    try:
+        market_signals_state = lake.load_market_signals_state()
+    except ValueError:
+        market_signals_state = None
+    market_signals_damage = find_market_signals_damage(lake)
+    if market_signals_state is not None:
+        _print_layer_tables(
+            "gold/market_signals", "market signals table", GOLD_MARKET_SIGNAL_TABLE_NAMES, market_signals_state
+        )
+    elif market_signals_damage is not None:
+        print()
+    if market_signals_damage is not None:
+        print(f"gold/market_signals needs repair: {market_signals_damage}; run gold build market-signals")
+    if market_signals_state is not None:
+        if not market_signals_was_built_by_this_code(market_signals_state):
+            print(
+                "gold/market_signals was built by other nfl_lake code than this checkout's; "
+                "gold build market-signals --dry-run shows what changes"
+            )
+        else:
+            sig_reason = market_signals_needs_rebuild(lake)
+            if sig_reason is not None and market_signals_damage is None:
+                print(f"gold/market_signals is behind silver/markets: {sig_reason}; run gold build market-signals")
+        _print_layer_quality(
+            "gold/market_signals",
+            "gold build market-signals",
+            market_signals_state.run_id,
+            lake.load_market_signals_quality_report,
+            lake.manifest_dir / "market_signals_quality_report.json",
+        )
+
     streams_status = get_market_streams_status(lake, streams_catalog_path=args.streams_catalog)
     _print_market_streams_status(streams_status)
 
 
 def _print_layer_tables(
-    layer: str, table_label: str, table_names: Sequence[str], state: CoreState | FeaturesState | ProjectionsState
+    layer: str,
+    table_label: str,
+    table_names: Sequence[str],
+    state: CoreState | FeaturesState | ProjectionsState | MarketsSilverState | MarketSignalsState,
 ) -> None:
     width = max(len(table_label), *(len(name) for name in table_names)) + 2
     print()
@@ -703,6 +792,24 @@ def _print_build_summary(summary: BuildSummary, layer: str, table_label: str) ->
             print(f"    {format_table_change(table_change)}")
 
 
+def _print_market_build_summary(
+    summary: SilverMarketsBuildSummary | MarketSignalsBuildSummary, layer: str, table_label: str
+) -> None:
+    print(f"{summary.run_id}: ok" if summary.published else f"{summary.run_id}: ok (dry run, nothing published)")
+    width = max([len(table_label), *(len(name) for name in summary.table_rows)]) + 2
+    for table_name, row_count in summary.table_rows.items():
+        print(f"  {layer}/{table_name:<{width}}{row_count:>11,} rows")
+    print(
+        f"  checks: {len(summary.check_report.outcomes)} run, 0 errors, {len(summary.check_report.warnings)} warning(s)"
+    )
+    for warning in summary.check_report.warnings:
+        print(f"  WARN {format_check_outcome(warning)}")
+    if summary.table_changes:
+        print(f"  against the {table_label}s published before:")
+        for table_change in summary.table_changes.values():
+            print(f"    {format_table_change(table_change)}")
+
+
 def _cmd_silver_build_nfl(args: argparse.Namespace) -> None:
     lake = _open_lake()
     try:
@@ -711,6 +818,12 @@ def _cmd_silver_build_nfl(args: argparse.Namespace) -> None:
         _report_deferral_or_exit_on_core_damage(lake, deferred, [])
         raise SystemExit(EXIT_DEFERRED) from None
     _print_build_summary(summary, "silver/nfl", "silver/nfl table")
+
+
+def _cmd_silver_build_markets(args: argparse.Namespace) -> None:
+    lake = _open_lake()
+    summary = build_silver_markets_tables(lake, dry_run=args.dry_run)
+    _print_market_build_summary(summary, "silver/markets", "silver/markets table")
 
 
 def _cmd_gold_build_features(args: argparse.Namespace) -> None:
@@ -723,6 +836,58 @@ def _cmd_gold_build_projections(args: argparse.Namespace) -> None:
     lake = _open_lake()
     summary = build_projection_tables(lake, dry_run=args.dry_run)
     _print_build_summary(summary, "gold/projections", "projection table")
+
+
+def _cmd_gold_build_market_signals(args: argparse.Namespace) -> None:
+    lake = _open_lake()
+    summary = build_market_signals_tables(lake, dry_run=args.dry_run)
+    _print_market_build_summary(summary, "gold/market_signals", "market signals table")
+
+
+def _cmd_markets_refresh(args: argparse.Namespace) -> None:
+    lake = _open_lake()
+    sources = args.sources or ["bovada"]
+    if args.dry_run:
+        print(f"dry run: would capture snapshot for sources={','.join(sources)} and compact including open UTC hour")
+        silver_summary = build_silver_markets_tables(lake, dry_run=True)
+        _print_market_build_summary(silver_summary, "silver/markets", "silver/markets table")
+        if lake.silver_markets_dir.exists() and (lake.silver_markets_dir / "market_quote.parquet").is_file():
+            signals_summary = build_market_signals_tables(lake, dry_run=True)
+            _print_market_build_summary(signals_summary, "gold/market_signals", "market signals table")
+        else:
+            print("dry run: gold/market_signals would build after silver/markets publishes")
+        return
+
+    capture_summary = run_capture(
+        lake,
+        auto=False,
+        job="snapshot",
+        sources=sources,
+        streams_catalog_path=args.streams_catalog,
+        watchlist_path=args.watchlist,
+    )
+    _print_capture_summary(capture_summary)
+    if capture_summary.has_errors:
+        _exit_with_errors(
+            [
+                f"markets refresh capture {outcome.source_name}: {outcome.detail or outcome.capture_status}"
+                for outcome in capture_summary.outcomes
+                if outcome.capture_status == "error" or outcome.error_count > 0
+            ]
+        )
+
+    compact_summary = run_compact(lake, include_open_hour=True)
+    hours = ",".join(compact_summary.compacted_hours) or "-"
+    print(
+        f"{compact_summary.run_id}: compact ok (hours={hours}, files={len(compact_summary.written_files)}, "
+        f"include_open_hour=True)"
+    )
+
+    silver_summary = build_silver_markets_tables(lake, dry_run=False)
+    _print_market_build_summary(silver_summary, "silver/markets", "silver/markets table")
+
+    signals_summary = build_market_signals_tables(lake, dry_run=False)
+    _print_market_build_summary(signals_summary, "gold/market_signals", "market signals table")
 
 
 def _cmd_sync(args: argparse.Namespace) -> None:
@@ -917,6 +1082,18 @@ def _cmd_verify(args: argparse.Namespace) -> None:
                     )
                     checked_file_count += proj_checked_count
                     errors.extend(proj_errors)
+                if not errors:
+                    mkt_checked_count, mkt_errors = verify_silver_markets_tables(
+                        target_lake, deep=args.deep, snapshot=True
+                    )
+                    checked_file_count += mkt_checked_count
+                    errors.extend(mkt_errors)
+                if not errors:
+                    sig_checked_count, sig_errors = verify_market_signals_tables(
+                        target_lake, deep=args.deep, snapshot=True
+                    )
+                    checked_file_count += sig_checked_count
+                    errors.extend(sig_errors)
             elif args.datasets is not None and (
                 target_lake.silver_nfl_dir.exists()
                 or target_lake.gold_features_dir.exists()
@@ -960,6 +1137,18 @@ def _cmd_verify(args: argparse.Namespace) -> None:
                     )
                     checked_file_count += proj_checked_count
                     errors.extend(proj_errors)
+                if not errors:
+                    mkt_checked_count, mkt_errors = verify_silver_markets_tables(
+                        target_lake, deep=args.deep, snapshot=True
+                    )
+                    checked_file_count += mkt_checked_count
+                    errors.extend(mkt_errors)
+                if not errors:
+                    sig_checked_count, sig_errors = verify_market_signals_tables(
+                        target_lake, deep=args.deep, snapshot=True
+                    )
+                    checked_file_count += sig_checked_count
+                    errors.extend(sig_errors)
         if errors:
             _exit_with_errors(errors)
         checked_file_count = max(checked_file_count, snap_verification.checked_file_count)
@@ -985,6 +1174,14 @@ def _cmd_verify(args: argparse.Namespace) -> None:
             proj_checked_count, proj_errors = verify_projection_tables(lake, deep=args.deep)
             checked_file_count += proj_checked_count
             errors.extend(proj_errors)
+        if not errors:
+            mkt_checked_count, mkt_errors = verify_silver_markets_tables(lake, deep=args.deep)
+            checked_file_count += mkt_checked_count
+            errors.extend(mkt_errors)
+        if not errors:
+            sig_checked_count, sig_errors = verify_market_signals_tables(lake, deep=args.deep)
+            checked_file_count += sig_checked_count
+            errors.extend(sig_errors)
     elif args.datasets is not None and (
         lake.silver_nfl_dir.exists() or lake.gold_features_dir.exists() or lake.gold_projections_dir.exists()
     ):
@@ -1271,10 +1468,21 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Build and check the tables, show what would change against the published ones, and publish nothing.",
     )
+    silver_build_markets_parser = add_command(
+        silver_build_subparsers,
+        "markets",
+        _cmd_silver_build_markets,
+        "Build normalized Silver Market tables into data/silver/markets/ from Bronze markets and Silver NFL.",
+    )
+    silver_build_markets_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build and check the market tables, show what would change against the published ones, and publish nothing.",
+    )
 
     gold_parser = subparsers.add_parser(
         "gold",
-        help="Build derived Gold feature and projection tables.",
+        help="Build derived Gold feature, projection, and market signal tables.",
         allow_abbrev=False,
     )
     gold_subparsers = gold_parser.add_subparsers(dest="gold_command", required=True)
@@ -1307,6 +1515,53 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Build and check the projection tables, show what would change against the published ones, and publish "
         "nothing.",
+    )
+    gold_build_signals_parser = add_command(
+        gold_build_subparsers,
+        "market-signals",
+        _cmd_gold_build_market_signals,
+        "Build pre-kickoff cross-source consensus and steam signals into data/gold/market_signals/.",
+    )
+    gold_build_signals_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build and check market signals, show what would change against the published table, and publish nothing.",
+    )
+
+    markets_parser = subparsers.add_parser(
+        "markets",
+        help="Run end-to-end NFL market refresh workflows.",
+        allow_abbrev=False,
+    )
+    markets_subparsers = markets_parser.add_subparsers(dest="markets_command", required=True)
+    markets_refresh_parser = add_command(
+        markets_subparsers,
+        "refresh",
+        _cmd_markets_refresh,
+        "Capture a fresh market snapshot, compact including the current open UTC hour, and rebuild Silver and Gold markets.",
+    )
+    markets_refresh_parser.add_argument(
+        "--sources",
+        type=_parse_source_names,
+        default=None,
+        help="Comma-separated stream source names to capture before rebuilding. Default: bovada.",
+    )
+    markets_refresh_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview Silver and Gold market rebuilds without capturing, compacting, or publishing.",
+    )
+    markets_refresh_parser.add_argument(
+        "--streams-catalog",
+        type=Path,
+        default=None,
+        help="Path to the streams catalog. Default: catalog/streams.yml.",
+    )
+    markets_refresh_parser.add_argument(
+        "--watchlist",
+        type=Path,
+        default=None,
+        help="Path to the watchlist catalog. Default: catalog/watchlist.yml.",
     )
 
     sync_parser = add_command(
@@ -1464,7 +1719,7 @@ def _build_parser() -> argparse.ArgumentParser:
     unlock_scope_group.add_argument(
         "--resource",
         help="Lock resource name to clear (e.g. nflverse, bovada, kalshi, polymarket, compact, silver_nfl, "
-        "gold_features, gold_projections, snapshot, migrate).",
+        "silver_markets, gold_features, gold_projections, gold_market_signals, snapshot, migrate).",
     )
     unlock_scope_group.add_argument(
         "--all",

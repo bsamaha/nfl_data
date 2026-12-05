@@ -7,6 +7,7 @@ import hashlib
 import os
 import random
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Sequence
@@ -428,70 +429,73 @@ class StreamSpool:
         self.db_path: Path = lake.markets_spool_db_path
         self.blobs_dir: Path = lake.markets_spool_blobs_dir
         self._schema_ready = False
+        self._write_lock = threading.RLock()
 
     def _require_writable(self) -> None:
         if self.lake.read_only:
             raise PermissionError(f"{self.lake.root_dir} is a read-only snapshot store")
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
-        connection.execute("PRAGMA busy_timeout=5000")
+        connection = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
+        connection.execute("PRAGMA busy_timeout=15000")
         connection.execute("PRAGMA synchronous=NORMAL")
         return connection
 
     def ensure_schema(self) -> None:
         """Create the spool database, enable WAL mode, and ensure all 9 tables exist."""
-        if self._schema_ready and self.db_path.is_file():
-            return
-        self._require_writable()
-        _mkdir_concurrent_safe(self.db_path.parent)
-        _mkdir_concurrent_safe(self.blobs_dir)
-        deadline = time.monotonic() + 5.0
-        backoff = 0.01
-        while True:
-            connection: sqlite3.Connection | None = None
-            committed = False
-            try:
-                connection = self._connect()
-                mode_row = connection.execute("PRAGMA journal_mode").fetchone()
-                current_mode = str(mode_row[0]).lower() if mode_row is not None else ""
-                if current_mode != "wal":
-                    connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute("BEGIN IMMEDIATE")
-                for ddl in _DDL_STATEMENTS:
-                    connection.execute(ddl)
-                connection.execute("COMMIT")
-                committed = True
-                self._schema_ready = True
+        with self._write_lock:
+            if self._schema_ready and self.db_path.is_file():
                 return
-            except sqlite3.OperationalError as error:
-                message = str(error).lower()
-                if ("locked" not in message and "busy" not in message) or time.monotonic() >= deadline:
-                    raise
-            finally:
-                if connection is not None:
-                    if not committed:
-                        with contextlib.suppress(sqlite3.Error):
-                            connection.execute("ROLLBACK")
-                    connection.close()
-            time.sleep(backoff + random.uniform(0.0, 0.015))
-            backoff = min(0.1, backoff * 1.5)
+            self._require_writable()
+            _mkdir_concurrent_safe(self.db_path.parent)
+            _mkdir_concurrent_safe(self.blobs_dir)
+            deadline = time.monotonic() + 15.0
+            backoff = 0.01
+            while True:
+                connection: sqlite3.Connection | None = None
+                committed = False
+                try:
+                    connection = self._connect()
+                    mode_row = connection.execute("PRAGMA journal_mode").fetchone()
+                    current_mode = str(mode_row[0]).lower() if mode_row is not None else ""
+                    if current_mode != "wal":
+                        connection.execute("PRAGMA journal_mode=WAL")
+                    connection.execute("BEGIN IMMEDIATE")
+                    for ddl in _DDL_STATEMENTS:
+                        connection.execute(ddl)
+                    connection.execute("COMMIT")
+                    committed = True
+                    self._schema_ready = True
+                    return
+                except sqlite3.OperationalError as error:
+                    message = str(error).lower()
+                    if ("locked" not in message and "busy" not in message) or time.monotonic() >= deadline:
+                        raise
+                finally:
+                    if connection is not None:
+                        if not committed:
+                            with contextlib.suppress(sqlite3.Error):
+                                connection.execute("ROLLBACK")
+                        connection.close()
+                time.sleep(backoff + random.uniform(0.0, 0.015))
+                backoff = min(0.1, backoff * 1.5)
 
     @contextlib.contextmanager
     def _write_transaction(self) -> Iterator[sqlite3.Connection]:
-        self.ensure_schema()
-        connection = self._connect()
-        committed = False
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            yield connection
-            connection.execute("COMMIT")
-            committed = True
-        finally:
-            if not committed:
-                with contextlib.suppress(sqlite3.Error):
-                    connection.execute("ROLLBACK")
-            connection.close()
+        with self._write_lock:
+            self.ensure_schema()
+            connection = self._connect()
+            committed = False
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                yield connection
+                connection.execute("COMMIT")
+                committed = True
+            finally:
+                if not committed:
+                    with contextlib.suppress(sqlite3.Error):
+                        connection.execute("ROLLBACK")
+                connection.close()
 
     @contextlib.contextmanager
     def _read_connection(self) -> Iterator[sqlite3.Connection | None]:

@@ -15,11 +15,29 @@ kalshi:
   series_category: "Sports"
   series_prefixes:
     - "KXNFL"
+  snapshot_series_prefixes:
+    - "KXNFLGAME"
+    - "KXNFLSPREAD"
+    - "KXNFLTOTAL"
+    - "KXNFLTEAMTOTAL"
+    - "KXNFLPASSYDS"
+    - "KXNFLPASSTD"
+    - "KXNFLRSHYDS"
+    - "KXNFLRECYDS"
+    - "KXNFLREC"
+    - "KXNFLTD"
+    - "KXNFLANYTD"
+    - "KXNFLFIRSTTD"
+    - "KXNFLTEAMSACK"
   exclude_prefixes:
     - "KXMVE"
+  depth_exclude_suffixes:
+    - "PROT"
   pinned_series_tickers: []
   pinned_market_tickers: []
-  max_depth_markets: 200
+  max_depth_markets: 50
+  depth_min_volume: 1.0
+  depth_lookahead_days: 8
   candlestick_period_interval_minutes: 60
   backfill_lookback_days: 7
 
@@ -28,7 +46,13 @@ polymarket:
   require_active: true
   require_closed: false
   require_enable_order_book: true
-  books_batch_size: 50
+  books_batch_size: 200
+  game_slug_prefixes:
+    - "nfl-"
+  depth_yes_token_only: true
+  depth_min_volume_usd: 1.0
+  depth_require_book_quote: true
+  depth_lookahead_days: 8
   pinned_event_ids: []
   pinned_token_ids: []
   prices_history_interval: "1h"

@@ -7,11 +7,14 @@ import hashlib
 import http.client
 import json
 import math
+import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -21,6 +24,159 @@ from typing import Any, Protocol
 from .config import StreamsCatalog
 
 _READ_CHUNK_BYTES = 65536
+_MAX_POOL_PER_HOST = 8
+_MAX_REDIRECTS = 3
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+class _PooledHttpResponse:
+    def __init__(
+        self,
+        pool: _KeepAliveHttpPool,
+        host_key: tuple[str, str, int],
+        connection: http.client.HTTPConnection,
+        response: http.client.HTTPResponse,
+    ) -> None:
+        self._pool = pool
+        self._host_key = host_key
+        self._connection: http.client.HTTPConnection | None = connection
+        self._response = response
+        self.status = int(response.status)
+        self.headers = response.headers
+        self._closed = False
+
+    def read(self, amt: int | None = None) -> bytes:
+        return self._response.read(amt) if amt is not None else self._response.read()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        connection = self._connection
+        self._connection = None
+        if connection is None:
+            return
+        conn_header = (_get_header(self.headers, "Connection") or "").lower()
+        reusable = (
+            self._response.isclosed()
+            and not self._response.will_close
+            and "close" not in conn_header
+            and self.status < 500
+        )
+        if reusable:
+            self._pool.release(self._host_key, connection)
+        else:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                self._response.close()
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                connection.close()
+
+
+class _KeepAliveHttpPool:
+    def __init__(self, *, max_per_host: int = _MAX_POOL_PER_HOST) -> None:
+        self._max_per_host = max_per_host
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, str, int], deque[http.client.HTTPConnection]] = {}
+        self._ssl_context = ssl.create_default_context()
+
+    def _acquire(self, host_key: tuple[str, str, int], timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        with self._lock:
+            queue = self._idle.get(host_key)
+            if queue:
+                connection = queue.pop()
+                connection.timeout = timeout
+                if connection.sock is not None:
+                    with contextlib.suppress(OSError):
+                        connection.sock.settimeout(timeout)
+                return connection, True
+        scheme, host, port = host_key
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port=port, timeout=timeout, context=self._ssl_context), False
+        return http.client.HTTPConnection(host, port=port, timeout=timeout), False
+
+    def release(self, host_key: tuple[str, str, int], connection: http.client.HTTPConnection) -> None:
+        with self._lock:
+            queue = self._idle.setdefault(host_key, deque())
+            if len(queue) < self._max_per_host:
+                queue.append(connection)
+                return
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            connection.close()
+
+    def close(self) -> None:
+        with self._lock:
+            queues = list(self._idle.values())
+            self._idle.clear()
+        for queue in queues:
+            while queue:
+                conn = queue.popleft()
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    conn.close()
+
+    def open_request(self, request: urllib.request.Request, *, timeout: float) -> Any:
+        if urllib.request.getproxies():
+            return urllib.request.urlopen(request, timeout=timeout)
+
+        current_url = request.full_url
+        method = request.get_method()
+        body = request.data
+        base_headers = dict(request.header_items())
+
+        for _ in range(_MAX_REDIRECTS + 1):
+            parsed = urllib.parse.urlsplit(current_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                return urllib.request.urlopen(request, timeout=timeout)
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            host_key = (parsed.scheme, parsed.hostname, port)
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+
+            req_headers = dict(base_headers)
+            req_headers.setdefault("Connection", "keep-alive")
+            if body is not None and not any(k.lower() == "content-length" for k in req_headers):
+                req_headers["Content-Length"] = str(len(body))
+
+            for attempt in range(2):
+                connection, reused = self._acquire(host_key, timeout)
+                try:
+                    connection.request(method, target, body=body, headers=req_headers)
+                    response = connection.getresponse()
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    http.client.CannotSendRequest,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                ):
+                    with contextlib.suppress(OSError, http.client.HTTPException):
+                        connection.close()
+                    if reused and attempt == 0:
+                        continue
+                    raise
+                except BaseException:
+                    with contextlib.suppress(OSError, http.client.HTTPException):
+                        connection.close()
+                    raise
+
+                if response.status in _REDIRECT_STATUSES:
+                    location = _get_header(response.headers, "Location")
+                    with contextlib.suppress(OSError, http.client.HTTPException):
+                        response.read()
+                    pooled = _PooledHttpResponse(self, host_key, connection, response)
+                    pooled.close()
+                    if not location:
+                        return urllib.request.urlopen(request, timeout=timeout)
+                    current_url = urllib.parse.urljoin(current_url, location)
+                    if response.status == 303:
+                        method = "GET"
+                        body = None
+                    break
+
+                return _PooledHttpResponse(self, host_key, connection, response)
+
+        return urllib.request.urlopen(request, timeout=timeout)
 
 
 def _default_utc_now() -> datetime:
@@ -415,6 +571,7 @@ class HttpTransport:
         self._catalog = streams_catalog
         self._state_store: TransportStateStore = InMemoryTransportStateStore() if state_store is None else state_store
         self._open_url = open_url
+        self._keep_alive_pool = _KeepAliveHttpPool() if open_url is urllib.request.urlopen else None
         self._clock = clock
         self._utc_clock = utc_clock
         self._sleep_fn = sleep_fn
@@ -424,6 +581,19 @@ class HttpTransport:
         }
         self._probe_lock = threading.Lock()
         self._half_open_in_flight: set[tuple[str, str]] = set()
+
+    @property
+    def uses_live_pool(self) -> bool:
+        return self._keep_alive_pool is not None
+
+    def close(self) -> None:
+        if self._keep_alive_pool is not None:
+            self._keep_alive_pool.close()
+
+    def _perform_open(self, request: urllib.request.Request, *, timeout: float) -> Any:
+        if self._keep_alive_pool is not None:
+            return self._keep_alive_pool.open_request(request, timeout=timeout)
+        return self._open_url(request, timeout=timeout)
 
     @property
     def state_store(self) -> TransportStateStore:
@@ -662,7 +832,7 @@ class HttpTransport:
                 response_headers: Any = None
                 raw_error_snippet = ""
                 try:
-                    with contextlib.closing(self._open_url(req, timeout=timeout_seconds)) as response:
+                    with contextlib.closing(self._perform_open(req, timeout=timeout_seconds)) as response:
                         status = _get_status(response)
                         response_headers = getattr(response, "headers", None)
                         if status == 304:

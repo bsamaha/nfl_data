@@ -1,6 +1,6 @@
 # Local NFL Medallion Data Lake
 
-An NFL-only Bronze / Silver / Gold Medallion data lake: batch public nflverse and ffverse files (`bronze/nflverse`), pluggable live polling streams for NFL prediction and betting markets (`bronze/markets`), normalized Silver NFL tables (`silver/nfl`), point-in-time Gold feature and target tables (`gold/features`), and walk-forward pre-kickoff Gold projection tables (`gold/projections`), queried with DuckDB or polars.
+An NFL-only Bronze / Silver / Gold Medallion data lake: batch public nflverse and ffverse files (`bronze/nflverse`), pluggable live polling streams for NFL prediction and betting markets (`bronze/markets`), normalized Silver NFL and Silver Market tables (`silver/nfl`, `silver/markets`), point-in-time Gold feature and target tables (`gold/features`), walk-forward pre-kickoff Gold projection tables (`gold/projections`), and pre-kickoff Gold market consensus and steam signals (`gold/market_signals`), queried with DuckDB or polars.
 
 ## Medallion architecture
 
@@ -9,10 +9,11 @@ An NFL-only Bronze / Silver / Gold Medallion data lake: batch public nflverse an
   - `data/bronze/markets/`: pluggable polling-stream landing zone for NFL markets (**Bovada** prematch NFL coupon, **Kalshi** `KXNFL*`, and **Polymarket** NFL order books and history) configured in `catalog/streams.yml` and `catalog/watchlist.yml`. Polls land in a SQLite WAL spool (`_spool/capture.sqlite`) + content-addressed Zstd payload blobs (`_spool/blobs/`) and compact atomically per closed UTC hour into Hive-partitioned Zstd Parquet tables (`bronze_markets.{observations,blobs,cycles,backfill,dlq,drift}`).
 - **Silver (`data/silver/`):**
   - `data/silver/nfl/`: joined, normalized NFL tables (`game`, `team_game`, `player`, `player_game`, `play/play_<season>.parquet`, `player_week_availability`, `depth_chart_snapshot`, `depth_chart_week`, `game_depth_chart`) built via `silver build nfl` behind publish-time checks (`docs/DATA_VERIFICATION.md`, exposed as `silver.*`).
-  - `data/silver/markets/`: reserved boundary for normalized Silver market tables (`silver.market_*`).
+  - `data/silver/markets/`: deterministic offline normalized market tables (`market_event`, `market_quote`, `market_orderbook`, `market_settlement`) built via `silver build markets` from `bronze/markets` and `silver/nfl` (`silver.market_*`).
 - **Gold (`data/gold/`):**
   - `data/gold/features/`: point-in-time DraftKings Classic feature and target tables (`team_game_features`, `player_game_features`) built via `gold build features` (`gold.*`).
   - `data/gold/projections/`: strictly point-in-time walk-forward DraftKings Classic projection tables (`team_game_projections`, `player_game_projections`) built via `gold build projections` (`gold.*`).
+  - `data/gold/market_signals/`: strictly pre-kickoff cross-source consensus and opening-to-latest line steam signals (`market_slate_signals`) built via `gold build market-signals` (`gold.market_slate_signals`).
 
 ## Install and test
 
@@ -54,10 +55,13 @@ For `bronze ingest`, the first run downloads every file in `catalog/datasets.yml
 | `bronze backfill [--sources ...]` | Run incremental historical market backfill (Kalshi candlesticks and settled markets; Polymarket `prices-history`, `data-api/v2`, and closed events; Bovada is a clean no-op) |
 | `silver build nfl` | Build the normalized Silver NFL tables into `data/silver/nfl/`, gated by publish-time checks, and show what changed against the tables published before |
 | `silver build nfl --dry-run` | Build and check the Silver NFL tables, show what would change, and publish nothing |
+| `silver build markets [--dry-run]` | Normalize compacted Bronze market captures into `data/silver/markets/` (`market_event`, `market_quote`, `market_orderbook`, `market_settlement`) with canonical NFL game/player resolution, Shin de-vigging, and settlement grading |
 | `gold build features` | Build the pre-kickoff Classic feature and target tables into `data/gold/features/`, gated by publish-time checks, and show what changed against the tables published before |
 | `gold build features --dry-run` | Build and check the feature tables, show what would change, and publish nothing |
 | `gold build projections` | Build the walk-forward pre-kickoff Classic projection tables into `data/gold/projections/`, gated by publish-time checks, and show what changed against the tables published before |
 | `gold build projections --dry-run` | Build and check the projection tables, show what would change, and publish nothing |
+| `gold build market-signals [--dry-run]` | Build strictly pre-kickoff (`captured_at_utc < kickoff_utc`) cross-source consensus probabilities and opening-to-latest line steam signals into `data/gold/market_signals/market_slate_signals.parquet` |
+| `markets refresh [--sources bovada] [--dry-run]` | Capture a fresh snapshot, compact including the current open UTC hour, and rebuild `silver/markets` and `gold/market_signals` for pre-lock freshness |
 | `sync` | Run `bronze ingest`, then `silver build nfl` when clean files changed or `data/silver/nfl/` is damaged or behind, then (once `data/gold/features/` has been built) `gold build features` when a Silver NFL table it is built from changed or `data/gold/features/` needs repair, and (once `data/gold/projections/` has been built) `gold build projections` when a feature table changed or `data/gold/projections/` needs repair. A dataset that fails does not stop the others or the downstream builds; its errors are printed at the end and the exit code is 1 |
 | `sync --skip weekly_rosters` | Leave datasets out of the `bronze ingest` step |
 | `sync --dry-run` | Show what `bronze ingest`, `silver build nfl`, `gold build features`, and `gold build projections` would do, and change nothing. When `bronze ingest` would publish nothing and Silver NFL would rebuild, it runs the clean-layer checks `silver build nfl` starts with, so it says when the Silver build would wait and exits as `sync` would; when `bronze ingest` would publish files, it says the Silver build may wait. It checks `gold/features` and `gold/projections` freshness and judges any layer whose backup folder holds its recorded files after an interrupted publish |
@@ -81,8 +85,10 @@ Each lake operation acquires an exclusive PID lock in `data/_locks/<resource>.lo
 - `bovada`, `kalshi`, `polymarket`: `bronze capture`, `bronze backfill` (per source, so market sources run independently and concurrently with nflverse/Silver/Gold)
 - `compact`: `bronze compact`
 - `silver_nfl`: `silver build nfl`
+- `silver_markets`: `silver build markets`
 - `gold_features`: `gold build features`
 - `gold_projections`: `gold build projections`
+- `gold_market_signals`: `gold build market-signals`
 - `snapshot`: `snapshot create`
 - `migrate`: `migrate` (verifies no other active locks or `_*_backup` directories exist)
 
@@ -105,8 +111,8 @@ The pluggable stream engine in `nfl_lake/bronze/streams/` captures NFL-only mark
 
 - **Sources (`catalog/streams.yml`, `catalog/watchlist.yml`):**
   - **Bovada** (`bovada`): prematch NFL coupon (`football/nfl?marketFilterId=all&preMatchOnly=true&lang=en`); `{}`/`[]` is valid (`complete`, `item_count=0`); non-empty responses validate event list and non-empty `displayGroups`; in `--auto`, shares one coupon fetch when `snapshot` and `depth` are both due.
-  - **Kalshi** (`kalshi`): `GET /series?category=Sports` filtered to `KXNFL*` (excluding `KXMVE*` parlays), open markets (`status=open`), `orderbook_fp` depth up to `max_depth_markets`, and daily incremental `/candlesticks` + `status=settled` backfill under a token-bucket rate limit (`2.5` req/s).
-  - **Polymarket** (`polymarket`): Gamma NFL events (`tag_slug=nfl`, `active=true`, `closed=false`, `enableOrderBook=true`), batched `POST /books` (`50` token IDs per request, no `If-None-Match` on `POST`), and daily `prices-history` + `data-api/v2` + `closed=true` sweeps.
+  - **Kalshi** (`kalshi`): `GET /series?category=Sports` filtered to `KXNFL*` (excluding `KXMVE*` parlays) in `catalog`, core game and player-prop series in `snapshot`, top volume-ranked active game-week `orderbook_fp` depth (excluding `*PROT` duplicates), and daily incremental `/candlesticks` + `status=settled` backfill using concurrent keep-alive HTTP workers under a token-bucket rate limit (`6.0` req/s).
+  - **Polymarket** (`polymarket`): Gamma NFL events (`tag_slug=nfl`, `active=true`, `closed=false`, `enableOrderBook=true`), batched concurrent `POST /books` (`200` liquid active game-week YES-side token IDs per request, no `If-None-Match` on `POST`), and daily `prices-history` + `data-api/v2` + `closed=true` sweeps.
 - **Transport reliability & drift detection:** token-bucket rate limiting, wire-byte and gzip-decompression caps, `If-None-Match` / `If-Modified-Since` 304 heartbeats (`GET` only), immediate source-wide Cloudflare 403 cooldown (`1800s` default), per-`(source, endpoint)` SQLite-persisted circuit breaker with canary half-open probes, bounded `2 KB` DLQ entries, and structural JSON schema drift detection (collapsing array indices to `[*]` and ignoring `int`/`float` and nullability oscillation).
 - **SQLite WAL spool & atomic hourly compaction:** polls write metadata into `data/bronze/markets/_spool/capture.sqlite` (short `BEGIN IMMEDIATE` transactions, never held across HTTP or file I/O) and unique Zstd payload blobs into `_spool/blobs/<sha[:2]>/<sha>.zst` keyed globally by `payload_sha256`. `bronze compact` writes closed UTC hours (and optionally the open hour with `--include-open-hour`) into immutable Zstd Hive-partitioned Parquet (`data/bronze/markets/<table>/source=<src>/dt=<YYYY-MM-DD>/hr=<HH>/part_<run_id>.parquet`) with `TIMESTAMP WITH TIME ZONE` UTC timestamps (`docs/SOURCE_INVENTORY.md`), marks `known_blobs.compacted_at_utc`, and removes compacted spool rows and unlinked spooled blobs.
 - **Kickoff-aware cadence:** reads unplayed kickoffs from `silver/nfl/game.parquet` (falling back to `bronze/nflverse/clean/schedules/games.parquet` in `America/New_York` -> UTC). `catalog` runs every `6h`; `snapshot` and `depth` run every `2h` (`> 24h` out), `30m` (`<= 24h`), or `10m` (`<= 90m` pre-kickoff and during the 4h live window), defaulting to `30m` when no schedule exists; `backfill` runs daily.

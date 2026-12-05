@@ -155,6 +155,30 @@ canonical_keys:
   settlement_value:
     data_type: DOUBLE
     description: Realized market settlement outcome value.
+  source_event_id:
+    data_type: VARCHAR
+    description: Upstream source event identifier in Silver markets.
+  source_market_id:
+    data_type: VARCHAR
+    description: Upstream source market identifier in Silver markets.
+  selection_key:
+    data_type: VARCHAR
+    description: Stable normalized key identifying one tradable side or proposition selection inside a market.
+  game_period:
+    data_type: VARCHAR
+    description: Normalized game period (`game`, `first_half`, `second_half`, `first_quarter`, `other`).
+  prop_stat:
+    data_type: VARCHAR
+    description: Normalized player or team proposition statistic (`passing_yards`, `rushing_yards`, `receiving_yards`, `receptions`, `anytime_td`, etc.).
+  bid_ask_spread:
+    data_type: DOUBLE
+    description: Difference between normalized `ask_price` and `bid_price` (`ask_price - bid_price`).
+  total_book_depth_usd:
+    data_type: DOUBLE
+    description: Total resting order book depth in USD across all captured levels.
+  is_pre_kickoff:
+    data_type: BOOLEAN
+    description: True when `captured_at_utc` strictly precedes `kickoff_utc`.
 
 prefixes:
   expected_:
@@ -543,12 +567,18 @@ python_audit:
     - platform.vocabulary
     - silver.__init__
     - silver.markets.__init__
+    - silver.markets.builder
+    - silver.markets.checks
+    - silver.markets.entities
+    - silver.markets.parsers
     - silver.nfl.__init__
     - silver.nfl.checks
     - silver.nfl.core
     - gold.__init__
     - gold.features.__init__
     - gold.features.builder
+    - gold.market_signals.__init__
+    - gold.market_signals.builder
     - gold.projections.__init__
     - gold.projections.builder
   module_contexts:

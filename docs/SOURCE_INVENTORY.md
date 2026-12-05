@@ -683,6 +683,14 @@ Content-addressed globally across sources by `payload_sha256` (so duplicate payl
 | `removed_paths_json` | `VARCHAR` | JSON array of missing JSON paths |
 | `type_changes_json` | `VARCHAR` | JSON object mapping changed paths to `[previous_types, current_types]` (ignoring nullability oscillation) |
 
+### Silver Markets (`silver.market_*`) and Gold Market Signals (`gold.market_slate_signals`)
+
+- **`silver.market_event`** (`data/silver/markets/market_event.parquet`, key `source_name, source_event_id`): canonical event directory resolving Bovada, Kalshi (`JAC` -> `JAX`, `LAR` -> `LA`), and Polymarket game slugs to `silver.game.game_id` and `kickoff_utc`.
+- **`silver.market_quote`** (`data/silver/markets/market_quote.parquet`, key `source_name, source_market_id, selection_key, captured_at_utc`): time-series quotes with American/decimal odds (including Bovada `"EVEN"` -> `+100`), two-way Shin de-vigged probabilities, `game_period` isolation (`game`, `first_half`, `second_half`, `first_quarter`, `second_quarter`, `third_quarter`, `fourth_quarter`, `other`), `is_alternate`, canonical player `gsis_id`, and strict `is_pre_kickoff` (`captured_at_utc < kickoff_utc`).
+- **`silver.market_orderbook`** (`data/silver/markets/market_orderbook.parquet`, key `source_name, source_market_id, token_side, captured_at_utc`): Kalshi `orderbook_fp` (implicit YES asks from `1.0 - NO bid`) and Polymarket CLOB order book snapshots with top-3 and total resting depth in USD.
+- **`silver.market_settlement`** (`data/silver/markets/market_settlement.parquet`, key `source_name, source_market_id, selection_key`): exchange-settled outcomes (`kalshi`, `polymarket`) plus `silver/nfl/player_game.parquet` boxscore-graded Bovada player props (`settlement_source = 'boxscore_graded'`).
+- **`gold.market_slate_signals`** (`data/gold/market_signals/market_slate_signals.parquet`, key `game_id, entity_scope, entity_key, prop_stat`): strictly pre-kickoff (`latest_captured_at_utc < kickoff_utc`) full-game cross-source consensus probabilities (blending Bovada plus exchanges with `bid_ask_spread <= 0.08`), opening-to-latest Bovada line and probability steam deltas, and alternate ladder tail summaries.
+
 ## Open questions
 
 - Exact DraftKings rules: resolved and implemented in `nfl_lake/platform/draftkings.py`, `catalog/draftkings.yml`, `nfl_lake/silver/nfl/checks.py`, and Section 4 of `docs/DATA_VERIFICATION.md` (verified on 26 Nov 2026 against the `2016–2026` lake). Covers Classic offense (using `fumbles_lost_total`) and DST (using `team_def_sacks` and `fumble_recovery_tds - offensive_fumble_recovery_tds` directly on `team_game`, plus `points_allowed_excluding_offense`).

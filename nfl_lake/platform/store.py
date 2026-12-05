@@ -133,6 +133,20 @@ def GOLD_PROJECTIONS_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path,
     )
 
 
+def SILVER_MARKETS_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path, ...]:
+    """Ordered paths hashed for `silver/markets` builds (decoupled from `bronze/streams` and `silver/nfl`)."""
+    market_py = sorted((package_dir / "silver" / "markets").glob("*.py"))
+    shared_py = [package_dir / "platform" / name for name in ("sql.py", "store.py", "changes.py")]
+    return tuple(sorted({*market_py, *shared_py}, key=lambda path: path.relative_to(package_dir.parent).as_posix()))
+
+
+def GOLD_MARKET_SIGNALS_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path, ...]:
+    """Ordered paths hashed for `gold/market_signals` builds."""
+    silver_py = list(SILVER_MARKETS_CODE_PATHS(package_dir))
+    signals_py = sorted((package_dir / "gold" / "market_signals").glob("*.py"))
+    return tuple(sorted({*silver_py, *signals_py}, key=lambda path: path.relative_to(package_dir.parent).as_posix()))
+
+
 def hash_silver_nfl_code(package_dir: Path = _PACKAGE_DIR) -> str:
     """SHA-256 over Silver NFL modules, shared platform runtime helpers, and `catalog/draftkings.yml`."""
     return _hash_relative_files(package_dir, SILVER_NFL_CODE_PATHS(package_dir))
@@ -149,6 +163,16 @@ def hash_features_code(package_dir: Path = _PACKAGE_DIR) -> str:
 def hash_projections_code(package_dir: Path = _PACKAGE_DIR) -> str:
     """SHA-256 over the modules executed by `gold build projections`."""
     return _hash_relative_files(package_dir, GOLD_PROJECTIONS_CODE_PATHS(package_dir))
+
+
+def hash_silver_markets_code(package_dir: Path = _PACKAGE_DIR) -> str:
+    """SHA-256 over the modules executed by `silver build markets`."""
+    return _hash_relative_files(package_dir, SILVER_MARKETS_CODE_PATHS(package_dir))
+
+
+def hash_gold_market_signals_code(package_dir: Path = _PACKAGE_DIR) -> str:
+    """SHA-256 over the modules executed by `gold build market-signals`."""
+    return _hash_relative_files(package_dir, GOLD_MARKET_SIGNALS_CODE_PATHS(package_dir))
 
 
 def validate_snapshot_id(snapshot_id: str) -> str:
@@ -230,6 +254,28 @@ class ProjectionsState(_CoreRecord):
     tables: dict[str, CoreTableRecord]
     code_sha256: Sha256Hex = ""
     numpy_version: str = ""
+
+
+class MarketsSilverState(_CoreRecord):
+    """What `manifest/markets_silver_state.json` holds: one Silver markets build, its Bronze/Silver NFL inputs, and tables."""
+
+    run_id: str
+    built_at: str
+    bronze_market_inputs: dict[LakeRelativePath, Sha256Hex]
+    silver_nfl_inputs: dict[LakeRelativePath, Sha256Hex]
+    tables: dict[str, CoreTableRecord]
+    code_sha256: Sha256Hex = ""
+
+
+class MarketSignalsState(_CoreRecord):
+    """What `manifest/market_signals_state.json` holds: one Gold market signals build, its Silver inputs, and tables."""
+
+    run_id: str
+    built_at: str
+    markets_silver_run_id: str
+    markets_silver_inputs: dict[LakeRelativePath, Sha256Hex]
+    tables: dict[str, CoreTableRecord]
+    code_sha256: Sha256Hex = ""
 
 
 class CheckResultRecord(_CoreRecord):
@@ -409,13 +455,16 @@ class LakeStore:
         self.gold_dir = self.root_dir / "gold"
         self.gold_features_dir = self.gold_dir / "features"
         self.gold_projections_dir = self.gold_dir / "projections"
+        self.gold_market_signals_dir = self.gold_dir / "market_signals"
         self.snapshots_dir = self.root_dir / "snapshots"
         self.manifest_dir = self.root_dir / "manifest"
         self.locks_dir = self.root_dir / "_locks"
         self.staging_dir = self.root_dir / "_staging"
         self.silver_nfl_backup_dir = self.root_dir / "_silver_nfl_backup"
+        self.silver_markets_backup_dir = self.root_dir / "_silver_markets_backup"
         self.gold_features_backup_dir = self.root_dir / "_gold_features_backup"
         self.gold_projections_backup_dir = self.root_dir / "_gold_projections_backup"
+        self.gold_market_signals_backup_dir = self.root_dir / "_gold_market_signals_backup"
         self.quarantine_dir = self.root_dir / "_quarantine"
 
     @property
@@ -636,6 +685,73 @@ class LakeStore:
         self._require_writable()
         self._write_json_manifest("projections_quality_report.json", quality_report.model_dump())
 
+    def load_markets_silver_state(self) -> MarketsSilverState | None:
+        """The record of the published Silver markets build, or None when Silver markets have not been built."""
+        state_path = self.manifest_dir / "markets_silver_state.json"
+        if not state_path.exists():
+            return None
+        try:
+            return MarketsSilverState.model_validate_json(state_path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(
+                f"{state_path} is not a record written by silver build markets; run silver build markets to replace it"
+            ) from error
+
+    def save_markets_silver_state(self, state: MarketsSilverState) -> None:
+        self._require_writable()
+        self._write_json_manifest("markets_silver_state.json", state.model_dump())
+
+    def load_markets_quality_report(self) -> QualityReport | None:
+        """The quality report of the published Silver markets build, or None when absent."""
+        report_path = self.manifest_dir / "markets_quality_report.json"
+        if not report_path.exists():
+            return None
+        try:
+            return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(
+                f"{report_path} is not a quality report written by silver build markets; "
+                "run silver build markets to replace it"
+            ) from error
+
+    def save_markets_quality_report(self, quality_report: QualityReport) -> None:
+        self._require_writable()
+        self._write_json_manifest("markets_quality_report.json", quality_report.model_dump())
+
+    def load_market_signals_state(self) -> MarketSignalsState | None:
+        """The record of the published Gold market signals build, or None when not yet built."""
+        state_path = self.manifest_dir / "market_signals_state.json"
+        if not state_path.exists():
+            return None
+        try:
+            return MarketSignalsState.model_validate_json(state_path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(
+                f"{state_path} is not a record written by gold build market-signals; "
+                "run gold build market-signals to replace it"
+            ) from error
+
+    def save_market_signals_state(self, state: MarketSignalsState) -> None:
+        self._require_writable()
+        self._write_json_manifest("market_signals_state.json", state.model_dump())
+
+    def load_market_signals_quality_report(self) -> QualityReport | None:
+        """The quality report of the published Gold market signals build, or None when absent."""
+        report_path = self.manifest_dir / "market_signals_quality_report.json"
+        if not report_path.exists():
+            return None
+        try:
+            return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise ValueError(
+                f"{report_path} is not a quality report written by gold build market-signals; "
+                "run gold build market-signals to replace it"
+            ) from error
+
+    def save_market_signals_quality_report(self, quality_report: QualityReport) -> None:
+        self._require_writable()
+        self._write_json_manifest("market_signals_quality_report.json", quality_report.model_dump())
+
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = self.manifest_dir / filename
@@ -796,6 +912,26 @@ def _holds_recorded_projections(lake: LakeStore, folder: Path) -> bool:
     return _holds_recorded_tables(folder, lake.relative_posix_path(lake.gold_projections_dir), projections_state.tables)
 
 
+def _holds_recorded_markets_silver(lake: LakeStore, folder: Path) -> bool:
+    try:
+        state = lake.load_markets_silver_state()
+    except ValueError:
+        return False
+    if state is None:
+        return False
+    return _holds_recorded_tables(folder, lake.relative_posix_path(lake.silver_markets_dir), state.tables)
+
+
+def _holds_recorded_market_signals(lake: LakeStore, folder: Path) -> bool:
+    try:
+        state = lake.load_market_signals_state()
+    except ValueError:
+        return False
+    if state is None:
+        return False
+    return _holds_recorded_tables(folder, lake.relative_posix_path(lake.gold_market_signals_dir), state.tables)
+
+
 def _recover_interrupted_layer_publish(
     lake: LakeStore,
     layer_dir: Path,
@@ -856,6 +992,28 @@ def recover_interrupted_projections_publish(lake: LakeStore) -> str | None:
         lake.gold_projections_backup_dir,
         "gold/projections",
         _holds_recorded_projections,
+    )
+
+
+def recover_interrupted_markets_silver_publish(lake: LakeStore) -> str | None:
+    """Put back `silver/markets/` recorded in `markets_silver_state.json` when `silver build markets` died mid-publish."""
+    return _recover_interrupted_layer_publish(
+        lake,
+        lake.silver_markets_dir,
+        lake.silver_markets_backup_dir,
+        "silver/markets",
+        _holds_recorded_markets_silver,
+    )
+
+
+def recover_interrupted_market_signals_publish(lake: LakeStore) -> str | None:
+    """Put back `gold/market_signals/` recorded in `market_signals_state.json` when `gold build market-signals` died."""
+    return _recover_interrupted_layer_publish(
+        lake,
+        lake.gold_market_signals_dir,
+        lake.gold_market_signals_backup_dir,
+        "gold/market_signals",
+        _holds_recorded_market_signals,
     )
 
 
@@ -1227,7 +1385,14 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
     with lake.acquire_lock("snapshot"):
         active_locks = [
             resource
-            for resource in ("nflverse", "silver_nfl", "gold_features", "gold_projections")
+            for resource in (
+                "nflverse",
+                "silver_nfl",
+                "silver_markets",
+                "gold_features",
+                "gold_projections",
+                "gold_market_signals",
+            )
             if lake.is_lock_held(resource)
         ]
         if active_locks:
@@ -1239,8 +1404,10 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             backup_dir.name
             for backup_dir in (
                 lake.silver_nfl_backup_dir,
+                lake.silver_markets_backup_dir,
                 lake.gold_features_backup_dir,
                 lake.gold_projections_backup_dir,
+                lake.gold_market_signals_backup_dir,
             )
             if backup_dir.exists()
         ]
@@ -1380,13 +1547,49 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             if not snapshot_id:
                 raise ValueError("could not allocate a unique snapshot id")
 
+        gold_market_signals_parquet_files: list[Path] = []
+        if _is_reparse_link(lake.gold_market_signals_dir):
+            raise ValueError("cannot create snapshot: gold/market_signals/ is a symlink or junction")
+        market_signals_state = lake.load_market_signals_state()
+        include_market_signals_quality_report = False
+        if market_signals_state is not None:
+            gold_market_signals_parquet_files = _validate_published_layer_matches_state(
+                lake,
+                lake.gold_market_signals_dir,
+                market_signals_state.tables,
+                "manifest/market_signals_state.json",
+                "gold build market-signals",
+            )
+            ms_report = lake.load_market_signals_quality_report()
+            include_market_signals_quality_report = (
+                ms_report is not None and ms_report.run_id == market_signals_state.run_id
+            )
+
+        markets_silver_state = lake.load_markets_silver_state()
+        include_markets_quality_report = False
+        if markets_silver_state is not None:
+            silver_markets_parquet_files = _validate_published_layer_matches_state(
+                lake,
+                lake.silver_markets_dir,
+                markets_silver_state.tables,
+                "manifest/markets_silver_state.json",
+                "silver build markets",
+            )
+            m_report = lake.load_markets_quality_report()
+            include_markets_quality_report = m_report is not None and m_report.run_id == markets_silver_state.run_id
+
         source_files: list[Path] = [
             *silver_nfl_parquet_files,
             *silver_markets_parquet_files,
             *features_parquet_files,
             *projections_parquet_files,
+            *gold_market_signals_parquet_files,
         ]
         manifest_names_to_copy = list(_SNAPSHOT_MANIFEST_FILES)
+        if markets_silver_state is not None:
+            manifest_names_to_copy.append("markets_silver_state.json")
+            if include_markets_quality_report:
+                manifest_names_to_copy.append("markets_quality_report.json")
         if features_state is not None:
             manifest_names_to_copy.append("features_state.json")
             if include_features_quality_report:
@@ -1395,6 +1598,10 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             manifest_names_to_copy.append("projections_state.json")
             if include_projections_quality_report:
                 manifest_names_to_copy.append("projections_quality_report.json")
+        if market_signals_state is not None:
+            manifest_names_to_copy.append("market_signals_state.json")
+            if include_market_signals_quality_report:
+                manifest_names_to_copy.append("market_signals_quality_report.json")
         for manifest_name in manifest_names_to_copy:
             if manifest_name == "quality_report.json" and not include_quality_report:
                 continue

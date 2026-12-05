@@ -86,6 +86,7 @@ class StreamSourceConfig(_StrictModel):
     secondary_base_urls: dict[str, str] = Field(default_factory=dict)
     rate_limit_rps: float = Field(gt=0)
     burst_capacity: int = Field(1, ge=1)
+    max_workers: int = Field(1, ge=1, le=16)
     timeout_seconds: float | None = Field(default=None, gt=0)
     cloudflare_403_cooldown_seconds: int | None = Field(default=None, ge=60)
     circuit_breaker_failure_threshold: int | None = Field(default=None, ge=1)
@@ -202,10 +203,14 @@ class KalshiWatchlistConfig(_StrictModel):
 
     series_category: str = "Sports"
     series_prefixes: tuple[str, ...] = ("KXNFL",)
+    snapshot_series_prefixes: tuple[str, ...] = ()
     exclude_prefixes: tuple[str, ...] = ("KXMVE",)
+    depth_exclude_suffixes: tuple[str, ...] = ()
     pinned_series_tickers: tuple[str, ...] = ()
     pinned_market_tickers: tuple[str, ...] = ()
-    max_depth_markets: int = Field(200, ge=1)
+    max_depth_markets: int = Field(50, ge=1)
+    depth_min_volume: float = Field(0.0, ge=0.0)
+    depth_lookahead_days: int | None = Field(default=None, ge=1)
     candlestick_period_interval_minutes: int = Field(60, ge=1)
     backfill_lookback_days: int = Field(7, ge=1)
 
@@ -217,7 +222,12 @@ class PolymarketWatchlistConfig(_StrictModel):
     require_active: bool = True
     require_closed: bool = False
     require_enable_order_book: bool = True
-    books_batch_size: int = Field(50, ge=1, le=500)
+    books_batch_size: int = Field(200, ge=1, le=500)
+    game_slug_prefixes: tuple[str, ...] = ()
+    depth_yes_token_only: bool = False
+    depth_min_volume_usd: float = Field(0.0, ge=0.0)
+    depth_require_book_quote: bool = False
+    depth_lookahead_days: int | None = Field(default=None, ge=1)
     pinned_event_ids: tuple[str, ...] = ()
     pinned_token_ids: tuple[str, ...] = ()
     prices_history_interval: str = "1h"

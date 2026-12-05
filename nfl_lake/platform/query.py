@@ -250,6 +250,7 @@ def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore)
     gold_registered: set[str] = set()
     _register_model_layer_views(connection, "gold", lake.gold_features_dir, gold_registered)
     _register_model_layer_views(connection, "gold", lake.gold_projections_dir, gold_registered)
+    _register_model_layer_views(connection, "gold", lake.gold_market_signals_dir, gold_registered)
 
     for schema, layer_dir in (("bronze_nflverse", lake.clean_dir), ("bronze_nflverse_set_aside", lake.set_aside_dir)):
         if not layer_dir.is_dir():

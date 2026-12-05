@@ -169,7 +169,9 @@ def test_repo_streams_and_watchlist_catalogs_validate_and_resolve_urls(tmp_path:
     assert watchlist.sport == "nfl"
     assert watchlist.kalshi.series_prefixes == ("KXNFL",)
     assert watchlist.kalshi.exclude_prefixes == ("KXMVE",)
-    assert watchlist.polymarket.books_batch_size == 50
+    assert watchlist.polymarket.books_batch_size == 200
+    assert watchlist.polymarket.depth_yes_token_only is True
+    assert watchlist.kalshi.max_depth_markets == 50
 
     kalshi = streams.get_source("kalshi")
     orderbook_url = kalshi.resolve_endpoint_url("orderbook", path_params={"ticker": "KXNFL/A B"})
