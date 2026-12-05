@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from nfl_lake.bronze.streams.cadence import CAPTURE_JOB_NAMES
 from nfl_lake.bronze.streams.config import KalshiWatchlistConfig
+from nfl_lake.bronze.streams.spool import CompletenessStatus
 
 from .base import (
     BackfillEndpointResult,
@@ -30,16 +32,6 @@ _SERIES_CATALOG_KEY = "catalog"
 _MARKETS_SNAPSHOT_CACHE_KEY = "snapshot_cache"
 
 
-def _is_allowed_series(ticker: str, watchlist: KalshiWatchlistConfig) -> bool:
-    if not ticker:
-        return False
-    if watchlist.exclude_prefixes and ticker.startswith(watchlist.exclude_prefixes):
-        return False
-    if ticker in watchlist.pinned_series_tickers:
-        return True
-    return bool(watchlist.series_prefixes and ticker.startswith(watchlist.series_prefixes))
-
-
 def _is_excluded_ticker(ticker: str, watchlist: KalshiWatchlistConfig) -> bool:
     return bool(watchlist.exclude_prefixes and ticker.startswith(watchlist.exclude_prefixes))
 
@@ -48,21 +40,28 @@ def _has_excluded_suffix(ticker: str, watchlist: KalshiWatchlistConfig) -> bool:
     return bool(watchlist.depth_exclude_suffixes and ticker.endswith(watchlist.depth_exclude_suffixes))
 
 
+def _is_allowed_series(ticker: str, watchlist: KalshiWatchlistConfig) -> bool:
+    if not ticker or _is_excluded_ticker(ticker, watchlist):
+        return False
+    if ticker in watchlist.pinned_series_tickers:
+        return True
+    return bool(watchlist.series_prefixes and ticker.startswith(watchlist.series_prefixes))
+
+
 def _select_snapshot_series(series_tickers: Sequence[str], watchlist: KalshiWatchlistConfig) -> list[str]:
     pinned = {t.strip() for t in watchlist.pinned_series_tickers if t.strip()}
+    ordered = sorted(set(series_tickers) | pinned)
     if not watchlist.snapshot_series_prefixes:
-        return sorted(set(series_tickers) | pinned)
-    selected: list[str] = []
-    for ticker in sorted(set(series_tickers) | pinned):
-        if _is_excluded_ticker(ticker, watchlist):
-            continue
-        if ticker in pinned:
-            selected.append(ticker)
-            continue
-        if _has_excluded_suffix(ticker, watchlist):
-            continue
-        if ticker.startswith(watchlist.snapshot_series_prefixes):
-            selected.append(ticker)
+        return ordered
+    selected = [
+        ticker
+        for ticker in ordered
+        if not _is_excluded_ticker(ticker, watchlist)
+        and (
+            ticker in pinned
+            or (not _has_excluded_suffix(ticker, watchlist) and ticker.startswith(watchlist.snapshot_series_prefixes))
+        )
+    ]
     return selected or [t for t in sorted(set(series_tickers)) if not _is_excluded_ticker(t, watchlist)]
 
 
@@ -85,11 +84,19 @@ def _parse_utc_iso(value: object) -> datetime | None:
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
+def _parse_int_cursor(raw_cursor: str | None) -> int | None:
+    if not raw_cursor:
+        return None
+    try:
+        return int(raw_cursor)
+    except ValueError:
+        return None
+
+
 def _merge_allowed_series(raw_tickers: object, watchlist: KalshiWatchlistConfig) -> list[str]:
-    candidates: set[str] = set()
+    candidates = {t.strip() for t in watchlist.pinned_series_tickers if t.strip()}
     if isinstance(raw_tickers, list):
         candidates.update(t.strip() for t in raw_tickers if isinstance(t, str) and t.strip())
-    candidates.update(t.strip() for t in watchlist.pinned_series_tickers if t.strip())
     return sorted(t for t in candidates if not _is_excluded_ticker(t, watchlist))
 
 
@@ -118,18 +125,10 @@ def _assess_orderbook_payload(payload: object) -> CompletenessAssessment:
         return CompletenessAssessment("partial", 0, f"unexpected_payload_type:{type(payload).__name__}")
     book = payload.get("orderbook_fp") or payload.get("orderbook")
     if isinstance(book, Mapping):
-        levels = 0
-        for side_key in ("yes", "no", "yes_dollars", "no_dollars"):
-            side = book.get(side_key)
-            if isinstance(side, list):
-                levels += len(side)
+        levels = sum(len(book[k]) for k in ("yes", "no", "yes_dollars", "no_dollars") if isinstance(book.get(k), list))
         return CompletenessAssessment("complete", levels, f"levels={levels}")
     if "yes" in payload or "no" in payload:
-        yes_side = payload.get("yes")
-        no_side = payload.get("no")
-        levels = (len(yes_side) if isinstance(yes_side, list) else 0) + (
-            len(no_side) if isinstance(no_side, list) else 0
-        )
+        levels = sum(len(payload[k]) for k in ("yes", "no") if isinstance(payload.get(k), list))
         return CompletenessAssessment("complete", levels, f"levels={levels}")
     return CompletenessAssessment("partial", 0, "missing_orderbook_payload")
 
@@ -143,31 +142,158 @@ def _assess_candlesticks_payload(payload: object) -> CompletenessAssessment:
     return CompletenessAssessment("partial", 0, "missing_candlesticks_list")
 
 
-def _extract_series_items(payload: object) -> list[Mapping[str, object]]:
-    if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, Mapping)]
-    if isinstance(payload, Mapping):
-        items = payload.get("series")
-        if isinstance(items, list):
-            return [item for item in items if isinstance(item, Mapping)]
-    return []
+def _extract_mapping_list(payload: object, key: str, *, allow_top_list: bool = False) -> list[Mapping[str, object]]:
+    items = (
+        payload
+        if allow_top_list and isinstance(payload, list)
+        else (payload.get(key) if isinstance(payload, Mapping) else None)
+    )
+    return [item for item in items if isinstance(item, Mapping)] if isinstance(items, list) else []
 
 
-def _extract_markets_items(payload: object) -> list[Mapping[str, object]]:
-    if isinstance(payload, Mapping):
-        items = payload.get("markets")
-        if isinstance(items, list):
-            return [item for item in items if isinstance(item, Mapping)]
-    return []
+def _next_cursor_step(
+    payload: object,
+    seen_cursors: set[str],
+    repeat_note: str,
+    notes: list[str],
+) -> tuple[str | None, bool]:
+    next_cursor = payload.get("cursor") if isinstance(payload, Mapping) else None
+    if not isinstance(next_cursor, str) or not next_cursor.strip():
+        return None, False
+    if next_cursor in seen_cursors:
+        notes.append(repeat_note)
+        return None, True
+    seen_cursors.add(next_cursor)
+    return next_cursor, False
 
 
-def _parse_int_cursor(raw_cursor: str | None) -> int | None:
-    if not raw_cursor:
-        return None
-    try:
-        return int(raw_cursor)
-    except ValueError:
-        return None
+def _run_workers[T, R](
+    items: Sequence[T],
+    worker: Callable[[T], R],
+    max_workers: int,
+    stop_event: threading.Event,
+) -> list[R]:
+    if max_workers > 1 and len(items) > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as executor:
+            return list(executor.map(worker, items))
+    outputs: list[R] = []
+    for item in items:
+        outputs.append(worker(item))
+        if stop_event.is_set():
+            break
+    return outputs
+
+
+def _summarize_results(results: Sequence[CapturedEndpointResult]) -> tuple[int, int, int, int, int]:
+    ok_count = sum(1 for r in results if r.succeeded and not r.not_modified)
+    not_modified_count = sum(1 for r in results if r.not_modified)
+    error_count = sum(1 for r in results if not r.succeeded)
+    total_wire_bytes = sum(r.wire_bytes for r in results)
+    drift_count = sum(1 for r in results if r.has_drift)
+    return ok_count, not_modified_count, error_count, total_wire_bytes, drift_count
+
+
+def _cooldown_job_result(
+    source_name: str,
+    job_name: str,
+    discovery_results: Sequence[CapturedEndpointResult],
+    cooldown_until_utc: datetime,
+    detail: str,
+) -> SourceJobResult:
+    ok_count, not_modified_count, error_count, total_wire_bytes, drift_count = _summarize_results(discovery_results)
+    return SourceJobResult(
+        source_name=source_name,
+        job_names=(job_name,),
+        cycle_status="cooldown",
+        completeness_status="partial",
+        request_count=len(discovery_results),
+        ok_count=ok_count,
+        not_modified_count=not_modified_count,
+        error_count=error_count,
+        total_wire_bytes=total_wire_bytes,
+        item_count=0,
+        drift_count=drift_count,
+        detail=detail,
+        cooldown_until_utc=cooldown_until_utc,
+        endpoint_results=tuple(discovery_results),
+    )
+
+
+def _finalize_job(
+    context: StreamRunContext,
+    *,
+    source_name: str,
+    job_name: str,
+    started_at_utc: datetime,
+    finished_at_utc: datetime,
+    endpoint_results: Sequence[CapturedEndpointResult],
+    discovery_results: Sequence[CapturedEndpointResult],
+    discovery_label: str,
+    completeness: str,
+    blocked: bool,
+    cooldown_until_utc: datetime | None,
+    detail_notes: list[str],
+    default_detail: str,
+    item_count: int,
+) -> SourceJobResult:
+    ok_count, not_modified_count, error_count, total_wire_bytes, _ = _summarize_results(endpoint_results)
+    disc_ok, disc_nm, disc_errors, _, _ = _summarize_results(discovery_results)
+    disc_partial = any(r.completeness_status == "partial" for r in discovery_results)
+    for disc_result in discovery_results:
+        if not disc_result.succeeded and disc_result.error_message:
+            detail_notes.append(f"{discovery_label}:{disc_result.error_message}")
+
+    is_partial = completeness == "partial" or error_count > 0 or disc_errors > 0 or disc_partial
+    if blocked:
+        status_label = "cooldown"
+    elif (endpoint_results and error_count > 0 and ok_count == 0 and not_modified_count == 0) or (
+        not endpoint_results and disc_errors > 0 and disc_ok == 0 and disc_nm == 0
+    ):
+        status_label = "error"
+    elif is_partial:
+        status_label = "partial"
+    else:
+        status_label = "ok"
+
+    final_completeness: CompletenessStatus = "partial" if is_partial else "complete"
+    detail_text = "; ".join(detail_notes) if detail_notes else default_detail
+
+    record_cycle_and_watermark(
+        context,
+        source_name=source_name,
+        job_name=job_name,
+        cycle_id=context.cycle_id,
+        started_at_utc=started_at_utc,
+        finished_at_utc=finished_at_utc,
+        cycle_status=status_label,
+        request_count=len(endpoint_results),
+        ok_count=ok_count,
+        not_modified_count=not_modified_count,
+        error_count=error_count,
+        total_wire_bytes=total_wire_bytes,
+        completeness_status=final_completeness,
+        detail=detail_text,
+        update_watermark=not blocked,
+    )
+
+    combined = tuple(discovery_results) + tuple(endpoint_results)
+    c_ok, c_nm, c_err, c_bytes, c_drift = _summarize_results(combined)
+    return SourceJobResult(
+        source_name=source_name,
+        job_names=(job_name,),
+        cycle_status=status_label,
+        completeness_status=final_completeness,
+        request_count=len(combined),
+        ok_count=c_ok,
+        not_modified_count=c_nm,
+        error_count=c_err,
+        total_wire_bytes=c_bytes,
+        item_count=item_count,
+        drift_count=c_drift,
+        detail=detail_text,
+        cooldown_until_utc=cooldown_until_utc,
+        endpoint_results=combined,
+    )
 
 
 class KalshiSource:
@@ -181,15 +307,10 @@ class KalshiSource:
         if not ordered_jobs:
             raise ValueError(f"unsupported kalshi capture job(s): {list(job_names)!r}")
 
+        handlers = {"catalog": self._run_catalog, "snapshot": self._run_snapshot, "depth": self._run_depth}
         all_endpoint_results: list[CapturedEndpointResult] = []
-        total_requests = 0
-        total_ok = 0
-        total_not_modified = 0
-        total_errors = 0
-        total_wire_bytes = 0
-        total_items = 0
-        total_drift = 0
-        overall_completeness = "complete"
+        total_requests = total_ok = total_not_modified = total_errors = total_wire_bytes = total_items = total_drift = 0
+        overall_completeness: CompletenessStatus = "complete"
         overall_status = "ok"
         cooldown_until_utc: datetime | None = None
         details: list[str] = []
@@ -198,21 +319,7 @@ class KalshiSource:
             job_cycle_id = (
                 context.cycle_id if len(ordered_jobs) == 1 and index == 0 else f"{context.cycle_id}_{job_name}"
             )
-            job_context = StreamRunContext(
-                lake=context.lake,
-                streams_catalog=context.streams_catalog,
-                watchlist=context.watchlist,
-                spool=context.spool,
-                transport=context.transport,
-                utc_clock=context.utc_clock,
-                cycle_id=job_cycle_id,
-            )
-            if job_name == "catalog":
-                job_result = self._run_catalog(job_context)
-            elif job_name == "snapshot":
-                job_result = self._run_snapshot(job_context)
-            else:
-                job_result = self._run_depth(job_context)
+            job_result = handlers[job_name](replace(context, cycle_id=job_cycle_id))
 
             all_endpoint_results.extend(job_result.endpoint_results)
             total_requests += job_result.request_count
@@ -230,10 +337,8 @@ class KalshiSource:
                 overall_status = "cooldown"
                 cooldown_until_utc = job_result.cooldown_until_utc
                 break
-            if job_result.cycle_status == "error" and overall_status == "ok":
-                overall_status = "error"
-            elif job_result.cycle_status == "partial" and overall_status == "ok":
-                overall_status = "partial"
+            if job_result.cycle_status in {"error", "partial"} and overall_status == "ok":
+                overall_status = job_result.cycle_status
 
         if overall_status == "ok" and overall_completeness == "partial":
             overall_status = "partial"
@@ -242,7 +347,7 @@ class KalshiSource:
             source_name=self.source_name,
             job_names=ordered_jobs,
             cycle_status=overall_status,
-            completeness_status="partial" if overall_completeness == "partial" else "complete",
+            completeness_status=overall_completeness,
             request_count=total_requests,
             ok_count=total_ok,
             not_modified_count=total_not_modified,
@@ -267,7 +372,7 @@ class KalshiSource:
         endpoint_results: list[CapturedEndpointResult] = []
         seen_cursors: set[str] = set()
         cursor: str | None = None
-        completeness: str = "complete"
+        completeness = "complete"
         detail_notes: list[str] = []
         cooldown_until_utc: datetime | None = None
         blocked = False
@@ -299,32 +404,26 @@ class KalshiSource:
                     cooldown_until_utc = result.cooldown_until_utc
                     blocked = True
                 break
-
             if result.not_modified:
                 if page_index == 0:
                     used_not_modified = True
                     discovered.update(previous_tickers)
                 break
-
             if result.completeness_status == "partial":
                 completeness = "partial"
                 if result.completeness_detail:
                     detail_notes.append(result.completeness_detail)
 
-            for item in _extract_series_items(result.payload):
+            for item in _extract_mapping_list(result.payload, "series", allow_top_list=True):
                 ticker = str(item.get("ticker") or item.get("series_ticker") or "").strip()
                 if _is_allowed_series(ticker, wl):
                     discovered.add(ticker)
 
-            next_cursor = result.payload.get("cursor") if isinstance(result.payload, Mapping) else None
-            if not isinstance(next_cursor, str) or not next_cursor.strip():
-                break
-            if next_cursor in seen_cursors:
+            cursor, repeated = _next_cursor_step(result.payload, seen_cursors, "repeating_series_cursor", detail_notes)
+            if repeated:
                 completeness = "partial"
-                detail_notes.append("repeating_series_cursor")
+            if cursor is None:
                 break
-            seen_cursors.add(next_cursor)
-            cursor = next_cursor
         else:
             completeness = "partial"
             detail_notes.append("series_pagination_truncated")
@@ -333,12 +432,7 @@ class KalshiSource:
             t for t in (discovered | set(wl.pinned_series_tickers)) if not _is_excluded_ticker(t, wl)
         )
         finished_at_utc = context.now_utc()
-        ok_count = sum(1 for r in endpoint_results if r.succeeded and not r.not_modified)
-        not_modified_count = sum(1 for r in endpoint_results if r.not_modified)
-        error_count = sum(1 for r in endpoint_results if not r.succeeded)
-        total_wire_bytes = sum(r.wire_bytes for r in endpoint_results)
-        drift_count = sum(1 for r in endpoint_results if r.has_drift)
-
+        ok_count, not_modified_count, _, _, _ = _summarize_results(endpoint_results)
         if (
             not blocked
             and (ok_count > 0 or not_modified_count > 0)
@@ -353,51 +447,21 @@ class KalshiSource:
                 captured_at_utc=finished_at_utc,
             )
 
-        status_label = (
-            "cooldown"
-            if blocked
-            else (
-                "error"
-                if error_count == len(endpoint_results)
-                else ("partial" if completeness == "partial" or error_count > 0 else "ok")
-            )
-        )
-        final_completeness = "partial" if completeness == "partial" or error_count > 0 else "complete"
-        detail_text = "; ".join(detail_notes) if detail_notes else f"series_tickers={len(merged_series)}"
-
-        record_cycle_and_watermark(
+        return _finalize_job(
             context,
             source_name=self.source_name,
             job_name="catalog",
-            cycle_id=context.cycle_id,
             started_at_utc=started_at_utc,
             finished_at_utc=finished_at_utc,
-            cycle_status=status_label,
-            request_count=len(endpoint_results),
-            ok_count=ok_count,
-            not_modified_count=not_modified_count,
-            error_count=error_count,
-            total_wire_bytes=total_wire_bytes,
-            completeness_status=final_completeness,
-            detail=detail_text,
-            update_watermark=not blocked,
-        )
-
-        return SourceJobResult(
-            source_name=self.source_name,
-            job_names=("catalog",),
-            cycle_status=status_label,
-            completeness_status=final_completeness,
-            request_count=len(endpoint_results),
-            ok_count=ok_count,
-            not_modified_count=not_modified_count,
-            error_count=error_count,
-            total_wire_bytes=total_wire_bytes,
-            item_count=len(merged_series),
-            drift_count=drift_count,
-            detail=detail_text,
+            endpoint_results=endpoint_results,
+            discovery_results=(),
+            discovery_label="",
+            completeness=completeness,
+            blocked=blocked,
             cooldown_until_utc=cooldown_until_utc,
-            endpoint_results=tuple(endpoint_results),
+            detail_notes=detail_notes,
+            default_detail=f"series_tickers={len(merged_series)}",
+            item_count=len(merged_series),
         )
 
     def _load_or_discover_series(
@@ -406,47 +470,22 @@ class KalshiSource:
         wl = context.watchlist.kalshi
         cached = load_cached_json_cursor(context.spool, self.source_name, "series", _SERIES_CATALOG_KEY)
         if cached is not None:
-            tickers = _merge_allowed_series(cached.get("series_tickers", []), wl)
-            return tickers, [], None
+            return _merge_allowed_series(cached.get("series_tickers", []), wl), [], None
 
-        catalog_ctx = StreamRunContext(
-            lake=context.lake,
-            streams_catalog=context.streams_catalog,
-            watchlist=context.watchlist,
-            spool=context.spool,
-            transport=context.transport,
-            utc_clock=context.utc_clock,
-            cycle_id=f"{context.cycle_id}_catalog",
-        )
-        catalog_result = self._run_catalog(catalog_ctx)
+        catalog_result = self._run_catalog(replace(context, cycle_id=f"{context.cycle_id}_catalog"))
         if catalog_result.cycle_status == "cooldown":
             return [], list(catalog_result.endpoint_results), catalog_result.cooldown_until_utc
         refreshed = load_cached_json_cursor(context.spool, self.source_name, "series", _SERIES_CATALOG_KEY)
         raw_tickers = refreshed.get("series_tickers", []) if refreshed is not None else []
-        tickers = _merge_allowed_series(raw_tickers, wl)
-        return tickers, list(catalog_result.endpoint_results), None
+        return _merge_allowed_series(raw_tickers, wl), list(catalog_result.endpoint_results), None
 
     def _run_snapshot(self, context: StreamRunContext) -> SourceJobResult:
         started_at_utc = context.now_utc()
         wl = context.watchlist.kalshi
         series_tickers, discovery_results, discovery_cooldown = self._load_or_discover_series(context)
         if discovery_cooldown is not None:
-            finished_at_utc = context.now_utc()
-            return SourceJobResult(
-                source_name=self.source_name,
-                job_names=("snapshot",),
-                cycle_status="cooldown",
-                completeness_status="partial",
-                request_count=len(discovery_results),
-                ok_count=sum(1 for r in discovery_results if r.succeeded and not r.not_modified),
-                not_modified_count=sum(1 for r in discovery_results if r.not_modified),
-                error_count=sum(1 for r in discovery_results if not r.succeeded),
-                total_wire_bytes=sum(r.wire_bytes for r in discovery_results),
-                item_count=0,
-                drift_count=sum(1 for r in discovery_results if r.has_drift),
-                detail="catalog_autodiscover_cooldown",
-                cooldown_until_utc=discovery_cooldown,
-                endpoint_results=tuple(discovery_results),
+            return _cooldown_job_result(
+                self.source_name, "snapshot", discovery_results, discovery_cooldown, "catalog_autodiscover_cooldown"
             )
 
         snapshot_series = _select_snapshot_series(series_tickers, wl)
@@ -518,7 +557,6 @@ class KalshiSource:
                         s_blocked = True
                         stop_event.set()
                     break
-
                 if result.not_modified:
                     if page_index == 0:
                         for prev_entry in previous_by_series.get(series_ticker, []):
@@ -527,62 +565,44 @@ class KalshiSource:
                                 s_seen.add(m_ticker)
                                 s_markets.append(prev_entry)
                     break
-
                 if result.completeness_status == "partial":
                     s_completeness = "partial"
                     if result.completeness_detail:
                         s_notes.append(result.completeness_detail)
 
-                for market in _extract_markets_items(result.payload):
+                for market in _extract_mapping_list(result.payload, "markets"):
                     m_ticker = str(market.get("ticker") or "").strip()
-                    if not m_ticker or _is_excluded_ticker(m_ticker, wl):
+                    if not m_ticker or _is_excluded_ticker(m_ticker, wl) or m_ticker in s_seen:
                         continue
-                    if m_ticker not in s_seen:
-                        s_seen.add(m_ticker)
-                        entry_payload: dict[str, object] = {
-                            "series_ticker": series_ticker,
-                            "ticker": m_ticker,
-                        }
-                        vol_24h = _parse_float(market.get("volume_24h_fp"))
-                        vol_tot = _parse_float(market.get("volume_fp"))
-                        if vol_24h is not None:
-                            entry_payload["volume_24h"] = vol_24h
-                        if vol_tot is not None:
-                            entry_payload["volume"] = vol_tot
-                        close_time = market.get("close_time") or market.get("expected_expiration_time")
-                        if isinstance(close_time, str) and close_time.strip():
-                            entry_payload["close_time"] = close_time.strip()
-                        s_markets.append(entry_payload)
+                    s_seen.add(m_ticker)
+                    entry_payload: dict[str, object] = {"series_ticker": series_ticker, "ticker": m_ticker}
+                    if (vol_24h := _parse_float(market.get("volume_24h_fp"))) is not None:
+                        entry_payload["volume_24h"] = vol_24h
+                    if (vol_tot := _parse_float(market.get("volume_fp"))) is not None:
+                        entry_payload["volume"] = vol_tot
+                    close_time = market.get("close_time") or market.get("expected_expiration_time")
+                    if isinstance(close_time, str) and close_time.strip():
+                        entry_payload["close_time"] = close_time.strip()
+                    s_markets.append(entry_payload)
 
-                next_cursor = result.payload.get("cursor") if isinstance(result.payload, Mapping) else None
-                if not isinstance(next_cursor, str) or not next_cursor.strip():
-                    break
-                if next_cursor in seen_cursors:
+                cursor, repeated = _next_cursor_step(
+                    result.payload, seen_cursors, f"repeating_markets_cursor:{series_ticker}", s_notes
+                )
+                if repeated:
                     s_completeness = "partial"
-                    s_notes.append(f"repeating_markets_cursor:{series_ticker}")
+                if cursor is None:
                     break
-                seen_cursors.add(next_cursor)
-                cursor = next_cursor
             else:
                 s_completeness = "partial"
                 s_notes.append(f"markets_pagination_truncated:{series_ticker}")
             return s_results, s_markets, s_completeness, s_notes, s_cooldown, s_blocked
 
-        if max_workers > 1 and len(snapshot_series) > 1:
-            with ThreadPoolExecutor(max_workers=min(max_workers, len(snapshot_series))) as executor:
-                series_outputs = list(executor.map(_fetch_one_series, snapshot_series))
-        else:
-            series_outputs = []
-            for series_ticker in snapshot_series:
-                out = _fetch_one_series(series_ticker)
-                series_outputs.append(out)
-                if out[5]:
-                    break
+        series_outputs = _run_workers(snapshot_series, _fetch_one_series, max_workers, stop_event)
 
         endpoint_results: list[CapturedEndpointResult] = []
         discovered_markets: list[dict[str, object]] = []
         seen_market_tickers: set[str] = set()
-        completeness: str = "complete"
+        completeness = "complete"
         detail_notes: list[str] = []
         cooldown_until_utc: datetime | None = None
         blocked = False
@@ -603,11 +623,7 @@ class KalshiSource:
                     cooldown_until_utc = s_cd
 
         finished_at_utc = context.now_utc()
-        ok_count = sum(1 for r in endpoint_results if r.succeeded and not r.not_modified)
-        not_modified_count = sum(1 for r in endpoint_results if r.not_modified)
-        error_count = sum(1 for r in endpoint_results if not r.succeeded)
-        total_wire_bytes = sum(r.wire_bytes for r in endpoint_results)
-
+        ok_count, not_modified_count, _, _, _ = _summarize_results(endpoint_results)
         if not blocked and (ok_count > 0 or not_modified_count > 0):
             save_cached_json_cursor(
                 context.spool,
@@ -618,66 +634,21 @@ class KalshiSource:
                 captured_at_utc=finished_at_utc,
             )
 
-        discovery_errors = sum(1 for r in discovery_results if not r.succeeded)
-        discovery_ok = sum(1 for r in discovery_results if r.succeeded and not r.not_modified)
-        discovery_not_modified = sum(1 for r in discovery_results if r.not_modified)
-        discovery_partial = any(r.completeness_status == "partial" for r in discovery_results)
-        for disc_result in discovery_results:
-            if not disc_result.succeeded and disc_result.error_message:
-                detail_notes.append(f"catalog:{disc_result.error_message}")
-
-        if blocked:
-            status_label = "cooldown"
-        elif (endpoint_results and error_count > 0 and ok_count == 0 and not_modified_count == 0) or (
-            not endpoint_results and discovery_errors > 0 and discovery_ok == 0 and discovery_not_modified == 0
-        ):
-            status_label = "error"
-        elif completeness == "partial" or error_count > 0 or discovery_errors > 0 or discovery_partial:
-            status_label = "partial"
-        else:
-            status_label = "ok"
-
-        final_completeness = (
-            "partial"
-            if (completeness == "partial" or error_count > 0 or discovery_errors > 0 or discovery_partial)
-            else "complete"
-        )
-        detail_text = "; ".join(detail_notes) if detail_notes else f"open_markets={len(discovered_markets)}"
-
-        record_cycle_and_watermark(
+        return _finalize_job(
             context,
             source_name=self.source_name,
             job_name="snapshot",
-            cycle_id=context.cycle_id,
             started_at_utc=started_at_utc,
             finished_at_utc=finished_at_utc,
-            cycle_status=status_label,
-            request_count=len(endpoint_results),
-            ok_count=ok_count,
-            not_modified_count=not_modified_count,
-            error_count=error_count,
-            total_wire_bytes=total_wire_bytes,
-            completeness_status=final_completeness,
-            detail=detail_text,
-            update_watermark=not blocked,
-        )
-
-        combined_results = tuple(discovery_results) + tuple(endpoint_results)
-        return SourceJobResult(
-            source_name=self.source_name,
-            job_names=("snapshot",),
-            cycle_status=status_label,
-            completeness_status=final_completeness,
-            request_count=len(combined_results),
-            ok_count=sum(1 for r in combined_results if r.succeeded and not r.not_modified),
-            not_modified_count=sum(1 for r in combined_results if r.not_modified),
-            error_count=sum(1 for r in combined_results if not r.succeeded),
-            total_wire_bytes=sum(r.wire_bytes for r in combined_results),
-            item_count=len(discovered_markets),
-            drift_count=sum(1 for r in combined_results if r.has_drift),
-            detail=detail_text,
+            endpoint_results=endpoint_results,
+            discovery_results=discovery_results,
+            discovery_label="catalog",
+            completeness=completeness,
+            blocked=blocked,
             cooldown_until_utc=cooldown_until_utc,
-            endpoint_results=combined_results,
+            detail_notes=detail_notes,
+            default_detail=f"open_markets={len(discovered_markets)}",
+            item_count=len(discovered_markets),
         )
 
     def _load_or_discover_open_markets(
@@ -688,16 +659,7 @@ class KalshiSource:
             entries = [dict(e) for e in cached.get("markets", []) if isinstance(e, Mapping) and e.get("ticker")]
             return entries, [], None
 
-        snapshot_ctx = StreamRunContext(
-            lake=context.lake,
-            streams_catalog=context.streams_catalog,
-            watchlist=context.watchlist,
-            spool=context.spool,
-            transport=context.transport,
-            utc_clock=context.utc_clock,
-            cycle_id=f"{context.cycle_id}_snapshot",
-        )
-        snapshot_result = self._run_snapshot(snapshot_ctx)
+        snapshot_result = self._run_snapshot(replace(context, cycle_id=f"{context.cycle_id}_snapshot"))
         if snapshot_result.cycle_status == "cooldown":
             return [], list(snapshot_result.endpoint_results), snapshot_result.cooldown_until_utc
         refreshed = load_cached_json_cursor(context.spool, self.source_name, "markets", _MARKETS_SNAPSHOT_CACHE_KEY)
@@ -713,21 +675,8 @@ class KalshiSource:
         wl = context.watchlist.kalshi
         open_entries, discovery_results, discovery_cooldown = self._load_or_discover_open_markets(context)
         if discovery_cooldown is not None:
-            return SourceJobResult(
-                source_name=self.source_name,
-                job_names=("depth",),
-                cycle_status="cooldown",
-                completeness_status="partial",
-                request_count=len(discovery_results),
-                ok_count=sum(1 for r in discovery_results if r.succeeded and not r.not_modified),
-                not_modified_count=sum(1 for r in discovery_results if r.not_modified),
-                error_count=sum(1 for r in discovery_results if not r.succeeded),
-                total_wire_bytes=sum(r.wire_bytes for r in discovery_results),
-                item_count=0,
-                drift_count=sum(1 for r in discovery_results if r.has_drift),
-                detail="snapshot_autodiscover_cooldown",
-                cooldown_until_utc=discovery_cooldown,
-                endpoint_results=tuple(discovery_results),
+            return _cooldown_job_result(
+                self.source_name, "depth", discovery_results, discovery_cooldown, "snapshot_autodiscover_cooldown"
             )
 
         pinned_tickers: list[str] = []
@@ -793,27 +742,15 @@ class KalshiSource:
                 stop_event.set()
             return result
 
-        endpoint_results: list[CapturedEndpointResult] = []
+        endpoint_results = [
+            r for r in _run_workers(target_tickers, _fetch_one_book, max_workers, stop_event) if r is not None
+        ]
         cooldown_until_utc: datetime | None = None
         blocked = False
-        completeness: str = "complete"
+        completeness = "complete"
         detail_notes: list[str] = []
 
-        if max_workers > 1 and len(target_tickers) > 1:
-            with ThreadPoolExecutor(max_workers=min(max_workers, len(target_tickers))) as executor:
-                raw_results = list(executor.map(_fetch_one_book, target_tickers))
-            fetched_results = [res for res in raw_results if res is not None]
-        else:
-            fetched_results = []
-            for ticker in target_tickers:
-                res = _fetch_one_book(ticker)
-                if res is not None:
-                    fetched_results.append(res)
-                if stop_event.is_set():
-                    break
-
-        for result in fetched_results:
-            endpoint_results.append(result)
+        for result in endpoint_results:
             if not result.succeeded:
                 completeness = "partial"
                 if result.error_message:
@@ -829,72 +766,21 @@ class KalshiSource:
                 if result.completeness_detail:
                     detail_notes.append(result.completeness_detail)
 
-        finished_at_utc = context.now_utc()
-        ok_count = sum(1 for r in endpoint_results if r.succeeded and not r.not_modified)
-        not_modified_count = sum(1 for r in endpoint_results if r.not_modified)
-        error_count = sum(1 for r in endpoint_results if not r.succeeded)
-        total_wire_bytes = sum(r.wire_bytes for r in endpoint_results)
-
-        discovery_errors = sum(1 for r in discovery_results if not r.succeeded)
-        discovery_ok = sum(1 for r in discovery_results if r.succeeded and not r.not_modified)
-        discovery_not_modified = sum(1 for r in discovery_results if r.not_modified)
-        discovery_partial = any(r.completeness_status == "partial" for r in discovery_results)
-        for disc_result in discovery_results:
-            if not disc_result.succeeded and disc_result.error_message:
-                detail_notes.append(f"discovery:{disc_result.error_message}")
-
-        if blocked:
-            status_label = "cooldown"
-        elif (endpoint_results and error_count == len(endpoint_results)) or (
-            not endpoint_results and discovery_errors > 0 and discovery_ok == 0 and discovery_not_modified == 0
-        ):
-            status_label = "error"
-        elif completeness == "partial" or error_count > 0 or discovery_errors > 0 or discovery_partial:
-            status_label = "partial"
-        else:
-            status_label = "ok"
-
-        final_completeness = (
-            "partial"
-            if (completeness == "partial" or error_count > 0 or discovery_errors > 0 or discovery_partial)
-            else "complete"
-        )
-        detail_text = "; ".join(detail_notes) if detail_notes else f"orderbook_markets={len(target_tickers)}"
-
-        record_cycle_and_watermark(
+        return _finalize_job(
             context,
             source_name=self.source_name,
             job_name="depth",
-            cycle_id=context.cycle_id,
             started_at_utc=started_at_utc,
-            finished_at_utc=finished_at_utc,
-            cycle_status=status_label,
-            request_count=len(endpoint_results),
-            ok_count=ok_count,
-            not_modified_count=not_modified_count,
-            error_count=error_count,
-            total_wire_bytes=total_wire_bytes,
-            completeness_status=final_completeness,
-            detail=detail_text,
-            update_watermark=not blocked,
-        )
-
-        combined_results = tuple(discovery_results) + tuple(endpoint_results)
-        return SourceJobResult(
-            source_name=self.source_name,
-            job_names=("depth",),
-            cycle_status=status_label,
-            completeness_status=final_completeness,
-            request_count=len(combined_results),
-            ok_count=sum(1 for r in combined_results if r.succeeded and not r.not_modified),
-            not_modified_count=sum(1 for r in combined_results if r.not_modified),
-            error_count=sum(1 for r in combined_results if not r.succeeded),
-            total_wire_bytes=sum(r.wire_bytes for r in combined_results),
-            item_count=sum(r.item_count for r in endpoint_results),
-            drift_count=sum(1 for r in combined_results if r.has_drift),
-            detail=detail_text,
+            finished_at_utc=context.now_utc(),
+            endpoint_results=endpoint_results,
+            discovery_results=discovery_results,
+            discovery_label="discovery",
+            completeness=completeness,
+            blocked=blocked,
             cooldown_until_utc=cooldown_until_utc,
-            endpoint_results=combined_results,
+            detail_notes=detail_notes,
+            default_detail=f"orderbook_markets={len(target_tickers)}",
+            item_count=sum(r.item_count for r in endpoint_results),
         )
 
     def run_backfill(self, context: StreamRunContext) -> SourceBackfillResult:
@@ -903,14 +789,15 @@ class KalshiSource:
         wl = context.watchlist.kalshi
         series_tickers, discovery_results, discovery_cooldown = self._load_or_discover_series(context)
         if discovery_cooldown is not None:
+            ok_c, _, err_c, wire_b, _ = _summarize_results(discovery_results)
             return SourceBackfillResult(
                 source_name=self.source_name,
                 cycle_status="cooldown",
                 completeness_status="partial",
                 request_count=len(discovery_results),
-                ok_count=sum(1 for r in discovery_results if r.succeeded and not r.not_modified),
-                error_count=sum(1 for r in discovery_results if not r.succeeded),
-                total_wire_bytes=sum(r.wire_bytes for r in discovery_results),
+                ok_count=ok_c,
+                error_count=err_c,
+                total_wire_bytes=wire_b,
                 written_backfill_rows=0,
                 item_count=0,
                 detail="catalog_autodiscover_cooldown",
@@ -922,26 +809,96 @@ class KalshiSource:
         default_start_utc = window_end_utc - timedelta(days=wl.backfill_lookback_days)
         default_start_ts = int(default_start_utc.timestamp())
 
-        backfill_results: list[BackfillEndpointResult] = []
-        settled_markets: list[tuple[str, str]] = []
-        seen_pairs: set[tuple[str, str]] = set()
+        ok_count, not_modified_count, error_count, total_wire_bytes, _ = _summarize_results(discovery_results)
         request_count = len(discovery_results)
-        ok_count = sum(1 for r in discovery_results if r.succeeded and not r.not_modified)
-        not_modified_count = sum(1 for r in discovery_results if r.not_modified)
-        error_count = sum(1 for r in discovery_results if not r.succeeded)
-        total_wire_bytes = sum(r.wire_bytes for r in discovery_results)
         written_backfill_rows = 0
         total_items = 0
         blocked = False
         cooldown_until_utc: datetime | None = None
-        completeness: str = (
+        completeness = (
             "partial"
             if (error_count > 0 or any(r.completeness_status == "partial" for r in discovery_results))
             else "complete"
         )
-        detail_notes: list[str] = [
-            f"catalog:{r.error_message}" for r in discovery_results if not r.succeeded and r.error_message
-        ]
+        detail_notes = [f"catalog:{r.error_message}" for r in discovery_results if not r.succeeded and r.error_message]
+        backfill_results: list[BackfillEndpointResult] = []
+        settled_markets: list[tuple[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+
+        def _record_step(
+            endpoint_name: str,
+            entity_key: str,
+            window_start_utc: datetime,
+            result: CapturedEndpointResult,
+        ) -> bool:
+            nonlocal request_count, ok_count, not_modified_count, error_count, total_wire_bytes
+            nonlocal written_backfill_rows, total_items, blocked, cooldown_until_utc, completeness
+            request_count += 1
+            total_wire_bytes += result.wire_bytes
+            if not result.succeeded:
+                error_count += 1
+                completeness = "partial"
+                if result.error_message:
+                    detail_notes.append(result.error_message)
+                backfill_results.append(
+                    BackfillEndpointResult(
+                        source_name=self.source_name,
+                        endpoint_name=endpoint_name,
+                        entity_key=entity_key,
+                        window_start_utc=window_start_utc,
+                        window_end_utc=window_end_utc,
+                        payload_sha256=None,
+                        wire_bytes=result.wire_bytes,
+                        completeness_status="partial",
+                        item_count=0,
+                        cursor_value=None,
+                        error_kind=result.error_kind,
+                        error_message=result.error_message,
+                        cooldown_until_utc=result.cooldown_until_utc,
+                    )
+                )
+                if is_cooldown_error(result.error_kind):
+                    blocked = True
+                    cooldown_until_utc = result.cooldown_until_utc
+                return False
+
+            if result.not_modified:
+                not_modified_count += 1
+            else:
+                ok_count += 1
+            total_items += result.item_count
+            if result.completeness_status == "partial":
+                completeness = "partial"
+            if result.payload_sha256 is not None and not result.not_modified:
+                backfill_id = context.spool.record_backfill(
+                    source_name=self.source_name,
+                    entity_key=entity_key,
+                    endpoint_name=endpoint_name,
+                    window_start_utc=window_start_utc,
+                    window_end_utc=window_end_utc,
+                    captured_at_utc=context.now_utc(),
+                    payload_sha256=result.payload_sha256,
+                    completeness_status=result.completeness_status,
+                    item_count=result.item_count,
+                    cursor_value=str(end_ts),
+                )
+                written_backfill_rows += 1
+                backfill_results.append(
+                    BackfillEndpointResult(
+                        source_name=self.source_name,
+                        endpoint_name=endpoint_name,
+                        entity_key=entity_key,
+                        window_start_utc=window_start_utc,
+                        window_end_utc=window_end_utc,
+                        payload_sha256=result.payload_sha256,
+                        wire_bytes=result.wire_bytes,
+                        completeness_status=result.completeness_status,
+                        item_count=result.item_count,
+                        cursor_value=str(end_ts),
+                        backfill_id=backfill_id,
+                    )
+                )
+            return True
 
         for series_ticker in series_tickers:
             settled_key = f"backfill:settled:{series_ticker}"
@@ -976,91 +933,23 @@ class KalshiSource:
                     is_empty_valid=False,
                     next_cursor=str(end_ts) if page_index == 0 else None,
                 )
-                request_count += 1
-                total_wire_bytes += result.wire_bytes
-
-                if not result.succeeded:
-                    error_count += 1
-                    completeness = "partial"
-                    if result.error_message:
-                        detail_notes.append(result.error_message)
-                    backfill_results.append(
-                        BackfillEndpointResult(
-                            source_name=self.source_name,
-                            endpoint_name="markets",
-                            entity_key=series_ticker,
-                            window_start_utc=series_start_utc,
-                            window_end_utc=window_end_utc,
-                            payload_sha256=None,
-                            wire_bytes=result.wire_bytes,
-                            completeness_status="partial",
-                            item_count=0,
-                            cursor_value=None,
-                            error_kind=result.error_kind,
-                            error_message=result.error_message,
-                            cooldown_until_utc=result.cooldown_until_utc,
-                        )
-                    )
-                    if is_cooldown_error(result.error_kind):
-                        blocked = True
-                        cooldown_until_utc = result.cooldown_until_utc
+                if not _record_step("markets", series_ticker, series_start_utc, result):
                     break
 
-                if result.not_modified:
-                    not_modified_count += 1
-                else:
-                    ok_count += 1
-                total_items += result.item_count
-                if result.completeness_status == "partial":
-                    completeness = "partial"
-
-                if result.payload_sha256 is not None and not result.not_modified:
-                    backfill_id = context.spool.record_backfill(
-                        source_name=self.source_name,
-                        entity_key=series_ticker,
-                        endpoint_name="markets",
-                        window_start_utc=series_start_utc,
-                        window_end_utc=window_end_utc,
-                        captured_at_utc=context.now_utc(),
-                        payload_sha256=result.payload_sha256,
-                        completeness_status=result.completeness_status,
-                        item_count=result.item_count,
-                        cursor_value=str(end_ts),
-                    )
-                    written_backfill_rows += 1
-                    backfill_results.append(
-                        BackfillEndpointResult(
-                            source_name=self.source_name,
-                            endpoint_name="markets",
-                            entity_key=series_ticker,
-                            window_start_utc=series_start_utc,
-                            window_end_utc=window_end_utc,
-                            payload_sha256=result.payload_sha256,
-                            wire_bytes=result.wire_bytes,
-                            completeness_status=result.completeness_status,
-                            item_count=result.item_count,
-                            cursor_value=str(end_ts),
-                            backfill_id=backfill_id,
-                        )
-                    )
-
-                for market in _extract_markets_items(result.payload):
+                for market in _extract_mapping_list(result.payload, "markets"):
                     m_ticker = str(market.get("ticker") or "").strip()
-                    if m_ticker and not _is_excluded_ticker(m_ticker, wl):
-                        pair = (series_ticker, m_ticker)
-                        if pair not in seen_pairs:
-                            seen_pairs.add(pair)
-                            settled_markets.append(pair)
+                    pair = (series_ticker, m_ticker)
+                    if m_ticker and not _is_excluded_ticker(m_ticker, wl) and pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        settled_markets.append(pair)
 
-                next_cursor = result.payload.get("cursor") if isinstance(result.payload, Mapping) else None
-                if not isinstance(next_cursor, str) or not next_cursor.strip():
-                    break
-                if next_cursor in seen_cursors:
+                cursor, repeated = _next_cursor_step(
+                    result.payload, seen_cursors, f"repeating_settled_cursor:{series_ticker}", detail_notes
+                )
+                if repeated:
                     completeness = "partial"
-                    detail_notes.append(f"repeating_settled_cursor:{series_ticker}")
+                if cursor is None:
                     break
-                seen_cursors.add(next_cursor)
-                cursor = next_cursor
             else:
                 completeness = "partial"
                 detail_notes.append(f"settled_pagination_truncated:{series_ticker}")
@@ -1077,31 +966,25 @@ class KalshiSource:
                     if isinstance(entry, Mapping):
                         s_ticker = str(entry.get("series_ticker") or "").strip()
                         m_ticker = str(entry.get("ticker") or "").strip()
-                        if s_ticker and m_ticker and not _is_excluded_ticker(m_ticker, wl):
-                            pair = (s_ticker, m_ticker)
-                            if pair not in seen_pairs:
-                                seen_pairs.add(pair)
-                                settled_markets.append(pair)
+                        pair = (s_ticker, m_ticker)
+                        if s_ticker and m_ticker and not _is_excluded_ticker(m_ticker, wl) and pair not in seen_pairs:
+                            seen_pairs.add(pair)
+                            settled_markets.append(pair)
 
             settled_by_ticker = {m_ticker: s_ticker for s_ticker, m_ticker in settled_markets}
             ordered_markets: list[tuple[str, str]] = []
             seen_ordered: set[tuple[str, str]] = set()
-
             for pinned_ticker in wl.pinned_market_tickers:
                 cleaned = pinned_ticker.strip()
                 if not cleaned or _is_excluded_ticker(cleaned, wl):
                     continue
-                matched_series = settled_by_ticker.get(cleaned)
-                if matched_series is None:
-                    matched_series = (
-                        cleaned.split("-", 1)[0] if "-" in cleaned else (series_tickers[0] if series_tickers else "")
-                    )
-                if matched_series:
-                    pair = (matched_series, cleaned)
-                    if pair not in seen_ordered:
-                        seen_ordered.add(pair)
-                        ordered_markets.append(pair)
-
+                matched_series = settled_by_ticker.get(cleaned) or (
+                    cleaned.split("-", 1)[0] if "-" in cleaned else (series_tickers[0] if series_tickers else "")
+                )
+                pair = (matched_series, cleaned)
+                if matched_series and pair not in seen_ordered:
+                    seen_ordered.add(pair)
+                    ordered_markets.append(pair)
             for pair in sorted(settled_markets):
                 if pair not in seen_ordered:
                     seen_ordered.add(pair)
@@ -1136,74 +1019,11 @@ class KalshiSource:
                     is_empty_valid=False,
                     next_cursor=str(end_ts),
                 )
-                request_count += 1
-                total_wire_bytes += result.wire_bytes
-
-                if not result.succeeded:
-                    error_count += 1
-                    completeness = "partial"
-                    if result.error_message:
-                        detail_notes.append(result.error_message)
-                    backfill_results.append(
-                        BackfillEndpointResult(
-                            source_name=self.source_name,
-                            endpoint_name="candlesticks",
-                            entity_key=f"{series_ticker}:{market_ticker}",
-                            window_start_utc=entity_start_utc,
-                            window_end_utc=window_end_utc,
-                            payload_sha256=None,
-                            wire_bytes=result.wire_bytes,
-                            completeness_status="partial",
-                            item_count=0,
-                            cursor_value=None,
-                            error_kind=result.error_kind,
-                            error_message=result.error_message,
-                            cooldown_until_utc=result.cooldown_until_utc,
-                        )
-                    )
-                    if is_cooldown_error(result.error_kind):
-                        blocked = True
-                        cooldown_until_utc = result.cooldown_until_utc
-                        break
-                    continue
-
-                if result.not_modified:
-                    not_modified_count += 1
-                else:
-                    ok_count += 1
-                total_items += result.item_count
-                if result.completeness_status == "partial":
-                    completeness = "partial"
-
-                if result.payload_sha256 is not None and not result.not_modified:
-                    backfill_id = context.spool.record_backfill(
-                        source_name=self.source_name,
-                        entity_key=f"{series_ticker}:{market_ticker}",
-                        endpoint_name="candlesticks",
-                        window_start_utc=entity_start_utc,
-                        window_end_utc=window_end_utc,
-                        captured_at_utc=context.now_utc(),
-                        payload_sha256=result.payload_sha256,
-                        completeness_status=result.completeness_status,
-                        item_count=result.item_count,
-                        cursor_value=str(end_ts),
-                    )
-                    written_backfill_rows += 1
-                    backfill_results.append(
-                        BackfillEndpointResult(
-                            source_name=self.source_name,
-                            endpoint_name="candlesticks",
-                            entity_key=f"{series_ticker}:{market_ticker}",
-                            window_start_utc=entity_start_utc,
-                            window_end_utc=window_end_utc,
-                            payload_sha256=result.payload_sha256,
-                            wire_bytes=result.wire_bytes,
-                            completeness_status=result.completeness_status,
-                            item_count=result.item_count,
-                            cursor_value=str(end_ts),
-                            backfill_id=backfill_id,
-                        )
-                    )
+                if (
+                    not _record_step("candlesticks", f"{series_ticker}:{market_ticker}", entity_start_utc, result)
+                    and blocked
+                ):
+                    break
 
         finished_at_utc = context.now_utc()
         if blocked:
@@ -1215,7 +1035,9 @@ class KalshiSource:
         else:
             status_label = "ok"
 
-        final_completeness = "partial" if completeness == "partial" or error_count > 0 else "complete"
+        final_completeness: CompletenessStatus = (
+            "partial" if completeness == "partial" or error_count > 0 else "complete"
+        )
         detail_text = "; ".join(detail_notes) if detail_notes else f"backfill_rows={written_backfill_rows}"
 
         record_cycle_and_watermark(

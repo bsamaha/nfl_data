@@ -42,7 +42,7 @@ import socket
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -107,44 +107,62 @@ def _hash_relative_files(package_dir: Path, file_paths: Sequence[Path]) -> str:
     return digest.hexdigest()
 
 
+_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py")
+
+
+def _sorted_unique_paths(package_dir: Path, paths: Sequence[Path]) -> tuple[Path, ...]:
+    repo_root = package_dir.parent
+    return tuple(sorted(set(paths), key=lambda path: path.relative_to(repo_root).as_posix()))
+
+
 def SILVER_NFL_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path, ...]:
     """Ordered paths hashed for `silver/nfl` builds: Silver NFL modules, shared platform modules, and DraftKings rules."""
-    paths: list[Path] = [
-        *sorted((package_dir / "silver" / "nfl").glob("*.py")),
-        *(package_dir / "platform" / name for name in ("sql.py", "store.py", "changes.py", "draftkings.py")),
-        package_dir.parent / "catalog" / "draftkings.yml",
-    ]
-    return tuple(sorted(set(paths), key=lambda path: path.relative_to(package_dir.parent).as_posix()))
+    return _sorted_unique_paths(
+        package_dir,
+        [
+            *(package_dir / "silver" / "nfl").glob("*.py"),
+            *(package_dir / "platform" / name for name in (*_SHARED_PLATFORM_MODULES, "draftkings.py")),
+            package_dir.parent / "catalog" / "draftkings.yml",
+        ],
+    )
 
 
 def GOLD_FEATURES_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path, ...]:
     """Ordered paths hashed for `gold/features` builds (`draftkings.yml` is tracked separately in `FeaturesState`)."""
-    silver_py = [path for path in SILVER_NFL_CODE_PATHS(package_dir) if path.suffix == ".py"]
-    feature_py = sorted((package_dir / "gold" / "features").glob("*.py"))
-    return tuple(sorted({*silver_py, *feature_py}, key=lambda path: path.relative_to(package_dir.parent).as_posix()))
+    return _sorted_unique_paths(
+        package_dir,
+        [
+            *(path for path in SILVER_NFL_CODE_PATHS(package_dir) if path.suffix == ".py"),
+            *(package_dir / "gold" / "features").glob("*.py"),
+        ],
+    )
 
 
 def GOLD_PROJECTIONS_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path, ...]:
     """Ordered paths hashed for `gold/projections` builds."""
-    feature_py = list(GOLD_FEATURES_CODE_PATHS(package_dir))
-    projection_py = sorted((package_dir / "gold" / "projections").glob("*.py"))
-    return tuple(
-        sorted({*feature_py, *projection_py}, key=lambda path: path.relative_to(package_dir.parent).as_posix())
+    return _sorted_unique_paths(
+        package_dir,
+        [*GOLD_FEATURES_CODE_PATHS(package_dir), *(package_dir / "gold" / "projections").glob("*.py")],
     )
 
 
 def SILVER_MARKETS_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path, ...]:
     """Ordered paths hashed for `silver/markets` builds (decoupled from `bronze/streams` and `silver/nfl`)."""
-    market_py = sorted((package_dir / "silver" / "markets").glob("*.py"))
-    shared_py = [package_dir / "platform" / name for name in ("sql.py", "store.py", "changes.py")]
-    return tuple(sorted({*market_py, *shared_py}, key=lambda path: path.relative_to(package_dir.parent).as_posix()))
+    return _sorted_unique_paths(
+        package_dir,
+        [
+            *(package_dir / "silver" / "markets").glob("*.py"),
+            *(package_dir / "platform" / name for name in _SHARED_PLATFORM_MODULES),
+        ],
+    )
 
 
 def GOLD_MARKET_SIGNALS_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path, ...]:
     """Ordered paths hashed for `gold/market_signals` builds."""
-    silver_py = list(SILVER_MARKETS_CODE_PATHS(package_dir))
-    signals_py = sorted((package_dir / "gold" / "market_signals").glob("*.py"))
-    return tuple(sorted({*silver_py, *signals_py}, key=lambda path: path.relative_to(package_dir.parent).as_posix()))
+    return _sorted_unique_paths(
+        package_dir,
+        [*SILVER_MARKETS_CODE_PATHS(package_dir), *(package_dir / "gold" / "market_signals").glob("*.py")],
+    )
 
 
 def hash_silver_nfl_code(package_dir: Path = _PACKAGE_DIR) -> str:
@@ -586,171 +604,98 @@ class LakeStore:
         self._require_writable()
         self._write_json_manifest("ingest_manifest.json", ingest_manifest)
 
-    def load_core_state(self) -> CoreState | None:
-        """The record of the published Silver NFL build, or None when Silver NFL tables have not been built."""
-        state_path = self.manifest_dir / "core_state.json"
-        if not state_path.exists():
+    def _load_manifest_model[T: BaseModel](self, filename: str, model: type[T], error_detail: str) -> T | None:
+        manifest_path = self.manifest_dir / filename
+        if not manifest_path.exists():
             return None
         try:
-            return CoreState.model_validate_json(state_path.read_text(encoding="utf-8"))
+            return model.model_validate_json(manifest_path.read_text(encoding="utf-8"))
         except ValueError as error:
-            raise ValueError(
-                f"{state_path} is not a record that silver build nfl writes; run silver build nfl to replace it"
-            ) from error
+            raise ValueError(f"{manifest_path} {error_detail}") from error
+
+    def _save_manifest_model(self, filename: str, record: BaseModel) -> None:
+        self._require_writable()
+        self._write_json_manifest(filename, record.model_dump())
+
+    def _load_state[T: BaseModel](self, filename: str, model: type[T], build_cmd: str) -> T | None:
+        return self._load_manifest_model(
+            filename, model, f"is not a record written by {build_cmd}; run {build_cmd} to replace it"
+        )
+
+    def _load_quality_report(self, filename: str, build_cmd: str) -> QualityReport | None:
+        return self._load_manifest_model(
+            filename, QualityReport, f"is not a quality report written by {build_cmd}; run {build_cmd} to replace it"
+        )
+
+    def load_core_state(self) -> CoreState | None:
+        """The record of the published Silver NFL build, or None when Silver NFL tables have not been built."""
+        return self._load_state("core_state.json", CoreState, "silver build nfl")
 
     def save_core_state(self, core_state: CoreState) -> None:
-        self._require_writable()
-        self._write_json_manifest("core_state.json", core_state.model_dump())
+        self._save_manifest_model("core_state.json", core_state)
 
     def load_quality_report(self) -> QualityReport | None:
         """The quality report of the published Silver NFL build, or None when there is none."""
-        report_path = self.manifest_dir / "quality_report.json"
-        if not report_path.exists():
-            return None
-        try:
-            return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(
-                f"{report_path} is not a quality report written by silver build nfl; run silver build nfl to replace it"
-            ) from error
+        return self._load_quality_report("quality_report.json", "silver build nfl")
 
     def save_quality_report(self, quality_report: QualityReport) -> None:
-        self._require_writable()
-        self._write_json_manifest("quality_report.json", quality_report.model_dump())
+        self._save_manifest_model("quality_report.json", quality_report)
 
     def load_features_state(self) -> FeaturesState | None:
         """The record of the published Gold feature build, or None when Gold feature tables have not been built."""
-        state_path = self.manifest_dir / "features_state.json"
-        if not state_path.exists():
-            return None
-        try:
-            return FeaturesState.model_validate_json(state_path.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(
-                f"{state_path} is not a record that gold build features writes; run gold build features to replace it"
-            ) from error
+        return self._load_state("features_state.json", FeaturesState, "gold build features")
 
     def save_features_state(self, features_state: FeaturesState) -> None:
-        self._require_writable()
-        self._write_json_manifest("features_state.json", features_state.model_dump())
+        self._save_manifest_model("features_state.json", features_state)
 
     def load_features_quality_report(self) -> QualityReport | None:
         """The quality report of the published Gold feature build, or None when there is none."""
-        report_path = self.manifest_dir / "features_quality_report.json"
-        if not report_path.exists():
-            return None
-        try:
-            return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(
-                f"{report_path} is not a quality report written by gold build features; "
-                "run gold build features to replace it"
-            ) from error
+        return self._load_quality_report("features_quality_report.json", "gold build features")
 
     def save_features_quality_report(self, quality_report: QualityReport) -> None:
-        self._require_writable()
-        self._write_json_manifest("features_quality_report.json", quality_report.model_dump())
+        self._save_manifest_model("features_quality_report.json", quality_report)
 
     def load_projections_state(self) -> ProjectionsState | None:
         """The record of the published Gold projection build, or None when Gold projection tables have not been built."""
-        state_path = self.manifest_dir / "projections_state.json"
-        if not state_path.exists():
-            return None
-        try:
-            return ProjectionsState.model_validate_json(state_path.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(
-                f"{state_path} is not a record that gold build projections writes; "
-                "run gold build projections to replace it"
-            ) from error
+        return self._load_state("projections_state.json", ProjectionsState, "gold build projections")
 
     def save_projections_state(self, projections_state: ProjectionsState) -> None:
-        self._require_writable()
-        self._write_json_manifest("projections_state.json", projections_state.model_dump())
+        self._save_manifest_model("projections_state.json", projections_state)
 
     def load_projections_quality_report(self) -> QualityReport | None:
         """The quality report of the published Gold projection build, or None when there is none."""
-        report_path = self.manifest_dir / "projections_quality_report.json"
-        if not report_path.exists():
-            return None
-        try:
-            return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(
-                f"{report_path} is not a quality report written by gold build projections; "
-                "run gold build projections to replace it"
-            ) from error
+        return self._load_quality_report("projections_quality_report.json", "gold build projections")
 
     def save_projections_quality_report(self, quality_report: QualityReport) -> None:
-        self._require_writable()
-        self._write_json_manifest("projections_quality_report.json", quality_report.model_dump())
+        self._save_manifest_model("projections_quality_report.json", quality_report)
 
     def load_markets_silver_state(self) -> MarketsSilverState | None:
         """The record of the published Silver markets build, or None when Silver markets have not been built."""
-        state_path = self.manifest_dir / "markets_silver_state.json"
-        if not state_path.exists():
-            return None
-        try:
-            return MarketsSilverState.model_validate_json(state_path.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(
-                f"{state_path} is not a record written by silver build markets; run silver build markets to replace it"
-            ) from error
+        return self._load_state("markets_silver_state.json", MarketsSilverState, "silver build markets")
 
     def save_markets_silver_state(self, state: MarketsSilverState) -> None:
-        self._require_writable()
-        self._write_json_manifest("markets_silver_state.json", state.model_dump())
+        self._save_manifest_model("markets_silver_state.json", state)
 
     def load_markets_quality_report(self) -> QualityReport | None:
         """The quality report of the published Silver markets build, or None when absent."""
-        report_path = self.manifest_dir / "markets_quality_report.json"
-        if not report_path.exists():
-            return None
-        try:
-            return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(
-                f"{report_path} is not a quality report written by silver build markets; "
-                "run silver build markets to replace it"
-            ) from error
+        return self._load_quality_report("markets_quality_report.json", "silver build markets")
 
     def save_markets_quality_report(self, quality_report: QualityReport) -> None:
-        self._require_writable()
-        self._write_json_manifest("markets_quality_report.json", quality_report.model_dump())
+        self._save_manifest_model("markets_quality_report.json", quality_report)
 
     def load_market_signals_state(self) -> MarketSignalsState | None:
         """The record of the published Gold market signals build, or None when not yet built."""
-        state_path = self.manifest_dir / "market_signals_state.json"
-        if not state_path.exists():
-            return None
-        try:
-            return MarketSignalsState.model_validate_json(state_path.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(
-                f"{state_path} is not a record written by gold build market-signals; "
-                "run gold build market-signals to replace it"
-            ) from error
+        return self._load_state("market_signals_state.json", MarketSignalsState, "gold build market-signals")
 
     def save_market_signals_state(self, state: MarketSignalsState) -> None:
-        self._require_writable()
-        self._write_json_manifest("market_signals_state.json", state.model_dump())
+        self._save_manifest_model("market_signals_state.json", state)
 
     def load_market_signals_quality_report(self) -> QualityReport | None:
         """The quality report of the published Gold market signals build, or None when absent."""
-        report_path = self.manifest_dir / "market_signals_quality_report.json"
-        if not report_path.exists():
-            return None
-        try:
-            return QualityReport.model_validate_json(report_path.read_text(encoding="utf-8"))
-        except ValueError as error:
-            raise ValueError(
-                f"{report_path} is not a quality report written by gold build market-signals; "
-                "run gold build market-signals to replace it"
-            ) from error
+        return self._load_quality_report("market_signals_quality_report.json", "gold build market-signals")
 
     def save_market_signals_quality_report(self, quality_report: QualityReport) -> None:
-        self._require_writable()
-        self._write_json_manifest("market_signals_quality_report.json", quality_report.model_dump())
+        self._save_manifest_model("market_signals_quality_report.json", quality_report)
 
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
@@ -881,55 +826,20 @@ def _holds_recorded_tables(folder: Path, layer_rel_prefix: str, tables: dict[str
     return True
 
 
-def _holds_recorded_core(lake: LakeStore, folder: Path) -> bool:
-    """True when `folder` holds every file `core_state.json` records, each with its recorded checksum."""
+type _PublishedLayerState = CoreState | FeaturesState | ProjectionsState | MarketsSilverState | MarketSignalsState
+
+
+def _holds_recorded_layer(
+    lake: LakeStore,
+    folder: Path,
+    layer_dir: Path,
+    load_state: Callable[[], _PublishedLayerState | None],
+) -> bool:
     try:
-        core_state = lake.load_core_state()
+        state = load_state()
     except ValueError:
         return False
-    if core_state is None:
-        return False
-    return _holds_recorded_tables(folder, lake.relative_posix_path(lake.silver_nfl_dir), core_state.tables)
-
-
-def _holds_recorded_features(lake: LakeStore, folder: Path) -> bool:
-    try:
-        features_state = lake.load_features_state()
-    except ValueError:
-        return False
-    if features_state is None:
-        return False
-    return _holds_recorded_tables(folder, lake.relative_posix_path(lake.gold_features_dir), features_state.tables)
-
-
-def _holds_recorded_projections(lake: LakeStore, folder: Path) -> bool:
-    try:
-        projections_state = lake.load_projections_state()
-    except ValueError:
-        return False
-    if projections_state is None:
-        return False
-    return _holds_recorded_tables(folder, lake.relative_posix_path(lake.gold_projections_dir), projections_state.tables)
-
-
-def _holds_recorded_markets_silver(lake: LakeStore, folder: Path) -> bool:
-    try:
-        state = lake.load_markets_silver_state()
-    except ValueError:
-        return False
-    if state is None:
-        return False
-    return _holds_recorded_tables(folder, lake.relative_posix_path(lake.silver_markets_dir), state.tables)
-
-
-def _holds_recorded_market_signals(lake: LakeStore, folder: Path) -> bool:
-    try:
-        state = lake.load_market_signals_state()
-    except ValueError:
-        return False
-    if state is None:
-        return False
-    return _holds_recorded_tables(folder, lake.relative_posix_path(lake.gold_market_signals_dir), state.tables)
+    return state is not None and _holds_recorded_tables(folder, lake.relative_posix_path(layer_dir), state.tables)
 
 
 def _recover_interrupted_layer_publish(
@@ -937,13 +847,15 @@ def _recover_interrupted_layer_publish(
     layer_dir: Path,
     backup_dir: Path,
     layer_label: str,
-    holds_recorded,
+    load_state: Callable[[], _PublishedLayerState | None],
 ) -> str | None:
     if not backup_dir.exists():
         return None
     layer_rel = lake.relative_posix_path(layer_dir)
     if layer_dir.exists():
-        if holds_recorded(lake, layer_dir) or not holds_recorded(lake, backup_dir):
+        if _holds_recorded_layer(lake, layer_dir, layer_dir, load_state) or not _holds_recorded_layer(
+            lake, backup_dir, layer_dir, load_state
+        ):
             shutil.rmtree(backup_dir, ignore_errors=True)
             note = f"removed leftover {backup_dir.name}/ from an interrupted {layer_label} publish"
             logger.warning("%s", note)
@@ -956,11 +868,9 @@ def _recover_interrupted_layer_publish(
             replace_with_retry(backup_dir, layer_dir)
         finally:
             shutil.rmtree(unrecorded_dir, ignore_errors=True)
-        note = f"restored {layer_rel}/ from {backup_dir.name}/ after interrupted {layer_label} publish"
-        logger.warning("%s", note)
-        return note
-    layer_dir.parent.mkdir(parents=True, exist_ok=True)
-    replace_with_retry(backup_dir, layer_dir)
+    else:
+        layer_dir.parent.mkdir(parents=True, exist_ok=True)
+        replace_with_retry(backup_dir, layer_dir)
     note = f"restored {layer_rel}/ from {backup_dir.name}/ after interrupted {layer_label} publish"
     logger.warning("%s", note)
     return note
@@ -969,7 +879,7 @@ def _recover_interrupted_layer_publish(
 def recover_interrupted_core_publish(lake: LakeStore) -> str | None:
     """Put back `silver/nfl/` recorded in `core_state.json` when `silver build nfl` died while publishing."""
     return _recover_interrupted_layer_publish(
-        lake, lake.silver_nfl_dir, lake.silver_nfl_backup_dir, "silver/nfl", _holds_recorded_core
+        lake, lake.silver_nfl_dir, lake.silver_nfl_backup_dir, "silver/nfl", lake.load_core_state
     )
 
 
@@ -979,7 +889,7 @@ recover_interrupted_silver_nfl_publish = recover_interrupted_core_publish
 def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
     """Put back `gold/features/` recorded in `features_state.json` when `gold build features` died while publishing."""
     return _recover_interrupted_layer_publish(
-        lake, lake.gold_features_dir, lake.gold_features_backup_dir, "gold/features", _holds_recorded_features
+        lake, lake.gold_features_dir, lake.gold_features_backup_dir, "gold/features", lake.load_features_state
     )
 
 
@@ -991,7 +901,7 @@ def recover_interrupted_projections_publish(lake: LakeStore) -> str | None:
         lake.gold_projections_dir,
         lake.gold_projections_backup_dir,
         "gold/projections",
-        _holds_recorded_projections,
+        lake.load_projections_state,
     )
 
 
@@ -1002,7 +912,7 @@ def recover_interrupted_markets_silver_publish(lake: LakeStore) -> str | None:
         lake.silver_markets_dir,
         lake.silver_markets_backup_dir,
         "silver/markets",
-        _holds_recorded_markets_silver,
+        lake.load_markets_silver_state,
     )
 
 
@@ -1013,7 +923,7 @@ def recover_interrupted_market_signals_publish(lake: LakeStore) -> str | None:
         lake.gold_market_signals_dir,
         lake.gold_market_signals_backup_dir,
         "gold/market_signals",
-        _holds_recorded_market_signals,
+        lake.load_market_signals_state,
     )
 
 
@@ -1021,14 +931,13 @@ def _recovery_restores_recorded_layer(
     lake: LakeStore,
     layer_dir: Path,
     backup_dir: Path,
-    holds_recorded,
-    load_state,
+    load_state: Callable[[], _PublishedLayerState | None],
     state_filename: str,
 ) -> bool:
     if (
         not backup_dir.exists()
         or not (lake.manifest_dir / state_filename).is_file()
-        or not holds_recorded(lake, backup_dir)
+        or not _holds_recorded_layer(lake, backup_dir, layer_dir, load_state)
     ):
         return False
     state = load_state()
@@ -1049,19 +958,14 @@ def _recovery_restores_recorded_layer(
     }
     if not backup_files <= recorded:
         return False
-    return not layer_dir.exists() or not holds_recorded(lake, layer_dir)
+    return not layer_dir.exists() or not _holds_recorded_layer(lake, layer_dir, layer_dir, load_state)
 
 
 def recovery_restores_recorded_core(lake: LakeStore) -> bool:
     """True when `recover_interrupted_core_publish` would put back `_silver_nfl_backup/` and it holds every file
     `core_state.json` records and no other parquet file at its top level or beside a recorded file."""
     return _recovery_restores_recorded_layer(
-        lake,
-        lake.silver_nfl_dir,
-        lake.silver_nfl_backup_dir,
-        _holds_recorded_core,
-        lake.load_core_state,
-        "core_state.json",
+        lake, lake.silver_nfl_dir, lake.silver_nfl_backup_dir, lake.load_core_state, "core_state.json"
     )
 
 
@@ -1072,12 +976,7 @@ def recovery_restores_recorded_features(lake: LakeStore) -> bool:
     """True when `recover_interrupted_features_publish` would put back `_gold_features_backup/` and it holds every
     file `features_state.json` records and no other parquet file at its top level."""
     return _recovery_restores_recorded_layer(
-        lake,
-        lake.gold_features_dir,
-        lake.gold_features_backup_dir,
-        _holds_recorded_features,
-        lake.load_features_state,
-        "features_state.json",
+        lake, lake.gold_features_dir, lake.gold_features_backup_dir, lake.load_features_state, "features_state.json"
     )
 
 
@@ -1088,7 +987,6 @@ def recovery_restores_recorded_projections(lake: LakeStore) -> bool:
         lake,
         lake.gold_projections_dir,
         lake.gold_projections_backup_dir,
-        _holds_recorded_projections,
         lake.load_projections_state,
         "projections_state.json",
     )
@@ -1098,6 +996,22 @@ def list_changed_files(current: dict[str, str], recorded: dict[str, str]) -> lis
     return sorted(path for path in current.keys() | recorded.keys() if current.get(path) != recorded.get(path))
 
 
+def _list_changed_recorded_inputs(
+    load_upstream_state: Callable[[], _PublishedLayerState | None],
+    recorded_inputs: dict[str, str],
+) -> list[str]:
+    try:
+        upstream_state = load_upstream_state()
+    except ValueError:
+        upstream_state = None
+    published: dict[str, str] = {}
+    if upstream_state is not None:
+        for table_record in upstream_state.tables.values():
+            if table_record.files.keys() & recorded_inputs.keys():
+                published.update(table_record.files)
+    return list_changed_files(published, recorded_inputs)
+
+
 def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> list[str]:
     """The Silver NFL files whose checksum in `core_state.json` is not the one `features_state.json` records, sorted.
 
@@ -1105,31 +1019,13 @@ def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> 
     Only the Silver NFL tables of which `features_state.json` records a file are compared, so a table it records no
     file of does not count, while a new or missing file of a recorded table does.
     """
-    try:
-        core_state = lake.load_core_state()
-    except ValueError:
-        core_state = None
-    published: dict[str, str] = {}
-    if core_state is not None:
-        for table_record in core_state.tables.values():
-            if table_record.files.keys() & features_state.core_inputs.keys():
-                published.update(table_record.files)
-    return list_changed_files(published, features_state.core_inputs)
+    return _list_changed_recorded_inputs(lake.load_core_state, features_state.core_inputs)
 
 
 def list_changed_features_inputs(lake: LakeStore, projections_state: ProjectionsState) -> list[str]:
     """The Gold feature files whose checksum in `features_state.json` is not the one `projections_state.json` records,
     sorted."""
-    try:
-        features_state = lake.load_features_state()
-    except ValueError:
-        features_state = None
-    published: dict[str, str] = {}
-    if features_state is not None:
-        for table_record in features_state.tables.values():
-            if table_record.files.keys() & projections_state.features_inputs.keys():
-                published.update(table_record.files)
-    return list_changed_files(published, projections_state.features_inputs)
+    return _list_changed_recorded_inputs(lake.load_features_state, projections_state.features_inputs)
 
 
 def _is_reparse_link(path: Path) -> bool:
@@ -1372,6 +1268,49 @@ def _collect_bronze_market_watermarks(lake: LakeStore) -> dict[str, dict[str, ob
     return {source_name: by_source[source_name] for source_name in sorted(by_source)}
 
 
+def _collect_optional_snapshot_layer[T: _PublishedLayerState](
+    lake: LakeStore,
+    layer_dir: Path,
+    load_state: Callable[[], T | None],
+    load_quality_report: Callable[[], QualityReport | None],
+    state_filename: str,
+    report_filename: str,
+    build_command: str,
+    *,
+    reject_untracked_without_state: bool = False,
+    allow_raw_parquets_without_state: bool = False,
+    missing_prerequisite_error: str | None = None,
+) -> tuple[T | None, list[Path], list[str], bool]:
+    layer_rel = lake.relative_posix_path(layer_dir)
+    if _is_reparse_link(layer_dir):
+        raise ValueError(f"cannot create snapshot: {layer_rel}/ is a symlink or junction")
+    state = load_state()
+    if state is not None:
+        if missing_prerequisite_error is not None:
+            raise ValueError(missing_prerequisite_error)
+        parquet_files = _validate_published_layer_matches_state(
+            lake, layer_dir, state.tables, f"manifest/{state_filename}", build_command
+        )
+        report = load_quality_report()
+        include_report = report is not None and report.run_id == state.run_id
+        manifest_names = [state_filename, *([report_filename] if include_report else [])]
+        return state, parquet_files, manifest_names, include_report
+    if reject_untracked_without_state and layer_dir.is_dir() and any(layer_dir.rglob("*.parquet")):
+        raise ValueError(
+            f"cannot create snapshot: {layer_rel}/ holds files that manifest/{state_filename} does not record; "
+            f"run {build_command} first"
+        )
+    if allow_raw_parquets_without_state and layer_dir.is_dir():
+        parquet_files = []
+        for path in sorted(layer_dir.rglob("*")):
+            if _is_reparse_link(path):
+                raise ValueError(f"cannot create snapshot: {lake.relative_posix_path(path)} is a symlink or junction")
+            if path.is_file() and path.suffix == ".parquet":
+                parquet_files.append(path)
+        return None, parquet_files, [], False
+    return None, [], [], False
+
+
 def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None = None) -> SnapshotRecord:
     """Create a lean immutable consumer snapshot under `snapshots/<snapshot_id>/`."""
     if lake.read_only:
@@ -1418,10 +1357,9 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             )
         if _is_reparse_link(lake.snapshots_dir):
             raise ValueError(f"{lake.snapshots_dir} is a symlink or junction")
-        if _is_reparse_link(lake.silver_dir):
-            raise ValueError("cannot create snapshot: silver/ is a symlink or junction")
-        if _is_reparse_link(lake.gold_dir):
-            raise ValueError("cannot create snapshot: gold/ is a symlink or junction")
+        for parent_dir, label in ((lake.silver_dir, "silver/"), (lake.gold_dir, "gold/")):
+            if _is_reparse_link(parent_dir):
+                raise ValueError(f"cannot create snapshot: {label} is a symlink or junction")
 
         core_state = lake.load_core_state()
         if core_state is None:
@@ -1430,80 +1368,71 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             lake, lake.silver_nfl_dir, core_state.tables, "manifest/core_state.json", "silver build nfl"
         )
 
-        silver_markets_parquet_files: list[Path] = []
-        if _is_reparse_link(lake.silver_markets_dir):
-            raise ValueError("cannot create snapshot: silver/markets/ is a symlink or junction")
-        if lake.silver_markets_dir.is_dir():
-            for path in sorted(lake.silver_markets_dir.rglob("*")):
-                if _is_reparse_link(path):
-                    raise ValueError(
-                        f"cannot create snapshot: {lake.relative_posix_path(path)} is a symlink or junction"
-                    )
-                if path.is_file() and path.suffix == ".parquet":
-                    silver_markets_parquet_files.append(path)
-
-        if _is_reparse_link(lake.gold_features_dir):
-            raise ValueError("cannot create snapshot: gold/features/ is a symlink or junction")
-        features_state = lake.load_features_state()
-        features_parquet_files: list[Path] = []
-        include_features_quality_report = False
-        if features_state is not None:
-            features_parquet_files = _validate_published_layer_matches_state(
+        features_state, features_parquet_files, features_manifests, include_features_quality_report = (
+            _collect_optional_snapshot_layer(
                 lake,
                 lake.gold_features_dir,
-                features_state.tables,
-                "manifest/features_state.json",
+                lake.load_features_state,
+                lake.load_features_quality_report,
+                "features_state.json",
+                "features_quality_report.json",
                 "gold build features",
+                reject_untracked_without_state=True,
             )
+        )
+        if features_state is not None:
             stale_core_inputs = list_changed_core_inputs(lake, features_state)
             if stale_core_inputs:
                 raise ValueError(
                     f"cannot create snapshot: gold/features/ is behind silver/nfl/ ({', '.join(stale_core_inputs)}); "
                     "run gold build features first"
                 )
-            features_quality_report = lake.load_features_quality_report()
-            include_features_quality_report = (
-                features_quality_report is not None and features_quality_report.run_id == features_state.run_id
-            )
-        elif lake.gold_features_dir.is_dir() and any(lake.gold_features_dir.rglob("*.parquet")):
-            raise ValueError(
-                "cannot create snapshot: gold/features/ holds files that manifest/features_state.json does not record; "
-                "run gold build features first"
-            )
 
-        if _is_reparse_link(lake.gold_projections_dir):
-            raise ValueError("cannot create snapshot: gold/projections/ is a symlink or junction")
-        projections_state = lake.load_projections_state()
-        projections_parquet_files: list[Path] = []
-        include_projections_quality_report = False
-        if projections_state is not None:
-            if features_state is None:
-                raise ValueError(
-                    "cannot create snapshot: gold/projections/ is present without manifest/features_state.json; "
-                    "run gold build features and gold build projections first"
-                )
-            projections_parquet_files = _validate_published_layer_matches_state(
+        projections_state, projections_parquet_files, projections_manifests, include_projections_quality_report = (
+            _collect_optional_snapshot_layer(
                 lake,
                 lake.gold_projections_dir,
-                projections_state.tables,
-                "manifest/projections_state.json",
+                lake.load_projections_state,
+                lake.load_projections_quality_report,
+                "projections_state.json",
+                "projections_quality_report.json",
                 "gold build projections",
+                reject_untracked_without_state=True,
+                missing_prerequisite_error=(
+                    "cannot create snapshot: gold/projections/ is present without manifest/features_state.json; "
+                    "run gold build features and gold build projections first"
+                    if features_state is None
+                    else None
+                ),
             )
+        )
+        if projections_state is not None:
             stale_features_inputs = list_changed_features_inputs(lake, projections_state)
             if stale_features_inputs:
                 raise ValueError(
                     f"cannot create snapshot: gold/projections/ is behind gold/features/ "
                     f"({', '.join(stale_features_inputs)}); run gold build projections first"
                 )
-            projections_quality_report = lake.load_projections_quality_report()
-            include_projections_quality_report = (
-                projections_quality_report is not None and projections_quality_report.run_id == projections_state.run_id
-            )
-        elif lake.gold_projections_dir.is_dir() and any(lake.gold_projections_dir.rglob("*.parquet")):
-            raise ValueError(
-                "cannot create snapshot: gold/projections/ holds files that manifest/projections_state.json does not "
-                "record; run gold build projections first"
-            )
+
+        _, silver_markets_parquet_files, markets_manifests, _ = _collect_optional_snapshot_layer(
+            lake,
+            lake.silver_markets_dir,
+            lake.load_markets_silver_state,
+            lake.load_markets_quality_report,
+            "markets_silver_state.json",
+            "markets_quality_report.json",
+            "silver build markets",
+            allow_raw_parquets_without_state=True,
+        )
+        _, gold_market_signals_parquet_files, signals_manifests, _ = _collect_optional_snapshot_layer(
+            lake,
+            lake.gold_market_signals_dir,
+            lake.load_market_signals_state,
+            lake.load_market_signals_quality_report,
+            "market_signals_state.json",
+            "market_signals_quality_report.json",
+            "gold build market-signals",
+        )
 
         ingest_manifest_path = lake.manifest_dir / "ingest_manifest.json"
         if not ingest_manifest_path.is_file():
@@ -1547,37 +1476,6 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             if not snapshot_id:
                 raise ValueError("could not allocate a unique snapshot id")
 
-        gold_market_signals_parquet_files: list[Path] = []
-        if _is_reparse_link(lake.gold_market_signals_dir):
-            raise ValueError("cannot create snapshot: gold/market_signals/ is a symlink or junction")
-        market_signals_state = lake.load_market_signals_state()
-        include_market_signals_quality_report = False
-        if market_signals_state is not None:
-            gold_market_signals_parquet_files = _validate_published_layer_matches_state(
-                lake,
-                lake.gold_market_signals_dir,
-                market_signals_state.tables,
-                "manifest/market_signals_state.json",
-                "gold build market-signals",
-            )
-            ms_report = lake.load_market_signals_quality_report()
-            include_market_signals_quality_report = (
-                ms_report is not None and ms_report.run_id == market_signals_state.run_id
-            )
-
-        markets_silver_state = lake.load_markets_silver_state()
-        include_markets_quality_report = False
-        if markets_silver_state is not None:
-            silver_markets_parquet_files = _validate_published_layer_matches_state(
-                lake,
-                lake.silver_markets_dir,
-                markets_silver_state.tables,
-                "manifest/markets_silver_state.json",
-                "silver build markets",
-            )
-            m_report = lake.load_markets_quality_report()
-            include_markets_quality_report = m_report is not None and m_report.run_id == markets_silver_state.run_id
-
         source_files: list[Path] = [
             *silver_nfl_parquet_files,
             *silver_markets_parquet_files,
@@ -1585,23 +1483,13 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             *projections_parquet_files,
             *gold_market_signals_parquet_files,
         ]
-        manifest_names_to_copy = list(_SNAPSHOT_MANIFEST_FILES)
-        if markets_silver_state is not None:
-            manifest_names_to_copy.append("markets_silver_state.json")
-            if include_markets_quality_report:
-                manifest_names_to_copy.append("markets_quality_report.json")
-        if features_state is not None:
-            manifest_names_to_copy.append("features_state.json")
-            if include_features_quality_report:
-                manifest_names_to_copy.append("features_quality_report.json")
-        if projections_state is not None:
-            manifest_names_to_copy.append("projections_state.json")
-            if include_projections_quality_report:
-                manifest_names_to_copy.append("projections_quality_report.json")
-        if market_signals_state is not None:
-            manifest_names_to_copy.append("market_signals_state.json")
-            if include_market_signals_quality_report:
-                manifest_names_to_copy.append("market_signals_quality_report.json")
+        manifest_names_to_copy = [
+            *_SNAPSHOT_MANIFEST_FILES,
+            *markets_manifests,
+            *features_manifests,
+            *projections_manifests,
+            *signals_manifests,
+        ]
         for manifest_name in manifest_names_to_copy:
             if manifest_name == "quality_report.json" and not include_quality_report:
                 continue
@@ -1658,26 +1546,32 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             replace_with_retry(staged_dir, lake.snapshots_dir / snapshot_id)
         finally:
             shutil.rmtree(staged_dir, ignore_errors=True)
-    if not include_quality_report:
-        logger.warning(
-            "snapshot %s holds no quality report: manifest/quality_report.json is not the one silver/nfl run %s wrote",
-            snapshot_id,
-            core_state.run_id,
-        )
-    if features_state is not None and not include_features_quality_report:
-        logger.warning(
-            "snapshot %s holds no features quality report: manifest/features_quality_report.json is not the one "
-            "features run %s wrote",
-            snapshot_id,
-            features_state.run_id,
-        )
-    if projections_state is not None and not include_projections_quality_report:
-        logger.warning(
-            "snapshot %s holds no projections quality report: manifest/projections_quality_report.json is not the one "
-            "projections run %s wrote",
-            snapshot_id,
-            projections_state.run_id,
-        )
+    for missing, report_label, report_file, run_label, run_id in (
+        (not include_quality_report, "quality report", "quality_report.json", "silver/nfl", core_state.run_id),
+        (
+            features_state is not None and not include_features_quality_report,
+            "features quality report",
+            "features_quality_report.json",
+            "features",
+            features_state.run_id if features_state is not None else "",
+        ),
+        (
+            projections_state is not None and not include_projections_quality_report,
+            "projections quality report",
+            "projections_quality_report.json",
+            "projections",
+            projections_state.run_id if projections_state is not None else "",
+        ),
+    ):
+        if missing:
+            logger.warning(
+                "snapshot %s holds no %s: manifest/%s is not the one %s run %s wrote",
+                snapshot_id,
+                report_label,
+                report_file,
+                run_label,
+                run_id,
+            )
     return record
 
 

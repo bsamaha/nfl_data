@@ -27,6 +27,20 @@ _READ_CHUNK_BYTES = 65536
 _MAX_POOL_PER_HOST = 8
 _MAX_REDIRECTS = 3
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_STALE_SOCKET_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+def _close_quietly(*handles: Any) -> None:
+    for handle in handles:
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            handle.close()
 
 
 class _PooledHttpResponse:
@@ -43,19 +57,15 @@ class _PooledHttpResponse:
         self._response = response
         self.status = int(response.status)
         self.headers = response.headers
-        self._closed = False
 
     def read(self, amt: int | None = None) -> bytes:
         return self._response.read(amt) if amt is not None else self._response.read()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
         connection = self._connection
-        self._connection = None
         if connection is None:
             return
+        self._connection = None
         conn_header = (_get_header(self.headers, "Connection") or "").lower()
         reusable = (
             self._response.isclosed()
@@ -66,10 +76,7 @@ class _PooledHttpResponse:
         if reusable:
             self._pool.release(self._host_key, connection)
         else:
-            with contextlib.suppress(OSError, http.client.HTTPException):
-                self._response.close()
-            with contextlib.suppress(OSError, http.client.HTTPException):
-                connection.close()
+            _close_quietly(self._response, connection)
 
 
 class _KeepAliveHttpPool:
@@ -100,18 +107,14 @@ class _KeepAliveHttpPool:
             if len(queue) < self._max_per_host:
                 queue.append(connection)
                 return
-        with contextlib.suppress(OSError, http.client.HTTPException):
-            connection.close()
+        _close_quietly(connection)
 
     def close(self) -> None:
         with self._lock:
             queues = list(self._idle.values())
             self._idle.clear()
         for queue in queues:
-            while queue:
-                conn = queue.popleft()
-                with contextlib.suppress(OSError, http.client.HTTPException):
-                    conn.close()
+            _close_quietly(*queue)
 
     def open_request(self, request: urllib.request.Request, *, timeout: float) -> Any:
         if urllib.request.getproxies():
@@ -126,11 +129,8 @@ class _KeepAliveHttpPool:
             parsed = urllib.parse.urlsplit(current_url)
             if parsed.scheme not in {"http", "https"} or not parsed.hostname:
                 return urllib.request.urlopen(request, timeout=timeout)
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            host_key = (parsed.scheme, parsed.hostname, port)
-            target = parsed.path or "/"
-            if parsed.query:
-                target = f"{target}?{parsed.query}"
+            host_key = (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
+            target = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
 
             req_headers = dict(base_headers)
             req_headers.setdefault("Connection", "keep-alive")
@@ -142,36 +142,25 @@ class _KeepAliveHttpPool:
                 try:
                     connection.request(method, target, body=body, headers=req_headers)
                     response = connection.getresponse()
-                except (
-                    http.client.RemoteDisconnected,
-                    http.client.BadStatusLine,
-                    http.client.CannotSendRequest,
-                    BrokenPipeError,
-                    ConnectionResetError,
-                    ConnectionAbortedError,
-                ):
-                    with contextlib.suppress(OSError, http.client.HTTPException):
-                        connection.close()
+                except _STALE_SOCKET_ERRORS:
+                    _close_quietly(connection)
                     if reused and attempt == 0:
                         continue
                     raise
                 except BaseException:
-                    with contextlib.suppress(OSError, http.client.HTTPException):
-                        connection.close()
+                    _close_quietly(connection)
                     raise
 
                 if response.status in _REDIRECT_STATUSES:
                     location = _get_header(response.headers, "Location")
                     with contextlib.suppress(OSError, http.client.HTTPException):
                         response.read()
-                    pooled = _PooledHttpResponse(self, host_key, connection, response)
-                    pooled.close()
+                    _PooledHttpResponse(self, host_key, connection, response).close()
                     if not location:
                         return urllib.request.urlopen(request, timeout=timeout)
                     current_url = urllib.parse.urljoin(current_url, location)
                     if response.status == 303:
-                        method = "GET"
-                        body = None
+                        method, body = "GET", None
                     break
 
                 return _PooledHttpResponse(self, host_key, connection, response)
@@ -622,8 +611,12 @@ class HttpTransport:
             return False, None
 
         probe_key = (source_name, endpoint_name)
-        if breaker.state == "open":
-            if breaker.open_until_utc is not None and now_utc < _ensure_utc(breaker.open_until_utc):
+        if breaker.state in {"open", "half_open"}:
+            if (
+                breaker.state == "open"
+                and breaker.open_until_utc is not None
+                and now_utc < _ensure_utc(breaker.open_until_utc)
+            ):
                 raise TransportError(
                     f"circuit breaker open for {source_name}.{endpoint_name} until {breaker.open_until_utc.isoformat()}",
                     source_name=source_name,
@@ -639,29 +632,18 @@ class HttpTransport:
                         error_kind="circuit_open",
                     )
                 self._half_open_in_flight.add(probe_key)
-            half_open_record = CircuitBreakerState(
-                source_name=source_name,
-                endpoint_name=endpoint_name,
-                state="half_open",
-                consecutive_failures=breaker.consecutive_failures,
-                open_until_utc=breaker.open_until_utc,
-                cooldown_until_utc=breaker.cooldown_until_utc,
-                last_error=breaker.last_error,
-                updated_at_utc=now_utc,
-            )
-            self._state_store.upsert_circuit_breaker(half_open_record)
-            return True, half_open_record
-
-        if breaker.state == "half_open":
-            with self._probe_lock:
-                if probe_key in self._half_open_in_flight:
-                    raise TransportError(
-                        f"half-open canary probe already in flight for {source_name}.{endpoint_name}",
-                        source_name=source_name,
-                        endpoint_name=endpoint_name,
-                        error_kind="circuit_open",
-                    )
-                self._half_open_in_flight.add(probe_key)
+            if breaker.state == "open":
+                breaker = CircuitBreakerState(
+                    source_name=source_name,
+                    endpoint_name=endpoint_name,
+                    state="half_open",
+                    consecutive_failures=breaker.consecutive_failures,
+                    open_until_utc=breaker.open_until_utc,
+                    cooldown_until_utc=breaker.cooldown_until_utc,
+                    last_error=breaker.last_error,
+                    updated_at_utc=now_utc,
+                )
+                self._state_store.upsert_circuit_breaker(breaker)
             return True, breaker
 
         return False, breaker
@@ -750,6 +732,53 @@ class HttpTransport:
             )
         )
 
+    def _fail_request(
+        self,
+        *,
+        cycle_id: str | None,
+        source_name: str,
+        endpoint_name: str,
+        request_url: str,
+        error_kind: str,
+        error_message: str,
+        dlq_message: str | None = None,
+        http_status: int | None = None,
+        snippet_source: bytes | str = "",
+        retryable: bool = False,
+        cooldown_until_utc: datetime | None = None,
+        transient_breaker: tuple[CircuitBreakerState | None, bool] | None = None,
+        captured_at_utc: datetime | None = None,
+        cause: BaseException | None = None,
+    ) -> Any:
+        fail_utc = self._now_utc() if captured_at_utc is None else captured_at_utc
+        recorded_msg = error_message if dlq_message is None else dlq_message
+        self._record_dlq(
+            cycle_id=cycle_id,
+            source_name=source_name,
+            endpoint_name=endpoint_name,
+            request_url=request_url,
+            captured_at_utc=fail_utc,
+            error_kind=error_kind,
+            http_status=http_status,
+            error_message=recorded_msg,
+            snippet_source=snippet_source,
+        )
+        if transient_breaker is not None:
+            breaker, was_half_open = transient_breaker
+            self._record_transient_failure(source_name, endpoint_name, breaker, was_half_open, recorded_msg, fail_utc)
+        error = TransportError(
+            error_message,
+            source_name=source_name,
+            endpoint_name=endpoint_name,
+            error_kind=error_kind,
+            http_status=http_status,
+            retryable=retryable,
+            cooldown_until_utc=cooldown_until_utc,
+        )
+        if cause is not None:
+            raise error from cause
+        raise error
+
     def request(
         self,
         source_name: str,
@@ -835,18 +864,6 @@ class HttpTransport:
                     with contextlib.closing(self._perform_open(req, timeout=timeout_seconds)) as response:
                         status = _get_status(response)
                         response_headers = getattr(response, "headers", None)
-                        if status == 304:
-                            return self._handle_not_modified(
-                                source_name=source_name,
-                                endpoint_name=endpoint_name,
-                                request_url=request_url,
-                                request_key=effective_request_key,
-                                response_headers=response_headers,
-                                validators=validators,
-                                previous_sha256=previous_sha256,
-                                breaker=breaker,
-                                start_mono=start_mono,
-                            )
                         if 200 <= status < 300:
                             encoding = _get_header(response_headers, "Content-Encoding") or ""
                             wire_bytes, payload_bytes = _read_bounded_stream(response, max_response_bytes, encoding)
@@ -865,176 +882,119 @@ class HttpTransport:
                                 cycle_id=cycle_id,
                                 start_mono=start_mono,
                             )
-                        encoding = _get_header(response_headers, "Content-Encoding") or ""
-                        raw_error_snippet = _read_error_snippet(response, dlq_snippet_bytes, encoding)
+                        if status != 304:
+                            encoding = _get_header(response_headers, "Content-Encoding") or ""
+                            raw_error_snippet = _read_error_snippet(response, dlq_snippet_bytes, encoding)
                 except urllib.error.HTTPError as http_error:
                     with contextlib.closing(http_error):
                         status = int(http_error.code)
                         response_headers = http_error.headers
-                        if status == 304:
-                            return self._handle_not_modified(
-                                source_name=source_name,
-                                endpoint_name=endpoint_name,
-                                request_url=request_url,
-                                request_key=effective_request_key,
-                                response_headers=response_headers,
-                                validators=validators,
-                                previous_sha256=previous_sha256,
-                                breaker=breaker,
-                                start_mono=start_mono,
-                            )
-                        encoding = _get_header(response_headers, "Content-Encoding") or ""
-                        raw_error_snippet = _read_error_snippet(http_error.fp, dlq_snippet_bytes, encoding)
+                        if status != 304:
+                            encoding = _get_header(response_headers, "Content-Encoding") or ""
+                            raw_error_snippet = _read_error_snippet(http_error.fp, dlq_snippet_bytes, encoding)
                 except _ResponseTooLarge as size_error:
-                    fail_utc = self._now_utc()
-                    msg = str(size_error)
-                    self._record_dlq(
+                    self._fail_request(
                         cycle_id=cycle_id,
                         source_name=source_name,
                         endpoint_name=endpoint_name,
                         request_url=request_url,
-                        captured_at_utc=fail_utc,
                         error_kind="response_too_large",
+                        error_message=str(size_error),
                         http_status=status or None,
-                        error_message=msg,
-                        snippet_source="",
+                        cause=size_error,
                     )
-                    raise TransportError(
-                        msg,
-                        source_name=source_name,
-                        endpoint_name=endpoint_name,
-                        error_kind="response_too_large",
-                        http_status=status or None,
-                    ) from size_error
                 except zlib.error as gzip_error:
-                    fail_utc = self._now_utc()
-                    msg = f"gzip decode failed: {gzip_error}"
-                    self._record_dlq(
+                    self._fail_request(
                         cycle_id=cycle_id,
                         source_name=source_name,
                         endpoint_name=endpoint_name,
                         request_url=request_url,
-                        captured_at_utc=fail_utc,
                         error_kind="gzip_decode_error",
+                        error_message=f"gzip decode failed: {gzip_error}",
                         http_status=status or None,
-                        error_message=msg,
-                        snippet_source="",
+                        transient_breaker=(breaker, was_half_open),
+                        cause=gzip_error,
                     )
-                    self._record_transient_failure(source_name, endpoint_name, breaker, was_half_open, msg, fail_utc)
-                    raise TransportError(
-                        msg,
-                        source_name=source_name,
-                        endpoint_name=endpoint_name,
-                        error_kind="gzip_decode_error",
-                        http_status=status or None,
-                    ) from gzip_error
                 except (OSError, http.client.HTTPException) as net_error:
                     err_msg = str(net_error) or type(net_error).__name__
                     if attempt < max_retries:
-                        delay = min(backoff_max, backoff_base * (2**attempt))
-                        self._sleep_fn(delay)
+                        self._sleep_fn(min(backoff_max, backoff_base * (2**attempt)))
                         continue
-                    fail_utc = self._now_utc()
-                    self._record_dlq(
+                    self._fail_request(
                         cycle_id=cycle_id,
                         source_name=source_name,
                         endpoint_name=endpoint_name,
                         request_url=request_url,
-                        captured_at_utc=fail_utc,
                         error_kind="network_error",
-                        http_status=None,
-                        error_message=err_msg,
-                        snippet_source="",
+                        error_message=f"network error for {source_name}.{endpoint_name}: {err_msg}",
+                        dlq_message=err_msg,
+                        retryable=True,
+                        transient_breaker=(breaker, was_half_open),
+                        cause=net_error,
                     )
-                    self._record_transient_failure(
-                        source_name, endpoint_name, breaker, was_half_open, err_msg, fail_utc
-                    )
-                    raise TransportError(
-                        f"network error for {source_name}.{endpoint_name}: {err_msg}",
+
+                if status == 304:
+                    return self._handle_not_modified(
                         source_name=source_name,
                         endpoint_name=endpoint_name,
-                        error_kind="network_error",
-                        retryable=True,
-                    ) from net_error
+                        request_url=request_url,
+                        request_key=effective_request_key,
+                        response_headers=response_headers,
+                        validators=validators,
+                        previous_sha256=previous_sha256,
+                        breaker=breaker,
+                        start_mono=start_mono,
+                    )
 
                 if status == 403:
                     fail_utc = self._now_utc()
                     cooldown_seconds = self._catalog.effective_cloudflare_403_cooldown_seconds(source_name)
                     cooldown_until = fail_utc + timedelta(seconds=cooldown_seconds)
                     msg = f"HTTP 403 forbidden for {source_name}.{endpoint_name}; cooling down for {cooldown_seconds}s"
-                    self._state_store.set_source_cooldown(
-                        source_name,
-                        endpoint_name,
-                        cooldown_until,
-                        msg,
-                        fail_utc,
-                    )
-                    self._record_dlq(
+                    self._state_store.set_source_cooldown(source_name, endpoint_name, cooldown_until, msg, fail_utc)
+                    self._fail_request(
                         cycle_id=cycle_id,
                         source_name=source_name,
                         endpoint_name=endpoint_name,
                         request_url=request_url,
-                        captured_at_utc=fail_utc,
                         error_kind="cloudflare_403",
-                        http_status=403,
                         error_message=msg,
-                        snippet_source=raw_error_snippet,
-                    )
-                    raise TransportError(
-                        msg,
-                        source_name=source_name,
-                        endpoint_name=endpoint_name,
-                        error_kind="cloudflare_403",
                         http_status=403,
-                        retryable=False,
+                        snippet_source=raw_error_snippet,
                         cooldown_until_utc=cooldown_until,
+                        captured_at_utc=fail_utc,
                     )
 
                 is_retryable_http = status == 429 or 500 <= status < 600
                 if is_retryable_http and attempt < max_retries:
-                    attempt_utc = self._now_utc()
+                    delay = min(backoff_max, backoff_base * (2**attempt))
                     if status == 429:
                         retry_after = parse_retry_after(
                             _get_header(response_headers, "Retry-After"),
-                            now_utc=attempt_utc,
+                            now_utc=self._now_utc(),
                             max_seconds=backoff_max,
                         )
-                        delay = (
-                            retry_after if retry_after is not None else min(backoff_max, backoff_base * (2**attempt))
-                        )
-                    else:
-                        delay = min(backoff_max, backoff_base * (2**attempt))
+                        if retry_after is not None:
+                            delay = retry_after
                     self._sleep_fn(delay)
                     continue
 
-                fail_utc = self._now_utc()
-                if status == 429:
-                    error_kind = "http_429"
-                elif 500 <= status < 600:
-                    error_kind = "http_server_error"
-                else:
-                    error_kind = "http_client_error"
-                msg = f"HTTP {status} for {source_name}.{endpoint_name}"
-                self._record_dlq(
+                error_kind = (
+                    "http_429"
+                    if status == 429
+                    else ("http_server_error" if 500 <= status < 600 else "http_client_error")
+                )
+                self._fail_request(
                     cycle_id=cycle_id,
                     source_name=source_name,
                     endpoint_name=endpoint_name,
                     request_url=request_url,
-                    captured_at_utc=fail_utc,
                     error_kind=error_kind,
+                    error_message=f"HTTP {status} for {source_name}.{endpoint_name}",
                     http_status=status,
-                    error_message=msg,
                     snippet_source=raw_error_snippet,
-                )
-                if is_retryable_http:
-                    self._record_transient_failure(source_name, endpoint_name, breaker, was_half_open, msg, fail_utc)
-                raise TransportError(
-                    msg,
-                    source_name=source_name,
-                    endpoint_name=endpoint_name,
-                    error_kind=error_kind,
-                    http_status=status,
                     retryable=is_retryable_http,
+                    transient_breaker=(breaker, was_half_open) if is_retryable_http else None,
                 )
 
             raise AssertionError("unreachable")
@@ -1104,33 +1064,19 @@ class HttpTransport:
             try:
                 json.loads(payload_bytes)
             except (UnicodeDecodeError, json.JSONDecodeError) as json_error:
-                msg = f"invalid JSON payload from {source_name}.{endpoint_name}: {json_error}"
-                self._record_dlq(
+                self._fail_request(
                     cycle_id=cycle_id,
                     source_name=source_name,
                     endpoint_name=endpoint_name,
                     request_url=request_url,
-                    captured_at_utc=now_utc,
                     error_kind="invalid_json",
+                    error_message=f"invalid JSON payload from {source_name}.{endpoint_name}: {json_error}",
                     http_status=status,
-                    error_message=msg,
                     snippet_source=payload_bytes,
+                    transient_breaker=(breaker, breaker is not None and breaker.state == "half_open"),
+                    captured_at_utc=now_utc,
+                    cause=json_error,
                 )
-                self._record_transient_failure(
-                    source_name,
-                    endpoint_name,
-                    breaker,
-                    breaker is not None and breaker.state == "half_open",
-                    msg,
-                    now_utc,
-                )
-                raise TransportError(
-                    msg,
-                    source_name=source_name,
-                    endpoint_name=endpoint_name,
-                    error_kind="invalid_json",
-                    http_status=status,
-                ) from json_error
 
         self._record_success(source_name, endpoint_name, breaker, now_utc)
         etag = _get_header(response_headers, "ETag")

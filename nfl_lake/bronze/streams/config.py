@@ -126,19 +126,14 @@ class StreamSourceConfig(_StrictModel):
         if path_params:
             encoded_path_params = {key: urllib.parse.quote(str(value), safe="") for key, value in path_params.items()}
             path = path.format(**encoded_path_params)
-        merged_params: dict[str, str] = {}
-        for key, value in endpoint.params.items():
-            merged_params[key] = _encode_query_scalar(value)
-        if query_params:
-            for key, value in query_params.items():
-                if value is None:
-                    merged_params.pop(key, None)
-                else:
-                    merged_params[key] = _encode_query_scalar(value)
+        merged_params = {key: _encode_query_scalar(value) for key, value in endpoint.params.items()}
+        for key, value in (query_params or {}).items():
+            if value is None:
+                merged_params.pop(key, None)
+            else:
+                merged_params[key] = _encode_query_scalar(value)
         full_url = f"{base_url}/{path.lstrip('/')}" if path != "/" else f"{base_url}/"
-        if merged_params:
-            return f"{full_url}?{urllib.parse.urlencode(merged_params)}"
-        return full_url
+        return f"{full_url}?{urllib.parse.urlencode(merged_params)}" if merged_params else full_url
 
 
 def _encode_query_scalar(value: str | int | bool) -> str:
@@ -168,26 +163,20 @@ class StreamsCatalog(_StrictModel):
         return self.sources[source_name]
 
     def effective_timeout_seconds(self, source_name: str) -> float:
-        source = self.get_source(source_name)
-        return self.defaults.timeout_seconds if source.timeout_seconds is None else source.timeout_seconds
+        value = self.get_source(source_name).timeout_seconds
+        return self.defaults.timeout_seconds if value is None else value
 
     def effective_cloudflare_403_cooldown_seconds(self, source_name: str) -> int:
-        source = self.get_source(source_name)
-        if source.cloudflare_403_cooldown_seconds is not None:
-            return source.cloudflare_403_cooldown_seconds
-        return self.defaults.cloudflare_403_cooldown_seconds
+        value = self.get_source(source_name).cloudflare_403_cooldown_seconds
+        return self.defaults.cloudflare_403_cooldown_seconds if value is None else value
 
     def effective_circuit_breaker_failure_threshold(self, source_name: str) -> int:
-        source = self.get_source(source_name)
-        if source.circuit_breaker_failure_threshold is not None:
-            return source.circuit_breaker_failure_threshold
-        return self.defaults.circuit_breaker_failure_threshold
+        value = self.get_source(source_name).circuit_breaker_failure_threshold
+        return self.defaults.circuit_breaker_failure_threshold if value is None else value
 
     def effective_circuit_breaker_cooldown_seconds(self, source_name: str) -> int:
-        source = self.get_source(source_name)
-        if source.circuit_breaker_cooldown_seconds is not None:
-            return source.circuit_breaker_cooldown_seconds
-        return self.defaults.circuit_breaker_cooldown_seconds
+        value = self.get_source(source_name).circuit_breaker_cooldown_seconds
+        return self.defaults.circuit_breaker_cooldown_seconds if value is None else value
 
 
 class BovadaWatchlistConfig(_StrictModel):

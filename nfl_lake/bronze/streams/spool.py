@@ -15,7 +15,7 @@ from compression import zstd
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from nfl_lake.bronze.streams.transport import CircuitBreakerState, DlqWriteRecord, EndpointValidators
 from nfl_lake.platform.store import LakeStore, replace_with_retry, utc_now
@@ -207,11 +207,51 @@ def _format_sqlite_utc(timestamp: datetime) -> str:
     return _ensure_utc(timestamp).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _format_optional_sqlite_utc(timestamp: datetime | None) -> str | None:
+    return _format_sqlite_utc(timestamp) if timestamp is not None else None
+
+
 def _parse_sqlite_utc(raw: str | None) -> datetime | None:
     if raw is None or not raw:
         return None
     parsed = datetime.fromisoformat(raw)
     return _ensure_utc(parsed)
+
+
+def _validate_completeness(completeness_status: str) -> None:
+    if completeness_status not in _VALID_COMPLETENESS:
+        raise ValueError(f"invalid completeness_status: {completeness_status!r}")
+
+
+def _row_to_circuit_breaker(row: Sequence[Any]) -> CircuitBreakerState:
+    source_name, endpoint_name = str(row[0]), str(row[1])
+    updated_at = _parse_sqlite_utc(row[7])
+    if updated_at is None:
+        raise ValueError(f"corrupt circuit_breakers.updated_at_utc for {source_name}.{endpoint_name}")
+    return CircuitBreakerState(
+        source_name=source_name,
+        endpoint_name=endpoint_name,
+        state=str(row[2]),
+        consecutive_failures=int(row[3]),
+        open_until_utc=_parse_sqlite_utc(row[4]),
+        cooldown_until_utc=_parse_sqlite_utc(row[5]),
+        last_error=row[6],
+        updated_at_utc=updated_at,
+    )
+
+
+def _row_to_job_watermark(row: Sequence[Any]) -> JobWatermarkRecord:
+    source_name, job_name = str(row[0]), str(row[1])
+    last_run = _parse_sqlite_utc(row[2])
+    if last_run is None:
+        raise ValueError(f"corrupt job_watermarks.last_run_at_utc for {source_name}.{job_name}")
+    return JobWatermarkRecord(
+        source_name=source_name,
+        job_name=job_name,
+        last_run_at_utc=last_run,
+        last_success_at_utc=_parse_sqlite_utc(row[3]),
+        last_completeness_status=str(row[4]),
+    )
 
 
 def _utc_hour_key(timestamp: datetime) -> str:
@@ -588,21 +628,22 @@ class StreamSpool:
             was_new=was_new,
         )
 
-    def get_source_cooldown_until(self, source_name: str) -> datetime | None:
-        """Return the latest source-wide cooldown timestamp across all endpoints for `source_name`."""
+    def _fetch_one(self, sql: str, params: tuple[object, ...] = ()) -> tuple[Any, ...] | None:
         with self._read_connection() as connection:
             if connection is None:
                 return None
             try:
-                row = connection.execute(
-                    "SELECT MAX(cooldown_until_utc) FROM circuit_breakers WHERE source_name = ?",
-                    (source_name,),
-                ).fetchone()
+                return connection.execute(sql, params).fetchone()
             except sqlite3.OperationalError:
                 return None
-            if row is None:
-                return None
-            return _parse_sqlite_utc(row[0])
+
+    def get_source_cooldown_until(self, source_name: str) -> datetime | None:
+        """Return the latest source-wide cooldown timestamp across all endpoints for `source_name`."""
+        row = self._fetch_one(
+            "SELECT MAX(cooldown_until_utc) FROM circuit_breakers WHERE source_name = ?",
+            (source_name,),
+        )
+        return _parse_sqlite_utc(row[0]) if row is not None else None
 
     def set_source_cooldown(
         self,
@@ -636,36 +677,16 @@ class StreamSpool:
 
     def get_circuit_breaker(self, source_name: str, endpoint_name: str) -> CircuitBreakerState | None:
         """Load the persisted circuit breaker row for `(source_name, endpoint_name)`."""
-        with self._read_connection() as connection:
-            if connection is None:
-                return None
-            try:
-                row = connection.execute(
-                    """
-                    SELECT source_name, endpoint_name, state, consecutive_failures,
-                           open_until_utc, cooldown_until_utc, last_error, updated_at_utc
-                    FROM circuit_breakers
-                    WHERE source_name = ? AND endpoint_name = ?
-                    """,
-                    (source_name, endpoint_name),
-                ).fetchone()
-            except sqlite3.OperationalError:
-                return None
-            if row is None:
-                return None
-            updated_at = _parse_sqlite_utc(row[7])
-            if updated_at is None:
-                raise ValueError(f"corrupt circuit_breakers.updated_at_utc for {source_name}.{endpoint_name}")
-            return CircuitBreakerState(
-                source_name=str(row[0]),
-                endpoint_name=str(row[1]),
-                state=str(row[2]),
-                consecutive_failures=int(row[3]),
-                open_until_utc=_parse_sqlite_utc(row[4]),
-                cooldown_until_utc=_parse_sqlite_utc(row[5]),
-                last_error=row[6],
-                updated_at_utc=updated_at,
-            )
+        row = self._fetch_one(
+            """
+            SELECT source_name, endpoint_name, state, consecutive_failures,
+                   open_until_utc, cooldown_until_utc, last_error, updated_at_utc
+            FROM circuit_breakers
+            WHERE source_name = ? AND endpoint_name = ?
+            """,
+            (source_name, endpoint_name),
+        )
+        return _row_to_circuit_breaker(row) if row is not None else None
 
     def upsert_circuit_breaker(self, record: CircuitBreakerState) -> None:
         """Insert or update a circuit breaker state row."""
@@ -689,8 +710,8 @@ class StreamSpool:
                     record.endpoint_name,
                     record.state,
                     record.consecutive_failures,
-                    _format_sqlite_utc(record.open_until_utc) if record.open_until_utc is not None else None,
-                    _format_sqlite_utc(record.cooldown_until_utc) if record.cooldown_until_utc is not None else None,
+                    _format_optional_sqlite_utc(record.open_until_utc),
+                    _format_optional_sqlite_utc(record.cooldown_until_utc),
                     record.last_error,
                     _format_sqlite_utc(record.updated_at_utc),
                 ),
@@ -700,23 +721,17 @@ class StreamSpool:
         self, source_name: str, endpoint_name: str, request_key: str
     ) -> EndpointValidators | None:
         """Load cached HTTP conditional validators (`ETag`, `Last-Modified`, SHA-256) for one request key."""
-        with self._read_connection() as connection:
-            if connection is None:
-                return None
-            try:
-                row = connection.execute(
-                    """
-                    SELECT etag, last_modified, last_payload_sha256
-                    FROM endpoint_state
-                    WHERE source_name = ? AND endpoint_name = ? AND request_key = ?
-                    """,
-                    (source_name, endpoint_name, request_key),
-                ).fetchone()
-            except sqlite3.OperationalError:
-                return None
-            if row is None:
-                return None
-            return EndpointValidators(etag=row[0], last_modified=row[1], last_payload_sha256=row[2])
+        row = self._fetch_one(
+            """
+            SELECT etag, last_modified, last_payload_sha256
+            FROM endpoint_state
+            WHERE source_name = ? AND endpoint_name = ? AND request_key = ?
+            """,
+            (source_name, endpoint_name, request_key),
+        )
+        if row is None:
+            return None
+        return EndpointValidators(etag=row[0], last_modified=row[1], last_payload_sha256=row[2])
 
     def record_dlq(self, entry: DlqWriteRecord) -> None:
         """Append a dead-letter error record with bounded body snippet to `spooled_dlq`."""
@@ -772,8 +787,7 @@ class StreamSpool:
         observation_id: str | None = None,
     ) -> str:
         """Append a captured HTTP observation or 304 heartbeat to `spooled_observations`."""
-        if completeness_status not in _VALID_COMPLETENESS:
-            raise ValueError(f"invalid completeness_status: {completeness_status!r}")
+        _validate_completeness(completeness_status)
         obs_id = observation_id or f"obs_{uuid.uuid4().hex}"
         captured_utc = _ensure_utc(captured_at_utc)
         with self._write_transaction() as connection:
@@ -833,8 +847,7 @@ class StreamSpool:
         detail: str | None = None,
     ) -> str:
         """Record a polling cycle summary in `spooled_cycles`."""
-        if completeness_status not in _VALID_COMPLETENESS:
-            raise ValueError(f"invalid completeness_status: {completeness_status!r}")
+        _validate_completeness(completeness_status)
         started_utc = _ensure_utc(started_at_utc)
         finished_utc = _ensure_utc(finished_at_utc)
         with self._write_transaction() as connection:
@@ -881,8 +894,7 @@ class StreamSpool:
         backfill_id: str | None = None,
     ) -> str:
         """Record an incremental historical backfill capture in `spooled_backfill`."""
-        if completeness_status not in _VALID_COMPLETENESS:
-            raise ValueError(f"invalid completeness_status: {completeness_status!r}")
+        _validate_completeness(completeness_status)
         record_id = backfill_id or f"bf_{uuid.uuid4().hex}"
         captured_utc = _ensure_utc(captured_at_utc)
         with self._write_transaction() as connection:
@@ -955,36 +967,30 @@ class StreamSpool:
 
     def get_endpoint_state(self, source_name: str, endpoint_name: str, request_key: str) -> EndpointStateRecord | None:
         """Load the persisted state row for `(source_name, endpoint_name, request_key)`."""
-        with self._read_connection() as connection:
-            if connection is None:
-                return None
-            try:
-                row = connection.execute(
-                    """
-                    SELECT source_name, endpoint_name, request_key, last_payload_sha256,
-                           etag, last_modified, last_schema_fingerprint, last_schema_json,
-                           last_captured_at_utc, last_cursor
-                    FROM endpoint_state
-                    WHERE source_name = ? AND endpoint_name = ? AND request_key = ?
-                    """,
-                    (source_name, endpoint_name, request_key),
-                ).fetchone()
-            except sqlite3.OperationalError:
-                return None
-            if row is None:
-                return None
-            return EndpointStateRecord(
-                source_name=str(row[0]),
-                endpoint_name=str(row[1]),
-                request_key=str(row[2]),
-                last_payload_sha256=row[3],
-                etag=row[4],
-                last_modified=row[5],
-                last_schema_fingerprint=row[6],
-                last_schema_json=row[7],
-                last_captured_at_utc=_parse_sqlite_utc(row[8]),
-                last_cursor=row[9],
-            )
+        row = self._fetch_one(
+            """
+            SELECT source_name, endpoint_name, request_key, last_payload_sha256,
+                   etag, last_modified, last_schema_fingerprint, last_schema_json,
+                   last_captured_at_utc, last_cursor
+            FROM endpoint_state
+            WHERE source_name = ? AND endpoint_name = ? AND request_key = ?
+            """,
+            (source_name, endpoint_name, request_key),
+        )
+        if row is None:
+            return None
+        return EndpointStateRecord(
+            source_name=str(row[0]),
+            endpoint_name=str(row[1]),
+            request_key=str(row[2]),
+            last_payload_sha256=row[3],
+            etag=row[4],
+            last_modified=row[5],
+            last_schema_fingerprint=row[6],
+            last_schema_json=row[7],
+            last_captured_at_utc=_parse_sqlite_utc(row[8]),
+            last_cursor=row[9],
+        )
 
     def upsert_endpoint_state(
         self,
@@ -1027,39 +1033,22 @@ class StreamSpool:
                     last_modified,
                     last_schema_fingerprint,
                     last_schema_json,
-                    _format_sqlite_utc(last_captured_at_utc) if last_captured_at_utc is not None else None,
+                    _format_optional_sqlite_utc(last_captured_at_utc),
                     last_cursor,
                 ),
             )
 
     def get_job_watermark(self, source_name: str, job_name: str) -> JobWatermarkRecord | None:
         """Load the cadence watermark for `(source_name, job_name)`."""
-        with self._read_connection() as connection:
-            if connection is None:
-                return None
-            try:
-                row = connection.execute(
-                    """
-                    SELECT source_name, job_name, last_run_at_utc, last_success_at_utc, last_completeness_status
-                    FROM job_watermarks
-                    WHERE source_name = ? AND job_name = ?
-                    """,
-                    (source_name, job_name),
-                ).fetchone()
-            except sqlite3.OperationalError:
-                return None
-            if row is None:
-                return None
-            last_run = _parse_sqlite_utc(row[2])
-            if last_run is None:
-                raise ValueError(f"corrupt job_watermarks.last_run_at_utc for {source_name}.{job_name}")
-            return JobWatermarkRecord(
-                source_name=str(row[0]),
-                job_name=str(row[1]),
-                last_run_at_utc=last_run,
-                last_success_at_utc=_parse_sqlite_utc(row[3]),
-                last_completeness_status=str(row[4]),
-            )
+        row = self._fetch_one(
+            """
+            SELECT source_name, job_name, last_run_at_utc, last_success_at_utc, last_completeness_status
+            FROM job_watermarks
+            WHERE source_name = ? AND job_name = ?
+            """,
+            (source_name, job_name),
+        )
+        return _row_to_job_watermark(row) if row is not None else None
 
     def upsert_job_watermark(
         self,
@@ -1086,7 +1075,7 @@ class StreamSpool:
                     source_name,
                     job_name,
                     _format_sqlite_utc(last_run_at_utc),
-                    _format_sqlite_utc(last_success_at_utc) if last_success_at_utc is not None else None,
+                    _format_optional_sqlite_utc(last_success_at_utc),
                     last_completeness_status,
                 ),
             )
@@ -1352,28 +1341,17 @@ class StreamSpool:
                 if parsed is not None and (str(src) not in latest_obs or parsed > latest_obs[str(src)]):
                     latest_obs[str(src)] = parsed
 
-            breakers: list[CircuitBreakerState] = []
-            for row in connection.execute(
-                """
-                SELECT source_name, endpoint_name, state, consecutive_failures,
-                       open_until_utc, cooldown_until_utc, last_error, updated_at_utc
-                FROM circuit_breakers
-                ORDER BY source_name, endpoint_name
-                """
-            ).fetchall():
-                updated_at = _require_utc_datetime(row[7], "circuit_breakers.updated_at_utc")
-                breakers.append(
-                    CircuitBreakerState(
-                        source_name=str(row[0]),
-                        endpoint_name=str(row[1]),
-                        state=str(row[2]),
-                        consecutive_failures=int(row[3]),
-                        open_until_utc=_parse_sqlite_utc(row[4]),
-                        cooldown_until_utc=_parse_sqlite_utc(row[5]),
-                        last_error=row[6],
-                        updated_at_utc=updated_at,
-                    )
-                )
+            breakers = [
+                _row_to_circuit_breaker(row)
+                for row in connection.execute(
+                    """
+                    SELECT source_name, endpoint_name, state, consecutive_failures,
+                           open_until_utc, cooldown_until_utc, last_error, updated_at_utc
+                    FROM circuit_breakers
+                    ORDER BY source_name, endpoint_name
+                    """
+                ).fetchall()
+            ]
 
             watermarks_by_source: dict[str, dict[str, JobWatermarkRecord]] = {}
             for row in connection.execute(
@@ -1383,15 +1361,8 @@ class StreamSpool:
                 ORDER BY source_name, job_name
                 """
             ).fetchall():
-                src = str(row[0])
-                job = str(row[1])
-                watermarks_by_source.setdefault(src, {})[job] = JobWatermarkRecord(
-                    source_name=src,
-                    job_name=job,
-                    last_run_at_utc=_require_utc_datetime(row[2], "job_watermarks.last_run_at_utc"),
-                    last_success_at_utc=_parse_sqlite_utc(row[3]),
-                    last_completeness_status=str(row[4]),
-                )
+                wm = _row_to_job_watermark(row)
+                watermarks_by_source.setdefault(wm.source_name, {})[wm.job_name] = wm
 
             all_sources = (
                 set(obs_counts)

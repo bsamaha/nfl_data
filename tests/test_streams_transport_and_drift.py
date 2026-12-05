@@ -161,6 +161,23 @@ def make_opener(handler: Callable[[int, Any], Any]) -> tuple[Callable[..., Any],
     return open_url, recorded
 
 
+def make_transport(
+    catalog: StreamsCatalog,
+    open_url: Callable[..., Any],
+    clock: FakeClock,
+    *,
+    state_store: Any = None,
+) -> HttpTransport:
+    return HttpTransport(
+        catalog,
+        state_store=state_store,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+
+
 def test_repo_streams_and_watchlist_catalogs_validate_and_resolve_urls(tmp_path: Path) -> None:
     streams = load_streams_catalog()
     watchlist = load_watchlist_catalog()
@@ -208,7 +225,7 @@ def test_streams_and_watchlist_catalogs_reject_extra_fields_and_invalid_bounds(t
         load_watchlist_catalog(bad_watchlist)
 
     with pytest.raises(ValidationError):
-        CadenceConfig(catalog_interval_seconds=60, extra_field=True)  # type: ignore[call-arg]
+        CadenceConfig.model_validate({"catalog_interval_seconds": 60, "extra_field": True})
     with pytest.raises(ValidationError):
         StreamDefaultsConfig(user_agent="ua", backoff_base_seconds=10.0, backoff_max_seconds=5.0)
     with pytest.raises(ValidationError):
@@ -226,20 +243,14 @@ def test_streams_and_watchlist_catalogs_reject_extra_fields_and_invalid_bounds(t
             endpoints={"e": EndpointConfig(path="/ok", base_url_key="missing")},
         )
     with pytest.raises(ValidationError):
-        WatchlistCatalog(sport="nba")  # type: ignore[arg-type]
+        WatchlistCatalog.model_validate({"sport": "nba"})
 
 
 def test_token_bucket_rate_limiting_uses_burst_then_sleeps_deterministically() -> None:
     catalog = make_test_streams_catalog(rate_limit_rps=2.0, burst_capacity=2)
     clock = FakeClock()
     open_url, requests = make_opener(lambda idx, req: FakeHttpResponse(b"{}"))
-    transport = HttpTransport(
-        catalog,
-        open_url=open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    transport = make_transport(catalog, open_url, clock)
 
     transport.request("alpha", "items")
     transport.request("alpha", "items")
@@ -265,13 +276,7 @@ def test_wire_byte_tracking_gzip_streaming_and_max_response_bytes_enforcement() 
     open_url, _ = make_opener(
         lambda idx, req: FakeHttpResponse(compressed, headers={"Content-Encoding": "gzip", "ETag": '"gz1"'})
     )
-    transport = HttpTransport(
-        catalog,
-        open_url=open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    transport = make_transport(catalog, open_url, clock)
     record = transport.request("alpha", "items")
     assert record.wire_bytes == len(compressed)
     assert record.raw_byte_length == len(raw_payload)
@@ -285,14 +290,7 @@ def test_wire_byte_tracking_gzip_streaming_and_max_response_bytes_enforcement() 
 
     store = InMemoryTransportStateStore()
     bomb_open_url, _ = make_opener(lambda idx, req: FakeHttpResponse(bomb_gzip, headers={"Content-Encoding": "gzip"}))
-    tight_transport = HttpTransport(
-        tight_catalog,
-        state_store=store,
-        open_url=bomb_open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    tight_transport = make_transport(tight_catalog, bomb_open_url, clock, state_store=store)
     with pytest.raises(TransportError) as exc_info:
         tight_transport.request("alpha", "items")
     assert exc_info.value.error_kind == "response_too_large"
@@ -300,13 +298,7 @@ def test_wire_byte_tracking_gzip_streaming_and_max_response_bytes_enforcement() 
     assert store.dlq_entries[0].error_kind == "response_too_large"
 
     oversized_raw_open_url, _ = make_opener(lambda idx, req: FakeHttpResponse(b"a" * 2048))
-    raw_transport = HttpTransport(
-        tight_catalog,
-        open_url=oversized_raw_open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    raw_transport = make_transport(tight_catalog, oversized_raw_open_url, clock)
     with pytest.raises(TransportError) as raw_exc:
         raw_transport.request("alpha", "items")
     assert raw_exc.value.error_kind == "response_too_large"
@@ -314,13 +306,7 @@ def test_wire_byte_tracking_gzip_streaming_and_max_response_bytes_enforcement() 
     header_too_big_open_url, _ = make_opener(
         lambda idx, req: FakeHttpResponse(b"{}", headers={"Content-Length": "4096"})
     )
-    hdr_transport = HttpTransport(
-        tight_catalog,
-        open_url=header_too_big_open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    hdr_transport = make_transport(tight_catalog, header_too_big_open_url, clock)
     with pytest.raises(TransportError) as hdr_exc:
         hdr_transport.request("alpha", "items")
     assert hdr_exc.value.error_kind == "response_too_large"
@@ -350,14 +336,7 @@ def test_conditional_get_304_heartbeat_and_post_suppresses_if_none_match() -> No
         raise make_http_error(request.full_url, 304, headers={"ETag": '"etag-1"'})
 
     open_url, requests = make_opener(handler)
-    transport = HttpTransport(
-        catalog,
-        state_store=store,
-        open_url=open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    transport = make_transport(catalog, open_url, clock, state_store=store)
 
     first = transport.request("alpha", "items")
     assert first.http_status == 200
@@ -391,14 +370,7 @@ def test_cloudflare_403_triggers_source_wide_cooldown_without_retry_and_isolates
         return FakeHttpResponse(b'{"pong":true}')
 
     open_url, requests = make_opener(handler)
-    transport = HttpTransport(
-        catalog,
-        state_store=store,
-        open_url=open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    transport = make_transport(catalog, open_url, clock, state_store=store)
 
     with pytest.raises(TransportError) as err_403:
         transport.request("alpha", "items")
@@ -444,14 +416,7 @@ def test_circuit_breaker_closed_open_half_open_probe_transitions() -> None:
         return FakeHttpResponse(b'{"ok":true}')
 
     open_url, requests = make_opener(handler)
-    transport = HttpTransport(
-        catalog,
-        state_store=store,
-        open_url=open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    transport = make_transport(catalog, open_url, clock, state_store=store)
 
     for _ in range(2):
         with pytest.raises(TransportError) as err:
@@ -513,14 +478,7 @@ def test_429_retry_after_and_5xx_exponential_backoff_and_non_retry_4xx() -> None
         return FakeHttpResponse(b'{"recovered":true}')
 
     open_url, requests = make_opener(handler)
-    transport = HttpTransport(
-        catalog,
-        state_store=store,
-        open_url=open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    transport = make_transport(catalog, open_url, clock, state_store=store)
     resp = transport.request("alpha", "items")
     assert resp.http_status == 200
     assert len(requests) == 4
@@ -543,13 +501,7 @@ def test_429_retry_after_and_5xx_exponential_backoff_and_non_retry_4xx() -> None
             (_ for _ in ()).throw(http.client.RemoteDisconnected("drop")) if idx <= 2 else FakeHttpResponse(b"{}")
         )
     )
-    net_transport = HttpTransport(
-        catalog,
-        open_url=net_open_url,
-        clock=net_clock.monotonic,
-        utc_clock=net_clock.utc_now,
-        sleep_fn=net_clock.sleep,
-    )
+    net_transport = make_transport(catalog, net_open_url, net_clock)
     assert net_transport.request("alpha", "items").http_status == 200
     assert len(net_requests) == 3
     assert net_clock.sleeps == [1.0, 2.0]
@@ -560,14 +512,7 @@ def test_429_retry_after_and_5xx_exponential_backoff_and_non_retry_4xx() -> None
         err_open, err_reqs = make_opener(
             lambda idx, req, code=status_code: (_ for _ in ()).throw(make_http_error(req.full_url, code, b"bad"))
         )
-        err_transport = HttpTransport(
-            catalog,
-            state_store=err_store,
-            open_url=err_open,
-            clock=err_clock.monotonic,
-            utc_clock=err_clock.utc_now,
-            sleep_fn=err_clock.sleep,
-        )
+        err_transport = make_transport(catalog, err_open, err_clock, state_store=err_store)
         with pytest.raises(TransportError) as exc_info:
             err_transport.request("alpha", "items")
         assert exc_info.value.http_status == status_code
@@ -597,14 +542,7 @@ def test_dlq_truncation_is_utf8_safe_and_bounded_to_2kb() -> None:
     store = InMemoryTransportStateStore()
     bad_json = b"{" + b'"x":"' + ("\U0001f3c8" * 900).encode("utf-8")
     open_url, _ = make_opener(lambda idx, req: FakeHttpResponse(bad_json))
-    transport = HttpTransport(
-        catalog,
-        state_store=store,
-        open_url=open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    transport = make_transport(catalog, open_url, clock, state_store=store)
     with pytest.raises(TransportError) as exc_info:
         transport.request("alpha", "items")
     assert exc_info.value.error_kind == "invalid_json"
@@ -613,7 +551,6 @@ def test_dlq_truncation_is_utf8_safe_and_bounded_to_2kb() -> None:
     assert dlq_entry.cycle_id is None
     assert len(dlq_entry.body_snippet.encode("utf-8")) <= 2048
 
-    # Invalid raw bytes <= max_bytes must still remain <= 2048 UTF-8 bytes after replacement decoding.
     invalid_all_ff = truncate_utf8_snippet(b"\xff" * 2048, 2048)
     assert len(invalid_all_ff.encode("utf-8")) <= 2048
     assert invalid_all_ff.encode("utf-8").decode("utf-8") == invalid_all_ff
@@ -626,14 +563,7 @@ def test_dlq_truncation_is_utf8_safe_and_bounded_to_2kb() -> None:
     err_open, _ = make_opener(
         lambda idx, req: (_ for _ in ()).throw(make_http_error(req.full_url, 400, b"\xff" * 2048))
     )
-    err_transport = HttpTransport(
-        catalog,
-        state_store=err_store,
-        open_url=err_open,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    err_transport = make_transport(catalog, err_open, clock, state_store=err_store)
     with pytest.raises(TransportError):
         err_transport.request("alpha", "items")
     assert len(err_store.dlq_entries) == 1
@@ -785,14 +715,7 @@ def test_circuit_breaker_half_open_canary_failure_advances_open_until_in_spool(t
     clock = FakeClock()
     spool = StreamSpool(LakeStore(tmp_path / "lake"))
     open_url, _ = make_opener(lambda idx, req: (_ for _ in ()).throw(make_http_error(req.full_url, 503, b"down")))
-    transport = HttpTransport(
-        catalog,
-        state_store=spool,
-        open_url=open_url,
-        clock=clock.monotonic,
-        utc_clock=clock.utc_now,
-        sleep_fn=clock.sleep,
-    )
+    transport = make_transport(catalog, open_url, clock, state_store=spool)
 
     for _ in range(2):
         with pytest.raises(TransportError):
