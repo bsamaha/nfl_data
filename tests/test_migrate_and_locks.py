@@ -8,21 +8,28 @@ import json
 import os
 import shutil
 import socket
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple
 
+import fake_league
 import polars as pl
 import pytest
 import yaml
+from conftest import (
+    REPO_CATALOG,
+    REPO_ROOT,
+    relative_checksums_under,
+    spool_observation,
+    write_json,
+)
 
-from nfl_lake.bronze.batch.catalog import Catalog, load_catalog
+from nfl_lake.bronze.batch.catalog import load_catalog
 from nfl_lake.bronze.batch.ingest import run_update
 from nfl_lake.bronze.batch.source import LocalFolderSource
 from nfl_lake.bronze.streams.compact import compact_market_spool
 from nfl_lake.bronze.streams.spool import StreamSpool
-from nfl_lake.cli import main as cli_main
 from nfl_lake.gold.features.builder import build_feature_tables, features_was_built_by_this_code
 from nfl_lake.gold.projections.builder import build_projection_tables, projections_was_built_by_this_code
 from nfl_lake.platform.migrate import MigrationSummary, migrate
@@ -48,20 +55,10 @@ from nfl_lake.silver.nfl.core import (
     list_changed_clean_inputs,
     silver_nfl_was_built_by_this_code,
 )
-from tests import fake_league
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-REPO_CATALOG = REPO_ROOT / "catalog" / "datasets.yml"
 
 LEGACY_CORE_HASH = "0" * 64
 LEGACY_FEATURES_HASH = "1" * 64
 LEGACY_PROJECTIONS_HASH = "2" * 64
-
-
-class CliResult(NamedTuple):
-    exit_code: int
-    stdout: str
-    stderr: str
 
 
 @dataclass(frozen=True)
@@ -76,39 +73,22 @@ class FullMedallionLake:
         return FullMedallionLake(LakeStore(dest_dir / "lake"), dest_dir / "upstream", self.catalog_path)
 
 
-def _checksums_under(root_dir: Path) -> dict[str, str]:
-    return {
-        path.relative_to(root_dir).as_posix(): compute_file_sha256(path)
-        for path in sorted(root_dir.rglob("*"))
-        if path.is_file()
-    }
-
-
 def _rewrite_prefix(value: str, old_prefix: str, new_prefix: str) -> str:
     return f"{new_prefix}{value[len(old_prefix) :]}" if value.startswith(old_prefix) else value
-
-
-def _write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=1, sort_keys=True), encoding="utf-8")
 
 
 def _inject_ep_set_aside_row(upstream_dir: Path) -> None:
     ep_path = upstream_dir / "latest-data" / "ep_weekly_2025.parquet"
     frame = pl.read_parquet(ep_path)
-    first_row = frame.head(1).with_columns(pl.lit(None, dtype=pl.String).alias("player_id"))
-    pl.concat([frame, first_row]).write_parquet(ep_path)
-
-
-def _load_trimmed_catalog(catalog_path: Path) -> Catalog:
-    return load_catalog(catalog_path)
+    pl.concat([frame, frame.head(1).with_columns(pl.lit(None, dtype=pl.String).alias("player_id"))]).write_parquet(
+        ep_path
+    )
 
 
 @pytest.fixture(scope="module")
 def full_medallion_lake(tmp_path_factory: pytest.TempPathFactory) -> FullMedallionLake:
     root = tmp_path_factory.mktemp("medallion_full")
-    upstream_dir = root / "upstream"
-    catalog_path = root / "datasets.yml"
+    upstream_dir, catalog_path = root / "upstream", root / "datasets.yml"
     fake_league.league_files().write_upstream(upstream_dir)
     _inject_ep_set_aside_row(upstream_dir)
     catalog_spec = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))
@@ -117,33 +97,24 @@ def full_medallion_lake(tmp_path_factory: pytest.TempPathFactory) -> FullMedalli
     catalog_path.write_text(yaml.safe_dump(catalog_spec, sort_keys=False), encoding="utf-8")
 
     lake = LakeStore(root / "lake")
-    run_update(_load_trimmed_catalog(catalog_path), LocalFolderSource(upstream_dir), lake)
+    run_update(load_catalog(catalog_path), LocalFolderSource(upstream_dir), lake)
     assert build_silver_nfl_tables(lake).published
     assert build_feature_tables(lake).published
     assert build_projection_tables(lake).published
-    _write_json(lake.manifest_dir / "listing_cache.json", {"example/repo": {"etag": '"v1"'}})
+    write_json(lake.manifest_dir / "listing_cache.json", {"example/repo": {"etag": '"v1"'}})
     return FullMedallionLake(lake=lake, upstream_dir=upstream_dir, catalog_path=catalog_path)
 
 
-@pytest.fixture
-def run_cli(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
-    def _run(lake_root: Path, *args: str, source_dir: Path | None = None) -> CliResult:
-        monkeypatch.setenv("NFL_LAKE_ROOT", str(lake_root))
-        if source_dir is None:
-            monkeypatch.delenv("NFL_LAKE_SOURCE_DIR", raising=False)
-        else:
-            monkeypatch.setenv("NFL_LAKE_SOURCE_DIR", str(source_dir))
-        monkeypatch.delenv("LOG_LEVEL", raising=False)
-        capsys.readouterr()
-        exit_code = 0
-        try:
-            cli_main(list(args))
-        except SystemExit as exit_signal:
-            exit_code = exit_signal.code if isinstance(exit_signal.code, int) else 1
-        captured = capsys.readouterr()
-        return CliResult(exit_code=exit_code, stdout=captured.out, stderr=captured.err)
-
-    return _run
+def _legacy_snapshot_entries(snap_dir: Path) -> list[dict[str, object]]:
+    return [
+        SnapshotFileEntry(
+            relative_path=path.relative_to(snap_dir).as_posix(),
+            size_bytes=path.stat().st_size,
+            sha256=compute_file_sha256(path),
+        ).model_dump()
+        for path in sorted(snap_dir.rglob("*"))
+        if path.is_file() and path.name != "snapshot.json"
+    ]
 
 
 def _convert_medallion_copy_to_legacy(lake: LakeStore, *, include_legacy_snapshot: bool = True) -> None:
@@ -158,8 +129,7 @@ def _convert_medallion_copy_to_legacy(lake: LakeStore, *, include_legacy_snapsho
             ("gold/features", "features"),
             ("gold/projections", "projections"),
         ):
-            src = root / src_rel
-            if src.exists():
+            if (src := root / src_rel).exists():
                 shutil.copytree(src, snap_dir / dst_rel)
         snap_manifest_dir = snap_dir / "manifest"
         snap_manifest_dir.mkdir(parents=True, exist_ok=True)
@@ -172,19 +142,17 @@ def _convert_medallion_copy_to_legacy(lake: LakeStore, *, include_legacy_snapsho
             "projections_state.json",
             "projections_quality_report.json",
         ):
-            src_manifest = lake.manifest_dir / filename
-            if src_manifest.is_file():
+            if (src_manifest := lake.manifest_dir / filename).is_file():
                 shutil.copyfile(src_manifest, snap_manifest_dir / filename)
 
-    moves = (
+    for src, dst in (
         (lake.raw_dir, root / "raw"),
         (lake.clean_dir, root / "clean"),
         (lake.set_aside_dir, root / "set_aside"),
         (lake.silver_nfl_dir, root / "core"),
         (lake.gold_features_dir, root / "features"),
         (lake.gold_projections_dir, root / "projections"),
-    )
-    for src, dst in moves:
+    ):
         if src.exists():
             replace_with_retry(src, dst)
     for layer_dir in (lake.bronze_dir, lake.silver_dir, lake.gold_dir):
@@ -205,33 +173,27 @@ def _convert_medallion_copy_to_legacy(lake: LakeStore, *, include_legacy_snapsho
         snap_projections = ProjectionsState.model_validate_json(
             (snap_dir / "manifest" / "projections_state.json").read_text(encoding="utf-8")
         )
-        entries = [
-            SnapshotFileEntry(
-                relative_path=path.relative_to(snap_dir).as_posix(),
-                size_bytes=path.stat().st_size,
-                sha256=compute_file_sha256(path),
-            )
-            for path in sorted(snap_dir.rglob("*"))
-            if path.is_file() and path.name != "snapshot.json"
-        ]
-        legacy_snap_payload = {
-            "snapshot_id": "baseline_legacy",
-            "created_at": "2026-11-26T12:00:00Z",
-            "core_run_id": snap_core.run_id,
-            "core_built_at": snap_core.built_at,
-            "features_run_id": snap_features.run_id,
-            "features_built_at": snap_features.built_at,
-            "projections_run_id": snap_projections.run_id,
-            "projections_built_at": snap_projections.built_at,
-            "code_sha256": LEGACY_CORE_HASH,
-            "features_code_sha256": LEGACY_FEATURES_HASH,
-            "projections_code_sha256": LEGACY_PROJECTIONS_HASH,
-            "note": "legacy snapshot",
-            "file_count": len(entries),
-            "total_bytes": sum(entry.size_bytes for entry in entries),
-            "files": [entry.model_dump() for entry in entries],
-        }
-        _write_json(snap_dir / "snapshot.json", legacy_snap_payload)
+        entries = _legacy_snapshot_entries(snap_dir)
+        write_json(
+            snap_dir / "snapshot.json",
+            {
+                "snapshot_id": "baseline_legacy",
+                "created_at": "2026-11-26T12:00:00Z",
+                "core_run_id": snap_core.run_id,
+                "core_built_at": snap_core.built_at,
+                "features_run_id": snap_features.run_id,
+                "features_built_at": snap_features.built_at,
+                "projections_run_id": snap_projections.run_id,
+                "projections_built_at": snap_projections.built_at,
+                "code_sha256": LEGACY_CORE_HASH,
+                "features_code_sha256": LEGACY_FEATURES_HASH,
+                "projections_code_sha256": LEGACY_PROJECTIONS_HASH,
+                "note": "legacy snapshot",
+                "file_count": len(entries),
+                "total_bytes": sum(entry["size_bytes"] for entry in entries),
+                "files": entries,
+            },
+        )
 
 
 def _rewrite_manifests_to_legacy(manifest_dir: Path) -> None:
@@ -241,74 +203,58 @@ def _rewrite_manifests_to_legacy(manifest_dir: Path) -> None:
         for entry in ingest_data.values():
             if isinstance(entry.get("raw_path"), str):
                 entry["raw_path"] = _rewrite_prefix(entry["raw_path"], "bronze/nflverse/raw/", "raw/")
-        _write_json(ingest_path, ingest_data)
+        write_json(ingest_path, ingest_data)
 
-    core_path = manifest_dir / "core_state.json"
-    if core_path.is_file():
-        core_state = CoreState.model_validate_json(core_path.read_text(encoding="utf-8"))
-        legacy_core = CoreState(
-            run_id=core_state.run_id,
-            built_at=core_state.built_at,
-            clean_inputs={
-                _rewrite_prefix(k, "bronze/nflverse/clean/", "clean/"): v for k, v in core_state.clean_inputs.items()
-            },
-            tables={
-                tbl: CoreTableRecord(
-                    rows=rec.rows,
-                    files={_rewrite_prefix(k, "silver/nfl/", "core/"): v for k, v in rec.files.items()},
-                )
-                for tbl, rec in core_state.tables.items()
-            },
-            code_sha256=LEGACY_CORE_HASH,
-        )
-        _write_json(core_path, legacy_core.model_dump())
-
-    features_path = manifest_dir / "features_state.json"
-    if features_path.is_file():
-        features_state = FeaturesState.model_validate_json(features_path.read_text(encoding="utf-8"))
-        legacy_features = FeaturesState(
-            run_id=features_state.run_id,
-            built_at=features_state.built_at,
-            core_run_id=features_state.core_run_id,
-            core_inputs={_rewrite_prefix(k, "silver/nfl/", "core/"): v for k, v in features_state.core_inputs.items()},
-            draftkings_sha256=features_state.draftkings_sha256,
-            tables={
-                tbl: CoreTableRecord(
-                    rows=rec.rows,
-                    files={_rewrite_prefix(k, "gold/features/", "features/"): v for k, v in rec.files.items()},
-                )
-                for tbl, rec in features_state.tables.items()
-            },
-            code_sha256=LEGACY_FEATURES_HASH,
-            duckdb_version=features_state.duckdb_version,
-        )
-        _write_json(features_path, legacy_features.model_dump())
-
-    projections_path = manifest_dir / "projections_state.json"
-    if projections_path.is_file():
-        projections_state = ProjectionsState.model_validate_json(projections_path.read_text(encoding="utf-8"))
-        legacy_projections = ProjectionsState(
-            run_id=projections_state.run_id,
-            built_at=projections_state.built_at,
-            features_run_id=projections_state.features_run_id,
-            features_inputs={
-                _rewrite_prefix(k, "gold/features/", "features/"): v
-                for k, v in projections_state.features_inputs.items()
-            },
-            draftkings_sha256=projections_state.draftkings_sha256,
-            model_id=projections_state.model_id,
-            projection_run_id=projections_state.projection_run_id,
-            tables={
-                tbl: CoreTableRecord(
-                    rows=rec.rows,
-                    files={_rewrite_prefix(k, "gold/projections/", "projections/"): v for k, v in rec.files.items()},
-                )
-                for tbl, rec in projections_state.tables.items()
-            },
-            code_sha256=LEGACY_PROJECTIONS_HASH,
-            numpy_version=projections_state.numpy_version,
-        )
-        _write_json(projections_path, legacy_projections.model_dump())
+    state_rewrites = (
+        (
+            "core_state.json",
+            CoreState,
+            "clean_inputs",
+            "bronze/nflverse/clean/",
+            "clean/",
+            "silver/nfl/",
+            "core/",
+            LEGACY_CORE_HASH,
+        ),
+        (
+            "features_state.json",
+            FeaturesState,
+            "core_inputs",
+            "silver/nfl/",
+            "core/",
+            "gold/features/",
+            "features/",
+            LEGACY_FEATURES_HASH,
+        ),
+        (
+            "projections_state.json",
+            ProjectionsState,
+            "features_inputs",
+            "gold/features/",
+            "features/",
+            "gold/projections/",
+            "projections/",
+            LEGACY_PROJECTIONS_HASH,
+        ),
+    )
+    for filename, state_cls, in_key, old_in, new_in, old_tbl, new_tbl, legacy_hash in state_rewrites:
+        path = manifest_dir / filename
+        if path.is_file():
+            state = state_cls.model_validate_json(path.read_text(encoding="utf-8"))
+            rewritten = state.model_copy(
+                update={
+                    in_key: {_rewrite_prefix(k, old_in, new_in): v for k, v in getattr(state, in_key).items()},
+                    "tables": {
+                        tbl: CoreTableRecord(
+                            rows=rec.rows,
+                            files={_rewrite_prefix(k, old_tbl, new_tbl): v for k, v in rec.files.items()},
+                        )
+                        for tbl, rec in state.tables.items()
+                    },
+                    "code_sha256": legacy_hash,
+                }
+            )
+            write_json(path, rewritten.model_dump())
 
 
 def test_migrate_dry_run_and_live_with_legacy_snapshot_and_idempotency(
@@ -318,7 +264,7 @@ def test_migrate_dry_run_and_live_with_legacy_snapshot_and_idempotency(
     lake = copy.lake
     _convert_medallion_copy_to_legacy(lake, include_legacy_snapshot=True)
 
-    before_checksums = _checksums_under(lake.root_dir)
+    before_checksums = relative_checksums_under(lake.root_dir)
     runs_before = (lake.manifest_dir / "runs.jsonl").read_bytes()
     cache_before = (lake.manifest_dir / "listing_cache.json").read_bytes()
 
@@ -344,12 +290,11 @@ def test_migrate_dry_run_and_live_with_legacy_snapshot_and_idempotency(
         ),
         migrated_snapshots=("baseline_legacy",),
     )
-    assert _checksums_under(lake.root_dir) == before_checksums
+    assert relative_checksums_under(lake.root_dir) == before_checksums
 
     dry_cli = run_cli(lake.root_dir, "migrate", "--dry-run")
-    assert dry_cli.exit_code == 0, dry_cli.stderr
-    assert dry_cli.stderr == ""
-    assert _checksums_under(lake.root_dir) == before_checksums
+    assert dry_cli.exit_code == 0 and dry_cli.stderr == ""
+    assert relative_checksums_under(lake.root_dir) == before_checksums
 
     live_cli = run_cli(lake.root_dir, "migrate")
     assert live_cli.exit_code == 0, live_cli.stderr
@@ -470,53 +415,41 @@ def test_migrate_succeeds_for_behind_clean_deferred_lake(
     assert list_changed_clean_inputs(lake, migrated_core) == ["bronze/nflverse/clean/schedules/games.parquet"]
 
 
+@pytest.mark.parametrize(
+    ("rel_path", "unlink_only", "extra_absent_dir"),
+    [
+        ("clean/schedules/games.parquet", False, "bronze"),
+        ("core/game.parquet", False, "silver"),
+        ("features/team_game_features.parquet", True, None),
+        ("projections/team_game_projections.parquet", False, None),
+        ("snapshots/baseline_legacy/core/game.parquet", False, None),
+    ],
+)
 def test_migrate_preflight_failures_leave_directories_untouched(
-    full_medallion_lake: FullMedallionLake, tmp_path: Path, run_cli
+    full_medallion_lake: FullMedallionLake,
+    tmp_path: Path,
+    run_cli,
+    rel_path: str,
+    unlink_only: bool,
+    extra_absent_dir: str | None,
 ) -> None:
-    def _setup_legacy_copy(name: str) -> LakeStore:
-        case_dir = tmp_path / name
-        copy = full_medallion_lake.copy_to(case_dir)
-        _convert_medallion_copy_to_legacy(copy.lake, include_legacy_snapshot=True)
-        return copy.lake
-
-    clean_corrupt_lake = _setup_legacy_copy("corrupt_clean")
-    clean_file = clean_corrupt_lake.root_dir / "clean" / "schedules" / "games.parquet"
-    clean_file.write_bytes(b"corrupt")
-    clean_before = _checksums_under(clean_corrupt_lake.root_dir)
-    with pytest.raises(ValueError):
-        migrate(clean_corrupt_lake)
-    assert _checksums_under(clean_corrupt_lake.root_dir) == clean_before
-    assert not clean_corrupt_lake.bronze_dir.exists()
-
-    core_corrupt_lake = _setup_legacy_copy("corrupt_core")
-    (core_corrupt_lake.root_dir / "core" / "game.parquet").write_bytes(b"corrupt")
-    core_before = _checksums_under(core_corrupt_lake.root_dir)
-    res = run_cli(core_corrupt_lake.root_dir, "migrate")
-    assert res.exit_code == 1
-    assert "ERROR" in res.stderr and "Traceback" not in res.stderr
-    assert _checksums_under(core_corrupt_lake.root_dir) == core_before
-    assert not core_corrupt_lake.silver_dir.exists()
-
-    features_missing_lake = _setup_legacy_copy("missing_features")
-    (features_missing_lake.root_dir / "features" / "team_game_features.parquet").unlink()
-    features_before = _checksums_under(features_missing_lake.root_dir)
-    with pytest.raises(ValueError):
-        migrate(features_missing_lake)
-    assert _checksums_under(features_missing_lake.root_dir) == features_before
-
-    projections_corrupt_lake = _setup_legacy_copy("corrupt_projections")
-    (projections_corrupt_lake.root_dir / "projections" / "team_game_projections.parquet").write_bytes(b"corrupt")
-    proj_before = _checksums_under(projections_corrupt_lake.root_dir)
-    with pytest.raises(ValueError):
-        migrate(projections_corrupt_lake)
-    assert _checksums_under(projections_corrupt_lake.root_dir) == proj_before
-
-    snap_corrupt_lake = _setup_legacy_copy("corrupt_snapshot")
-    (snap_corrupt_lake.snapshots_dir / "baseline_legacy" / "core" / "game.parquet").write_bytes(b"corrupt")
-    snap_before = _checksums_under(snap_corrupt_lake.root_dir)
-    with pytest.raises(ValueError):
-        migrate(snap_corrupt_lake)
-    assert _checksums_under(snap_corrupt_lake.root_dir) == snap_before
+    lake = full_medallion_lake.copy_to(tmp_path).lake
+    _convert_medallion_copy_to_legacy(lake, include_legacy_snapshot=True)
+    target = lake.root_dir / rel_path
+    if unlink_only:
+        target.unlink()
+    else:
+        target.write_bytes(b"corrupt")
+    before = relative_checksums_under(lake.root_dir)
+    if rel_path == "core/game.parquet":
+        res = run_cli(lake.root_dir, "migrate")
+        assert res.exit_code == 1 and "ERROR" in res.stderr and "Traceback" not in res.stderr
+    else:
+        with pytest.raises(ValueError):
+            migrate(lake)
+    assert relative_checksums_under(lake.root_dir) == before
+    if extra_absent_dir is not None:
+        assert not (lake.root_dir / extra_absent_dir).exists()
 
 
 def test_migrate_rejects_partial_conflicting_and_inconsistent_states(
@@ -591,25 +524,15 @@ def test_per_resource_locks_independence_blocking_stale_cleanup_and_unlock_cli(t
         "snapshot",
     )
 
-    with (
-        lake.acquire_lock("nflverse"),
-        lake.acquire_lock("bovada"),
-        lake.acquire_lock("kalshi"),
-        lake.acquire_lock("polymarket"),
-        lake.acquire_lock("compact"),
-        lake.acquire_lock("silver_nfl"),
-        lake.acquire_lock("gold_features"),
-        lake.acquire_lock("gold_projections"),
-        lake.acquire_lock("snapshot"),
-    ):
+    with ExitStack() as stack:
+        for resource in resources:
+            stack.enter_context(lake.acquire_lock(resource))
         assert lake.list_active_lock_resources() == sorted(resources)
         for resource in resources:
-            assert lake.is_lock_held(resource)
-            assert lake.lock_path(resource).is_file()
-        with pytest.raises(LakeLocked), lake.acquire_lock("bovada"):
-            pass
-        with pytest.raises(LakeLocked), lake.acquire_lock("silver_nfl"):
-            pass
+            assert lake.is_lock_held(resource) and lake.lock_path(resource).is_file()
+        for blocked in ("bovada", "silver_nfl"):
+            with pytest.raises(LakeLocked), lake.acquire_lock(blocked):
+                pass
 
     assert lake.list_active_lock_resources() == []
     for resource in resources:
@@ -700,54 +623,34 @@ def test_builds_compaction_and_snapshot_preserve_sibling_staging_directories(
 
     spool = StreamSpool(lake)
     closed_hour_time = datetime(2026, 12, 4, 10, 15, 0, tzinfo=UTC)
-    payload_bytes = b'{"events":[]}'
-    blob = spool.write_blob_if_new(
-        payload_bytes, source_name="bovada", endpoint_name="coupon", first_seen_utc=closed_hour_time
-    )
-    spool.record_observation(
-        cycle_id="cyc_sibling",
-        source_name="bovada",
-        endpoint_name="coupon",
-        job_name="snapshot",
-        request_url="https://www.bovada.lv/services/sports/event/coupon/events/A/description/football/nfl",
+    spool_observation(
+        spool,
+        "cyc_sibling",
+        "bovada",
+        "coupon",
+        b'{"events":[]}',
+        closed_hour_time,
+        url="https://www.bovada.lv/services/sports/event/coupon/events/A/description/football/nfl",
+        items=0,
         request_key="coupon",
-        captured_at_utc=closed_hour_time,
-        http_status=200,
-        not_modified=False,
-        payload_sha256=blob.payload_sha256,
-        previous_sha256=None,
-        wire_bytes=len(payload_bytes),
-        raw_byte_length=len(payload_bytes),
-        elapsed_ms=5.0,
-        completeness_status="complete",
-        item_count=0,
     )
 
-    compact_summary = compact_market_spool(lake, now_utc=datetime(2026, 12, 4, 12, 5, 0, tzinfo=UTC))
-    assert compact_summary.written_files
-    assert sibling_marker.read_text(encoding="utf-8") == "sibling_payload"
-    assert [child.name for child in lake.staging_dir.iterdir()] == ["other_active_run"]
+    def _assert_sibling_preserved() -> None:
+        assert sibling_marker.read_text(encoding="utf-8") == "sibling_payload"
+        assert [child.name for child in lake.staging_dir.iterdir()] == ["other_active_run"]
 
-    run_update(_load_trimmed_catalog(copy.catalog_path), LocalFolderSource(copy.upstream_dir), lake)
-    assert sibling_marker.read_text(encoding="utf-8") == "sibling_payload"
-    assert [child.name for child in lake.staging_dir.iterdir()] == ["other_active_run"]
+    assert compact_market_spool(lake, now_utc=datetime(2026, 12, 4, 12, 5, 0, tzinfo=UTC)).written_files
+    _assert_sibling_preserved()
 
-    assert build_silver_nfl_tables(lake).published
-    assert sibling_marker.read_text(encoding="utf-8") == "sibling_payload"
-    assert [child.name for child in lake.staging_dir.iterdir()] == ["other_active_run"]
+    run_update(load_catalog(copy.catalog_path), LocalFolderSource(copy.upstream_dir), lake)
+    _assert_sibling_preserved()
 
-    assert build_feature_tables(lake).published
-    assert sibling_marker.read_text(encoding="utf-8") == "sibling_payload"
-    assert [child.name for child in lake.staging_dir.iterdir()] == ["other_active_run"]
+    for builder in (build_silver_nfl_tables, build_feature_tables, build_projection_tables):
+        assert builder(lake).published
+        _assert_sibling_preserved()
 
-    assert build_projection_tables(lake).published
-    assert sibling_marker.read_text(encoding="utf-8") == "sibling_payload"
-    assert [child.name for child in lake.staging_dir.iterdir()] == ["other_active_run"]
-
-    record = create_snapshot(lake, name="staging_isolation_snap")
-    assert record.snapshot_id == "staging_isolation_snap"
-    assert sibling_marker.read_text(encoding="utf-8") == "sibling_payload"
-    assert [child.name for child in lake.staging_dir.iterdir()] == ["other_active_run"]
+    assert create_snapshot(lake, name="staging_isolation_snap").snapshot_id == "staging_isolation_snap"
+    _assert_sibling_preserved()
 
 
 def test_explicit_per_layer_code_hashing_isolation(tmp_path: Path) -> None:
@@ -818,29 +721,15 @@ def test_medallion_lean_snapshot_allowlist_pins_and_verify(
     spool = StreamSpool(lake)
     t_compacted = datetime(2026, 12, 4, 9, 10, 0, tzinfo=UTC)
     t_open = datetime(2026, 12, 4, 11, 20, 0, tzinfo=UTC)
-    b1 = spool.write_blob_if_new(
-        b'{"events":[{"id":"1"}]}', source_name="kalshi", endpoint_name="markets", first_seen_utc=t_compacted
-    )
-    b2 = spool.write_blob_if_new(
-        b'{"events":[{"id":"2"}]}', source_name="kalshi", endpoint_name="markets", first_seen_utc=t_open
-    )
-    spool.record_observation(
-        cycle_id="cyc_1",
-        source_name="kalshi",
-        endpoint_name="markets",
-        job_name="snapshot",
-        request_url="https://api.elections.kalshi.com/trade-api/v2/markets",
+    b1_sha = spool_observation(
+        spool,
+        "cyc_1",
+        "kalshi",
+        "markets",
+        b'{"events":[{"id":"1"}]}',
+        t_compacted,
+        url="https://api.elections.kalshi.com/trade-api/v2/markets",
         request_key="open",
-        captured_at_utc=t_compacted,
-        http_status=200,
-        not_modified=False,
-        payload_sha256=b1.payload_sha256,
-        previous_sha256=None,
-        wire_bytes=24,
-        raw_byte_length=24,
-        elapsed_ms=8.0,
-        completeness_status="complete",
-        item_count=1,
     )
     spool.record_cycle(
         cycle_id="cyc_1",
@@ -857,23 +746,16 @@ def test_medallion_lean_snapshot_allowlist_pins_and_verify(
         completeness_status="complete",
     )
     compact_market_spool(lake, now_utc=datetime(2026, 12, 4, 11, 0, 0, tzinfo=UTC))
-    spool.record_observation(
-        cycle_id="cyc_2",
-        source_name="kalshi",
-        endpoint_name="markets",
-        job_name="snapshot",
-        request_url="https://api.elections.kalshi.com/trade-api/v2/markets",
+    spool_observation(
+        spool,
+        "cyc_2",
+        "kalshi",
+        "markets",
+        b'{"events":[{"id":"2"}]}',
+        t_open,
+        url="https://api.elections.kalshi.com/trade-api/v2/markets",
         request_key="open",
-        captured_at_utc=t_open,
-        http_status=200,
-        not_modified=False,
-        payload_sha256=b2.payload_sha256,
-        previous_sha256=b1.payload_sha256,
-        wire_bytes=24,
-        raw_byte_length=24,
-        elapsed_ms=9.0,
-        completeness_status="complete",
-        item_count=1,
+        previous_sha256=b1_sha,
     )
     spool.record_cycle(
         cycle_id="cyc_2",
@@ -1007,29 +889,20 @@ def test_migrate_handles_null_raw_path_bak_files_and_snapshot_without_projection
     ingest_data = json.loads((lake.manifest_dir / "ingest_manifest.json").read_text(encoding="utf-8"))
     first_key = min(ingest_data)
     ingest_data[first_key]["raw_path"] = None
-    _write_json(lake.manifest_dir / "ingest_manifest.json", ingest_data)
+    write_json(lake.manifest_dir / "ingest_manifest.json", ingest_data)
 
     snap_dir = lake.snapshots_dir / "baseline_legacy"
     shutil.rmtree(snap_dir / "projections")
     (snap_dir / "manifest" / "projections_state.json").unlink()
     (snap_dir / "manifest" / "projections_quality_report.json").unlink()
-    snap_entries = [
-        {
-            "relative_path": path.relative_to(snap_dir).as_posix(),
-            "size_bytes": path.stat().st_size,
-            "sha256": compute_file_sha256(path),
-        }
-        for path in sorted(snap_dir.rglob("*"))
-        if path.is_file() and path.name != "snapshot.json"
-    ]
+    snap_entries = _legacy_snapshot_entries(snap_dir)
     snap_payload = json.loads((snap_dir / "snapshot.json").read_text(encoding="utf-8"))
-    snap_payload.pop("projections_run_id", None)
-    snap_payload.pop("projections_built_at", None)
-    snap_payload.pop("projections_code_sha256", None)
-    snap_payload["files"] = snap_entries
-    snap_payload["file_count"] = len(snap_entries)
-    snap_payload["total_bytes"] = sum(entry["size_bytes"] for entry in snap_entries)
-    _write_json(snap_dir / "snapshot.json", snap_payload)
+    for key in ("projections_run_id", "projections_built_at", "projections_code_sha256"):
+        snap_payload.pop(key, None)
+    snap_payload.update(
+        files=snap_entries, file_count=len(snap_entries), total_bytes=sum(e["size_bytes"] for e in snap_entries)
+    )
+    write_json(snap_dir / "snapshot.json", snap_payload)
 
     assert run_cli(lake.root_dir, "migrate", "--dry-run").exit_code == 0
     assert run_cli(lake.root_dir, "migrate").exit_code == 0

@@ -25,7 +25,7 @@ from typing import NamedTuple
 
 import duckdb
 
-from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql, format_table_change
+from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
 from nfl_lake.platform.draftkings import (
     DEFAULT_DRAFTKINGS_PATH,
     dst_points_sql,
@@ -52,22 +52,18 @@ from nfl_lake.platform.store import (
     recovery_restores_recorded_features,
     utc_now,
 )
-from nfl_lake.silver.nfl.checks import DataCheck, format_check_outcome, run_checks
+from nfl_lake.silver.nfl.checks import DataCheck, parquet_column_types
 from nfl_lake.silver.nfl.core import (
     CORE_TABLE_SPECS,
     BuildFailed,
     BuildSummary,
     TableSpec,
-    assemble_quality_report,
     build_tables,
-    compare_with_published,
+    finalize_layer_build,
     find_layer_damage,
     find_silver_nfl_damage,
-    profile_tables,
-    publish_staged_tables,
-    record_tables,
-    verify_layer_files,
-    verify_layer_rows,
+    layer_needs_rebuild,
+    verify_layer_tables,
 )
 
 logger = logging.getLogger("nfl_lake")
@@ -250,124 +246,106 @@ def _window_columns(stats: tuple[_WindowedStat, ...], *, rolling: str, season: s
     return ",\n                ".join(columns)
 
 
+_L38S = ("l3", "l8", "season")
+_L8S = ("l8", "season")
+_L138SE = ("l1", "l3", "l8", "season", "ewma")
+_L8 = ("l8",)
+
 _TEAM_WINDOWED_STATS = (
-    _WindowedStat("off_plays_per_game", "off_plays", ("l3", "l8", "season")),
-    _WindowedStat("off_neutral_pass_rate", "neutral_pass_plays", ("l3", "l8", "season"), per="neutral_scrimmage_plays"),
-    _WindowedStat(
-        "off_pass_rate_over_expected", "pass_over_expected", ("l3", "l8", "season"), per="pass_expected_plays"
-    ),
-    _WindowedStat("off_dropbacks_per_game", "off_dropbacks", ("l3", "l8", "season")),
-    _WindowedStat("off_carries_per_game", "off_carries", ("l3", "l8", "season")),
-    _WindowedStat("off_redzone_plays_per_game", "off_redzone_plays", ("l3", "l8", "season")),
-    _WindowedStat("off_goalline_plays_per_game", "off_goalline_plays", ("l3", "l8", "season")),
-    _WindowedStat("off_epa_per_play", "off_epa_per_play", ("l3", "l8", "season")),
-    _WindowedStat("off_pass_epa_per_dropback", "off_pass_epa_sum", ("l3", "l8", "season"), per="off_dropbacks"),
-    _WindowedStat("off_rush_epa_per_carry", "off_rush_epa_sum", ("l3", "l8", "season"), per="off_carries"),
-    _WindowedStat("off_points_per_game", "off_points", ("l3", "l8", "season")),
-    _WindowedStat("off_sack_rate_suffered", "off_sacks_suffered", ("l3", "l8", "season"), per="off_attempts_and_sacks"),
-    _WindowedStat("off_interception_rate_thrown", "off_interceptions", ("l3", "l8", "season"), per="off_attempts"),
-    _WindowedStat("off_turnovers_per_game", "off_turnovers", ("l3", "l8", "season")),
-    _WindowedStat("def_draftkings_dst_points_per_game", "def_draftkings_dst_points", ("l3", "l8", "season")),
-    _WindowedStat(
-        "def_points_allowed_excluding_offense_per_game", "def_points_allowed_excluding_offense", ("l3", "l8", "season")
-    ),
-    _WindowedStat("def_sacks_per_game", "def_sacks", ("l3", "l8", "season")),
-    _WindowedStat("def_sack_rate_forced", "def_sacks", ("l3", "l8", "season"), per="opp_attempts_and_sacks_faced"),
-    _WindowedStat("def_interceptions_per_game", "def_interceptions", ("l3", "l8", "season")),
-    _WindowedStat("def_fumble_recoveries_per_game", "def_fumble_recoveries", ("l3", "l8", "season")),
-    _WindowedStat("def_takeaways_per_game", "def_takeaways", ("l3", "l8", "season")),
+    _WindowedStat("off_plays_per_game", "off_plays", _L38S),
+    _WindowedStat("off_neutral_pass_rate", "neutral_pass_plays", _L38S, per="neutral_scrimmage_plays"),
+    _WindowedStat("off_pass_rate_over_expected", "pass_over_expected", _L38S, per="pass_expected_plays"),
+    _WindowedStat("off_dropbacks_per_game", "off_dropbacks", _L38S),
+    _WindowedStat("off_carries_per_game", "off_carries", _L38S),
+    _WindowedStat("off_redzone_plays_per_game", "off_redzone_plays", _L38S),
+    _WindowedStat("off_goalline_plays_per_game", "off_goalline_plays", _L38S),
+    _WindowedStat("off_epa_per_play", "off_epa_per_play", _L38S),
+    _WindowedStat("off_pass_epa_per_dropback", "off_pass_epa_sum", _L38S, per="off_dropbacks"),
+    _WindowedStat("off_rush_epa_per_carry", "off_rush_epa_sum", _L38S, per="off_carries"),
+    _WindowedStat("off_points_per_game", "off_points", _L38S),
+    _WindowedStat("off_sack_rate_suffered", "off_sacks_suffered", _L38S, per="off_attempts_and_sacks"),
+    _WindowedStat("off_interception_rate_thrown", "off_interceptions", _L38S, per="off_attempts"),
+    _WindowedStat("off_turnovers_per_game", "off_turnovers", _L38S),
+    _WindowedStat("def_draftkings_dst_points_per_game", "def_draftkings_dst_points", _L38S),
+    _WindowedStat("def_points_allowed_excluding_offense_per_game", "def_points_allowed_excluding_offense", _L38S),
+    _WindowedStat("def_sacks_per_game", "def_sacks", _L38S),
+    _WindowedStat("def_sack_rate_forced", "def_sacks", _L38S, per="opp_attempts_and_sacks_faced"),
+    _WindowedStat("def_interceptions_per_game", "def_interceptions", _L38S),
+    _WindowedStat("def_fumble_recoveries_per_game", "def_fumble_recoveries", _L38S),
+    _WindowedStat("def_takeaways_per_game", "def_takeaways", _L38S),
     _WindowedStat("def_td_and_safety_events_per_game", "def_td_and_safety_events", ("l16",)),
-    _WindowedStat("def_epa_per_play_allowed", "def_epa_per_play_allowed", ("l3", "l8", "season")),
-    _WindowedStat(
-        "def_pass_epa_allowed_per_dropback",
-        "def_pass_epa_allowed_sum",
-        ("l3", "l8", "season"),
-        per="opp_dropbacks_faced",
-    ),
-    _WindowedStat(
-        "def_rush_epa_allowed_per_carry", "def_rush_epa_allowed_sum", ("l3", "l8", "season"), per="opp_carries_faced"
-    ),
-    _WindowedStat(
-        "def_redzone_td_rate_allowed", "def_redzone_tds_allowed", ("l3", "l8", "season"), per="def_redzone_plays_faced"
-    ),
-    _WindowedStat("def_qb_draftkings_points_allowed_per_game", "def_qb_draftkings_points_allowed", ("l8", "season")),
-    _WindowedStat("def_rb_draftkings_points_allowed_per_game", "def_rb_draftkings_points_allowed", ("l8", "season")),
-    _WindowedStat("def_rb_rushing_yards_allowed_per_game", "def_rb_rushing_yards_allowed", ("l8", "season")),
-    _WindowedStat("def_rb_targets_allowed_per_game", "def_rb_targets_allowed", ("l8", "season")),
-    _WindowedStat("def_wr_draftkings_points_allowed_per_game", "def_wr_draftkings_points_allowed", ("l8", "season")),
-    _WindowedStat("def_wr_targets_allowed_per_game", "def_wr_targets_allowed", ("l8", "season")),
-    _WindowedStat("def_te_draftkings_points_allowed_per_game", "def_te_draftkings_points_allowed", ("l8", "season")),
-    _WindowedStat("def_te_targets_allowed_per_game", "def_te_targets_allowed", ("l8", "season")),
+    _WindowedStat("def_epa_per_play_allowed", "def_epa_per_play_allowed", _L38S),
+    _WindowedStat("def_pass_epa_allowed_per_dropback", "def_pass_epa_allowed_sum", _L38S, per="opp_dropbacks_faced"),
+    _WindowedStat("def_rush_epa_allowed_per_carry", "def_rush_epa_allowed_sum", _L38S, per="opp_carries_faced"),
+    _WindowedStat("def_redzone_td_rate_allowed", "def_redzone_tds_allowed", _L38S, per="def_redzone_plays_faced"),
+    _WindowedStat("def_qb_draftkings_points_allowed_per_game", "def_qb_draftkings_points_allowed", _L8S),
+    _WindowedStat("def_rb_draftkings_points_allowed_per_game", "def_rb_draftkings_points_allowed", _L8S),
+    _WindowedStat("def_rb_rushing_yards_allowed_per_game", "def_rb_rushing_yards_allowed", _L8S),
+    _WindowedStat("def_rb_targets_allowed_per_game", "def_rb_targets_allowed", _L8S),
+    _WindowedStat("def_wr_draftkings_points_allowed_per_game", "def_wr_draftkings_points_allowed", _L8S),
+    _WindowedStat("def_wr_targets_allowed_per_game", "def_wr_targets_allowed", _L8S),
+    _WindowedStat("def_te_draftkings_points_allowed_per_game", "def_te_draftkings_points_allowed", _L8S),
+    _WindowedStat("def_te_targets_allowed_per_game", "def_te_targets_allowed", _L8S),
 )
 _PLAYER_WINDOWED_STATS = (
-    _WindowedStat("offense_snaps", "offense_snaps", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("offense_snap_share", "offense_snap_share", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("pass_attempts", "pass_attempts", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("completions", "completions", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("completion_rate", "completions", ("l8",), per="pass_attempts"),
-    _WindowedStat("passing_yards", "passing_yards", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("yards_per_attempt", "passing_yards", ("l8",), per="pass_attempts"),
-    _WindowedStat("passing_tds", "passing_tds", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("passing_interceptions", "passing_interceptions", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("passing_air_yards", "passing_air_yards", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("passing_epa_per_dropback", "passing_epa", ("l8",), per="dropbacks"),
-    _WindowedStat("completion_rate_over_expected", "passing_cpoe / 100 * pass_attempts", ("l8",), per="pass_attempts"),
-    _WindowedStat("carries", "carries", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("team_carry_share", "coalesce(team_carry_share, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("rushing_yards", "rushing_yards", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("yards_per_carry", "rushing_yards", ("l8",), per="carries"),
-    _WindowedStat("rushing_tds", "rushing_tds", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("rushing_epa_per_carry", "rushing_epa", ("l8",), per="carries"),
-    _WindowedStat("targets", "targets", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("receiving_target_share", "coalesce(target_share, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("receptions", "receptions", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("catch_rate", "receptions", ("l8",), per="targets"),
-    _WindowedStat("receiving_yards", "receiving_yards", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("yards_per_target", "receiving_yards", ("l8",), per="targets"),
-    _WindowedStat("air_yards_share", "coalesce(air_yards_share, 0.0)", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat(
-        "weighted_opportunity_rating",
-        "coalesce(weighted_opportunity_rating, 0.0)",
-        ("l1", "l3", "l8", "season", "ewma"),
-    ),
-    _WindowedStat("receiving_tds", "receiving_tds", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat("receiving_epa_per_target", "receiving_epa", ("l8",), per="targets"),
-    _WindowedStat("redzone_pass_attempts", "redzone_pass_attempts", ("l8",)),
-    _WindowedStat("inside_10_pass_attempts", "inside_10_pass_attempts", ("l8",)),
-    _WindowedStat("redzone_carries", "redzone_carries", ("l8",)),
-    _WindowedStat("goalline_carries", "goalline_carries", ("l8",)),
-    _WindowedStat("redzone_targets", "redzone_targets", ("l8",)),
-    _WindowedStat("inside_10_targets", "inside_10_targets", ("l8",)),
-    _WindowedStat("team_redzone_opportunity_share", "redzone_opportunities", ("l8",), per="team_redzone_opportunities"),
-    _WindowedStat(
-        "prior_games_with_expected_fantasy_points", "expected_total_fantasy_points", ("l8",), aggregate="count"
-    ),
+    _WindowedStat("offense_snaps", "offense_snaps", _L138SE),
+    _WindowedStat("offense_snap_share", "offense_snap_share", _L138SE),
+    _WindowedStat("pass_attempts", "pass_attempts", _L138SE),
+    _WindowedStat("completions", "completions", _L138SE),
+    _WindowedStat("completion_rate", "completions", _L8, per="pass_attempts"),
+    _WindowedStat("passing_yards", "passing_yards", _L138SE),
+    _WindowedStat("yards_per_attempt", "passing_yards", _L8, per="pass_attempts"),
+    _WindowedStat("passing_tds", "passing_tds", _L138SE),
+    _WindowedStat("passing_interceptions", "passing_interceptions", _L138SE),
+    _WindowedStat("passing_air_yards", "passing_air_yards", _L138SE),
+    _WindowedStat("passing_epa_per_dropback", "passing_epa", _L8, per="dropbacks"),
+    _WindowedStat("completion_rate_over_expected", "passing_cpoe / 100 * pass_attempts", _L8, per="pass_attempts"),
+    _WindowedStat("carries", "carries", _L138SE),
+    _WindowedStat("team_carry_share", "coalesce(team_carry_share, 0.0)", _L138SE),
+    _WindowedStat("rushing_yards", "rushing_yards", _L138SE),
+    _WindowedStat("yards_per_carry", "rushing_yards", _L8, per="carries"),
+    _WindowedStat("rushing_tds", "rushing_tds", _L138SE),
+    _WindowedStat("rushing_epa_per_carry", "rushing_epa", _L8, per="carries"),
+    _WindowedStat("targets", "targets", _L138SE),
+    _WindowedStat("receiving_target_share", "coalesce(target_share, 0.0)", _L138SE),
+    _WindowedStat("receptions", "receptions", _L138SE),
+    _WindowedStat("catch_rate", "receptions", _L8, per="targets"),
+    _WindowedStat("receiving_yards", "receiving_yards", _L138SE),
+    _WindowedStat("yards_per_target", "receiving_yards", _L8, per="targets"),
+    _WindowedStat("air_yards_share", "coalesce(air_yards_share, 0.0)", _L138SE),
+    _WindowedStat("weighted_opportunity_rating", "coalesce(weighted_opportunity_rating, 0.0)", _L138SE),
+    _WindowedStat("receiving_tds", "receiving_tds", _L138SE),
+    _WindowedStat("receiving_epa_per_target", "receiving_epa", _L8, per="targets"),
+    _WindowedStat("redzone_pass_attempts", "redzone_pass_attempts", _L8),
+    _WindowedStat("inside_10_pass_attempts", "inside_10_pass_attempts", _L8),
+    _WindowedStat("redzone_carries", "redzone_carries", _L8),
+    _WindowedStat("goalline_carries", "goalline_carries", _L8),
+    _WindowedStat("redzone_targets", "redzone_targets", _L8),
+    _WindowedStat("inside_10_targets", "inside_10_targets", _L8),
+    _WindowedStat("team_redzone_opportunity_share", "redzone_opportunities", _L8, per="team_redzone_opportunities"),
+    _WindowedStat("prior_games_with_expected_fantasy_points", "expected_total_fantasy_points", _L8, aggregate="count"),
     _WindowedStat("expected_total_fantasy_points", "expected_total_fantasy_points", ("l3", "l8")),
-    _WindowedStat("expected_receptions", "expected_receptions", ("l8",)),
-    _WindowedStat("expected_total_touchdown", "expected_total_touchdown", ("l8",)),
-    _WindowedStat("fantasy_points_over_expected", "fantasy_points_over_expected", ("l8",)),
-    _WindowedStat("prior_games_with_ngs_passing", "ngs_passing_aggressiveness", ("l8",), aggregate="count"),
-    _WindowedStat("ngs_passing_aggressiveness", "ngs_passing_aggressiveness", ("l8",)),
+    _WindowedStat("expected_receptions", "expected_receptions", _L8),
+    _WindowedStat("expected_total_touchdown", "expected_total_touchdown", _L8),
+    _WindowedStat("fantasy_points_over_expected", "fantasy_points_over_expected", _L8),
+    _WindowedStat("prior_games_with_ngs_passing", "ngs_passing_aggressiveness", _L8, aggregate="count"),
+    _WindowedStat("ngs_passing_aggressiveness", "ngs_passing_aggressiveness", _L8),
+    _WindowedStat("prior_games_with_ngs_rushing", "ngs_rushing_yards_over_expected_per_carry", _L8, aggregate="count"),
+    _WindowedStat("ngs_rushing_yards_over_expected_per_carry", "ngs_rushing_yards_over_expected_per_carry", _L8),
+    _WindowedStat("prior_games_with_ngs_receiving", "ngs_receiving_separation_yards", _L8, aggregate="count"),
+    _WindowedStat("ngs_receiving_separation_yards", "ngs_receiving_separation_yards", _L8),
+    _WindowedStat("ngs_yards_after_catch_over_expected", "ngs_yards_after_catch_over_expected", _L8),
+    _WindowedStat("prior_games_with_pfr_passing", "pfr_passing_pressure_rate", _L8, aggregate="count"),
+    _WindowedStat("pfr_passing_pressure_rate", "pfr_passing_pressure_rate", _L8),
+    _WindowedStat("prior_games_with_pfr_rushing", "pfr_rushing_yards_after_contact_per_carry", _L8, aggregate="count"),
+    _WindowedStat("pfr_rushing_yards_after_contact_per_carry", "pfr_rushing_yards_after_contact_per_carry", _L8),
+    _WindowedStat("prior_games_with_pfr_receiving", "pfr_receiving_drop_rate", _L8, aggregate="count"),
+    _WindowedStat("pfr_receiving_drop_rate", "pfr_receiving_drop_rate", _L8),
+    _WindowedStat("draftkings_offense_points", "draftkings_offense_points", _L138SE),
     _WindowedStat(
-        "prior_games_with_ngs_rushing", "ngs_rushing_yards_over_expected_per_carry", ("l8",), aggregate="count"
+        "draftkings_offense_points_standard_deviation", "draftkings_offense_points", _L8, aggregate="stddev_samp"
     ),
-    _WindowedStat("ngs_rushing_yards_over_expected_per_carry", "ngs_rushing_yards_over_expected_per_carry", ("l8",)),
-    _WindowedStat("prior_games_with_ngs_receiving", "ngs_receiving_separation_yards", ("l8",), aggregate="count"),
-    _WindowedStat("ngs_receiving_separation_yards", "ngs_receiving_separation_yards", ("l8",)),
-    _WindowedStat("ngs_yards_after_catch_over_expected", "ngs_yards_after_catch_over_expected", ("l8",)),
-    _WindowedStat("prior_games_with_pfr_passing", "pfr_passing_pressure_rate", ("l8",), aggregate="count"),
-    _WindowedStat("pfr_passing_pressure_rate", "pfr_passing_pressure_rate", ("l8",)),
-    _WindowedStat(
-        "prior_games_with_pfr_rushing", "pfr_rushing_yards_after_contact_per_carry", ("l8",), aggregate="count"
-    ),
-    _WindowedStat("pfr_rushing_yards_after_contact_per_carry", "pfr_rushing_yards_after_contact_per_carry", ("l8",)),
-    _WindowedStat("prior_games_with_pfr_receiving", "pfr_receiving_drop_rate", ("l8",), aggregate="count"),
-    _WindowedStat("pfr_receiving_drop_rate", "pfr_receiving_drop_rate", ("l8",)),
-    _WindowedStat("draftkings_offense_points", "draftkings_offense_points", ("l1", "l3", "l8", "season", "ewma")),
-    _WindowedStat(
-        "draftkings_offense_points_standard_deviation", "draftkings_offense_points", ("l8",), aggregate="stddev_samp"
-    ),
-    _WindowedStat("draftkings_offense_points_max", "draftkings_offense_points", ("l8",), aggregate="max"),
+    _WindowedStat("draftkings_offense_points_max", "draftkings_offense_points", _L8, aggregate="max"),
     _WindowedStat("hit_300_passing_yards_rate", "hit_300_passing_yards", ("l16",)),
     _WindowedStat("hit_100_rushing_yards_rate", "hit_100_rushing_yards", ("l16",)),
     _WindowedStat("hit_100_receiving_yards_rate", "hit_100_receiving_yards", ("l16",)),
@@ -753,6 +731,26 @@ def _build_player_game_features_table(
         listing="listing", season="team_game.season", week="team_game.week"
     )
 
+    realized_pg_selects = ",\n            ".join(
+        f"CASE WHEN c.is_played THEN CAST(coalesce(pg.{src}, {default}) AS DOUBLE) END AS realized_{out}"
+        for src, out, default in (
+            ("offense_snaps", "offense_snaps", "0"),
+            ("offense_pct", "offense_snap_share", "0.0"),
+            ("attempts", "pass_attempts", "0"),
+            ("completions", "completions", "0"),
+            ("passing_yards", "passing_yards", "0"),
+            ("passing_tds", "passing_tds", "0"),
+            ("passing_interceptions", "passing_interceptions", "0"),
+            ("carries", "carries", "0"),
+            ("rushing_yards", "rushing_yards", "0"),
+            ("rushing_tds", "rushing_tds", "0"),
+            ("targets", "targets", "0"),
+            ("receptions", "receptions", "0"),
+            ("receiving_yards", "receiving_yards", "0"),
+            ("receiving_tds", "receiving_tds", "0"),
+            ("fumbles_lost_total", "fumbles_lost_total", "0"),
+        )
+    )
     query = f"""
         WITH team_games AS ({_TEAM_GAMES_SQL}),
         roster_team_weeks AS ({_ROSTER_TEAM_WEEKS_SQL}),
@@ -1200,21 +1198,7 @@ def _build_player_game_features_table(
             opponent_row.def_rb_rushing_yards_allowed_per_game_l8 AS opponent_def_rb_rushing_yards_allowed_per_game_l8,
             CASE WHEN c.is_played THEN (pg.gsis_id IS NOT NULL) END AS in_player_game,
             CASE WHEN c.is_played THEN (coalesce(pg.offense_snaps, 0) > 0) END AS realized_played_offense_snap,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.offense_snaps, 0) AS DOUBLE) END AS realized_offense_snaps,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.offense_pct, 0.0) AS DOUBLE) END AS realized_offense_snap_share,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.attempts, 0) AS DOUBLE) END AS realized_pass_attempts,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.completions, 0) AS DOUBLE) END AS realized_completions,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.passing_yards, 0) AS DOUBLE) END AS realized_passing_yards,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.passing_tds, 0) AS DOUBLE) END AS realized_passing_tds,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.passing_interceptions, 0) AS DOUBLE) END AS realized_passing_interceptions,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.carries, 0) AS DOUBLE) END AS realized_carries,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE) END AS realized_rushing_yards,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.rushing_tds, 0) AS DOUBLE) END AS realized_rushing_tds,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.targets, 0) AS DOUBLE) END AS realized_targets,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.receptions, 0) AS DOUBLE) END AS realized_receptions,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.receiving_yards, 0) AS DOUBLE) END AS realized_receiving_yards,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.receiving_tds, 0) AS DOUBLE) END AS realized_receiving_tds,
-            CASE WHEN c.is_played THEN CAST(coalesce(pg.fumbles_lost_total, 0) AS DOUBLE) END AS realized_fumbles_lost_total,
+            {realized_pg_selects},
             CASE WHEN c.is_played THEN CAST(
                 coalesce(pg.passing_2pt_conversions, 0)
                 + coalesce(pg.rushing_2pt_conversions, 0)
@@ -1383,11 +1367,6 @@ _SOURCE_COUNTS = (
 )
 
 
-def _parquet_column_types(connection: duckdb.DuckDBPyConnection, parquet_path: str) -> dict[str, str]:
-    rows = connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{parquet_path}')").fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
-
-
 def _is_outcome_column(column: str) -> bool:
     return column.startswith("realized_") or column in _OUTCOME_COLUMNS
 
@@ -1446,7 +1425,7 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
         table_path = sql_path(features_dir / f"{spec.name}.parquet")
         columns = [
             column
-            for column in _parquet_column_types(connection, table_path)
+            for column in parquet_column_types(connection, table_path)
             if not _is_outcome_column(column)
             and column not in _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS | lines_not_compared
         ]
@@ -1855,7 +1834,7 @@ def _write_core_as_it_stood_before(
         return f"read_parquet('{sql_path(core_dir / f'{name}.parquet')}')"
 
     def columns_of(name: str) -> list[str]:
-        return list(_parquet_column_types(connection, sql_path(core_dir / f"{name}.parquet")))
+        return list(parquet_column_types(connection, sql_path(core_dir / f"{name}.parquet")))
 
     rows_as_they_stood = {
         "game": f"""
@@ -1979,7 +1958,7 @@ def _differences_from_rebuilds_sql(
         for spec in FEATURE_TABLE_SPECS:
             built = f"read_parquet('{sql_path(features_dir / f'{spec.name}.parquet')}')"
             rebuilt_table = f"read_parquet('{sql_path(rebuilt.features_dir / f'{spec.name}.parquet')}')"
-            column_types = _parquet_column_types(connection, sql_path(features_dir / f"{spec.name}.parquet"))
+            column_types = parquet_column_types(connection, sql_path(features_dir / f"{spec.name}.parquet"))
             key_list = ", ".join(quote_name(column) for column in spec.key_columns)
             row_key = _row_key_sql(spec)
             for games, rows, outcomes_compared in (
@@ -2035,7 +2014,7 @@ def _differences_from_rebuilds_sql(
                     )
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
     emptied_by_the_rebuilds = {column for rebuilt in rebuilds for column in _game_columns_emptied_before(rebuilt)}
-    for column in _parquet_column_types(connection, sql_path(core_dir / "game.parquet")):
+    for column in parquet_column_types(connection, sql_path(core_dir / "game.parquet")):
         if column not in emptied_by_the_rebuilds:
             parts.append(
                 f"""
@@ -2067,8 +2046,8 @@ def build_feature_validation_checks(
     draftkings_rules = load_draftkings_rules()
     draftkings_offense_points_expr = offense_points_sql(draftkings_rules, alias="pg")
 
-    team_column_types = _parquet_column_types(connection, team_features)
-    player_column_types = _parquet_column_types(connection, player_features)
+    team_column_types = parquet_column_types(connection, team_features)
+    player_column_types = parquet_column_types(connection, player_features)
     float_columns_and_their_ranges = " UNION ALL ".join(
         _float_columns_and_their_ranges_sql(table_name, table_path, column_types)
         for table_name, table_path, column_types in (
@@ -2795,77 +2774,45 @@ def build_feature_tables(
                 feature_checks = build_feature_validation_checks(
                     staged_features_dir, lake.silver_nfl_dir, connection, rebuilt_before_kickoff
                 )
-                logger.info("running %d feature check(s)", len(feature_checks))
-                checks_started = time.monotonic()
-                report = run_checks(connection, feature_checks)
-                logger.info(
-                    "feature checks finished in %.1fs (%d error(s), %d warning(s))",
-                    time.monotonic() - checks_started,
-                    len(report.errors),
-                    len(report.warnings),
-                )
-                table_changes = (
-                    compare_with_published(
-                        connection,
-                        table_specs,
-                        lake.gold_features_dir,
-                        staged_features_dir,
-                        float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
-                        layer_label="gold/features",
-                    )
-                    if report.passed
-                    else None
-                )
-                table_profiles = (
-                    profile_tables(
-                        connection, table_specs, staged_features_dir, FeaturesBuildFailed, layer_label="gold/features"
-                    )
-                    if report.passed
-                    else None
-                )
-            finally:
+            except BaseException:
                 connection.close()
-
-            for warning in report.warnings:
-                logger.warning("%s", format_check_outcome(warning))
-            if not report.passed:
-                raise FeaturesBuildFailed([format_check_outcome(err) for err in report.errors], report)
-            changed_tables = [change for change in table_changes or [] if not change.unchanged]
-            if rebuilt_from_published_inputs and changed_tables:
-                raise FeaturesBuildFailed(
-                    [
-                        "the published feature tables were built from the same silver/nfl files with the same code, "
-                        "DraftKings rules and DuckDB version, so a rebuild must change nothing, but: "
-                        + "; ".join(" ".join(format_table_change(change).split()) for change in changed_tables)
-                    ]
-                )
-            if dry_run:
-                logger.info("%s dry run finished in %.1fs", run_id, time.monotonic() - build_started)
-                return BuildSummary(run_id, row_counts, report, published=False, changes=table_changes)
-
-            features_state = FeaturesState(
+                raise
+            return finalize_layer_build(
+                connection,
+                lake,
                 run_id=run_id,
-                built_at=format_utc_iso(utc_now()),
-                core_run_id=core_run_id,
-                core_inputs=core_inputs,
-                draftkings_sha256=draftkings_sha256,
-                tables=record_tables(lake, table_specs, staged_features_dir, lake.gold_features_dir, row_counts),
-                code_sha256=code_sha256,
-                duckdb_version=duckdb.__version__,
-            )
-            quality_report = assemble_quality_report(run_id, report, table_profiles or {}, table_changes)
-            publish_staged_tables(
-                staged_features_dir,
-                lake.gold_features_dir,
-                lake.gold_features_backup_dir,
-                lambda: lake.save_features_state(features_state),
-                lambda: lake.save_features_quality_report(quality_report),
-                FeaturesBuildFailed,
+                build_started=build_started,
+                check_label="feature",
                 layer_label="gold/features",
                 state_filename="features_state.json",
+                specs=table_specs,
+                published_dir=lake.gold_features_dir,
+                staged_dir=staged_features_dir,
+                backup_dir=lake.gold_features_backup_dir,
+                row_counts=row_counts,
+                checks=feature_checks,
+                failed=FeaturesBuildFailed,
+                dry_run=dry_run,
+                build_state=lambda tables: FeaturesState(
+                    run_id=run_id,
+                    built_at=format_utc_iso(utc_now()),
+                    core_run_id=core_run_id,
+                    core_inputs=core_inputs,
+                    draftkings_sha256=draftkings_sha256,
+                    tables=tables,
+                    code_sha256=code_sha256,
+                    duckdb_version=duckdb.__version__,
+                ),
+                save_state=lake.save_features_state,
+                save_quality_report=lake.save_features_quality_report,
+                float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
+                determinism_error_prefix=(
+                    "the published feature tables were built from the same silver/nfl files with the same code, "
+                    "DraftKings rules and DuckDB version, so a rebuild must change nothing, but"
+                    if rebuilt_from_published_inputs
+                    else None
+                ),
             )
-            logger.info("%s published feature tables in %.1fs", run_id, time.monotonic() - build_started)
-            return BuildSummary(run_id, row_counts, report, published=True, changes=table_changes)
         finally:
             shutil.rmtree(run_staging_dir, ignore_errors=True)
 
@@ -2876,7 +2823,7 @@ def find_features_damage(lake: LakeStore) -> str | None:
     Unlike a silver/nfl folder, a gold/features folder that holds feature files without a `features_state.json` is
     damaged.
     """
-    damage = find_layer_damage(
+    return find_layer_damage(
         lake,
         FEATURE_TABLE_SPECS,
         lake.gold_features_dir,
@@ -2884,15 +2831,8 @@ def find_features_damage(lake: LakeStore) -> str | None:
         lake.load_features_state,
         layer_label="gold/features",
         state_filename="features_state.json",
+        require_state_if_files_exist=True,
     )
-    if (
-        damage is None
-        and lake.load_features_state() is None
-        and lake.gold_features_dir.exists()
-        and any(lake.gold_features_dir.rglob("*.parquet"))
-    ):
-        return "gold/features/ holds files not recorded in manifest/features_state.json"
-    return damage
 
 
 def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
@@ -2904,18 +2844,22 @@ def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> 
     are judged against the record it writes.
     """
     damage = find_features_damage(lake)
-    if damage is not None and not (after_recovery and recovery_restores_recorded_features(lake)):
-        return damage
-    features_state = lake.load_features_state()
-    if features_state is None:
-        return "gold/features tables have not been built yet"
-    core_needs_repair = find_silver_nfl_damage(lake, after_recovery=after_recovery) is not None
-    changed_core = [] if core_needs_repair else list_changed_core_inputs(lake, features_state)
-    if changed_core:
-        return f"{len(changed_core)} silver/nfl input file(s) changed"
-    if not features_was_built_by_this_code(features_state):
-        return "gold/features was built by other nfl_lake code or DraftKings rules"
-    return None
+    if damage is not None and after_recovery and recovery_restores_recorded_features(lake):
+        damage = None
+    features_state = lake.load_features_state() if damage is None else None
+    return layer_needs_rebuild(
+        damage=damage,
+        state=features_state,
+        layer_label="gold/features",
+        list_changed_inputs=lambda: (
+            []
+            if find_silver_nfl_damage(lake, after_recovery=after_recovery) is not None
+            else list_changed_core_inputs(lake, features_state)
+        ),
+        input_label="silver/nfl",
+        was_built_by_this_code=lambda: features_was_built_by_this_code(features_state),
+        code_mismatch_reason="gold/features was built by other nfl_lake code or DraftKings rules",
+    )
 
 
 def verify_feature_tables(lake: LakeStore, *, deep: bool = False, snapshot: bool = False) -> tuple[int, list[str]]:
@@ -2923,48 +2867,36 @@ def verify_feature_tables(lake: LakeStore, *, deep: bool = False, snapshot: bool
 
     Tables that other `nfl_lake` code or DraftKings rules built are an error unless `snapshot` is set.
     """
-    features_state = lake.load_features_state()
-    checked_files, errors = verify_layer_files(
+
+    def preflight_errors(features_state: FeaturesState) -> list[str]:
+        changed_core = list_changed_core_inputs(lake, features_state)
+        if changed_core:
+            return [
+                (
+                    f"gold/features was built at {features_state.built_at} from an earlier silver/nfl layer, "
+                    f"such as {changed_core[0]}; run gold build features"
+                )
+            ]
+        if not snapshot and not features_was_built_by_this_code(features_state):
+            return [
+                (
+                    f"gold/features was built at {features_state.built_at} by other nfl_lake code or DraftKings rules "
+                    "than this checkout's; run gold build features"
+                )
+            ]
+        return []
+
+    return verify_layer_tables(
         lake,
         FEATURE_TABLE_SPECS,
         lake.gold_features_dir,
-        features_state,
+        lake.load_features_state(),
         deep=deep,
         build_command="gold build features",
         layer_label="gold/features",
         state_filename="features_state.json",
+        preflight_errors=preflight_errors,
+        build_checks=lambda conn, _state: build_feature_validation_checks(
+            lake.gold_features_dir, lake.silver_nfl_dir, conn
+        ),
     )
-    if errors or features_state is None:
-        return checked_files, errors
-
-    connection = open_utc_duckdb()
-    try:
-        errors = verify_layer_rows(
-            connection,
-            FEATURE_TABLE_SPECS,
-            lake.gold_features_dir,
-            features_state,
-            "gold build features",
-            layer_label="gold/features",
-        )
-        if errors:
-            return checked_files, errors
-        changed_core = list_changed_core_inputs(lake, features_state)
-        if changed_core:
-            built_from_earlier_core = (
-                f"gold/features was built at {features_state.built_at} from an earlier silver/nfl layer"
-            )
-            return checked_files, [f"{built_from_earlier_core}, such as {changed_core[0]}; run gold build features"]
-        if not snapshot and not features_was_built_by_this_code(features_state):
-            built_by_other_code = (
-                f"gold/features was built at {features_state.built_at} by other nfl_lake code or DraftKings rules than "
-                "this checkout's"
-            )
-            return checked_files, [f"{built_by_other_code}; run gold build features"]
-        report = run_checks(
-            connection,
-            build_feature_validation_checks(lake.gold_features_dir, lake.silver_nfl_dir, connection),
-        )
-    finally:
-        connection.close()
-    return checked_files, [format_check_outcome(outcome) for outcome in report.errors]

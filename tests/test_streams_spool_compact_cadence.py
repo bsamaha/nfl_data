@@ -13,6 +13,7 @@ from typing import Any
 
 import polars as pl
 import pytest
+from conftest import spool_observation
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -171,54 +172,26 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
 
     closed_payload = b'{"games":[{"id":"g1"}]}'
     open_payload = b'{"games":[{"id":"g2"}]}'
-    closed_blob = spool.write_blob_if_new(
+    closed_sha = spool_observation(
+        spool,
+        "cyc_closed",
+        "bovada",
+        "coupon",
         closed_payload,
-        source_name="bovada",
-        endpoint_name="coupon",
-        first_seen_utc=closed_hour_ts,
+        closed_hour_ts,
+        url="https://www.bovada.lv/coupon",
+        request_key="coupon",
     )
-    open_blob = spool.write_blob_if_new(
+    open_sha = spool_observation(
+        spool,
+        "cyc_open",
+        "bovada",
+        "coupon",
         open_payload,
-        source_name="bovada",
-        endpoint_name="coupon",
-        first_seen_utc=open_hour_ts,
-    )
-
-    spool.record_observation(
-        cycle_id="cyc_closed",
-        source_name="bovada",
-        endpoint_name="coupon",
-        job_name="snapshot",
-        request_url="https://www.bovada.lv/coupon",
+        open_hour_ts,
+        url="https://www.bovada.lv/coupon",
         request_key="coupon",
-        captured_at_utc=closed_hour_ts,
-        http_status=200,
-        not_modified=False,
-        payload_sha256=closed_blob.payload_sha256,
-        previous_sha256=None,
-        wire_bytes=len(closed_payload),
-        raw_byte_length=len(closed_payload),
-        elapsed_ms=10.0,
-        completeness_status="complete",
-        item_count=1,
-    )
-    spool.record_observation(
-        cycle_id="cyc_open",
-        source_name="bovada",
-        endpoint_name="coupon",
-        job_name="snapshot",
-        request_url="https://www.bovada.lv/coupon",
-        request_key="coupon",
-        captured_at_utc=open_hour_ts,
-        http_status=200,
-        not_modified=False,
-        payload_sha256=open_blob.payload_sha256,
-        previous_sha256=closed_blob.payload_sha256,
-        wire_bytes=len(open_payload),
-        raw_byte_length=len(open_payload),
-        elapsed_ms=11.0,
-        completeness_status="complete",
-        item_count=1,
+        previous_sha256=closed_sha,
     )
     spool.record_cycle(
         cycle_id="cyc_closed",
@@ -241,7 +214,7 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
         window_start_utc=closed_hour_ts - timedelta(days=1),
         window_end_utc=closed_hour_ts,
         captured_at_utc=closed_hour_ts,
-        payload_sha256=closed_blob.payload_sha256,
+        payload_sha256=closed_sha,
         completeness_status="complete",
         item_count=5,
         cursor_value="1796390400",
@@ -289,10 +262,9 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
     assert sibling_staging.read_text(encoding="utf-8") == "keep"
     assert [p.name for p in lake.staging_dir.iterdir()] == ["other_active_build"]
 
-    assert not spool.blob_file_path(closed_blob.payload_sha256).exists()
-    assert spool.blob_file_path(open_blob.payload_sha256).is_file()
+    assert not spool.blob_file_path(closed_sha).exists()
+    assert spool.blob_file_path(open_sha).is_file()
 
-    # Re-ingesting the compacted closed payload must still dedupe against retained known_blobs.
     dedupe_after_compact = spool.write_blob_if_new(
         closed_payload,
         source_name="polymarket",
@@ -300,7 +272,7 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
         first_seen_utc=open_hour_ts,
     )
     assert dedupe_after_compact.was_new is False
-    assert not spool.blob_file_path(closed_blob.payload_sha256).exists()
+    assert not spool.blob_file_path(closed_sha).exists()
 
     # Verify Parquet schemas: Datetime('us', 'UTC') for all *_utc columns and Binary for payload_zstd.
     obs_parquet = next((lake.markets_dir / "observations").rglob("*.parquet"))
@@ -339,7 +311,7 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
     assert summary_open.compacted_hours == ("2026-12-04T14",)
     assert summary_open.table_row_counts == {"observations": 1, "blobs": 1}
     assert summary_open.unlinked_blobs == 1
-    assert not spool.blob_file_path(open_blob.payload_sha256).exists()
+    assert not spool.blob_file_path(open_sha).exists()
 
     counts = _sqlite_row_counts(lake.markets_spool_db_path)
     assert counts["known_blobs"] == 2
@@ -400,23 +372,17 @@ def test_compact_empty_spool_and_duckdb_empty_fallback_views(lake: LakeStore) ->
 
     spool = StreamSpool(lake)
     t0 = datetime(2026, 12, 4, 12, 0, 0, tzinfo=UTC)
-    blob = spool.write_blob_if_new(b"{}", source_name="bovada", endpoint_name="coupon", first_seen_utc=t0)
-    spool.record_observation(
-        cycle_id="c1",
-        source_name="bovada",
-        endpoint_name="coupon",
-        job_name="catalog",
-        request_url="https://www.bovada.lv/coupon",
+    spool_observation(
+        spool,
+        "c1",
+        "bovada",
+        "coupon",
+        b"{}",
+        t0,
+        job="catalog",
+        url="https://www.bovada.lv/coupon",
         request_key="coupon",
-        captured_at_utc=t0,
-        http_status=200,
-        not_modified=False,
-        payload_sha256=blob.payload_sha256,
-        previous_sha256=None,
-        wire_bytes=2,
-        raw_byte_length=2,
-        elapsed_ms=1.0,
-        completeness_status="complete",
+        items=0,
     )
     compact_market_spool(lake, include_open_hour=False, now_utc=t0 + timedelta(hours=2))
 
@@ -478,27 +444,15 @@ def test_cadence_kickoff_source_priority_and_windows(lake: LakeStore) -> None:
 
     # Evaluate due jobs and backfill 86400s watermark.
     spool = StreamSpool(lake)
-    spool.upsert_job_watermark(
-        source_name="bovada",
-        job_name="catalog",
-        last_run_at_utc=now - timedelta(seconds=3600),
-        last_success_at_utc=now - timedelta(seconds=3600),
-        last_completeness_status="complete",
-    )
-    spool.upsert_job_watermark(
-        source_name="bovada",
-        job_name="snapshot",
-        last_run_at_utc=now - timedelta(seconds=700),
-        last_success_at_utc=now - timedelta(seconds=700),
-        last_completeness_status="complete",
-    )
-    spool.upsert_job_watermark(
-        source_name="bovada",
-        job_name="depth",
-        last_run_at_utc=now - timedelta(seconds=100),
-        last_success_at_utc=now - timedelta(seconds=100),
-        last_completeness_status="complete",
-    )
+    for job, age in (("catalog", 3600), ("snapshot", 700), ("depth", 100)):
+        ts = now - timedelta(seconds=age)
+        spool.upsert_job_watermark(
+            source_name="bovada",
+            job_name=job,
+            last_run_at_utc=ts,
+            last_success_at_utc=ts,
+            last_completeness_status="complete",
+        )
     eval_res = evaluate_due_jobs(lake, spool, config, now_utc=now, sources=("bovada",))
     assert eval_res.snapshot_interval_seconds == 600
     assert eval_res.due_jobs_by_source["bovada"] == ("snapshot",)
@@ -551,25 +505,15 @@ def test_profile_mixed_populated_and_empty_bronze_markets_tables(lake: LakeStore
     t_early = datetime(2026, 12, 4, 11, 15, 0, tzinfo=UTC)
     t_late = datetime(2026, 12, 4, 12, 45, 0, tzinfo=UTC)
     for idx, ts in enumerate((t_early, t_late)):
-        payload = json.dumps({"seq": idx}).encode("utf-8")
-        blob = spool.write_blob_if_new(payload, source_name="kalshi", endpoint_name="markets", first_seen_utc=ts)
-        spool.record_observation(
-            cycle_id=f"cyc_{idx}",
-            source_name="kalshi",
-            endpoint_name="markets",
-            job_name="snapshot",
-            request_url="https://api.elections.kalshi.com/trade-api/v2/markets",
+        spool_observation(
+            spool,
+            f"cyc_{idx}",
+            "kalshi",
+            "markets",
+            {"seq": idx},
+            ts,
+            url="https://api.elections.kalshi.com/trade-api/v2/markets",
             request_key="markets:open",
-            captured_at_utc=ts,
-            http_status=200,
-            not_modified=False,
-            payload_sha256=blob.payload_sha256,
-            previous_sha256=None,
-            wire_bytes=len(payload),
-            raw_byte_length=len(payload),
-            elapsed_ms=5.0,
-            completeness_status="complete",
-            item_count=1,
         )
     summary = compact_market_spool(lake, include_open_hour=False, now_utc=t_late + timedelta(hours=1))
     assert summary.compacted_hours == ("2026-12-04T11", "2026-12-04T12")

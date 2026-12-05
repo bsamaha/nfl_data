@@ -8,11 +8,13 @@ import uuid
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 
+from nfl_lake.bronze.streams.config import ensure_utc
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.platform.store import LakeStore, replace_with_retry, utc_now
 
@@ -129,12 +131,6 @@ class CompactionSummary:
     unlinked_blobs: int
 
 
-def _ensure_utc(timestamp: datetime) -> datetime:
-    if timestamp.tzinfo is None:
-        return timestamp.replace(tzinfo=UTC)
-    return timestamp.astimezone(UTC)
-
-
 def _partition_rel_path(table_name: str, source_name: str, utc_hour: str, run_id: str) -> Path:
     if not _SAFE_SOURCE_PATTERN.fullmatch(source_name):
         raise ValueError(f"invalid source_name for Hive partition: {source_name!r}")
@@ -183,258 +179,71 @@ def compact_market_spool(
     if lake.read_only:
         raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
 
-    current_utc = _ensure_utc(now_utc or utc_now())
+    current_utc = ensure_utc(now_utc or utc_now())
     cutoff_hour = current_utc.strftime("%Y-%m-%dT%H")
     run_id = f"compact_{current_utc:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
 
+    def _empty_summary() -> CompactionSummary:
+        return CompactionSummary(
+            run_id=run_id,
+            cutoff_hour=cutoff_hour,
+            include_open_hour=include_open_hour,
+            compacted_hours=(),
+            table_row_counts={},
+            written_files=(),
+            unlinked_blobs=0,
+        )
+
     with lake.acquire_lock("compact"):
         if not lake.markets_spool_db_path.is_file():
-            return CompactionSummary(
-                run_id=run_id,
-                cutoff_hour=cutoff_hour,
-                include_open_hour=include_open_hour,
-                compacted_hours=(),
-                table_row_counts={},
-                written_files=(),
-                unlinked_blobs=0,
-            )
+            return _empty_summary()
 
         spool = StreamSpool(lake)
         batch = spool.load_uncompacted_batch(cutoff_hour, include_open_hour=include_open_hour)
         if batch.is_empty:
-            return CompactionSummary(
-                run_id=run_id,
-                cutoff_hour=cutoff_hour,
-                include_open_hour=include_open_hour,
-                compacted_hours=(),
-                table_row_counts={},
-                written_files=(),
-                unlinked_blobs=0,
-            )
+            return _empty_summary()
 
         run_staging_dir = lake.staging_dir / run_id
         staged_pairs: list[tuple[Path, Path]] = []
         compacted_hours: set[str] = set()
         table_row_counts: dict[str, int] = {}
 
+        table_specs: tuple[tuple[str, Sequence[Any], dict[str, pl.DataType]], ...] = (
+            ("observations", batch.observations, OBSERVATIONS_SCHEMA),
+            ("blobs", batch.blobs, BLOBS_SCHEMA),
+            ("cycles", batch.cycles, CYCLES_SCHEMA),
+            ("backfill", batch.backfill, BACKFILL_SCHEMA),
+            ("dlq", batch.dlq, DLQ_SCHEMA),
+            ("drift", batch.drift, DRIFT_SCHEMA),
+        )
+
         try:
-            if batch.observations:
-                table_row_counts["observations"] = len(batch.observations)
+            for table_name, rows, schema in table_specs:
+                if not rows:
+                    continue
+                table_row_counts[table_name] = len(rows)
                 for (source_name, utc_hour), part_rows in sorted(
-                    _group_by_partition(batch.observations, lambda r: (r.source_name, r.utc_hour)).items()
+                    _group_by_partition(rows, lambda r: (r.source_name, r.utc_hour)).items()
                 ):
                     compacted_hours.add(utc_hour)
-                    records = [
-                        {
-                            "observation_id": row.observation_id,
-                            "cycle_id": row.cycle_id,
-                            "source_name": row.source_name,
-                            "endpoint_name": row.endpoint_name,
-                            "job_name": row.job_name,
-                            "request_url": row.request_url,
-                            "request_key": row.request_key,
-                            "captured_at_utc": row.captured_at_utc,
-                            "utc_hour": row.utc_hour,
-                            "http_status": row.http_status,
-                            "not_modified": row.not_modified,
-                            "payload_sha256": row.payload_sha256,
-                            "previous_sha256": row.previous_sha256,
-                            "wire_bytes": row.wire_bytes,
-                            "raw_byte_length": row.raw_byte_length,
-                            "elapsed_ms": row.elapsed_ms,
-                            "completeness_status": row.completeness_status,
-                            "completeness_detail": row.completeness_detail,
-                            "item_count": row.item_count,
-                            "schema_fingerprint": row.schema_fingerprint,
-                            "etag": row.etag,
-                            "last_modified": row.last_modified,
-                        }
-                        for row in part_rows
-                    ]
-                    staged_pairs.append(
-                        _stage_partition_parquet(
-                            run_staging_dir=run_staging_dir,
-                            table_name="observations",
-                            source_name=source_name,
-                            utc_hour=utc_hour,
-                            run_id=run_id,
-                            records=records,
-                            schema=OBSERVATIONS_SCHEMA,
-                        )
-                    )
-
-            if batch.blobs:
-                table_row_counts["blobs"] = len(batch.blobs)
-                for (source_name, utc_hour), part_rows in sorted(
-                    _group_by_partition(batch.blobs, lambda r: (r.source_name, r.utc_hour)).items()
-                ):
-                    compacted_hours.add(utc_hour)
-                    records = []
+                    records: list[dict[str, object]] = []
                     for row in part_rows:
-                        blob_path = spool.blob_file_path(row.payload_sha256)
-                        if not blob_path.is_file():
-                            raise FileNotFoundError(f"missing spooled blob for {row.payload_sha256}: {blob_path}")
-                        records.append(
-                            {
-                                "payload_sha256": row.payload_sha256,
-                                "raw_byte_length": row.raw_byte_length,
-                                "zstd_byte_length": row.zstd_byte_length,
-                                "first_seen_utc": row.first_seen_utc,
-                                "utc_hour": row.utc_hour,
-                                "source_name": row.source_name,
-                                "endpoint_name": row.endpoint_name,
-                                "payload_zstd": blob_path.read_bytes(),
-                            }
-                        )
+                        record = {col: getattr(row, col) for col in schema if col != "payload_zstd"}
+                        if table_name == "blobs":
+                            blob_path = spool.blob_file_path(row.payload_sha256)
+                            if not blob_path.is_file():
+                                raise FileNotFoundError(f"missing spooled blob for {row.payload_sha256}: {blob_path}")
+                            record["payload_zstd"] = blob_path.read_bytes()
+                        records.append(record)
                     staged_pairs.append(
                         _stage_partition_parquet(
                             run_staging_dir=run_staging_dir,
-                            table_name="blobs",
+                            table_name=table_name,
                             source_name=source_name,
                             utc_hour=utc_hour,
                             run_id=run_id,
                             records=records,
-                            schema=BLOBS_SCHEMA,
-                        )
-                    )
-
-            if batch.cycles:
-                table_row_counts["cycles"] = len(batch.cycles)
-                for (source_name, utc_hour), part_rows in sorted(
-                    _group_by_partition(batch.cycles, lambda r: (r.source_name, r.utc_hour)).items()
-                ):
-                    compacted_hours.add(utc_hour)
-                    records = [
-                        {
-                            "cycle_id": row.cycle_id,
-                            "source_name": row.source_name,
-                            "job_name": row.job_name,
-                            "started_at_utc": row.started_at_utc,
-                            "finished_at_utc": row.finished_at_utc,
-                            "utc_hour": row.utc_hour,
-                            "cycle_status": row.cycle_status,
-                            "request_count": row.request_count,
-                            "ok_count": row.ok_count,
-                            "not_modified_count": row.not_modified_count,
-                            "error_count": row.error_count,
-                            "total_wire_bytes": row.total_wire_bytes,
-                            "completeness_status": row.completeness_status,
-                            "detail": row.detail,
-                        }
-                        for row in part_rows
-                    ]
-                    staged_pairs.append(
-                        _stage_partition_parquet(
-                            run_staging_dir=run_staging_dir,
-                            table_name="cycles",
-                            source_name=source_name,
-                            utc_hour=utc_hour,
-                            run_id=run_id,
-                            records=records,
-                            schema=CYCLES_SCHEMA,
-                        )
-                    )
-
-            if batch.backfill:
-                table_row_counts["backfill"] = len(batch.backfill)
-                for (source_name, utc_hour), part_rows in sorted(
-                    _group_by_partition(batch.backfill, lambda r: (r.source_name, r.utc_hour)).items()
-                ):
-                    compacted_hours.add(utc_hour)
-                    records = [
-                        {
-                            "backfill_id": row.backfill_id,
-                            "source_name": row.source_name,
-                            "entity_key": row.entity_key,
-                            "endpoint_name": row.endpoint_name,
-                            "window_start_utc": row.window_start_utc,
-                            "window_end_utc": row.window_end_utc,
-                            "captured_at_utc": row.captured_at_utc,
-                            "utc_hour": row.utc_hour,
-                            "payload_sha256": row.payload_sha256,
-                            "completeness_status": row.completeness_status,
-                            "item_count": row.item_count,
-                            "cursor_value": row.cursor_value,
-                        }
-                        for row in part_rows
-                    ]
-                    staged_pairs.append(
-                        _stage_partition_parquet(
-                            run_staging_dir=run_staging_dir,
-                            table_name="backfill",
-                            source_name=source_name,
-                            utc_hour=utc_hour,
-                            run_id=run_id,
-                            records=records,
-                            schema=BACKFILL_SCHEMA,
-                        )
-                    )
-
-            if batch.dlq:
-                table_row_counts["dlq"] = len(batch.dlq)
-                for (source_name, utc_hour), part_rows in sorted(
-                    _group_by_partition(batch.dlq, lambda r: (r.source_name, r.utc_hour)).items()
-                ):
-                    compacted_hours.add(utc_hour)
-                    records = [
-                        {
-                            "dlq_id": row.dlq_id,
-                            "cycle_id": row.cycle_id,
-                            "source_name": row.source_name,
-                            "endpoint_name": row.endpoint_name,
-                            "request_url": row.request_url,
-                            "captured_at_utc": row.captured_at_utc,
-                            "utc_hour": row.utc_hour,
-                            "error_kind": row.error_kind,
-                            "http_status": row.http_status,
-                            "error_message": row.error_message,
-                            "body_snippet": row.body_snippet,
-                        }
-                        for row in part_rows
-                    ]
-                    staged_pairs.append(
-                        _stage_partition_parquet(
-                            run_staging_dir=run_staging_dir,
-                            table_name="dlq",
-                            source_name=source_name,
-                            utc_hour=utc_hour,
-                            run_id=run_id,
-                            records=records,
-                            schema=DLQ_SCHEMA,
-                        )
-                    )
-
-            if batch.drift:
-                table_row_counts["drift"] = len(batch.drift)
-                for (source_name, utc_hour), part_rows in sorted(
-                    _group_by_partition(batch.drift, lambda r: (r.source_name, r.utc_hour)).items()
-                ):
-                    compacted_hours.add(utc_hour)
-                    records = [
-                        {
-                            "drift_id": row.drift_id,
-                            "cycle_id": row.cycle_id,
-                            "source_name": row.source_name,
-                            "endpoint_name": row.endpoint_name,
-                            "detected_at_utc": row.detected_at_utc,
-                            "utc_hour": row.utc_hour,
-                            "previous_fingerprint": row.previous_fingerprint,
-                            "current_fingerprint": row.current_fingerprint,
-                            "added_paths_json": row.added_paths_json,
-                            "removed_paths_json": row.removed_paths_json,
-                            "type_changes_json": row.type_changes_json,
-                        }
-                        for row in part_rows
-                    ]
-                    staged_pairs.append(
-                        _stage_partition_parquet(
-                            run_staging_dir=run_staging_dir,
-                            table_name="drift",
-                            source_name=source_name,
-                            utc_hour=utc_hour,
-                            run_id=run_id,
-                            records=records,
-                            schema=DRIFT_SCHEMA,
+                            schema=schema,
                         )
                     )
 

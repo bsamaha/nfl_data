@@ -7,6 +7,7 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from conftest import spool_observation
 
 from nfl_lake.bronze.streams.compact import compact_market_spool
 from nfl_lake.bronze.streams.spool import StreamSpool
@@ -23,7 +24,6 @@ from tests.test_silver_markets import (
     kalshi_market,
     polymarket_event,
     seed_silver_nfl,
-    spool_observation,
 )
 
 

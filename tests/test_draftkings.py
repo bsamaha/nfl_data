@@ -9,6 +9,7 @@ import duckdb
 import polars as pl
 import pytest
 import yaml
+from conftest import words
 from pydantic import ValidationError
 
 from nfl_lake.platform.draftkings import (
@@ -20,37 +21,28 @@ from nfl_lake.platform.draftkings import (
 from nfl_lake.silver.nfl.checks import build_core_validation_checks, run_checks
 from nfl_lake.silver.nfl.core import CORE_TABLE_KEYS
 
-STAT_KEYS_OFFENSE = (
-    "passing_yards",
-    "passing_tds",
-    "passing_interceptions",
-    "rushing_yards",
-    "rushing_tds",
-    "receiving_yards",
-    "receiving_tds",
-    "receptions",
-    "fumbles_lost_total",
-    "passing_2pt_conversions",
-    "rushing_2pt_conversions",
-    "receiving_2pt_conversions",
-    "special_teams_tds",
-    "offensive_fumble_recovery_tds",
+STAT_KEYS_OFFENSE = tuple(
+    words(
+        "passing_yards passing_tds passing_interceptions rushing_yards rushing_tds receiving_yards receiving_tds "
+        "receptions fumbles_lost_total passing_2pt_conversions rushing_2pt_conversions receiving_2pt_conversions "
+        "special_teams_tds offensive_fumble_recovery_tds"
+    )
 )
-STAT_KEYS_DST = (
-    "team_def_sacks",
-    "def_interceptions",
-    "fumble_recovery_opp",
-    "def_safeties",
-    "def_tds",
-    "special_teams_tds",
-    "fumble_recovery_tds",
-    "offensive_fumble_recovery_tds",
-    "def_punt_blocks",
-    "def_pat_blocks",
-    "def_fg_blocks",
-    "def_2pt_made",
-    "points_allowed_excluding_offense",
+STAT_KEYS_DST = tuple(
+    words(
+        "team_def_sacks def_interceptions fumble_recovery_opp def_safeties def_tds special_teams_tds "
+        "fumble_recovery_tds offensive_fumble_recovery_tds def_punt_blocks def_pat_blocks def_fg_blocks "
+        "def_2pt_made points_allowed_excluding_offense"
+    )
 )
+
+
+def _off_row(**overrides: object) -> dict[str, object]:
+    return {**dict.fromkeys(STAT_KEYS_OFFENSE, 0), **overrides}
+
+
+def _dst_row(**overrides: object) -> dict[str, object]:
+    return {**dict.fromkeys(STAT_KEYS_DST, 0), **overrides}
 
 
 def _duckdb_type(key: str, val: object) -> str:
@@ -93,12 +85,9 @@ def test_custom_yaml_weights_propagate_to_duckdb_sql(tmp_path: Path):
     custom_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     rules = load_draftkings_rules(custom_path)
 
-    player_row = {**dict.fromkeys(STAT_KEYS_OFFENSE, 0), "passing_yards": 260, "passing_tds": 2}
-    expected_offense = 260 * 0.04 + 2 * 6 + 5
-    assert _duckdb_eval_one(offense_points_sql(rules), player_row) == pytest.approx(expected_offense)
-
-    dst_row = {**dict.fromkeys(STAT_KEYS_DST, 0), "points_allowed_excluding_offense": 4}
-    assert _duckdb_eval_one(dst_points_sql(rules), dst_row) == pytest.approx(5.0)
+    player_row = _off_row(passing_yards=260, passing_tds=2)
+    assert _duckdb_eval_one(offense_points_sql(rules), player_row) == pytest.approx(260 * 0.04 + 2 * 6 + 5)
+    assert _duckdb_eval_one(dst_points_sql(rules), _dst_row(points_allowed_excluding_offense=4)) == pytest.approx(5.0)
 
 
 def _with_extra_offense_field(raw: dict) -> None:
@@ -132,98 +121,59 @@ def test_invalid_draftkings_yaml_rejected(tmp_path: Path, mutator):
 
 
 def test_edge_cases_return_fumbles_st_fumble_tds_and_brackets():
-    return_fumbler = {**dict.fromkeys(STAT_KEYS_OFFENSE, 0), "fumbles_lost_total": 1}
-    assert _duckdb_eval_one(offense_points_sql(), return_fumbler) == pytest.approx(-1.0)
-
-    kicking_unit_st_fr_td = {
-        **dict.fromkeys(STAT_KEYS_DST, 0),
-        "fumble_recovery_tds": 1,
-        "offensive_fumble_recovery_tds": 0,
-        "special_teams_tds": 0,
-        "points_allowed_excluding_offense": 14,
-    }
-    assert _duckdb_eval_one(dst_points_sql(), kicking_unit_st_fr_td) == pytest.approx(7.0)
+    assert _duckdb_eval_one(offense_points_sql(), _off_row(fumbles_lost_total=1)) == pytest.approx(-1.0)
+    kicking_unit = _dst_row(fumble_recovery_tds=1, points_allowed_excluding_offense=14)
+    assert _duckdb_eval_one(dst_points_sql(), kicking_unit) == pytest.approx(7.0)
+    assert _duckdb_eval_one(dst_points_sql(), {**kicking_unit, "offensive_fumble_recovery_tds": 1}) == pytest.approx(
+        1.0
+    )
     assert _duckdb_eval_one(
-        dst_points_sql(), {**kicking_unit_st_fr_td, "offensive_fumble_recovery_tds": 1}
-    ) == pytest.approx(1.0)
-
-    uncredited_team_sack = {
-        **dict.fromkeys(STAT_KEYS_DST, 0),
-        "team_def_sacks": 2,
-        "def_sacks": 1.0,
-        "points_allowed_excluding_offense": 14,
-    }
-    assert _duckdb_eval_one(dst_points_sql(), uncredited_team_sack) == pytest.approx(3.0)
-
-    unplayed_dst = {**dict.fromkeys(STAT_KEYS_DST, 0), "points_allowed_excluding_offense": None}
-    assert _duckdb_eval_one(dst_points_sql(), unplayed_dst) is None
+        dst_points_sql(), _dst_row(team_def_sacks=2, def_sacks=1.0, points_allowed_excluding_offense=14)
+    ) == pytest.approx(3.0)
+    assert _duckdb_eval_one(dst_points_sql(), _dst_row(points_allowed_excluding_offense=None)) is None
 
 
 def test_section_5_anchor_scores():
-    carr = {**dict.fromkeys(STAT_KEYS_OFFENSE, 0), "passing_yards": 61, "rushing_yards": 8}
-    dalton = {**dict.fromkeys(STAT_KEYS_OFFENSE, 0), "passing_yards": 269, "passing_tds": 2, "rushing_yards": 1}
-    adams_wk3 = {**dict.fromkeys(STAT_KEYS_OFFENSE, 0), "receptions": 4, "receiving_yards": 40}
-    adams_wk7 = {**dict.fromkeys(STAT_KEYS_OFFENSE, 0), "receptions": 3, "receiving_yards": 30}
-    adams_wk15 = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        "receptions": 9,
-        "receiving_yards": 198,
-        "receiving_tds": 2,
-        "receiving_2pt_conversions": 1,
-    }
-    mahomes = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        "passing_yards": 333,
-        "passing_tds": 2,
-        "passing_interceptions": 1,
-        "rushing_yards": 66,
-    }
-    winston = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        "passing_yards": 497,
-        "passing_tds": 4,
-        "passing_interceptions": 3,
-        "rushing_yards": 11,
-        "passing_2pt_conversions": 1,
-    }
-    barkley = {
-        **dict.fromkeys(STAT_KEYS_OFFENSE, 0),
-        "rushing_yards": 159,
-        "rushing_tds": 1,
-        "receptions": 3,
-        "receiving_yards": 40,
-        "receiving_tds": 1,
-        "fumbles_lost_total": 1,
-    }
-    otton = dict.fromkeys(STAT_KEYS_OFFENSE, 0)
-    den_dst = {
-        **dict.fromkeys(STAT_KEYS_DST, 0),
-        "team_def_sacks": 3.0,
-        "def_interceptions": 3,
-        "def_tds": 2,
-        "points_allowed_excluding_offense": 32,
-    }
-    cle_dst = {
-        **dict.fromkeys(STAT_KEYS_DST, 0),
-        "def_interceptions": 2,
-        "points_allowed_excluding_offense": 29,
-    }
+    offense_cases = (
+        ({"passing_yards": 61, "rushing_yards": 8}, 3.24),
+        ({"passing_yards": 269, "passing_tds": 2, "rushing_yards": 1}, 18.86),
+        ({"receptions": 4, "receiving_yards": 40}, 8.0),
+        ({"receptions": 3, "receiving_yards": 30}, 6.0),
+        ({"receptions": 9, "receiving_yards": 198, "receiving_tds": 2, "receiving_2pt_conversions": 1}, 45.8),
+        ({"passing_yards": 333, "passing_tds": 2, "passing_interceptions": 1, "rushing_yards": 66}, 29.92),
+        (
+            {
+                "passing_yards": 497,
+                "passing_tds": 4,
+                "passing_interceptions": 3,
+                "rushing_yards": 11,
+                "passing_2pt_conversions": 1,
+            },
+            38.98,
+        ),
+        (
+            {
+                "rushing_yards": 159,
+                "rushing_tds": 1,
+                "receptions": 3,
+                "receiving_yards": 40,
+                "receiving_tds": 1,
+                "fumbles_lost_total": 1,
+            },
+            36.9,
+        ),
+        ({}, 0.0),
+    )
+    for stats, expected in offense_cases:
+        assert _duckdb_eval_one(offense_points_sql(), _off_row(**stats)) == pytest.approx(expected)
 
-    for row, expected in (
-        (carr, 3.24),
-        (dalton, 18.86),
-        (adams_wk3, 8.0),
-        (adams_wk7, 6.0),
-        (adams_wk15, 45.8),
-        (mahomes, 29.92),
-        (winston, 38.98),
-        (barkley, 36.9),
-        (otton, 0.0),
-    ):
-        assert _duckdb_eval_one(offense_points_sql(), row) == pytest.approx(expected)
-
-    assert _duckdb_eval_one(dst_points_sql(), den_dst) == pytest.approx(20.0)
-    assert _duckdb_eval_one(dst_points_sql(), cle_dst) == pytest.approx(3.0)
+    assert _duckdb_eval_one(
+        dst_points_sql(),
+        _dst_row(team_def_sacks=3.0, def_interceptions=3, def_tds=2, points_allowed_excluding_offense=32),
+    ) == pytest.approx(20.0)
+    assert _duckdb_eval_one(
+        dst_points_sql(), _dst_row(def_interceptions=2, points_allowed_excluding_offense=29)
+    ) == pytest.approx(3.0)
 
 
 def _write_draftkings_synthetic_lake(
@@ -232,7 +182,6 @@ def _write_draftkings_synthetic_lake(
     core_dir = root / "silver" / "nfl"
     clean_dir = root / "bronze" / "nflverse" / "clean"
     set_aside_dir = root / "bronze" / "nflverse" / "set_aside"
-    core_dir.mkdir(parents=True, exist_ok=True)
     (core_dir / "play").mkdir(parents=True, exist_ok=True)
     set_aside_dir.mkdir(parents=True, exist_ok=True)
 
@@ -248,133 +197,90 @@ def _write_draftkings_synthetic_lake(
         (clean_dir / rel).parent.mkdir(parents=True, exist_ok=True)
         pl.DataFrame({"placeholder": [1]}).write_parquet(clean_dir / rel)
 
-    games = [
-        ("2024_01_NYJ_SF", 2024, 1, "REG", "SF", "NYJ", 32, 19),
-        ("2024_03_CAR_LV", 2024, 3, "REG", "LV", "CAR", 22, 36),
-        ("2024_07_NYJ_PIT", 2024, 7, "REG", "PIT", "NYJ", 37, 15),
-        ("2024_09_JAX_PHI", 2024, 9, "REG", "PHI", "JAX", 28, 23),
-        ("2024_13_CLE_DEN", 2024, 13, "REG", "DEN", "CLE", 41, 32),
-        ("2024_15_NYJ_JAX", 2024, 15, "REG", "JAX", "NYJ", 25, 32),
-        ("2023_22_SF_KC", 2023, 22, "SB", "KC", "SF", 25, 22),
-        ("2025_03_NYJ_TB", 2025, 3, "REG", "TB", "NYJ", 29, 27),
-        ("2015_01_CIN_OAK", 2015, 1, "REG", "LV", "CIN", 13, 33),
-    ]
-    if not include_anchors:
-        games = [("2014_01_BUF_CHI", season_override or 2014, 1, "REG", "CHI", "BUF", 20, 23)]
-
-    pl.DataFrame(
+    games = (
         [
-            {
-                "game_id": gid,
-                "season": season_override or ssn,
-                "week": wk,
-                "game_type": gt,
-                "home_team": ht,
-                "away_team": at,
-                "home_score": hs,
-                "away_score": aws,
-                "kickoff_utc": datetime(2024, 9, 8, 17, 0, tzinfo=UTC),
-            }
-            for gid, ssn, wk, gt, ht, at, hs, aws in games
+            ("2024_01_NYJ_SF", 2024, 1, "REG", "SF", "NYJ", 32, 19),
+            ("2024_03_CAR_LV", 2024, 3, "REG", "LV", "CAR", 22, 36),
+            ("2024_07_NYJ_PIT", 2024, 7, "REG", "PIT", "NYJ", 37, 15),
+            ("2024_09_JAX_PHI", 2024, 9, "REG", "PHI", "JAX", 28, 23),
+            ("2024_13_CLE_DEN", 2024, 13, "REG", "DEN", "CLE", 41, 32),
+            ("2024_15_NYJ_JAX", 2024, 15, "REG", "JAX", "NYJ", 25, 32),
+            ("2023_22_SF_KC", 2023, 22, "SB", "KC", "SF", 25, 22),
+            ("2025_03_NYJ_TB", 2025, 3, "REG", "TB", "NYJ", 29, 27),
+            ("2015_01_CIN_OAK", 2015, 1, "REG", "LV", "CIN", 13, 33),
         ]
+        if include_anchors
+        else [("2014_01_BUF_CHI", season_override or 2014, 1, "REG", "CHI", "BUF", 20, 23)]
+    )
+    pl.DataFrame(
+        games,
+        schema=words("game_id season week game_type home_team away_team home_score away_score"),
+        orient="row",
+    ).with_columns(
+        pl.lit(season_override).alias("season") if season_override is not None else pl.col("season"),
+        pl.lit(datetime(2024, 9, 8, 17, 0, tzinfo=UTC)).alias("kickoff_utc"),
     ).write_parquet(core_dir / "game.parquet")
+
+    def _tg_row(game_id: str, team: str, season: int, week: int, def_sacks: float, **stats: int) -> dict[str, object]:
+        return {
+            "game_id": game_id,
+            "team": team,
+            "season": season,
+            "week": week,
+            "def_sacks": def_sacks,
+            **_dst_row(**stats),
+        }
 
     team_rows = (
         [
-            {
-                "game_id": "2024_13_CLE_DEN",
-                "team": "DEN",
-                "season": 2024,
-                "week": 13,
-                "def_sacks": 3.0,
-                "team_def_sacks": 3,
-                "def_interceptions": 3,
-                "fumble_recovery_opp": 0,
-                "def_safeties": 0,
-                "def_tds": 2,
-                "special_teams_tds": 0,
-                "fumble_recovery_tds": 0,
-                "offensive_fumble_recovery_tds": 0,
-                "def_punt_blocks": 0,
-                "def_pat_blocks": 0,
-                "def_fg_blocks": 0,
-                "def_2pt_made": 0,
-                "points_allowed_excluding_offense": 32,
-            },
-            {
-                "game_id": "2024_13_CLE_DEN",
-                "team": "CLE",
-                "season": 2024,
-                "week": 13,
-                "def_sacks": 0.0,
-                "team_def_sacks": 0,
-                "def_interceptions": 2,
-                "fumble_recovery_opp": 0,
-                "def_safeties": 0,
-                "def_tds": 0,
-                "special_teams_tds": 0,
-                "fumble_recovery_tds": 0,
-                "offensive_fumble_recovery_tds": 0,
-                "def_punt_blocks": 0,
-                "def_pat_blocks": 0,
-                "def_fg_blocks": 0,
-                "def_2pt_made": 0,
-                "points_allowed_excluding_offense": 29,
-            },
+            _tg_row(
+                "2024_13_CLE_DEN",
+                "DEN",
+                2024,
+                13,
+                3.0,
+                team_def_sacks=3,
+                def_interceptions=3,
+                def_tds=2,
+                points_allowed_excluding_offense=32,
+            ),
+            _tg_row("2024_13_CLE_DEN", "CLE", 2024, 13, 0.0, def_interceptions=2, points_allowed_excluding_offense=29),
         ]
         if include_anchors
         else [
-            {
-                "game_id": "2014_01_BUF_CHI",
-                "team": "CHI",
-                "season": season_override or 2014,
-                "week": 1,
-                "def_sacks": 2.0,
-                "team_def_sacks": 2,
-                "def_interceptions": 1,
-                "fumble_recovery_opp": 0,
-                "def_safeties": 0,
-                "def_tds": 0,
-                "special_teams_tds": 0,
-                "fumble_recovery_tds": 0,
-                "offensive_fumble_recovery_tds": 0,
-                "def_punt_blocks": 0,
-                "def_pat_blocks": 0,
-                "def_fg_blocks": 0,
-                "def_2pt_made": 0,
-                "points_allowed_excluding_offense": 23,
-            }
+            _tg_row(
+                "2014_01_BUF_CHI",
+                "CHI",
+                season_override or 2014,
+                1,
+                2.0,
+                team_def_sacks=2,
+                def_interceptions=1,
+                points_allowed_excluding_offense=23,
+            )
         ]
     )
     pl.DataFrame(team_rows).write_parquet(core_dir / "team_game.parquet")
 
+    pg_base = dict.fromkeys(
+        words(
+            "passing_yards passing_tds passing_interceptions rushing_yards rushing_tds receiving_yards receiving_tds "
+            "receptions fumbles_lost_total sack_fumbles_lost rushing_fumbles_lost receiving_fumbles_lost "
+            "passing_2pt_conversions rushing_2pt_conversions receiving_2pt_conversions special_teams_tds offensive_fumble_recovery_tds"
+        ),
+        0,
+    )
+
     def _pg_row(game_id: str, gsis_id: str, season: int, team: str, ppr: float, **stats: int) -> dict[str, object]:
-        base: dict[str, object] = {
+        return {
             "game_id": game_id,
             "gsis_id": gsis_id,
             "season": season,
             "team": team,
             "fantasy_points_ppr": ppr,
-            "passing_yards": 0,
-            "passing_tds": 0,
-            "passing_interceptions": 0,
-            "rushing_yards": 0,
-            "rushing_tds": 0,
-            "receiving_yards": 0,
-            "receiving_tds": 0,
-            "receptions": 0,
-            "fumbles_lost_total": 0,
-            "sack_fumbles_lost": 0,
-            "rushing_fumbles_lost": 0,
-            "receiving_fumbles_lost": 0,
-            "passing_2pt_conversions": 0,
-            "rushing_2pt_conversions": 0,
-            "receiving_2pt_conversions": 0,
-            "special_teams_tds": 0,
-            "offensive_fumble_recovery_tds": 0,
+            **pg_base,
+            **stats,
         }
-        base.update(stats)
-        return base
 
     player_rows = (
         [
@@ -435,12 +341,9 @@ def _write_draftkings_synthetic_lake(
             _pg_row("2025_03_NYJ_TB", "00-0038129", 2025, "TB", 0.0),
         ]
         if include_anchors
-        else [
-            _pg_row("2014_01_BUF_CHI", "00-0000001", season_override or 2014, "CHI", 10.0, passing_yards=250),
-        ]
+        else [_pg_row("2014_01_BUF_CHI", "00-0000001", season_override or 2014, "CHI", 10.0, passing_yards=250)]
     )
     pl.DataFrame(player_rows).write_parquet(core_dir / "player_game.parquet")
-
     pl.DataFrame({"gsis_id": ["00-0031280"]}).write_parquet(core_dir / "player.parquet")
     pl.DataFrame({"game_id": ["2024_01_NYJ_SF"], "play_id": [1]}).write_parquet(core_dir / "play" / "play_2024.parquet")
     pl.DataFrame(
@@ -470,16 +373,12 @@ def _run_draftkings_checks(root: Path) -> dict[str, int]:
     return {outcome.name: outcome.failure_count for outcome in report.outcomes}
 
 
-def test_draftkings_core_checks_pass_on_valid_synthetic_lake(tmp_path: Path):
-    _write_draftkings_synthetic_lake(tmp_path, include_anchors=True)
-    counts = _run_draftkings_checks(tmp_path)
-    assert counts == {"dk_offense_reconciles_ppr": 0, "dk_anchor_scores_exact": 0}
-
-
-def test_draftkings_core_checks_pass_when_no_2016_or_anchor_games(tmp_path: Path):
-    _write_draftkings_synthetic_lake(tmp_path, include_anchors=False, season_override=2014)
-    counts = _run_draftkings_checks(tmp_path)
-    assert counts == {"dk_offense_reconciles_ppr": 0, "dk_anchor_scores_exact": 0}
+@pytest.mark.parametrize(("include_anchors", "season_override"), [(True, None), (False, 2014)])
+def test_draftkings_core_checks_pass_on_valid_synthetic_lake(
+    tmp_path: Path, include_anchors: bool, season_override: int | None
+):
+    _write_draftkings_synthetic_lake(tmp_path, include_anchors=include_anchors, season_override=season_override)
+    assert _run_draftkings_checks(tmp_path) == {"dk_offense_reconciles_ppr": 0, "dk_anchor_scores_exact": 0}
 
 
 def test_draftkings_core_checks_detect_ppr_and_anchor_tampering(tmp_path: Path):

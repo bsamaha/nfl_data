@@ -5,28 +5,33 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
-from nfl_lake.bronze.streams.cadence import CAPTURE_JOB_NAMES
 from nfl_lake.bronze.streams.config import PolymarketWatchlistConfig
 from nfl_lake.bronze.streams.drift import is_empty_payload
-from nfl_lake.bronze.streams.spool import CompletenessStatus
 
 from .base import (
-    BackfillEndpointResult,
+    BackfillTracker,
     CapturedEndpointResult,
     CompletenessAssessment,
     SourceBackfillResult,
     SourceJobResult,
     StreamRunContext,
     capture_endpoint_json,
+    collect_worker_results,
+    cooldown_job_result,
+    finalize_job_result,
     is_cooldown_error,
     load_cached_json_cursor,
-    record_cycle_and_watermark,
+    parse_int_cursor,
+    parse_optional_float,
+    parse_utc_iso,
+    run_ordered_source_jobs,
+    run_workers,
     save_cached_json_cursor,
+    summarize_endpoint_results,
 )
 
 _GAMMA_PAGE_LIMIT = 20
@@ -117,33 +122,19 @@ def _assess_data_api_payload(payload: object) -> CompletenessAssessment:
     return CompletenessAssessment("partial", 0, f"unexpected_data_api_payload:{type(payload).__name__}")
 
 
-def _parse_float_opt(value: object) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return float(str(value).strip())
-    except ValueError:
-        return None
-
-
 def _parse_event_utc(event: Mapping[str, object]) -> datetime | None:
     for key in ("startTime", "endDate"):
-        raw = event.get(key)
-        if isinstance(raw, str) and raw.strip():
-            try:
-                parsed = datetime.fromisoformat(raw.strip())
-                return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-            except ValueError:
-                continue
+        if (parsed := parse_utc_iso(event.get(key))) is not None:
+            return parsed
     return None
 
 
 def _is_market_liquid(market: Mapping[str, object], watchlist: PolymarketWatchlistConfig) -> bool:
-    vol = _parse_float_opt(market.get("volumeNum"))
+    vol = parse_optional_float(market.get("volumeNum"))
     if vol is None:
-        vol = _parse_float_opt(market.get("volume"))
-    best_bid = _parse_float_opt(market.get("bestBid"))
-    best_ask = _parse_float_opt(market.get("bestAsk"))
+        vol = parse_optional_float(market.get("volume"))
+    best_bid = parse_optional_float(market.get("bestBid"))
+    best_ask = parse_optional_float(market.get("bestAsk"))
     if vol is None and best_bid is None and best_ask is None:
         return True
     vol_ok = watchlist.depth_min_volume_usd <= 0.0 or (vol is not None and vol >= watchlist.depth_min_volume_usd)
@@ -224,15 +215,6 @@ def _filter_gamma_events(
     return sorted(event_ids), sorted(token_ids), sorted(condition_ids), sorted(depth_token_ids)
 
 
-def _parse_int_cursor(raw_cursor: str | None) -> int | None:
-    if not raw_cursor:
-        return None
-    try:
-        return int(raw_cursor)
-    except ValueError:
-        return None
-
-
 def compute_books_batch_request_key(token_ids: Sequence[str]) -> str:
     """Return a deterministic SHA-256 `request_key` over a sorted Polymarket token-ID batch."""
     digest = hashlib.sha256(json.dumps(sorted(token_ids), separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -249,134 +231,6 @@ def _tokens_from_cache(cache: Mapping[str, object] | None, wl: PolymarketWatchli
     return sorted({str(t) for t in items if t} | set(wl.pinned_token_ids))
 
 
-def _summarize_results(results: Sequence[CapturedEndpointResult]) -> tuple[int, int, int, int, int]:
-    ok_count = sum(1 for r in results if r.succeeded and not r.not_modified)
-    not_modified_count = sum(1 for r in results if r.not_modified)
-    error_count = sum(1 for r in results if not r.succeeded)
-    total_wire_bytes = sum(r.wire_bytes for r in results)
-    drift_count = sum(1 for r in results if r.has_drift)
-    return ok_count, not_modified_count, error_count, total_wire_bytes, drift_count
-
-
-def _cooldown_job_result(
-    source_name: str,
-    job_name: str,
-    discovery_results: Sequence[CapturedEndpointResult],
-    cooldown_until_utc: datetime | None,
-    detail: str,
-) -> SourceJobResult:
-    ok_count, not_modified_count, error_count, total_wire_bytes, drift_count = _summarize_results(discovery_results)
-    return SourceJobResult(
-        source_name=source_name,
-        job_names=(job_name,),
-        cycle_status="cooldown",
-        completeness_status="partial",
-        request_count=len(discovery_results),
-        ok_count=ok_count,
-        not_modified_count=not_modified_count,
-        error_count=error_count,
-        total_wire_bytes=total_wire_bytes,
-        item_count=0,
-        drift_count=drift_count,
-        detail=detail,
-        cooldown_until_utc=cooldown_until_utc,
-        endpoint_results=tuple(discovery_results),
-    )
-
-
-def _run_workers[T, R](
-    items: Sequence[T],
-    worker: Callable[[T], R],
-    max_workers: int,
-    stop_event: threading.Event,
-) -> list[R]:
-    if max_workers > 1 and len(items) > 1:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as executor:
-            return list(executor.map(worker, items))
-    outputs: list[R] = []
-    for item in items:
-        outputs.append(worker(item))
-        if stop_event.is_set():
-            break
-    return outputs
-
-
-def _finalize_job(
-    context: StreamRunContext,
-    *,
-    source_name: str,
-    job_name: str,
-    started_at_utc: datetime,
-    finished_at_utc: datetime,
-    endpoint_results: Sequence[CapturedEndpointResult],
-    discovery_results: Sequence[CapturedEndpointResult],
-    completeness: str,
-    blocked: bool,
-    cooldown_until_utc: datetime | None,
-    detail_notes: list[str],
-    default_detail: str,
-    item_count: int,
-) -> SourceJobResult:
-    ok_count, not_modified_count, error_count, total_wire_bytes, _ = _summarize_results(endpoint_results)
-    disc_ok, disc_nm, disc_errors, _, _ = _summarize_results(discovery_results)
-    disc_partial = any(r.completeness_status == "partial" for r in discovery_results)
-    for disc_result in discovery_results:
-        if not disc_result.succeeded and disc_result.error_message:
-            detail_notes.append(f"discovery:{disc_result.error_message}")
-
-    is_partial = completeness == "partial" or error_count > 0 or disc_errors > 0 or disc_partial
-    if blocked:
-        status_label = "cooldown"
-    elif (endpoint_results and error_count == len(endpoint_results)) or (
-        not endpoint_results and disc_errors > 0 and disc_ok == 0 and disc_nm == 0
-    ):
-        status_label = "error"
-    elif is_partial:
-        status_label = "partial"
-    else:
-        status_label = "ok"
-
-    final_completeness: CompletenessStatus = "partial" if is_partial else "complete"
-    detail_text = "; ".join(detail_notes) if detail_notes else default_detail
-
-    record_cycle_and_watermark(
-        context,
-        source_name=source_name,
-        job_name=job_name,
-        cycle_id=context.cycle_id,
-        started_at_utc=started_at_utc,
-        finished_at_utc=finished_at_utc,
-        cycle_status=status_label,
-        request_count=len(endpoint_results),
-        ok_count=ok_count,
-        not_modified_count=not_modified_count,
-        error_count=error_count,
-        total_wire_bytes=total_wire_bytes,
-        completeness_status=final_completeness,
-        detail=detail_text,
-        update_watermark=not blocked,
-    )
-
-    combined = tuple(discovery_results) + tuple(endpoint_results)
-    c_ok, c_nm, c_err, c_bytes, c_drift = _summarize_results(combined)
-    return SourceJobResult(
-        source_name=source_name,
-        job_names=(job_name,),
-        cycle_status=status_label,
-        completeness_status=final_completeness,
-        request_count=len(combined),
-        ok_count=c_ok,
-        not_modified_count=c_nm,
-        error_count=c_err,
-        total_wire_bytes=c_bytes,
-        item_count=item_count,
-        drift_count=c_drift,
-        detail=detail_text,
-        cooldown_until_utc=cooldown_until_utc,
-        endpoint_results=combined,
-    )
-
-
 class PolymarketSource:
     """Polymarket Gamma NFL discovery, CLOB batched order books, and historical backfill plugin."""
 
@@ -384,66 +238,15 @@ class PolymarketSource:
 
     def run_jobs(self, context: StreamRunContext, job_names: Sequence[str]) -> SourceJobResult:
         """Execute one or more due capture jobs in dependency order (`catalog` -> `snapshot` -> `depth`)."""
-        ordered_jobs = tuple(job for job in CAPTURE_JOB_NAMES if job in job_names)
-        if not ordered_jobs:
-            raise ValueError(f"unsupported polymarket capture job(s): {list(job_names)!r}")
-
-        all_endpoint_results: list[CapturedEndpointResult] = []
-        total_requests = total_ok = total_not_modified = total_errors = total_wire_bytes = total_items = total_drift = 0
-        overall_completeness: CompletenessStatus = "complete"
-        overall_status = "ok"
-        cooldown_until_utc: datetime | None = None
-        details: list[str] = []
-
-        for index, job_name in enumerate(ordered_jobs):
-            job_cycle_id = (
-                context.cycle_id if len(ordered_jobs) == 1 and index == 0 else f"{context.cycle_id}_{job_name}"
-            )
-            job_context = replace(context, cycle_id=job_cycle_id)
-            if job_name == "catalog":
-                job_result = self._run_events_sweep(job_context, job_name="catalog", cache_key=_EVENTS_CATALOG_KEY)
-            elif job_name == "snapshot":
-                job_result = self._run_snapshot(job_context)
-            else:
-                job_result = self._run_depth(job_context)
-
-            all_endpoint_results.extend(job_result.endpoint_results)
-            total_requests += job_result.request_count
-            total_ok += job_result.ok_count
-            total_not_modified += job_result.not_modified_count
-            total_errors += job_result.error_count
-            total_wire_bytes += job_result.total_wire_bytes
-            total_items += job_result.item_count
-            total_drift += job_result.drift_count
-            if job_result.completeness_status == "partial":
-                overall_completeness = "partial"
-            if job_result.detail:
-                details.append(f"{job_name}:{job_result.detail}")
-            if job_result.cycle_status == "cooldown":
-                overall_status = "cooldown"
-                cooldown_until_utc = job_result.cooldown_until_utc
-                break
-            if job_result.cycle_status in {"error", "partial"} and overall_status == "ok":
-                overall_status = job_result.cycle_status
-
-        if overall_status == "ok" and overall_completeness == "partial":
-            overall_status = "partial"
-
-        return SourceJobResult(
-            source_name=self.source_name,
-            job_names=ordered_jobs,
-            cycle_status=overall_status,
-            completeness_status=overall_completeness,
-            request_count=total_requests,
-            ok_count=total_ok,
-            not_modified_count=total_not_modified,
-            error_count=total_errors,
-            total_wire_bytes=total_wire_bytes,
-            item_count=total_items,
-            drift_count=total_drift,
-            detail="; ".join(details) if details else None,
-            cooldown_until_utc=cooldown_until_utc,
-            endpoint_results=tuple(all_endpoint_results),
+        return run_ordered_source_jobs(
+            self.source_name,
+            context,
+            job_names,
+            {
+                "catalog": lambda ctx: self._run_events_sweep(ctx, job_name="catalog", cache_key=_EVENTS_CATALOG_KEY),
+                "snapshot": self._run_snapshot,
+                "depth": self._run_depth,
+            },
         )
 
     def _run_events_sweep(
@@ -554,7 +357,7 @@ class PolymarketSource:
                     depth_token_ids = sorted(set(depth_token_ids) | set(p_depth_tokens))
 
         finished_at_utc = context.now_utc()
-        ok_count, not_modified_count, _, _, _ = _summarize_results(endpoint_results)
+        ok_count, not_modified_count, _, _, _ = summarize_endpoint_results(endpoint_results)
         if not blocked and (ok_count > 0 or not_modified_count > 0):
             save_cached_json_cursor(
                 context.spool,
@@ -570,7 +373,7 @@ class PolymarketSource:
                 captured_at_utc=finished_at_utc,
             )
 
-        return _finalize_job(
+        return finalize_job_result(
             context,
             source_name=self.source_name,
             job_name=job_name,
@@ -578,6 +381,7 @@ class PolymarketSource:
             finished_at_utc=finished_at_utc,
             endpoint_results=endpoint_results,
             discovery_results=(),
+            discovery_label="discovery",
             completeness=completeness,
             blocked=blocked,
             cooldown_until_utc=cooldown_until_utc,
@@ -596,7 +400,7 @@ class PolymarketSource:
             )
             discovery_results.extend(catalog_result.endpoint_results)
             if catalog_result.cycle_status == "cooldown":
-                return _cooldown_job_result(
+                return cooldown_job_result(
                     self.source_name,
                     "snapshot",
                     discovery_results,
@@ -608,7 +412,7 @@ class PolymarketSource:
         if not discovery_results:
             return snapshot_result
         combined = tuple(discovery_results) + snapshot_result.endpoint_results
-        c_ok, c_nm, c_err, c_bytes, c_drift = _summarize_results(combined)
+        c_ok, c_nm, c_err, c_bytes, c_drift = summarize_endpoint_results(combined)
         combined_partial = (
             snapshot_result.completeness_status == "partial"
             or c_err > 0
@@ -659,7 +463,7 @@ class PolymarketSource:
         wl = context.watchlist.polymarket
         token_ids, discovery_results, discovery_cooldown = self._load_or_discover_token_ids(context)
         if discovery_cooldown is not None:
-            return _cooldown_job_result(
+            return cooldown_job_result(
                 self.source_name, "depth", discovery_results, discovery_cooldown, "snapshot_autodiscover_cooldown"
             )
 
@@ -690,31 +494,10 @@ class PolymarketSource:
                 stop_event.set()
             return result
 
-        endpoint_results = [
-            r for r in _run_workers(batches, _fetch_one_batch, max_workers, stop_event) if r is not None
-        ]
-        cooldown_until_utc: datetime | None = None
-        blocked = False
-        completeness = "complete"
-        detail_notes: list[str] = []
+        endpoint_results = [r for r in run_workers(batches, _fetch_one_batch, max_workers, stop_event) if r is not None]
+        completeness, blocked, cooldown_until_utc, detail_notes = collect_worker_results(endpoint_results)
 
-        for result in endpoint_results:
-            if not result.succeeded:
-                completeness = "partial"
-                if result.error_message:
-                    detail_notes.append(result.error_message)
-                if is_cooldown_error(result.error_kind):
-                    blocked = True
-                    if result.cooldown_until_utc is not None and (
-                        cooldown_until_utc is None or result.cooldown_until_utc > cooldown_until_utc
-                    ):
-                        cooldown_until_utc = result.cooldown_until_utc
-            elif result.completeness_status == "partial":
-                completeness = "partial"
-                if result.completeness_detail:
-                    detail_notes.append(result.completeness_detail)
-
-        return _finalize_job(
+        return finalize_job_result(
             context,
             source_name=self.source_name,
             job_name="depth",
@@ -722,6 +505,7 @@ class PolymarketSource:
             finished_at_utc=context.now_utc(),
             endpoint_results=endpoint_results,
             discovery_results=discovery_results,
+            discovery_label="discovery",
             completeness=completeness,
             blocked=blocked,
             cooldown_until_utc=cooldown_until_utc,
@@ -739,89 +523,7 @@ class PolymarketSource:
         default_start_utc = window_end_utc - timedelta(days=wl.backfill_lookback_days)
         default_start_ts = int(default_start_utc.timestamp())
 
-        backfill_results: list[BackfillEndpointResult] = []
-        request_count = ok_count = not_modified_count = error_count = total_wire_bytes = 0
-        written_backfill_rows = total_items = 0
-        blocked = False
-        cooldown_until_utc: datetime | None = None
-        completeness = "complete"
-        detail_notes: list[str] = []
-
-        def _record_step(
-            endpoint_name: str,
-            entity_key: str,
-            window_start_utc: datetime,
-            result: CapturedEndpointResult,
-            cursor_value: str,
-        ) -> bool:
-            nonlocal request_count, ok_count, not_modified_count, error_count, total_wire_bytes
-            nonlocal written_backfill_rows, total_items, blocked, cooldown_until_utc, completeness
-            request_count += 1
-            total_wire_bytes += result.wire_bytes
-            if not result.succeeded:
-                error_count += 1
-                completeness = "partial"
-                if result.error_message:
-                    detail_notes.append(result.error_message)
-                backfill_results.append(
-                    BackfillEndpointResult(
-                        source_name=self.source_name,
-                        endpoint_name=endpoint_name,
-                        entity_key=entity_key,
-                        window_start_utc=window_start_utc,
-                        window_end_utc=window_end_utc,
-                        payload_sha256=None,
-                        wire_bytes=result.wire_bytes,
-                        completeness_status="partial",
-                        item_count=0,
-                        cursor_value=None,
-                        error_kind=result.error_kind,
-                        error_message=result.error_message,
-                        cooldown_until_utc=result.cooldown_until_utc,
-                    )
-                )
-                if is_cooldown_error(result.error_kind):
-                    blocked = True
-                    cooldown_until_utc = result.cooldown_until_utc
-                return False
-
-            if result.not_modified:
-                not_modified_count += 1
-            else:
-                ok_count += 1
-            total_items += result.item_count
-            if result.completeness_status == "partial":
-                completeness = "partial"
-            if result.payload_sha256 is not None and not result.not_modified:
-                backfill_id = context.spool.record_backfill(
-                    source_name=self.source_name,
-                    entity_key=entity_key,
-                    endpoint_name=endpoint_name,
-                    window_start_utc=window_start_utc,
-                    window_end_utc=window_end_utc,
-                    captured_at_utc=context.now_utc(),
-                    payload_sha256=result.payload_sha256,
-                    completeness_status=result.completeness_status,
-                    item_count=result.item_count,
-                    cursor_value=cursor_value,
-                )
-                written_backfill_rows += 1
-                backfill_results.append(
-                    BackfillEndpointResult(
-                        source_name=self.source_name,
-                        endpoint_name=endpoint_name,
-                        entity_key=entity_key,
-                        window_start_utc=window_start_utc,
-                        window_end_utc=window_end_utc,
-                        payload_sha256=result.payload_sha256,
-                        wire_bytes=result.wire_bytes,
-                        completeness_status=result.completeness_status,
-                        item_count=result.item_count,
-                        cursor_value=cursor_value,
-                        backfill_id=backfill_id,
-                    )
-                )
-            return True
+        tracker = BackfillTracker(context, self.source_name, started_at_utc, window_end_utc)
 
         discovered_tokens: set[str] = set(wl.pinned_token_ids)
         discovered_conditions: set[str] = set()
@@ -851,7 +553,9 @@ class PolymarketSource:
                 is_empty_valid=True,
                 next_cursor=str(end_ts),
             )
-            if not _record_step("events", f"closed_events:offset:{offset}", default_start_utc, result, str(offset)):
+            if not tracker.record_step(
+                "events", f"closed_events:offset:{offset}", default_start_utc, result, str(offset)
+            ):
                 break
             if result.not_modified:
                 break
@@ -862,7 +566,7 @@ class PolymarketSource:
             if len(page_events) < _GAMMA_PAGE_LIMIT:
                 break
 
-        if not blocked:
+        if not tracker.blocked:
             ordered_tokens = list(
                 dict.fromkeys([*(t.strip() for t in wl.pinned_token_ids if t.strip()), *sorted(discovered_tokens)])
             )
@@ -870,7 +574,7 @@ class PolymarketSource:
             for token_id in ordered_tokens:
                 history_key = f"prices_history:{token_id}"
                 history_state = context.spool.get_endpoint_state(self.source_name, "prices_history", history_key)
-                prev_end_ts = _parse_int_cursor(history_state.last_cursor if history_state is not None else None)
+                prev_end_ts = parse_int_cursor(history_state.last_cursor if history_state is not None else None)
                 start_ts = max(default_start_ts, prev_end_ts) if prev_end_ts is not None else default_start_ts
                 if start_ts >= end_ts:
                     continue
@@ -895,10 +599,13 @@ class PolymarketSource:
                     is_empty_valid=True,
                     next_cursor=str(end_ts),
                 )
-                if not _record_step("prices_history", token_id, token_start_utc, result, str(end_ts)) and blocked:
+                if (
+                    not tracker.record_step("prices_history", token_id, token_start_utc, result, str(end_ts))
+                    and tracker.blocked
+                ):
                     break
 
-        if not blocked:
+        if not tracker.blocked:
             data_api_queries: list[tuple[str, dict[str, str | int | bool | None]]] = [
                 (f"event:{event_id}", {"event_id": event_id}) for event_id in wl.pinned_event_ids
             ]
@@ -924,56 +631,13 @@ class PolymarketSource:
                     is_empty_valid=True,
                     next_cursor=str(end_ts),
                 )
-                if not _record_step("data_api_v2", entity_key, default_start_utc, result, str(end_ts)) and blocked:
+                if (
+                    not tracker.record_step("data_api_v2", entity_key, default_start_utc, result, str(end_ts))
+                    and tracker.blocked
+                ):
                     break
 
-        finished_at_utc = context.now_utc()
-        if blocked:
-            status_label = "cooldown"
-        elif request_count > 0 and error_count == request_count:
-            status_label = "error"
-        elif completeness == "partial" or error_count > 0:
-            status_label = "partial"
-        else:
-            status_label = "ok"
-
-        final_completeness: CompletenessStatus = (
-            "partial" if completeness == "partial" or error_count > 0 else "complete"
-        )
-        detail_text = "; ".join(detail_notes) if detail_notes else f"backfill_rows={written_backfill_rows}"
-
-        record_cycle_and_watermark(
-            context,
-            source_name=self.source_name,
-            job_name="backfill",
-            cycle_id=context.cycle_id,
-            started_at_utc=started_at_utc,
-            finished_at_utc=finished_at_utc,
-            cycle_status=status_label,
-            request_count=request_count,
-            ok_count=ok_count,
-            not_modified_count=not_modified_count,
-            error_count=error_count,
-            total_wire_bytes=total_wire_bytes,
-            completeness_status=final_completeness,
-            detail=detail_text,
-            update_watermark=not blocked,
-        )
-
-        return SourceBackfillResult(
-            source_name=self.source_name,
-            cycle_status=status_label,
-            completeness_status=final_completeness,
-            request_count=request_count,
-            ok_count=ok_count,
-            error_count=error_count,
-            total_wire_bytes=total_wire_bytes,
-            written_backfill_rows=written_backfill_rows,
-            item_count=total_items,
-            detail=detail_text,
-            cooldown_until_utc=cooldown_until_utc,
-            endpoint_results=tuple(backfill_results),
-        )
+        return tracker.finalize()
 
 
 __all__ = ["PolymarketSource", "compute_books_batch_request_key", "parse_clob_token_ids"]

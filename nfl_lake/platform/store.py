@@ -43,6 +43,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -454,6 +455,28 @@ def _lock_holder_is_running(lock_info: dict) -> bool:
     return True
 
 
+def _lock_file_is_held(lock_file: Path) -> bool:
+    if not lock_file.exists():
+        return False
+    try:
+        lock_info = json.loads(lock_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except OSError, ValueError:
+        return True
+    return not isinstance(lock_info, dict) or _lock_holder_is_running(lock_info)
+
+
+def write_json_atomic(dest_path: Path, payload: dict) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = dest_path.parent / f"{dest_path.name}.tmp"
+    with open(temp_path, "w", encoding="utf-8") as file_handle:
+        file_handle.write(json.dumps(payload, indent=1, sort_keys=True))
+        file_handle.flush()
+        os.fsync(file_handle.fileno())
+    replace_with_retry(temp_path, dest_path)
+
+
 class LakeStore:
     def __init__(self, root_dir: str | Path, read_only: bool = False):
         self.root_dir = Path(root_dir)
@@ -534,18 +557,7 @@ class LakeStore:
         return self.locks_dir / f"{_validate_lock_resource(resource)}.lock.takeover"
 
     def is_lock_held(self, resource: str) -> bool:
-        lock_file = self.lock_path(resource)
-        if not lock_file.exists():
-            return False
-        try:
-            lock_info = json.loads(lock_file.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return False
-        except OSError, ValueError:
-            return True
-        if not isinstance(lock_info, dict):
-            return True
-        return _lock_holder_is_running(lock_info)
+        return _lock_file_is_held(self.lock_path(resource))
 
     def list_active_lock_resources(self) -> list[str]:
         if not self.locks_dir.is_dir():
@@ -698,14 +710,7 @@ class LakeStore:
         self._save_manifest_model("market_signals_quality_report.json", quality_report)
 
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
-        self.manifest_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = self.manifest_dir / filename
-        temp_path = self.manifest_dir / f"{filename}.tmp"
-        with open(temp_path, "w", encoding="utf-8") as file_handle:
-            file_handle.write(json.dumps(payload, indent=1, sort_keys=True))
-            file_handle.flush()
-            os.fsync(file_handle.fileno())
-        replace_with_retry(temp_path, dest_path)
+        write_json_atomic(self.manifest_dir / filename, payload)
 
     def _format_lock_holder(self, resource: str) -> str:
         """' (pid N since T)' as written by the process holding the lock, or '' if the file does not say."""
@@ -829,38 +834,93 @@ def _holds_recorded_tables(folder: Path, layer_rel_prefix: str, tables: dict[str
 type _PublishedLayerState = CoreState | FeaturesState | ProjectionsState | MarketsSilverState | MarketSignalsState
 
 
-def _holds_recorded_layer(
-    lake: LakeStore,
-    folder: Path,
-    layer_dir: Path,
-    load_state: Callable[[], _PublishedLayerState | None],
-) -> bool:
+@dataclass(frozen=True)
+class _LayerSpec:
+    layer_path: str
+    backup_name: str
+    state_filename: str
+    report_filename: str
+    build_command: str
+    lock_resource: str
+    load_state: Callable[[LakeStore], _PublishedLayerState | None]
+    load_report: Callable[[LakeStore], QualityReport | None]
+
+
+_LAYER_SPECS: dict[str, _LayerSpec] = {
+    "core": _LayerSpec(
+        "silver/nfl",
+        "_silver_nfl_backup",
+        "core_state.json",
+        "quality_report.json",
+        "silver build nfl",
+        "silver_nfl",
+        lambda lake: lake.load_core_state(),
+        lambda lake: lake.load_quality_report(),
+    ),
+    "features": _LayerSpec(
+        "gold/features",
+        "_gold_features_backup",
+        "features_state.json",
+        "features_quality_report.json",
+        "gold build features",
+        "gold_features",
+        lambda lake: lake.load_features_state(),
+        lambda lake: lake.load_features_quality_report(),
+    ),
+    "projections": _LayerSpec(
+        "gold/projections",
+        "_gold_projections_backup",
+        "projections_state.json",
+        "projections_quality_report.json",
+        "gold build projections",
+        "gold_projections",
+        lambda lake: lake.load_projections_state(),
+        lambda lake: lake.load_projections_quality_report(),
+    ),
+    "markets_silver": _LayerSpec(
+        "silver/markets",
+        "_silver_markets_backup",
+        "markets_silver_state.json",
+        "markets_quality_report.json",
+        "silver build markets",
+        "silver_markets",
+        lambda lake: lake.load_markets_silver_state(),
+        lambda lake: lake.load_markets_quality_report(),
+    ),
+    "market_signals": _LayerSpec(
+        "gold/market_signals",
+        "_gold_market_signals_backup",
+        "market_signals_state.json",
+        "market_signals_quality_report.json",
+        "gold build market-signals",
+        "gold_market_signals",
+        lambda lake: lake.load_market_signals_state(),
+        lambda lake: lake.load_market_signals_quality_report(),
+    ),
+}
+
+
+def _holds_recorded_layer(lake: LakeStore, folder: Path, spec: _LayerSpec) -> bool:
     try:
-        state = load_state()
+        state = spec.load_state(lake)
     except ValueError:
         return False
-    return state is not None and _holds_recorded_tables(folder, lake.relative_posix_path(layer_dir), state.tables)
+    return state is not None and _holds_recorded_tables(folder, spec.layer_path, state.tables)
 
 
-def _recover_interrupted_layer_publish(
-    lake: LakeStore,
-    layer_dir: Path,
-    backup_dir: Path,
-    layer_label: str,
-    load_state: Callable[[], _PublishedLayerState | None],
-) -> str | None:
+def _recover_interrupted_layer_publish(lake: LakeStore, layer_key: str) -> str | None:
+    spec = _LAYER_SPECS[layer_key]
+    layer_dir = lake.root_dir / spec.layer_path
+    backup_dir = lake.root_dir / spec.backup_name
     if not backup_dir.exists():
         return None
-    layer_rel = lake.relative_posix_path(layer_dir)
     if layer_dir.exists():
-        if _holds_recorded_layer(lake, layer_dir, layer_dir, load_state) or not _holds_recorded_layer(
-            lake, backup_dir, layer_dir, load_state
-        ):
+        if _holds_recorded_layer(lake, layer_dir, spec) or not _holds_recorded_layer(lake, backup_dir, spec):
             shutil.rmtree(backup_dir, ignore_errors=True)
-            note = f"removed leftover {backup_dir.name}/ from an interrupted {layer_label} publish"
+            note = f"removed leftover {backup_dir.name}/ from an interrupted {spec.layer_path} publish"
             logger.warning("%s", note)
             return note
-        unrecorded_dir = lake.staging_dir / f"unrecorded_{layer_label.replace('/', '_')}_{uuid.uuid4().hex[:8]}"
+        unrecorded_dir = lake.staging_dir / f"unrecorded_{spec.layer_path.replace('/', '_')}_{uuid.uuid4().hex[:8]}"
         shutil.rmtree(unrecorded_dir, ignore_errors=True)
         unrecorded_dir.parent.mkdir(parents=True, exist_ok=True)
         replace_with_retry(layer_dir, unrecorded_dir)
@@ -871,16 +931,14 @@ def _recover_interrupted_layer_publish(
     else:
         layer_dir.parent.mkdir(parents=True, exist_ok=True)
         replace_with_retry(backup_dir, layer_dir)
-    note = f"restored {layer_rel}/ from {backup_dir.name}/ after interrupted {layer_label} publish"
+    note = f"restored {spec.layer_path}/ from {backup_dir.name}/ after interrupted {spec.layer_path} publish"
     logger.warning("%s", note)
     return note
 
 
 def recover_interrupted_core_publish(lake: LakeStore) -> str | None:
     """Put back `silver/nfl/` recorded in `core_state.json` when `silver build nfl` died while publishing."""
-    return _recover_interrupted_layer_publish(
-        lake, lake.silver_nfl_dir, lake.silver_nfl_backup_dir, "silver/nfl", lake.load_core_state
-    )
+    return _recover_interrupted_layer_publish(lake, "core")
 
 
 recover_interrupted_silver_nfl_publish = recover_interrupted_core_publish
@@ -888,66 +946,42 @@ recover_interrupted_silver_nfl_publish = recover_interrupted_core_publish
 
 def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
     """Put back `gold/features/` recorded in `features_state.json` when `gold build features` died while publishing."""
-    return _recover_interrupted_layer_publish(
-        lake, lake.gold_features_dir, lake.gold_features_backup_dir, "gold/features", lake.load_features_state
-    )
+    return _recover_interrupted_layer_publish(lake, "features")
 
 
 def recover_interrupted_projections_publish(lake: LakeStore) -> str | None:
     """Put back `gold/projections/` recorded in `projections_state.json` when `gold build projections` died while
     publishing."""
-    return _recover_interrupted_layer_publish(
-        lake,
-        lake.gold_projections_dir,
-        lake.gold_projections_backup_dir,
-        "gold/projections",
-        lake.load_projections_state,
-    )
+    return _recover_interrupted_layer_publish(lake, "projections")
 
 
 def recover_interrupted_markets_silver_publish(lake: LakeStore) -> str | None:
     """Put back `silver/markets/` recorded in `markets_silver_state.json` when `silver build markets` died mid-publish."""
-    return _recover_interrupted_layer_publish(
-        lake,
-        lake.silver_markets_dir,
-        lake.silver_markets_backup_dir,
-        "silver/markets",
-        lake.load_markets_silver_state,
-    )
+    return _recover_interrupted_layer_publish(lake, "markets_silver")
 
 
 def recover_interrupted_market_signals_publish(lake: LakeStore) -> str | None:
     """Put back `gold/market_signals/` recorded in `market_signals_state.json` when `gold build market-signals` died."""
-    return _recover_interrupted_layer_publish(
-        lake,
-        lake.gold_market_signals_dir,
-        lake.gold_market_signals_backup_dir,
-        "gold/market_signals",
-        lake.load_market_signals_state,
-    )
+    return _recover_interrupted_layer_publish(lake, "market_signals")
 
 
-def _recovery_restores_recorded_layer(
-    lake: LakeStore,
-    layer_dir: Path,
-    backup_dir: Path,
-    load_state: Callable[[], _PublishedLayerState | None],
-    state_filename: str,
-) -> bool:
+def _recovery_restores_recorded_layer(lake: LakeStore, layer_key: str) -> bool:
+    spec = _LAYER_SPECS[layer_key]
+    layer_dir = lake.root_dir / spec.layer_path
+    backup_dir = lake.root_dir / spec.backup_name
     if (
         not backup_dir.exists()
-        or not (lake.manifest_dir / state_filename).is_file()
-        or not _holds_recorded_layer(lake, backup_dir, layer_dir, load_state)
+        or not (lake.manifest_dir / spec.state_filename).is_file()
+        or not _holds_recorded_layer(lake, backup_dir, spec)
     ):
         return False
-    state = load_state()
+    state = spec.load_state(lake)
     if state is None:
         return False
-    layer_rel_prefix = lake.relative_posix_path(layer_dir)
     recorded = {rel_path for table in state.tables.values() for rel_path in table.files}
     try:
         backup_folders = {backup_dir} | {
-            backup_dir / Path(rel_path).relative_to(layer_rel_prefix).parent for rel_path in recorded
+            backup_dir / Path(rel_path).relative_to(spec.layer_path).parent for rel_path in recorded
         }
     except ValueError:
         return False
@@ -956,17 +990,13 @@ def _recovery_restores_recorded_layer(
         for folder in backup_folders
         for path in folder.glob("*.parquet")
     }
-    if not backup_files <= recorded:
-        return False
-    return not layer_dir.exists() or not _holds_recorded_layer(lake, layer_dir, layer_dir, load_state)
+    return backup_files <= recorded and (not layer_dir.exists() or not _holds_recorded_layer(lake, layer_dir, spec))
 
 
 def recovery_restores_recorded_core(lake: LakeStore) -> bool:
     """True when `recover_interrupted_core_publish` would put back `_silver_nfl_backup/` and it holds every file
     `core_state.json` records and no other parquet file at its top level or beside a recorded file."""
-    return _recovery_restores_recorded_layer(
-        lake, lake.silver_nfl_dir, lake.silver_nfl_backup_dir, lake.load_core_state, "core_state.json"
-    )
+    return _recovery_restores_recorded_layer(lake, "core")
 
 
 recovery_restores_recorded_silver_nfl = recovery_restores_recorded_core
@@ -975,21 +1005,13 @@ recovery_restores_recorded_silver_nfl = recovery_restores_recorded_core
 def recovery_restores_recorded_features(lake: LakeStore) -> bool:
     """True when `recover_interrupted_features_publish` would put back `_gold_features_backup/` and it holds every
     file `features_state.json` records and no other parquet file at its top level."""
-    return _recovery_restores_recorded_layer(
-        lake, lake.gold_features_dir, lake.gold_features_backup_dir, lake.load_features_state, "features_state.json"
-    )
+    return _recovery_restores_recorded_layer(lake, "features")
 
 
 def recovery_restores_recorded_projections(lake: LakeStore) -> bool:
     """True when `recover_interrupted_projections_publish` would put back `_gold_projections_backup/` and it holds
     every file `projections_state.json` records and no other parquet file at its top level."""
-    return _recovery_restores_recorded_layer(
-        lake,
-        lake.gold_projections_dir,
-        lake.gold_projections_backup_dir,
-        lake.load_projections_state,
-        "projections_state.json",
-    )
+    return _recovery_restores_recorded_layer(lake, "projections")
 
 
 def list_changed_files(current: dict[str, str], recorded: dict[str, str]) -> list[str]:
@@ -1052,31 +1074,59 @@ def _snapshot_id_collides(lake: LakeStore, snapshot_id: str) -> bool:
     return any(entry.name.lower() == lowered for entry in lake.snapshots_dir.iterdir())
 
 
-def _validate_published_layer_matches_state(
+def _scan_and_verify_parquet_layer(
     lake: LakeStore,
     layer_dir: Path,
-    tables: dict[str, CoreTableRecord],
-    manifest_rel_path: str,
-    build_command: str,
-) -> list[Path]:
+    expected_hashes: dict[str, str | None],
+    manifest_label: str,
+) -> tuple[dict[str, str], list[Path]]:
     layer_rel = lake.relative_posix_path(layer_dir)
     if _is_reparse_link(layer_dir):
         raise ValueError(f"cannot create snapshot: {layer_rel}/ is a symlink or junction")
-    if not layer_dir.is_dir():
-        raise ValueError(f"cannot create snapshot: {layer_rel}/ directory is missing; run {build_command} first")
-    if not tables:
-        raise ValueError(f"cannot create snapshot: {manifest_rel_path} records no {layer_rel} tables")
-
     actual_files: dict[str, Path] = {}
-    for path in sorted(layer_dir.rglob("*")):
-        rel_posix = lake.relative_posix_path(path)
-        if _is_reparse_link(path):
-            raise ValueError(f"cannot create snapshot: {rel_posix} is a symlink or junction")
-        if path.is_file() and path.suffix == ".parquet":
-            actual_files[rel_posix] = path
+    if layer_dir.is_dir():
+        for path in sorted(layer_dir.rglob("*")):
+            if _is_reparse_link(path):
+                raise ValueError(f"cannot create snapshot: {lake.relative_posix_path(path)} is a symlink or junction")
+            if path.is_file() and path.suffix == ".parquet":
+                actual_files[lake.relative_posix_path(path)] = path
 
-    if not actual_files:
-        raise ValueError(f"cannot create snapshot: {layer_rel}/ contains no parquet files; run {build_command} first")
+    actual_hashes: dict[str, str] = {}
+    verified_paths: list[Path] = []
+    for rel_path, expected_sha256 in sorted(expected_hashes.items()):
+        file_path = actual_files.get(rel_path)
+        if file_path is None:
+            raise ValueError(f"cannot create snapshot: {rel_path} is missing from {layer_rel}/")
+        try:
+            actual_sha256 = compute_file_sha256(file_path)
+        except OSError as error:
+            raise ValueError(f"cannot create snapshot: {rel_path} cannot be read ({type(error).__name__})") from error
+        if expected_sha256 is not None and actual_sha256 != expected_sha256:
+            raise ValueError(f"cannot create snapshot: {rel_path} does not match {manifest_label}")
+        actual_hashes[rel_path] = actual_sha256
+        verified_paths.append(file_path)
+
+    untracked_files = sorted(actual_files.keys() - expected_hashes.keys())
+    if untracked_files:
+        raise ValueError(f"cannot create snapshot: untracked file(s) on disk: {', '.join(untracked_files)}")
+    return actual_hashes, verified_paths
+
+
+def _validate_published_layer_matches_state(
+    lake: LakeStore,
+    spec: _LayerSpec,
+    tables: dict[str, CoreTableRecord],
+) -> list[Path]:
+    layer_dir = lake.root_dir / spec.layer_path
+    manifest_rel = f"manifest/{spec.state_filename}"
+    if _is_reparse_link(layer_dir):
+        raise ValueError(f"cannot create snapshot: {spec.layer_path}/ is a symlink or junction")
+    if not layer_dir.is_dir():
+        raise ValueError(
+            f"cannot create snapshot: {spec.layer_path}/ directory is missing; run {spec.build_command} first"
+        )
+    if not tables:
+        raise ValueError(f"cannot create snapshot: {manifest_rel} records no {spec.layer_path} tables")
 
     root_table_names = {path.stem for path in layer_dir.glob("*.parquet") if path.is_file()}
     dir_table_names = {
@@ -1085,30 +1135,22 @@ def _validate_published_layer_matches_state(
         if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet"))
     }
     if colliding_names := sorted(root_table_names & dir_table_names):
-        raise ValueError(f"cannot create snapshot: colliding {layer_rel} table name(s): {', '.join(colliding_names)}")
+        raise ValueError(
+            f"cannot create snapshot: colliding {spec.layer_path} table name(s): {', '.join(colliding_names)}"
+        )
 
-    recorded_files: dict[str, str] = {}
+    expected_hashes: dict[str, str | None] = {}
     for table_name, table_record in sorted(tables.items()):
         if not table_record.files:
-            raise ValueError(f"cannot create snapshot: {layer_rel}/{table_name} has no files in {manifest_rel_path}")
-        recorded_files.update(table_record.files)
+            raise ValueError(f"cannot create snapshot: {spec.layer_path}/{table_name} has no files in {manifest_rel}")
+        expected_hashes.update(table_record.files)
+    if not expected_hashes:
+        raise ValueError(
+            f"cannot create snapshot: {spec.layer_path}/ contains no parquet files; run {spec.build_command} first"
+        )
 
-    for rel_path, expected_sha256 in sorted(recorded_files.items()):
-        file_path = actual_files.get(rel_path)
-        if file_path is None:
-            raise ValueError(f"cannot create snapshot: {rel_path} is missing from {layer_rel}/")
-        try:
-            actual_sha256 = compute_file_sha256(file_path)
-        except OSError as error:
-            raise ValueError(f"cannot create snapshot: {rel_path} cannot be read ({type(error).__name__})") from error
-        if actual_sha256 != expected_sha256:
-            raise ValueError(f"cannot create snapshot: {rel_path} does not match {manifest_rel_path}")
-
-    untracked_files = sorted(actual_files.keys() - recorded_files.keys())
-    if untracked_files:
-        raise ValueError(f"cannot create snapshot: untracked file(s) on disk: {', '.join(untracked_files)}")
-
-    return [actual_files[rel_path] for rel_path in sorted(actual_files)]
+    _, verified_paths = _scan_and_verify_parquet_layer(lake, layer_dir, expected_hashes, manifest_rel)
+    return verified_paths
 
 
 def _validate_snapshot_manifest(manifest_path: Path, snapshot_id: str) -> SnapshotRecord:
@@ -1130,52 +1172,14 @@ def snapshot_store(lake: LakeStore, snapshot_id: str) -> LakeStore:
     return LakeStore(snap_dir, read_only=True)
 
 
-def _validate_ingest_layer(
-    layer_dir: Path,
-    expected_hashes: dict[str, str | None],
-    lake: LakeStore,
-) -> tuple[dict[str, str], list[Path]]:
-    layer_rel = lake.relative_posix_path(layer_dir)
-    if _is_reparse_link(layer_dir):
-        raise ValueError(f"cannot create snapshot: {layer_rel}/ is a symlink or junction")
-    actual_files: dict[str, Path] = {}
-    if layer_dir.is_dir():
-        for path in sorted(layer_dir.rglob("*")):
-            rel_posix = lake.relative_posix_path(path)
-            if _is_reparse_link(path):
-                raise ValueError(f"cannot create snapshot: {rel_posix} is a symlink or junction")
-            if path.is_file() and path.suffix == ".parquet":
-                actual_files[rel_posix] = path
-
-    actual_hashes: dict[str, str] = {}
-    verified_paths: list[Path] = []
-    for rel_path, expected_sha256 in sorted(expected_hashes.items()):
-        file_path = actual_files.get(rel_path)
-        if file_path is None:
-            raise ValueError(f"cannot create snapshot: {rel_path} is missing from {layer_rel}/")
-        try:
-            actual_sha256 = compute_file_sha256(file_path)
-        except OSError as error:
-            raise ValueError(f"cannot create snapshot: {rel_path} cannot be read ({type(error).__name__})") from error
-        if expected_sha256 is not None and actual_sha256 != expected_sha256:
-            raise ValueError(f"cannot create snapshot: {rel_path} does not match manifest/ingest_manifest.json")
-        actual_hashes[rel_path] = actual_sha256
-        verified_paths.append(file_path)
-
-    untracked_files = sorted(actual_files.keys() - expected_hashes.keys())
-    if untracked_files:
-        raise ValueError(f"cannot create snapshot: untracked file(s) on disk: {', '.join(untracked_files)}")
-    return actual_hashes, verified_paths
-
-
 def _collect_bronze_market_watermarks(lake: LakeStore) -> dict[str, dict[str, object]]:
     """Summarize market stream watermarks and blob counts from spool SQLite and compacted partitions."""
     by_source: dict[str, dict[str, object]] = {}
 
     def _source_entry(source_name: str) -> dict[str, object]:
-        entry = by_source.get(source_name)
-        if entry is None:
-            entry = {
+        return by_source.setdefault(
+            source_name,
+            {
                 "latest_observation_utc": None,
                 "latest_cycle_utc": None,
                 "job_watermarks": {},
@@ -1184,31 +1188,30 @@ def _collect_bronze_market_watermarks(lake: LakeStore) -> dict[str, dict[str, ob
                 "compacted_blob_files": 0,
                 "known_blob_count": 0,
                 "spooled_blob_count": 0,
-            }
-            by_source[source_name] = entry
-        return entry
+            },
+        )
 
     if lake.markets_spool_db_path.is_file():
         connection = sqlite3.connect(str(lake.markets_spool_db_path), timeout=5.0)
         try:
             connection.execute("PRAGMA query_only = ON")
-            table_names = {
+            tables = {
                 row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
             }
-            if "spooled_observations" in table_names:
+            if "spooled_observations" in tables:
                 for source_name, latest_obs in connection.execute(
                     "SELECT source_name, MAX(captured_at_utc) FROM spooled_observations GROUP BY source_name"
                 ).fetchall():
                     if isinstance(source_name, str) and source_name:
                         _source_entry(source_name)["latest_observation_utc"] = latest_obs
-            if "spooled_cycles" in table_names:
+            if "spooled_cycles" in tables:
                 for source_name, latest_cycle in connection.execute(
                     "SELECT source_name, MAX(COALESCE(finished_at_utc, started_at_utc)) "
                     "FROM spooled_cycles GROUP BY source_name"
                 ).fetchall():
                     if isinstance(source_name, str) and source_name:
                         _source_entry(source_name)["latest_cycle_utc"] = latest_cycle
-            if "job_watermarks" in table_names:
+            if "job_watermarks" in tables:
                 for source_name, job_name, last_run, last_success, last_status in connection.execute(
                     "SELECT source_name, job_name, last_run_at_utc, last_success_at_utc, last_completeness_status "
                     "FROM job_watermarks ORDER BY source_name, job_name"
@@ -1221,7 +1224,7 @@ def _collect_bronze_market_watermarks(lake: LakeStore) -> dict[str, dict[str, ob
                             "last_success_at_utc": last_success,
                             "last_completeness_status": last_status,
                         }
-            if "known_blobs" in table_names:
+            if "known_blobs" in tables:
                 for source_name, total_blobs, uncompacted_blobs in connection.execute(
                     "SELECT source_name, COUNT(*), SUM(CASE WHEN compacted_at_utc IS NULL THEN 1 ELSE 0 END) "
                     "FROM known_blobs GROUP BY source_name"
@@ -1234,32 +1237,24 @@ def _collect_bronze_market_watermarks(lake: LakeStore) -> dict[str, dict[str, ob
             connection.close()
 
     if lake.markets_dir.is_dir():
-        compacted_hours_by_source: dict[str, set[str]] = {}
-        for table_dir in sorted(lake.markets_dir.iterdir()):
-            if not table_dir.is_dir() or table_dir.name.startswith("_"):
-                continue
-            for source_dir in sorted(table_dir.glob("source=*")):
-                if not source_dir.is_dir():
+        compacted_hours: dict[str, set[str]] = {}
+        for table_dir in sorted(p for p in lake.markets_dir.iterdir() if p.is_dir() and not p.name.startswith("_")):
+            for hr_dir in sorted(table_dir.glob("source=*/dt=*/hr=*")):
+                if not hr_dir.is_dir():
                     continue
-                source_name = source_dir.name.removeprefix("source=")
+                parquet_count = sum(1 for p in hr_dir.iterdir() if p.is_file() and p.suffix == ".parquet")
+                if not parquet_count:
+                    continue
+                source_name = hr_dir.parent.parent.name.removeprefix("source=")
                 if not source_name:
                     continue
-                for dt_dir in sorted(source_dir.glob("dt=*")):
-                    if not dt_dir.is_dir():
-                        continue
-                    dt_value = dt_dir.name.removeprefix("dt=")
-                    for hr_dir in sorted(dt_dir.glob("hr=*")):
-                        if not hr_dir.is_dir():
-                            continue
-                        parquet_files = [path for path in hr_dir.glob("*.parquet") if path.is_file()]
-                        if not parquet_files:
-                            continue
-                        hr_value = hr_dir.name.removeprefix("hr=")
-                        compacted_hours_by_source.setdefault(source_name, set()).add(f"{dt_value}T{hr_value}")
-                        if table_dir.name == "blobs":
-                            entry = _source_entry(source_name)
-                            entry["compacted_blob_files"] = int(entry["compacted_blob_files"]) + len(parquet_files)
-        for source_name, hours in compacted_hours_by_source.items():
+                dt_value = hr_dir.parent.name.removeprefix("dt=")
+                hr_value = hr_dir.name.removeprefix("hr=")
+                compacted_hours.setdefault(source_name, set()).add(f"{dt_value}T{hr_value}")
+                if table_dir.name == "blobs":
+                    entry = _source_entry(source_name)
+                    entry["compacted_blob_files"] = int(entry["compacted_blob_files"]) + parquet_count
+        for source_name, hours in compacted_hours.items():
             sorted_hours = sorted(hours)
             entry = _source_entry(source_name)
             entry["compacted_hours"] = sorted_hours
@@ -1268,37 +1263,31 @@ def _collect_bronze_market_watermarks(lake: LakeStore) -> dict[str, dict[str, ob
     return {source_name: by_source[source_name] for source_name in sorted(by_source)}
 
 
-def _collect_optional_snapshot_layer[T: _PublishedLayerState](
+def _collect_optional_snapshot_layer(
     lake: LakeStore,
-    layer_dir: Path,
-    load_state: Callable[[], T | None],
-    load_quality_report: Callable[[], QualityReport | None],
-    state_filename: str,
-    report_filename: str,
-    build_command: str,
+    layer_key: str,
     *,
     reject_untracked_without_state: bool = False,
     allow_raw_parquets_without_state: bool = False,
     missing_prerequisite_error: str | None = None,
-) -> tuple[T | None, list[Path], list[str], bool]:
-    layer_rel = lake.relative_posix_path(layer_dir)
+) -> tuple[_PublishedLayerState | None, list[Path], list[str], bool]:
+    spec = _LAYER_SPECS[layer_key]
+    layer_dir = lake.root_dir / spec.layer_path
     if _is_reparse_link(layer_dir):
-        raise ValueError(f"cannot create snapshot: {layer_rel}/ is a symlink or junction")
-    state = load_state()
+        raise ValueError(f"cannot create snapshot: {spec.layer_path}/ is a symlink or junction")
+    state = spec.load_state(lake)
     if state is not None:
         if missing_prerequisite_error is not None:
             raise ValueError(missing_prerequisite_error)
-        parquet_files = _validate_published_layer_matches_state(
-            lake, layer_dir, state.tables, f"manifest/{state_filename}", build_command
-        )
-        report = load_quality_report()
+        parquet_files = _validate_published_layer_matches_state(lake, spec, state.tables)
+        report = spec.load_report(lake)
         include_report = report is not None and report.run_id == state.run_id
-        manifest_names = [state_filename, *([report_filename] if include_report else [])]
+        manifest_names = [spec.state_filename, *([spec.report_filename] if include_report else [])]
         return state, parquet_files, manifest_names, include_report
     if reject_untracked_without_state and layer_dir.is_dir() and any(layer_dir.rglob("*.parquet")):
         raise ValueError(
-            f"cannot create snapshot: {layer_rel}/ holds files that manifest/{state_filename} does not record; "
-            f"run {build_command} first"
+            f"cannot create snapshot: {spec.layer_path}/ holds files that manifest/{spec.state_filename} does not "
+            f"record; run {spec.build_command} first"
         )
     if allow_raw_parquets_without_state and layer_dir.is_dir():
         parquet_files = []
@@ -1313,8 +1302,7 @@ def _collect_optional_snapshot_layer[T: _PublishedLayerState](
 
 def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None = None) -> SnapshotRecord:
     """Create a lean immutable consumer snapshot under `snapshots/<snapshot_id>/`."""
-    if lake.read_only:
-        raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
+    lake._require_writable()
     if name is not None:
         validate_snapshot_id(name)
     if not lake.root_dir.is_dir():
@@ -1322,81 +1310,47 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
 
     created_at = utc_now()
     with lake.acquire_lock("snapshot"):
-        active_locks = [
-            resource
-            for resource in (
-                "nflverse",
-                "silver_nfl",
-                "silver_markets",
-                "gold_features",
-                "gold_projections",
-                "gold_market_signals",
-            )
-            if lake.is_lock_held(resource)
-        ]
-        if active_locks:
+        lock_resources = ("nflverse", *(spec.lock_resource for spec in _LAYER_SPECS.values()))
+        if active_locks := [resource for resource in lock_resources if lake.is_lock_held(resource)]:
             raise LakeLocked(
                 "cannot create snapshot while a build/ingest lock is active or an interrupted publish backup exists "
                 f"(active locks: {', '.join(active_locks)})"
             )
-        existing_backups = [
-            backup_dir.name
-            for backup_dir in (
-                lake.silver_nfl_backup_dir,
-                lake.silver_markets_backup_dir,
-                lake.gold_features_backup_dir,
-                lake.gold_projections_backup_dir,
-                lake.gold_market_signals_backup_dir,
-            )
-            if backup_dir.exists()
-        ]
-        if existing_backups:
+        if existing_backups := [
+            spec.backup_name for spec in _LAYER_SPECS.values() if (lake.root_dir / spec.backup_name).exists()
+        ]:
             raise ValueError(
                 "cannot create snapshot while a build/ingest lock is active or an interrupted publish backup exists "
                 f"(backup directories: {', '.join(existing_backups)})"
             )
-        if _is_reparse_link(lake.snapshots_dir):
-            raise ValueError(f"{lake.snapshots_dir} is a symlink or junction")
-        for parent_dir, label in ((lake.silver_dir, "silver/"), (lake.gold_dir, "gold/")):
-            if _is_reparse_link(parent_dir):
-                raise ValueError(f"cannot create snapshot: {label} is a symlink or junction")
+        for path, label in (
+            (lake.snapshots_dir, str(lake.snapshots_dir)),
+            (lake.silver_dir, "cannot create snapshot: silver/"),
+            (lake.gold_dir, "cannot create snapshot: gold/"),
+        ):
+            if _is_reparse_link(path):
+                raise ValueError(f"{label} is a symlink or junction")
 
+        core_spec = _LAYER_SPECS["core"]
         core_state = lake.load_core_state()
         if core_state is None:
             raise ValueError("cannot create snapshot: manifest/core_state.json is missing; run silver build nfl first")
-        silver_nfl_parquet_files = _validate_published_layer_matches_state(
-            lake, lake.silver_nfl_dir, core_state.tables, "manifest/core_state.json", "silver build nfl"
-        )
+        silver_nfl_files = _validate_published_layer_matches_state(lake, core_spec, core_state.tables)
 
-        features_state, features_parquet_files, features_manifests, include_features_quality_report = (
-            _collect_optional_snapshot_layer(
-                lake,
-                lake.gold_features_dir,
-                lake.load_features_state,
-                lake.load_features_quality_report,
-                "features_state.json",
-                "features_quality_report.json",
-                "gold build features",
-                reject_untracked_without_state=True,
+        features_state, features_files, features_manifests, include_features_report = _collect_optional_snapshot_layer(
+            lake, "features", reject_untracked_without_state=True
+        )
+        assert features_state is None or isinstance(features_state, FeaturesState)
+        if features_state is not None and (stale := list_changed_core_inputs(lake, features_state)):
+            raise ValueError(
+                f"cannot create snapshot: gold/features/ is behind silver/nfl/ ({', '.join(stale)}); "
+                "run gold build features first"
             )
-        )
-        if features_state is not None:
-            stale_core_inputs = list_changed_core_inputs(lake, features_state)
-            if stale_core_inputs:
-                raise ValueError(
-                    f"cannot create snapshot: gold/features/ is behind silver/nfl/ ({', '.join(stale_core_inputs)}); "
-                    "run gold build features first"
-                )
 
-        projections_state, projections_parquet_files, projections_manifests, include_projections_quality_report = (
+        projections_state, projections_files, projections_manifests, include_projections_report = (
             _collect_optional_snapshot_layer(
                 lake,
-                lake.gold_projections_dir,
-                lake.load_projections_state,
-                lake.load_projections_quality_report,
-                "projections_state.json",
-                "projections_quality_report.json",
-                "gold build projections",
+                "projections",
                 reject_untracked_without_state=True,
                 missing_prerequisite_error=(
                     "cannot create snapshot: gold/projections/ is present without manifest/features_state.json; "
@@ -1406,36 +1360,19 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 ),
             )
         )
-        if projections_state is not None:
-            stale_features_inputs = list_changed_features_inputs(lake, projections_state)
-            if stale_features_inputs:
-                raise ValueError(
-                    f"cannot create snapshot: gold/projections/ is behind gold/features/ "
-                    f"({', '.join(stale_features_inputs)}); run gold build projections first"
-                )
+        assert projections_state is None or isinstance(projections_state, ProjectionsState)
+        if projections_state is not None and (stale := list_changed_features_inputs(lake, projections_state)):
+            raise ValueError(
+                f"cannot create snapshot: gold/projections/ is behind gold/features/ ({', '.join(stale)}); "
+                "run gold build projections first"
+            )
 
-        _, silver_markets_parquet_files, markets_manifests, _ = _collect_optional_snapshot_layer(
-            lake,
-            lake.silver_markets_dir,
-            lake.load_markets_silver_state,
-            lake.load_markets_quality_report,
-            "markets_silver_state.json",
-            "markets_quality_report.json",
-            "silver build markets",
-            allow_raw_parquets_without_state=True,
+        _, silver_markets_files, markets_manifests, _ = _collect_optional_snapshot_layer(
+            lake, "markets_silver", allow_raw_parquets_without_state=True
         )
-        _, gold_market_signals_parquet_files, signals_manifests, _ = _collect_optional_snapshot_layer(
-            lake,
-            lake.gold_market_signals_dir,
-            lake.load_market_signals_state,
-            lake.load_market_signals_quality_report,
-            "market_signals_state.json",
-            "market_signals_quality_report.json",
-            "gold build market-signals",
-        )
+        _, gold_market_signals_files, signals_manifests, _ = _collect_optional_snapshot_layer(lake, "market_signals")
 
-        ingest_manifest_path = lake.manifest_dir / "ingest_manifest.json"
-        if not ingest_manifest_path.is_file():
+        if not (lake.manifest_dir / "ingest_manifest.json").is_file():
             raise ValueError(
                 "cannot create snapshot: manifest/ingest_manifest.json is missing; run bronze ingest first"
             )
@@ -1446,16 +1383,19 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             clean_rel = lake.relative_posix_path(lake.clean_file_path(entry["dataset"], entry["filename"]))
             expected_clean[clean_rel] = entry["clean_sha256"]
             if entry["set_aside_rows"] or entry.get("set_aside_sha256"):
-                set_aside_rel = lake.relative_posix_path(lake.set_aside_file_path(entry["dataset"], entry["filename"]))
-                expected_set_aside[set_aside_rel] = entry.get("set_aside_sha256") or None
+                sa_rel = lake.relative_posix_path(lake.set_aside_file_path(entry["dataset"], entry["filename"]))
+                expected_set_aside[sa_rel] = entry.get("set_aside_sha256") or None
 
-        actual_clean_hashes, _ = _validate_ingest_layer(lake.clean_dir, expected_clean, lake)
-        actual_set_aside_hashes, _ = _validate_ingest_layer(lake.set_aside_dir, expected_set_aside, lake)
-        stale_clean_inputs = list_changed_files(actual_clean_hashes, core_state.clean_inputs)
-        if stale_clean_inputs:
+        actual_clean_hashes, _ = _scan_and_verify_parquet_layer(
+            lake, lake.clean_dir, expected_clean, "manifest/ingest_manifest.json"
+        )
+        actual_set_aside_hashes, _ = _scan_and_verify_parquet_layer(
+            lake, lake.set_aside_dir, expected_set_aside, "manifest/ingest_manifest.json"
+        )
+        if stale_clean := list_changed_files(actual_clean_hashes, core_state.clean_inputs):
             raise ValueError(
-                f"cannot create snapshot: silver/nfl/ is behind bronze/nflverse/clean/ "
-                f"({', '.join(stale_clean_inputs)}); run silver build nfl first"
+                f"cannot create snapshot: silver/nfl/ is behind bronze/nflverse/clean/ ({', '.join(stale_clean)}); "
+                "run silver build nfl first"
             )
         bronze_market_watermarks = _collect_bronze_market_watermarks(lake)
 
@@ -1467,38 +1407,41 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             if _snapshot_id_collides(lake, snapshot_id):
                 raise ValueError(f"snapshot {snapshot_id!r} already exists")
         else:
-            snapshot_id = ""
-            for _ in range(16):
-                candidate = f"snap_{created_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
-                if not _snapshot_id_collides(lake, candidate):
-                    snapshot_id = candidate
-                    break
+            snapshot_id = next(
+                (
+                    candidate
+                    for _ in range(16)
+                    if not _snapshot_id_collides(
+                        lake, candidate := f"snap_{created_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
+                    )
+                ),
+                "",
+            )
             if not snapshot_id:
                 raise ValueError("could not allocate a unique snapshot id")
 
         source_files: list[Path] = [
-            *silver_nfl_parquet_files,
-            *silver_markets_parquet_files,
-            *features_parquet_files,
-            *projections_parquet_files,
-            *gold_market_signals_parquet_files,
+            *silver_nfl_files,
+            *silver_markets_files,
+            *features_files,
+            *projections_files,
+            *gold_market_signals_files,
         ]
-        manifest_names_to_copy = [
+        manifest_names = [
             *_SNAPSHOT_MANIFEST_FILES,
             *markets_manifests,
             *features_manifests,
             *projections_manifests,
             *signals_manifests,
         ]
-        for manifest_name in manifest_names_to_copy:
+        for manifest_name in manifest_names:
             if manifest_name == "quality_report.json" and not include_quality_report:
                 continue
             manifest_path = lake.manifest_dir / manifest_name
             if manifest_path.is_file():
                 source_files.append(manifest_path)
 
-        snap_staging_id = f"snap_{created_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
-        staged_dir = lake.staging_dir / snap_staging_id
+        staged_dir = lake.staging_dir / f"snap_{created_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
         shutil.rmtree(staged_dir, ignore_errors=True)
         try:
             staged_dir.mkdir(parents=True, exist_ok=True)
@@ -1537,40 +1480,34 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 total_bytes=sum(entry.size_bytes for entry in entries),
                 files=entries,
             )
-            snapshot_manifest_path = staged_dir / "snapshot.json"
-            with open(snapshot_manifest_path, "w", encoding="utf-8") as file_handle:
-                file_handle.write(json.dumps(record.model_dump(), indent=1, sort_keys=True))
-                file_handle.flush()
-                os.fsync(file_handle.fileno())
+            write_json_atomic(staged_dir / "snapshot.json", record.model_dump())
             lake.snapshots_dir.mkdir(parents=True, exist_ok=True)
             replace_with_retry(staged_dir, lake.snapshots_dir / snapshot_id)
         finally:
             shutil.rmtree(staged_dir, ignore_errors=True)
-    for missing, report_label, report_file, run_label, run_id in (
-        (not include_quality_report, "quality report", "quality_report.json", "silver/nfl", core_state.run_id),
+    for missing, label, spec, state in (
+        (not include_quality_report, "quality report", core_spec, core_state),
         (
-            features_state is not None and not include_features_quality_report,
+            features_state is not None and not include_features_report,
             "features quality report",
-            "features_quality_report.json",
-            "features",
-            features_state.run_id if features_state is not None else "",
+            _LAYER_SPECS["features"],
+            features_state,
         ),
         (
-            projections_state is not None and not include_projections_quality_report,
+            projections_state is not None and not include_projections_report,
             "projections quality report",
-            "projections_quality_report.json",
-            "projections",
-            projections_state.run_id if projections_state is not None else "",
+            _LAYER_SPECS["projections"],
+            projections_state,
         ),
     ):
-        if missing:
+        if missing and state is not None:
             logger.warning(
                 "snapshot %s holds no %s: manifest/%s is not the one %s run %s wrote",
                 snapshot_id,
-                report_label,
-                report_file,
-                run_label,
-                run_id,
+                label,
+                spec.report_filename,
+                spec.layer_path if spec.layer_path == "silver/nfl" else spec.layer_path.split("/")[-1],
+                state.run_id,
             )
     return record
 
@@ -1599,31 +1536,20 @@ def list_snapshots(lake: LakeStore) -> SnapshotListing:
 def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
     """Verify `snapshots/<snapshot_id>/` against its `snapshot.json` manifest and checksums."""
     validate_snapshot_id(snapshot_id)
+
+    def _invalid(message: str) -> SnapshotVerification:
+        return SnapshotVerification(snapshot_id=snapshot_id, valid=False, checked_file_count=0, errors=[message])
+
     snap_dir = _exact_snapshot_dir(lake, snapshot_id)
     if snap_dir is None:
-        return SnapshotVerification(
-            snapshot_id=snapshot_id,
-            valid=False,
-            checked_file_count=0,
-            errors=[f"snapshot {snapshot_id!r} does not exist"],
-        )
+        return _invalid(f"snapshot {snapshot_id!r} does not exist")
     manifest_path = snap_dir / "snapshot.json"
     if not manifest_path.is_file():
-        return SnapshotVerification(
-            snapshot_id=snapshot_id,
-            valid=False,
-            checked_file_count=0,
-            errors=[f"snapshot {snapshot_id!r} is missing snapshot.json"],
-        )
+        return _invalid(f"snapshot {snapshot_id!r} is missing snapshot.json")
     try:
         record = SnapshotRecord.model_validate_json(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        return SnapshotVerification(
-            snapshot_id=snapshot_id,
-            valid=False,
-            checked_file_count=0,
-            errors=[f"snapshot {snapshot_id!r} has corrupt snapshot.json: {error}"],
-        )
+        return _invalid(f"snapshot {snapshot_id!r} has corrupt snapshot.json: {error}")
 
     errors: list[str] = []
     if record.snapshot_id != snapshot_id:

@@ -129,6 +129,10 @@ def normalize_franchise_code_sql(column_expr: str) -> str:
     )
 
 
+_OL_POSITIONS = "('C', 'G', 'T', 'OL', 'OT', 'OG')"
+_DEF_POSITIONS = "('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')"
+
+
 def fumble_recovery_touchdowns_sql(clean_dir: Path) -> str:
     """SQL for one row per touchdown scored on a pass or run play by the player who recovered a fumble.
 
@@ -218,13 +222,10 @@ def snap_counts_with_player_sql(clean_dir: Path, core_dir: Path) -> str:
                                  )
                                  AND NOT (
                                      listing.season >= {STRICT_MIN_SEASON}
-                                     AND listing.position IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
-                                     AND p.career_position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
-                                 )
-                                 AND NOT (
-                                     listing.season >= {STRICT_MIN_SEASON}
-                                     AND listing.position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
-                                     AND p.career_position IN ('C', 'G', 'T', 'OL', 'OT', 'OG')
+                                     AND (
+                                         (listing.position IN {_OL_POSITIONS} AND p.career_position IN {_DEF_POSITIONS})
+                                         OR (listing.position IN {_DEF_POSITIONS} AND p.career_position IN {_OL_POSITIONS})
+                                     )
                                  )
                                  AND (
                                      EXISTS (

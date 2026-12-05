@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import polars as pl
+from conftest import spool_observation
 
 from nfl_lake.bronze.streams.compact import compact_market_spool
 from nfl_lake.bronze.streams.spool import StreamSpool
@@ -136,39 +136,6 @@ def polymarket_event(
             "markets": [mkt],
         }
     ]
-
-
-def spool_observation(
-    spool: StreamSpool,
-    cid: str,
-    src: str,
-    ep: str,
-    payload: object,
-    ts: datetime,
-    job: str = "snapshot",
-    url: str = "",
-    items: int = 1,
-) -> None:
-    raw = json.dumps(payload).encode("utf-8")
-    blob = spool.write_blob_if_new(raw, source_name=src, endpoint_name=ep, first_seen_utc=ts)
-    spool.record_observation(
-        cycle_id=cid,
-        source_name=src,
-        endpoint_name=ep,
-        job_name=job,
-        request_url=url or f"https://example.invalid/{src}/{ep}",
-        request_key=f"{src}_{ep}_{cid}",
-        captured_at_utc=ts,
-        http_status=200,
-        not_modified=False,
-        payload_sha256=blob.payload_sha256,
-        previous_sha256=None,
-        wire_bytes=len(raw),
-        raw_byte_length=len(raw),
-        elapsed_ms=5.0,
-        completeness_status="complete",
-        item_count=items,
-    )
 
 
 def _sample_bovada_payload() -> list[dict]:

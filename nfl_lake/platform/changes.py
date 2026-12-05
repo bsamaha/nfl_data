@@ -70,7 +70,6 @@ class TableChange:
 
 
 def _add_new(known: list[str], found: Iterable[str]) -> None:
-    """A table in several files has one list for all of them, with each entry once."""
     known.extend(entry for entry in found if entry not in known)
 
 
@@ -81,6 +80,15 @@ def _count_rows(connection: duckdb.DuckDBPyConnection, parquet_path: Path) -> in
 def _column_types(connection: duckdb.DuckDBPyConnection, parquet_path: Path) -> dict[str, str]:
     described = connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{sql_path(parquet_path)}')").fetchall()
     return {column_name: column_type for column_name, column_type, *_ in described}
+
+
+def _same_bytes(first: Path, second: Path) -> bool:
+    try:
+        return first.stat().st_size == second.stat().st_size and compute_file_sha256(first) == compute_file_sha256(
+            second
+        )
+    except OSError:
+        return False
 
 
 def compare_table(
@@ -102,26 +110,20 @@ def compare_table(
     staged_by_name = {path.name: path for path in staged_files}
     key_list = ", ".join(f'"{column_name}"' for column_name in key_columns)
     changed_columns: dict[str, int] = {}
+
     for file_name in sorted(published_by_name.keys() | staged_by_name.keys()):
         published_path, staged_path = published_by_name.get(file_name), staged_by_name.get(file_name)
         if published_path is None or staged_path is None:
+            row_count = _count_rows(connection, staged_path or published_path)
             if staged_path is not None:
-                row_count = _count_rows(connection, staged_path)
                 change.rows_after += row_count
                 change.added_rows += row_count
             else:
-                row_count = _count_rows(connection, published_path)
                 change.rows_before += row_count
                 change.removed_rows += row_count
             continue
 
-        try:
-            same_bytes = published_path.stat().st_size == staged_path.stat().st_size and compute_file_sha256(
-                published_path
-            ) == compute_file_sha256(staged_path)
-        except OSError:
-            same_bytes = False
-        if same_bytes:
+        if _same_bytes(published_path, staged_path):
             row_count = _count_rows(connection, staged_path)
             change.rows_before += row_count
             change.rows_after += row_count
@@ -131,32 +133,23 @@ def compare_table(
             _column_types(connection, published_path),
             _column_types(connection, staged_path),
         )
-        shared_columns = [column_name for column_name in staged_types if column_name in published_types]
-        retyped_columns = [
-            column_name for column_name in shared_columns if published_types[column_name] != staged_types[column_name]
-        ]
+        shared_columns = [col for col in staged_types if col in published_types]
+        retyped_columns = [col for col in shared_columns if published_types[col] != staged_types[col]]
         _add_new(change.added_columns, (name for name in staged_types if name not in published_types))
         _add_new(change.removed_columns, (name for name in published_types if name not in staged_types))
-        _add_new(
-            change.retyped_columns,
-            (f"{name} {published_types[name]} -> {staged_types[name]}" for name in retyped_columns),
-        )
+        _add_new(change.retyped_columns, (f"{n} {published_types[n]} -> {staged_types[n]}" for n in retyped_columns))
         # A column whose type changed is read in its new type on both sides. The same value in another type has
         # another hash, and a value the new type cannot hold reads as empty, which counts as a change.
         published_values = ", ".join(
-            f'TRY_CAST("{column_name}" AS {staged_types[column_name]}) AS "{column_name}"'
-            if column_name in retyped_columns
-            else f'"{column_name}"'
-            for column_name in shared_columns
+            f'TRY_CAST("{col}" AS {staged_types[col]}) AS "{col}"' if col in retyped_columns else f'"{col}"'
+            for col in shared_columns
         )
         published_rows = f"(SELECT {published_values} FROM read_parquet('{sql_path(published_path)}'))"
         staged_rows = f"read_parquet('{sql_path(staged_path)}')"
-        value_columns = [column_name for column_name in shared_columns if column_name not in key_columns]
-        float_columns = [column_name for column_name in value_columns if staged_types[column_name] in _FLOAT_TYPES]
-        hashed_list = ", ".join(
-            f'"{column_name}"' for column_name in shared_columns if column_name not in float_columns
-        )
-        float_list = "".join(f', "{column_name}"' for column_name in float_columns)
+        value_columns = [col for col in shared_columns if col not in key_columns]
+        float_columns = [col for col in value_columns if staged_types[col] in _FLOAT_TYPES]
+        hashed_list = ", ".join(f'"{col}"' for col in shared_columns if col not in float_columns)
+        float_list = "".join(f', "{col}"' for col in float_columns)
         row_hashes = f"""
             WITH published AS (
                 SELECT {key_list}, hash({hashed_list}) AS row_hash{float_list}, true AS present FROM {published_rows}
@@ -168,10 +161,7 @@ def compare_table(
         row_differs = " OR ".join(
             [
                 "published.row_hash != staged.row_hash",
-                *(
-                    floats_differ_sql(f'published."{column_name}"', f'staged."{column_name}"', float_tolerance)
-                    for column_name in float_columns
-                ),
+                *(floats_differ_sql(f'published."{col}"', f'staged."{col}"', float_tolerance) for col in float_columns),
             ]
         )
         rows_before, rows_after, added_rows, removed_rows, changed_rows = connection.sql(
@@ -188,25 +178,18 @@ def compare_table(
         change.removed_rows += removed_rows
         change.changed_rows += changed_rows
         if changed_rows and value_columns:
-            column_differs: list[str] = []
-            for column_name in value_columns:
-                old_value, new_value = f'old."{column_name}"', f'new."{column_name}"'
-                column_differs.append(
-                    floats_differ_sql(old_value, new_value, float_tolerance)
-                    if column_name in float_columns
-                    else f"{old_value} IS DISTINCT FROM {new_value}"
-                )
-            differing = ", ".join(f"count(*) FILTER (WHERE {condition})" for condition in column_differs)
+            column_differs = [
+                floats_differ_sql(f'old."{col}"', f'new."{col}"', float_tolerance)
+                if col in float_columns
+                else f'old."{col}" IS DISTINCT FROM new."{col}"'
+                for col in value_columns
+            ]
+            differing = ", ".join(f"count(*) FILTER (WHERE {cond})" for cond in column_differs)
             differing_counts = connection.sql(
                 f"""{row_hashes},
-                changed AS (
-                    SELECT {key_list} FROM published JOIN staged USING ({key_list})
-                    WHERE {row_differs}
-                )
+                changed AS (SELECT {key_list} FROM published JOIN staged USING ({key_list}) WHERE {row_differs})
                 SELECT {differing}
-                FROM changed
-                JOIN {published_rows} old USING ({key_list})
-                JOIN {staged_rows} new USING ({key_list})"""
+                FROM changed JOIN {published_rows} old USING ({key_list}) JOIN {staged_rows} new USING ({key_list})"""
             ).fetchall()[0]
             for column_name, differing_rows in zip(value_columns, differing_counts, strict=True):
                 if differing_rows:
@@ -220,10 +203,11 @@ def format_table_change(change: TableChange, column_limit: int = 6) -> str:
     name_prefix = f"{change.table_name:<25} "
     if change.not_compared:
         return f"{name_prefix}could not be compared: {change.not_compared}"
-    if change.rows_before == change.rows_after:
-        row_counts = f"{change.rows_after:,} rows"
-    else:
-        row_counts = f"{change.rows_before:,} -> {change.rows_after:,} rows"
+    row_counts = (
+        f"{change.rows_after:,} rows"
+        if change.rows_before == change.rows_after
+        else f"{change.rows_before:,} -> {change.rows_after:,} rows"
+    )
     if change.unchanged:
         return f"{name_prefix}{row_counts}: no change"
     details: list[str] = []
@@ -232,16 +216,15 @@ def format_table_change(change: TableChange, column_limit: int = 6) -> str:
     if change.removed_rows:
         details.append(f"{change.removed_rows:,} removed")
     if change.changed_rows:
-        columns = [
-            f"{column_name} {count:,}" for column_name, count in list(change.changed_columns.items())[:column_limit]
-        ]
+        columns = [f"{col} {count:,}" for col, count in list(change.changed_columns.items())[:column_limit]]
         if len(change.changed_columns) > column_limit:
             columns.append(f"and {len(change.changed_columns) - column_limit} more columns")
         details.append(f"{change.changed_rows:,} changed ({', '.join(columns)})")
-    if change.added_columns:
-        details.append(f"new column(s) {', '.join(change.added_columns)}")
-    if change.removed_columns:
-        details.append(f"dropped column(s) {', '.join(change.removed_columns)}")
-    if change.retyped_columns:
-        details.append(f"retyped {', '.join(change.retyped_columns)}")
+    for label, cols in (
+        ("new column(s)", change.added_columns),
+        ("dropped column(s)", change.removed_columns),
+        ("retyped", change.retyped_columns),
+    ):
+        if cols:
+            details.append(f"{label} {', '.join(cols)}")
     return f"{name_prefix}{row_counts}: {'; '.join(details)}"

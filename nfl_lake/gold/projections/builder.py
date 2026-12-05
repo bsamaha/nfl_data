@@ -31,7 +31,7 @@ import duckdb
 import numpy as np
 import polars as pl
 
-from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql, format_table_change
+from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
 from nfl_lake.platform.draftkings import DEFAULT_DRAFTKINGS_PATH
 from nfl_lake.platform.sql import open_utc_duckdb, quote_name, sql_path
 from nfl_lake.platform.store import (
@@ -46,19 +46,15 @@ from nfl_lake.platform.store import (
     recovery_restores_recorded_projections,
     utc_now,
 )
-from nfl_lake.silver.nfl.checks import DataCheck, format_check_outcome, run_checks
+from nfl_lake.silver.nfl.checks import DataCheck, parquet_column_types
 from nfl_lake.silver.nfl.core import (
     BuildFailed,
     BuildSummary,
     TableSpec,
-    assemble_quality_report,
-    compare_with_published,
+    finalize_layer_build,
     find_layer_damage,
-    profile_tables,
-    publish_staged_tables,
-    record_tables,
-    verify_layer_files,
-    verify_layer_rows,
+    layer_needs_rebuild,
+    verify_layer_tables,
 )
 
 logger = logging.getLogger("nfl_lake")
@@ -130,6 +126,27 @@ _STAGE2_COMMON_COLUMNS = (
     "seasons_since_rookie",
 )
 
+_RECEIVER_EXTRA = (
+    "targets_ewma",
+    "targets_l8",
+    "receiving_target_share_ewma",
+    "receiving_target_share_l8",
+    "receptions_ewma",
+    "receiving_yards_ewma",
+    "receiving_tds_ewma",
+    "catch_rate_l8",
+    "yards_per_target_l8",
+    "air_yards_share_ewma",
+    "weighted_opportunity_rating_ewma",
+    "weighted_opportunity_rating_l8",
+    "receiving_epa_per_target_l8",
+    "hit_100_receiving_yards_rate_l16",
+    "opponent_def_same_position_targets_allowed_per_game_l8",
+    "ngs_receiving_separation_yards_l8",
+    "ngs_yards_after_catch_over_expected_l8",
+    "pfr_receiving_drop_rate_l8",
+)
+
 _STAGE2_EXTRA_BY_POSITION = {
     "QB": (
         "pass_attempts_ewma",
@@ -169,46 +186,8 @@ _STAGE2_EXTRA_BY_POSITION = {
         "ngs_rushing_yards_over_expected_per_carry_l8",
         "pfr_rushing_yards_after_contact_per_carry_l8",
     ),
-    "WR": (
-        "targets_ewma",
-        "targets_l8",
-        "receiving_target_share_ewma",
-        "receiving_target_share_l8",
-        "receptions_ewma",
-        "receiving_yards_ewma",
-        "receiving_tds_ewma",
-        "catch_rate_l8",
-        "yards_per_target_l8",
-        "air_yards_share_ewma",
-        "weighted_opportunity_rating_ewma",
-        "weighted_opportunity_rating_l8",
-        "receiving_epa_per_target_l8",
-        "hit_100_receiving_yards_rate_l16",
-        "opponent_def_same_position_targets_allowed_per_game_l8",
-        "ngs_receiving_separation_yards_l8",
-        "ngs_yards_after_catch_over_expected_l8",
-        "pfr_receiving_drop_rate_l8",
-    ),
-    "TE": (
-        "targets_ewma",
-        "targets_l8",
-        "receiving_target_share_ewma",
-        "receiving_target_share_l8",
-        "receptions_ewma",
-        "receiving_yards_ewma",
-        "receiving_tds_ewma",
-        "catch_rate_l8",
-        "yards_per_target_l8",
-        "air_yards_share_ewma",
-        "weighted_opportunity_rating_ewma",
-        "weighted_opportunity_rating_l8",
-        "receiving_epa_per_target_l8",
-        "hit_100_receiving_yards_rate_l16",
-        "opponent_def_same_position_targets_allowed_per_game_l8",
-        "ngs_receiving_separation_yards_l8",
-        "ngs_yards_after_catch_over_expected_l8",
-        "pfr_receiving_drop_rate_l8",
-    ),
+    "WR": _RECEIVER_EXTRA,
+    "TE": _RECEIVER_EXTRA,
 }
 
 _DST_RAW_COLUMNS = (
@@ -347,6 +326,28 @@ def _mean_from_cum(cum_valid: np.ndarray, cum_sum: np.ndarray, end: int) -> np.n
     return np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
 
 
+def _standardize_design(
+    X: np.ndarray, *, weights: np.ndarray | None = None, std_floor: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n, p = X.shape
+    Xd = np.empty((n, p + 1), dtype=np.float64)
+    Xd[:, 0] = 1.0
+    if weights is None:
+        mean = X.mean(axis=0)
+        std = X.std(axis=0)
+        std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
+        np.subtract(X, mean, out=Xd[:, 1:])
+        np.divide(Xd[:, 1:], std, out=Xd[:, 1:])
+    else:
+        sw = float(weights.sum())
+        mean = (weights @ X) / sw
+        diff = X - mean
+        std = np.sqrt((weights @ (diff * diff)) / sw)
+        std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
+        np.divide(diff, std, out=Xd[:, 1:])
+    return Xd, mean, std
+
+
 def _fit_logistic_ridge(
     X: np.ndarray,
     y: np.ndarray,
@@ -356,14 +357,8 @@ def _fit_logistic_ridge(
     max_iter: int = 25,
     std_floor: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    n, p = X.shape
-    mean = X.mean(axis=0)
-    std = X.std(axis=0)
-    std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
-    Xd = np.empty((n, p + 1), dtype=np.float64)
-    Xd[:, 0] = 1.0
-    np.subtract(X, mean, out=Xd[:, 1:])
-    np.divide(Xd[:, 1:], std, out=Xd[:, 1:])
+    p = X.shape[1]
+    Xd, mean, std = _standardize_design(X, std_floor=std_floor)
 
     reg = np.full(p + 1, l2, dtype=np.float64)
     reg[0] = 1e-6
@@ -414,24 +409,12 @@ def _fit_ridge(
     weights: np.ndarray | None = None,
     std_floor: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    n, p = X.shape
-    Xd = np.empty((n, p + 1), dtype=np.float64)
-    Xd[:, 0] = 1.0
+    p = X.shape[1]
+    Xd, mean, std = _standardize_design(X, weights=weights, std_floor=std_floor)
     if weights is None:
-        mean = X.mean(axis=0)
-        std = X.std(axis=0)
-        std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
-        np.subtract(X, mean, out=Xd[:, 1:])
-        np.divide(Xd[:, 1:], std, out=Xd[:, 1:])
         xtx = Xd.T @ Xd
         xty = Xd.T @ y
     else:
-        sw = float(weights.sum())
-        mean = (weights @ X) / sw
-        diff = X - mean
-        std = np.sqrt((weights @ (diff * diff)) / sw)
-        std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
-        np.divide(diff, std, out=Xd[:, 1:])
         xtx = (Xd.T * weights) @ Xd
         xty = Xd.T @ (weights * y)
     reg = np.full(p + 1, l2, dtype=np.float64)
@@ -875,40 +858,38 @@ def run_walk_forward_projection_model(
             "projection_run_id": pl.Series([projection_run_id] * len(t_out_idx), dtype=pl.String),
             "model_id": pl.Series([model_id] * len(t_out_idx), dtype=pl.String),
             "projection_as_of_utc": pl.Series([t_as_of_dt[int(i)] for i in t_out_idx], dtype=pl.Datetime("us", "UTC")),
-            "game_id": team_sub["game_id"].cast(pl.String),
-            "team": team_sub["team"].cast(pl.String),
-            "opponent": team_sub["opponent"].cast(pl.String),
-            "season": team_sub["season"].cast(pl.Int32),
-            "week": team_sub["week"].cast(pl.Int32),
-            "game_type": team_sub["game_type"].cast(pl.String),
-            "kickoff_utc": team_sub["kickoff_utc"].cast(pl.Datetime("us", "UTC")),
+            **{
+                col: team_sub[col].cast(dtype)
+                for col, dtype in (
+                    ("game_id", pl.String),
+                    ("team", pl.String),
+                    ("opponent", pl.String),
+                    ("season", pl.Int32),
+                    ("week", pl.Int32),
+                    ("game_type", pl.String),
+                    ("kickoff_utc", pl.Datetime("us", "UTC")),
+                )
+            },
             "pool_entity_type": pl.Series(["DST"] * len(t_out_idx), dtype=pl.String),
-            "team_implied_total": team_sub["team_implied_total"].cast(pl.Float64),
-            "opponent_implied_total": team_sub["opponent_implied_total"].cast(pl.Float64),
-            "favored_by": team_sub["favored_by"].cast(pl.Float64),
-            "total_line": team_sub["total_line"].cast(pl.Float64),
+            **{
+                col: team_sub[col].cast(pl.Float64)
+                for col in ("team_implied_total", "opponent_implied_total", "favored_by", "total_line")
+            },
             "implied_team_skill_draftkings_points": pl.Series(
                 _normalize_zero(team_implied_skill[t_out_idx]), dtype=pl.Float64, nan_to_null=True
             ),
-            "projected_team_skill_draftkings_points": pl.Series(
-                _normalize_zero(team_proj_skill[t_out_idx]), dtype=pl.Float64
-            ),
-            "projected_team_reconciliation_factor": pl.Series(
-                _normalize_zero(team_rec_factor[t_out_idx]), dtype=pl.Float64
-            ),
-            "projected_draftkings_dst_points": pl.Series(_normalize_zero(pred_dst[t_out_idx]), dtype=pl.Float64),
-            "projected_draftkings_dst_points_p50": pl.Series(
-                _normalize_zero(pred_dst_p50[t_out_idx]), dtype=pl.Float64
-            ),
-            "projected_draftkings_dst_points_p75": pl.Series(
-                _normalize_zero(pred_dst_p75[t_out_idx]), dtype=pl.Float64
-            ),
-            "projected_draftkings_dst_points_p90": pl.Series(
-                _normalize_zero(pred_dst_p90[t_out_idx]), dtype=pl.Float64
-            ),
-            "projected_draftkings_dst_points_standard_deviation": pl.Series(
-                _normalize_zero(pred_dst_sd[t_out_idx]), dtype=pl.Float64
-            ),
+            **{
+                col: pl.Series(_normalize_zero(arr[t_out_idx]), dtype=pl.Float64)
+                for col, arr in (
+                    ("projected_team_skill_draftkings_points", team_proj_skill),
+                    ("projected_team_reconciliation_factor", team_rec_factor),
+                    ("projected_draftkings_dst_points", pred_dst),
+                    ("projected_draftkings_dst_points_p50", pred_dst_p50),
+                    ("projected_draftkings_dst_points_p75", pred_dst_p75),
+                    ("projected_draftkings_dst_points_p90", pred_dst_p90),
+                    ("projected_draftkings_dst_points_standard_deviation", pred_dst_sd),
+                )
+            },
         }
     ).sort(["game_id", "team"])
 
@@ -918,42 +899,45 @@ def run_walk_forward_projection_model(
             "projection_run_id": pl.Series([projection_run_id] * len(p_out_idx), dtype=pl.String),
             "model_id": pl.Series([model_id] * len(p_out_idx), dtype=pl.String),
             "projection_as_of_utc": pl.Series([p_as_of_dt[int(i)] for i in p_out_idx], dtype=pl.Datetime("us", "UTC")),
-            "game_id": player_sub["game_id"].cast(pl.String),
-            "gsis_id": player_sub["gsis_id"].cast(pl.String),
-            "full_name": player_sub["full_name"].cast(pl.String),
-            "season": player_sub["season"].cast(pl.Int32),
-            "week": player_sub["week"].cast(pl.Int32),
-            "game_type": player_sub["game_type"].cast(pl.String),
-            "kickoff_utc": player_sub["kickoff_utc"].cast(pl.Datetime("us", "UTC")),
-            "team": player_sub["team"].cast(pl.String),
-            "opponent": player_sub["opponent"].cast(pl.String),
-            "classic_position": player_sub["classic_position"].cast(pl.String),
+            **{
+                col: player_sub[col].cast(dtype)
+                for col, dtype in (
+                    ("game_id", pl.String),
+                    ("gsis_id", pl.String),
+                    ("full_name", pl.String),
+                    ("season", pl.Int32),
+                    ("week", pl.Int32),
+                    ("game_type", pl.String),
+                    ("kickoff_utc", pl.Datetime("us", "UTC")),
+                    ("team", pl.String),
+                    ("opponent", pl.String),
+                    ("classic_position", pl.String),
+                )
+            },
             "pool_entity_type": pl.Series(["PLAYER"] * len(p_out_idx), dtype=pl.String),
-            "on_active_roster": player_sub["on_active_roster"].cast(pl.Boolean),
-            "report_status": player_sub["report_status"].cast(pl.String),
-            "is_listed_starter": player_sub["is_listed_starter"].cast(pl.Boolean),
-            "is_projected_starting_qb": player_sub["is_projected_starting_qb"].cast(pl.Boolean),
-            "team_implied_total": player_sub["team_implied_total"].cast(pl.Float64),
-            "projected_plays_offense_probability": pl.Series(_normalize_zero(pred_p_play[p_out_idx]), dtype=pl.Float64),
-            "projected_draftkings_offense_points_if_plays": pl.Series(
-                _normalize_zero(pred_cond[p_out_idx]), dtype=pl.Float64
-            ),
-            "projected_team_reconciliation_factor": pl.Series(
-                _normalize_zero(pred_rec_factor[p_out_idx]), dtype=pl.Float64
-            ),
-            "projected_draftkings_offense_points": pl.Series(_normalize_zero(pred_pts[p_out_idx]), dtype=pl.Float64),
-            "projected_draftkings_offense_points_p50": pl.Series(
-                _normalize_zero(pred_p50[p_out_idx]), dtype=pl.Float64
-            ),
-            "projected_draftkings_offense_points_p75": pl.Series(
-                _normalize_zero(pred_p75[p_out_idx]), dtype=pl.Float64
-            ),
-            "projected_draftkings_offense_points_p90": pl.Series(
-                _normalize_zero(pred_p90[p_out_idx]), dtype=pl.Float64
-            ),
-            "projected_draftkings_offense_points_standard_deviation": pl.Series(
-                _normalize_zero(pred_sd[p_out_idx]), dtype=pl.Float64
-            ),
+            **{
+                col: player_sub[col].cast(dtype)
+                for col, dtype in (
+                    ("on_active_roster", pl.Boolean),
+                    ("report_status", pl.String),
+                    ("is_listed_starter", pl.Boolean),
+                    ("is_projected_starting_qb", pl.Boolean),
+                    ("team_implied_total", pl.Float64),
+                )
+            },
+            **{
+                col: pl.Series(_normalize_zero(arr[p_out_idx]), dtype=pl.Float64)
+                for col, arr in (
+                    ("projected_plays_offense_probability", pred_p_play),
+                    ("projected_draftkings_offense_points_if_plays", pred_cond),
+                    ("projected_team_reconciliation_factor", pred_rec_factor),
+                    ("projected_draftkings_offense_points", pred_pts),
+                    ("projected_draftkings_offense_points_p50", pred_p50),
+                    ("projected_draftkings_offense_points_p75", pred_p75),
+                    ("projected_draftkings_offense_points_p90", pred_p90),
+                    ("projected_draftkings_offense_points_standard_deviation", pred_sd),
+                )
+            },
         }
     ).sort(["game_id", "gsis_id"])
 
@@ -1010,39 +994,25 @@ def _deterministic_projection_run_id(
     return f"proj_{digest.hexdigest()[:16]}"
 
 
+_FEATURE_INPUT_SPECS: tuple[TableSpec, ...] = tuple(
+    TableSpec(name=table_name, key_columns=(), build=_noop_table_builder, null_rate_columns=())
+    for table_name in _FEATURES_TABLES_READ
+)
+
+
 def _find_features_input_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
-    if after_recovery and recovery_restores_recorded_features(lake):
-        return None
-    if not lake.gold_features_dir.exists() and lake.gold_features_backup_dir.exists():
-        return "an interrupted gold/features swap needs recovery"
-    try:
-        features_state = lake.load_features_state()
-    except ValueError:
-        return "manifest/features_state.json is damaged"
-    if features_state is None:
-        if lake.gold_features_dir.exists() and any(lake.gold_features_dir.rglob("*.parquet")):
-            return "gold/features/ holds files not recorded in manifest/features_state.json"
-        return None
-    expected_root_files = {
-        lake.relative_posix_path(lake.gold_features_dir / f"{table_name}.parquet")
-        for table_name in _FEATURES_TABLES_READ
-    }
-    if lake.gold_features_dir.exists():
-        for root_parquet in sorted(lake.gold_features_dir.glob("*.parquet")):
-            if lake.relative_posix_path(root_parquet) not in expected_root_files:
-                return f"untracked file gold/features/{root_parquet.name}"
-    for table_name in _FEATURES_TABLES_READ:
-        record = features_state.tables.get(table_name)
-        if record is None or not record.files:
-            return f"gold/features/{table_name} is missing from features_state.json"
-        for rel_path, expected_sha in sorted(record.files.items()):
-            try:
-                actual_sha = compute_file_sha256(lake.root_dir / rel_path)
-            except OSError:
-                return f"{rel_path} is missing or unreadable"
-            if actual_sha != expected_sha:
-                return f"{rel_path} does not match its recorded checksum"
-    return None
+    return find_layer_damage(
+        lake,
+        _FEATURE_INPUT_SPECS,
+        lake.gold_features_dir,
+        lake.gold_features_backup_dir,
+        lake.load_features_state,
+        layer_label="gold/features",
+        state_filename="features_state.json",
+        require_state_if_files_exist=True,
+        after_recovery=after_recovery,
+        recovery_restores=recovery_restores_recorded_features,
+    )
 
 
 def _hash_features_inputs(lake: LakeStore) -> dict[str, str]:
@@ -1060,11 +1030,6 @@ def _hash_features_inputs(lake: LakeStore) -> dict[str, str]:
             )
         inputs[lake.relative_posix_path(path)] = compute_file_sha256(path)
     return inputs
-
-
-def _parquet_column_types(connection: duckdb.DuckDBPyConnection, parquet_path: str) -> dict[str, str]:
-    rows = connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{parquet_path}')").fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
 
 
 def _nonfinite_float_sql(table_name: str, parquet_path: str, column_types: dict[str, str]) -> str:
@@ -1107,27 +1072,20 @@ def _rebuild_before_kickoffs(
         cut_features_dir.mkdir(parents=True, exist_ok=True)
         cut_projections_dir.mkdir(parents=True, exist_ok=True)
 
-        tf_cut = tf.filter((pl.col("kickoff_utc") < min_ko) | is_cut_week)
-        tf_mask_exprs = [
-            pl.when(is_cut_week).then(pl.lit(False)).otherwise(pl.col("is_played")).alias("is_played"),
-            *(
-                pl.when(is_cut_week).then(pl.lit(None)).otherwise(pl.col(col)).alias(col)
-                for col in tf_cut.columns
-                if col.startswith("realized_")
-            ),
-        ]
-        tf_cut.with_columns(tf_mask_exprs).write_parquet(cut_features_dir / "team_game_features.parquet")
-
-        pf_cut = pf.filter((pl.col("kickoff_utc") < min_ko) | is_cut_week)
-        pf_mask_exprs = [
-            pl.when(is_cut_week).then(pl.lit(False)).otherwise(pl.col("is_played")).alias("is_played"),
-            *(
-                pl.when(is_cut_week).then(pl.lit(None)).otherwise(pl.col(col)).alias(col)
-                for col in pf_cut.columns
-                if col.startswith("realized_") or col == "in_player_game"
-            ),
-        ]
-        pf_cut.with_columns(pf_mask_exprs).write_parquet(cut_features_dir / "player_game_features.parquet")
+        for df, filename, extra_null in (
+            (tf, "team_game_features.parquet", ()),
+            (pf, "player_game_features.parquet", ("in_player_game",)),
+        ):
+            df_cut = df.filter((pl.col("kickoff_utc") < min_ko) | is_cut_week)
+            mask_exprs = [
+                pl.when(is_cut_week).then(pl.lit(False)).otherwise(pl.col("is_played")).alias("is_played"),
+                *(
+                    pl.when(is_cut_week).then(pl.lit(None)).otherwise(pl.col(col)).alias(col)
+                    for col in df_cut.columns
+                    if col.startswith("realized_") or col in extra_null
+                ),
+            ]
+            df_cut.with_columns(mask_exprs).write_parquet(cut_features_dir / filename)
 
         model_runner(cut_features_dir, cut_projections_dir, f"{projection_run_id}_{cut_season}_{cut_week}", model_id)
         shutil.rmtree(cut_features_dir, ignore_errors=True)
@@ -1145,7 +1103,7 @@ def _before_kickoff_diff_sql(
         for spec in PROJECTION_TABLE_SPECS:
             full_path = sql_path(projections_dir / f"{spec.name}.parquet")
             cut_path = sql_path(cut_projections_dir / f"{spec.name}.parquet")
-            col_types = _parquet_column_types(connection, full_path)
+            col_types = parquet_column_types(connection, full_path)
             join_expr = " AND ".join(f"full_t.{quote_name(k)} = cut_t.{quote_name(k)}" for k in spec.key_columns)
             key_null_full = f"full_t.{quote_name(spec.key_columns[0])} IS NULL"
             key_null_cut = f"cut_t.{quote_name(spec.key_columns[0])} IS NULL"
@@ -1198,8 +1156,109 @@ def build_projection_validation_checks(
     team_feat = sql_path(features_dir / "team_game_features.parquet")
     player_feat = sql_path(features_dir / "player_game_features.parquet")
 
-    team_types = _parquet_column_types(connection, team_proj)
-    player_types = _parquet_column_types(connection, player_proj)
+    team_types = parquet_column_types(connection, team_proj)
+    player_types = parquet_column_types(connection, player_proj)
+
+    key_queries = " UNION ALL ".join(
+        f"""
+        SELECT '{tbl}' AS table_name, 'duplicate_or_null_key' AS issue, game_id, {entity} AS entity_key
+        FROM read_parquet('{proj_p}')
+        GROUP BY game_id, {entity}
+        HAVING game_id IS NULL OR {entity} IS NULL OR count(*) > 1
+        UNION ALL
+        SELECT '{tbl}', 'key_mismatch_vs_features', coalesce(p.game_id, f.game_id), coalesce(p.{entity}, f.{entity})
+        FROM read_parquet('{proj_p}') p
+        FULL OUTER JOIN (
+            SELECT game_id, {entity}
+            FROM read_parquet('{feat_p}')
+            WHERE season >= {PROJECTION_MIN_SEASON} OR NOT is_played
+        ) f USING (game_id, {entity})
+        WHERE p.game_id IS NULL OR f.game_id IS NULL
+        """
+        for tbl, entity, proj_p, feat_p in (
+            ("team_game_projections", "team", team_proj, team_feat),
+            ("player_game_projections", "gsis_id", player_proj, player_feat),
+        )
+    )
+
+    def _range_preds(
+        non_null: Sequence[str],
+        non_neg: Sequence[str],
+        quantiles: tuple[str, str, str],
+        extra: Sequence[str] = (),
+    ) -> str:
+        q50, q75, q90 = quantiles
+        preds = [
+            *(f"{c} IS NULL" for c in non_null),
+            "projection_as_of_utc >= kickoff_utc",
+            *(f"{c} < 0.0" for c in non_neg),
+            f"{q75} < {q50} - 1e-9",
+            f"{q90} < {q75} - 1e-9",
+            f"projected_team_reconciliation_factor < {_RECONCILE_MIN_FACTOR} - 1e-9",
+            f"projected_team_reconciliation_factor > {_RECONCILE_MAX_FACTOR} + 1e-9",
+            *extra,
+        ]
+        return " OR ".join(preds)
+
+    player_range_where = _range_preds(
+        non_null=(
+            "projection_run_id",
+            "model_id",
+            "classic_position",
+            "pool_entity_type",
+            "projection_as_of_utc",
+            "kickoff_utc",
+            "projected_plays_offense_probability",
+            "projected_draftkings_offense_points_if_plays",
+            "projected_draftkings_offense_points",
+            "projected_draftkings_offense_points_p50",
+            "projected_draftkings_offense_points_p75",
+            "projected_draftkings_offense_points_p90",
+            "projected_draftkings_offense_points_standard_deviation",
+            "projected_team_reconciliation_factor",
+        ),
+        non_neg=(
+            "projected_plays_offense_probability",
+            "projected_draftkings_offense_points_if_plays",
+            "projected_draftkings_offense_points",
+            "projected_draftkings_offense_points_p50",
+            "projected_draftkings_offense_points_standard_deviation",
+        ),
+        quantiles=(
+            "projected_draftkings_offense_points_p50",
+            "projected_draftkings_offense_points_p75",
+            "projected_draftkings_offense_points_p90",
+        ),
+        extra=(
+            "projected_plays_offense_probability > 1.0",
+            "abs(projected_draftkings_offense_points - projected_plays_offense_probability * projected_draftkings_offense_points_if_plays * projected_team_reconciliation_factor) > 1e-6",
+        ),
+    )
+    team_range_where = _range_preds(
+        non_null=(
+            "projection_run_id",
+            "model_id",
+            "pool_entity_type",
+            "projection_as_of_utc",
+            "kickoff_utc",
+            "projected_team_skill_draftkings_points",
+            "projected_draftkings_dst_points",
+            "projected_draftkings_dst_points_p50",
+            "projected_draftkings_dst_points_p75",
+            "projected_draftkings_dst_points_p90",
+            "projected_draftkings_dst_points_standard_deviation",
+            "projected_team_reconciliation_factor",
+        ),
+        non_neg=(
+            "projected_team_skill_draftkings_points",
+            "projected_draftkings_dst_points_standard_deviation",
+        ),
+        quantiles=(
+            "projected_draftkings_dst_points_p50",
+            "projected_draftkings_dst_points_p75",
+            "projected_draftkings_dst_points_p90",
+        ),
+    )
 
     checks: list[DataCheck] = [
         DataCheck(
@@ -1209,39 +1268,7 @@ def build_projection_validation_checks(
                 "Every primary key in team_game_projections (game_id, team) and player_game_projections "
                 "(game_id, gsis_id) is non-null, unique, and matches features rows 1-to-1 for all 2018+ and unplayed games"
             ),
-            query=f"""
-                SELECT 'team_game_projections' AS table_name, 'duplicate_or_null_key' AS issue,
-                       game_id, team AS entity_key
-                FROM read_parquet('{team_proj}')
-                GROUP BY game_id, team
-                HAVING game_id IS NULL OR team IS NULL OR count(*) > 1
-                UNION ALL
-                SELECT 'player_game_projections', 'duplicate_or_null_key', game_id, gsis_id
-                FROM read_parquet('{player_proj}')
-                GROUP BY game_id, gsis_id
-                HAVING game_id IS NULL OR gsis_id IS NULL OR count(*) > 1
-                UNION ALL
-                SELECT 'team_game_projections', 'key_mismatch_vs_features',
-                       coalesce(p.game_id, f.game_id), coalesce(p.team, f.team)
-                FROM read_parquet('{team_proj}') p
-                FULL OUTER JOIN (
-                    SELECT game_id, team
-                    FROM read_parquet('{team_feat}')
-                    WHERE season >= {PROJECTION_MIN_SEASON} OR NOT is_played
-                ) f USING (game_id, team)
-                WHERE p.game_id IS NULL OR f.game_id IS NULL
-                UNION ALL
-                SELECT 'player_game_projections', 'key_mismatch_vs_features',
-                       coalesce(p.game_id, f.game_id), coalesce(p.gsis_id, f.gsis_id)
-                FROM read_parquet('{player_proj}') p
-                FULL OUTER JOIN (
-                    SELECT game_id, gsis_id
-                    FROM read_parquet('{player_feat}')
-                    WHERE season >= {PROJECTION_MIN_SEASON} OR NOT is_played
-                ) f USING (game_id, gsis_id)
-                WHERE p.game_id IS NULL OR f.game_id IS NULL
-                ORDER BY table_name, issue, game_id, entity_key
-            """,
+            query=f"{key_queries} ORDER BY table_name, issue, game_id, entity_key",
         ),
         DataCheck(
             name="projections_inactive_and_bye_zero",
@@ -1293,59 +1320,11 @@ def build_projection_validation_checks(
                 UNION ALL
                 SELECT 'player_game_projections', 'invalid_range_or_order', game_id || ':' || gsis_id
                 FROM read_parquet('{player_proj}')
-                WHERE projection_run_id IS NULL
-                   OR model_id IS NULL
-                   OR classic_position IS NULL
-                   OR pool_entity_type IS NULL
-                   OR projection_as_of_utc IS NULL
-                   OR kickoff_utc IS NULL
-                   OR projection_as_of_utc >= kickoff_utc
-                   OR projected_plays_offense_probability IS NULL
-                   OR projected_plays_offense_probability < 0.0
-                   OR projected_plays_offense_probability > 1.0
-                   OR projected_draftkings_offense_points_if_plays IS NULL
-                   OR projected_draftkings_offense_points_if_plays < 0.0
-                   OR projected_draftkings_offense_points IS NULL
-                   OR projected_draftkings_offense_points < 0.0
-                   OR projected_draftkings_offense_points_p50 IS NULL
-                   OR projected_draftkings_offense_points_p50 < 0.0
-                   OR projected_draftkings_offense_points_p75 IS NULL
-                   OR projected_draftkings_offense_points_p75 < projected_draftkings_offense_points_p50 - 1e-9
-                   OR projected_draftkings_offense_points_p90 IS NULL
-                   OR projected_draftkings_offense_points_p90 < projected_draftkings_offense_points_p75 - 1e-9
-                   OR projected_draftkings_offense_points_standard_deviation IS NULL
-                   OR projected_draftkings_offense_points_standard_deviation < 0.0
-                   OR projected_team_reconciliation_factor IS NULL
-                   OR projected_team_reconciliation_factor < {_RECONCILE_MIN_FACTOR} - 1e-9
-                   OR projected_team_reconciliation_factor > {_RECONCILE_MAX_FACTOR} + 1e-9
-                   OR abs(
-                        projected_draftkings_offense_points
-                        - projected_plays_offense_probability
-                          * projected_draftkings_offense_points_if_plays
-                          * projected_team_reconciliation_factor
-                      ) > 1e-6
+                WHERE {player_range_where}
                 UNION ALL
                 SELECT 'team_game_projections', 'invalid_range_or_order', game_id || ':' || team
                 FROM read_parquet('{team_proj}')
-                WHERE projection_run_id IS NULL
-                   OR model_id IS NULL
-                   OR pool_entity_type IS NULL
-                   OR projection_as_of_utc IS NULL
-                   OR kickoff_utc IS NULL
-                   OR projection_as_of_utc >= kickoff_utc
-                   OR projected_team_skill_draftkings_points IS NULL
-                   OR projected_team_skill_draftkings_points < 0.0
-                   OR projected_draftkings_dst_points IS NULL
-                   OR projected_draftkings_dst_points_p50 IS NULL
-                   OR projected_draftkings_dst_points_p75 IS NULL
-                   OR projected_draftkings_dst_points_p90 IS NULL
-                   OR projected_draftkings_dst_points_p75 < projected_draftkings_dst_points_p50 - 1e-9
-                   OR projected_draftkings_dst_points_p90 < projected_draftkings_dst_points_p75 - 1e-9
-                   OR projected_draftkings_dst_points_standard_deviation IS NULL
-                   OR projected_draftkings_dst_points_standard_deviation < 0.0
-                   OR projected_team_reconciliation_factor IS NULL
-                   OR projected_team_reconciliation_factor < {_RECONCILE_MIN_FACTOR} - 1e-9
-                   OR projected_team_reconciliation_factor > {_RECONCILE_MAX_FACTOR} + 1e-9
+                WHERE {team_range_where}
                 UNION ALL
                 SELECT 'team_game_projections', 'team_skill_sum_mismatch', t.game_id || ':' || t.team
                 FROM read_parquet('{team_proj}') t
@@ -1548,35 +1527,25 @@ def build_projection_validation_checks(
                     WHERE f.is_played AND t.season >= {PROJECTION_MIN_SEASON}
                 ),
                 metrics AS (
-                    SELECT 'ALL_SKILL' AS segment, count(*) AS rows_evaluated, 200 AS min_rows,
-                           avg(abs(y - yhat)) AS model_mae,
-                           avg(abs(y - bhat)) AS baseline_mae,
-                           avg(yhat - y) AS mean_bias,
-                           avg(CASE WHEN y >= q75 THEN 0.75 * (y - q75) ELSE -0.25 * (y - q75) END) AS model_pb75,
-                           avg(CASE WHEN y >= bq75 THEN 0.75 * (y - bq75) ELSE -0.25 * (y - bq75) END) AS baseline_pb75,
-                           avg(CASE WHEN y >= q90 THEN 0.90 * (y - q90) ELSE -0.10 * (y - q90) END) AS model_pb90,
-                           avg(CASE WHEN y >= bq90 THEN 0.90 * (y - bq90) ELSE -0.10 * (y - bq90) END) AS baseline_pb90,
-                           true AS check_quantiles_and_bias
-                    FROM skill_with_base_q
-                    UNION ALL
-                    SELECT classic_position, count(*), 1000,
-                           avg(abs(y - yhat)), avg(abs(y - bhat)), avg(yhat - y),
-                           avg(CASE WHEN y >= q75 THEN 0.75 * (y - q75) ELSE -0.25 * (y - q75) END),
-                           avg(CASE WHEN y >= bq75 THEN 0.75 * (y - bq75) ELSE -0.25 * (y - bq75) END),
-                           avg(CASE WHEN y >= q90 THEN 0.90 * (y - q90) ELSE -0.10 * (y - q90) END),
-                           avg(CASE WHEN y >= bq90 THEN 0.90 * (y - bq90) ELSE -0.10 * (y - bq90) END),
-                           false
-                    FROM skill_with_base_q
-                    GROUP BY classic_position
-                    UNION ALL
-                    SELECT 'DST', count(*), 100,
-                           avg(abs(y - yhat)), avg(abs(y - bhat)), avg(yhat - y),
-                           avg(CASE WHEN y >= q75 THEN 0.75 * (y - q75) ELSE -0.25 * (y - q75) END),
-                           avg(CASE WHEN y >= bq75 THEN 0.75 * (y - bq75) ELSE -0.25 * (y - bq75) END),
-                           avg(CASE WHEN y >= q90 THEN 0.90 * (y - q90) ELSE -0.10 * (y - q90) END),
-                           avg(CASE WHEN y >= bq90 THEN 0.90 * (y - bq90) ELSE -0.10 * (y - bq90) END),
-                           true
-                    FROM dst_eval
+                    {
+                " UNION ALL ".join(
+                    f'''SELECT {seg} AS segment, count(*) AS rows_evaluated, {min_r} AS min_rows,
+                               avg(abs(y - yhat)) AS model_mae,
+                               avg(abs(y - bhat)) AS baseline_mae,
+                               avg(yhat - y) AS mean_bias,
+                               avg(CASE WHEN y >= q75 THEN 0.75 * (y - q75) ELSE -0.25 * (y - q75) END) AS model_pb75,
+                               avg(CASE WHEN y >= bq75 THEN 0.75 * (y - bq75) ELSE -0.25 * (y - bq75) END) AS baseline_pb75,
+                               avg(CASE WHEN y >= q90 THEN 0.90 * (y - q90) ELSE -0.10 * (y - q90) END) AS model_pb90,
+                               avg(CASE WHEN y >= bq90 THEN 0.90 * (y - bq90) ELSE -0.10 * (y - bq90) END) AS baseline_pb90,
+                               {check_q} AS check_quantiles_and_bias
+                        FROM {src}{grp}'''
+                    for seg, min_r, check_q, src, grp in (
+                        ("'ALL_SKILL'", 200, "true", "skill_with_base_q", ""),
+                        ("classic_position", 1000, "false", "skill_with_base_q", " GROUP BY classic_position"),
+                        ("'DST'", 100, "true", "dst_eval", ""),
+                    )
+                )
+            }
                 )
                 SELECT segment, rows_evaluated,
                        round(model_mae, 4) AS model_mae,
@@ -1631,9 +1600,7 @@ def projections_was_built_by_this_code(projections_state: ProjectionsState) -> b
 
 def find_projections_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a short reason when `data/gold/projections/` does not match `projections_state.json`, or None when intact."""
-    if after_recovery and recovery_restores_recorded_projections(lake):
-        return None
-    damage = find_layer_damage(
+    return find_layer_damage(
         lake,
         PROJECTION_TABLE_SPECS,
         lake.gold_projections_dir,
@@ -1641,32 +1608,29 @@ def find_projections_damage(lake: LakeStore, *, after_recovery: bool = False) ->
         lake.load_projections_state,
         layer_label="gold/projections",
         state_filename="projections_state.json",
+        require_state_if_files_exist=True,
+        after_recovery=after_recovery,
+        recovery_restores=recovery_restores_recorded_projections,
     )
-    if (
-        damage is None
-        and lake.load_projections_state() is None
-        and lake.gold_projections_dir.exists()
-        and any(lake.gold_projections_dir.rglob("*.parquet"))
-    ):
-        return "gold/projections/ holds files not recorded in manifest/projections_state.json"
-    return damage
 
 
 def projections_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a short reason why `data/gold/projections/` needs rebuilding, or None when intact and current."""
     damage = find_projections_damage(lake, after_recovery=after_recovery)
-    if damage is not None:
-        return damage
-    projections_state = lake.load_projections_state()
-    if projections_state is None:
-        return "gold/projections tables have not been built yet"
-    features_needs_repair = _find_features_input_damage(lake, after_recovery=after_recovery) is not None
-    changed_features = [] if features_needs_repair else list_changed_features_inputs(lake, projections_state)
-    if changed_features:
-        return f"{len(changed_features)} feature input file(s) changed"
-    if not projections_was_built_by_this_code(projections_state):
-        return "gold/projections was built by other nfl_lake code or DraftKings rules"
-    return None
+    projections_state = lake.load_projections_state() if damage is None else None
+    return layer_needs_rebuild(
+        damage=damage,
+        state=projections_state,
+        layer_label="gold/projections",
+        list_changed_inputs=lambda: (
+            []
+            if _find_features_input_damage(lake, after_recovery=after_recovery) is not None
+            else list_changed_features_inputs(lake, projections_state)
+        ),
+        input_label="feature",
+        was_built_by_this_code=lambda: projections_was_built_by_this_code(projections_state),
+        code_mismatch_reason="gold/projections was built by other nfl_lake code or DraftKings rules",
+    )
 
 
 def build_projection_tables(
@@ -1744,135 +1708,83 @@ def build_projection_tables(
                     connection,
                     rebuilt_before_kickoff=rebuilt_before_kickoff,
                 )
-                logger.info("running %d projection check(s)", len(projection_checks))
-                checks_started = time.monotonic()
-                report = run_checks(connection, projection_checks)
-                logger.info(
-                    "projection checks finished in %.1fs (%d error(s), %d warning(s))",
-                    time.monotonic() - checks_started,
-                    len(report.errors),
-                    len(report.warnings),
-                )
-                table_changes = (
-                    compare_with_published(
-                        connection,
-                        PROJECTION_TABLE_SPECS,
-                        lake.gold_projections_dir,
-                        staged_projections_dir,
-                        float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
-                        layer_label="gold/projections",
-                    )
-                    if report.passed
-                    else None
-                )
-                table_profiles = (
-                    profile_tables(
-                        connection,
-                        PROJECTION_TABLE_SPECS,
-                        staged_projections_dir,
-                        ProjectionsBuildFailed,
-                        layer_label="gold/projections",
-                    )
-                    if report.passed
-                    else None
-                )
-            finally:
+            except BaseException:
                 connection.close()
-
-            for warning in report.warnings:
-                logger.warning("%s", format_check_outcome(warning))
-            if not report.passed:
-                raise ProjectionsBuildFailed([format_check_outcome(err) for err in report.errors], report)
-            changed_tables = [change for change in table_changes or [] if not change.unchanged]
-            if rebuilt_from_published_inputs and changed_tables:
-                raise ProjectionsBuildFailed(
-                    [
-                        "the published projection tables were built from the same feature files with the same code, "
-                        "DraftKings rules and NumPy version, so a rebuild must change nothing, but: "
-                        + "; ".join(" ".join(format_table_change(change).split()) for change in changed_tables)
-                    ]
-                )
-            if dry_run:
-                logger.info("%s dry run finished in %.1fs", run_id, time.monotonic() - build_started)
-                return BuildSummary(run_id, row_counts, report, published=False, changes=table_changes)
-
-            projections_state = ProjectionsState(
+                raise
+            return finalize_layer_build(
+                connection,
+                lake,
                 run_id=run_id,
-                built_at=format_utc_iso(utc_now()),
-                features_run_id=features_run_id,
-                features_inputs=features_inputs,
-                draftkings_sha256=draftkings_sha256,
-                model_id=model_id,
-                projection_run_id=projection_run_id,
-                tables=record_tables(
-                    lake, PROJECTION_TABLE_SPECS, staged_projections_dir, lake.gold_projections_dir, row_counts
-                ),
-                code_sha256=code_sha256,
-                numpy_version=np.__version__,
-            )
-            quality_report = assemble_quality_report(run_id, report, table_profiles or {}, table_changes)
-            publish_staged_tables(
-                staged_projections_dir,
-                lake.gold_projections_dir,
-                lake.gold_projections_backup_dir,
-                lambda: lake.save_projections_state(projections_state),
-                lambda: lake.save_projections_quality_report(quality_report),
-                ProjectionsBuildFailed,
+                build_started=build_started,
+                check_label="projection",
                 layer_label="gold/projections",
                 state_filename="projections_state.json",
+                specs=PROJECTION_TABLE_SPECS,
+                published_dir=lake.gold_projections_dir,
+                staged_dir=staged_projections_dir,
+                backup_dir=lake.gold_projections_backup_dir,
+                row_counts=row_counts,
+                checks=projection_checks,
+                failed=ProjectionsBuildFailed,
+                dry_run=dry_run,
+                build_state=lambda tables: ProjectionsState(
+                    run_id=run_id,
+                    built_at=format_utc_iso(utc_now()),
+                    features_run_id=features_run_id,
+                    features_inputs=features_inputs,
+                    draftkings_sha256=draftkings_sha256,
+                    model_id=model_id,
+                    projection_run_id=projection_run_id,
+                    tables=tables,
+                    code_sha256=code_sha256,
+                    numpy_version=np.__version__,
+                ),
+                save_state=lake.save_projections_state,
+                save_quality_report=lake.save_projections_quality_report,
+                float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
+                determinism_error_prefix=(
+                    "the published projection tables were built from the same feature files with the same code, "
+                    "DraftKings rules and NumPy version, so a rebuild must change nothing, but"
+                    if rebuilt_from_published_inputs
+                    else None
+                ),
             )
-            logger.info("%s published projection tables in %.1fs", run_id, time.monotonic() - build_started)
-            return BuildSummary(run_id, row_counts, report, published=True, changes=table_changes)
         finally:
             shutil.rmtree(run_staging_dir, ignore_errors=True)
 
 
 def verify_projection_tables(lake: LakeStore, *, deep: bool = False, snapshot: bool = False) -> tuple[int, list[str]]:
     """Verify published `data/gold/projections/` tables against `projections_state.json`, `data/gold/features/`, and checks."""
-    projections_state = lake.load_projections_state()
-    checked_files, errors = verify_layer_files(
+
+    def preflight_errors(projections_state: ProjectionsState) -> list[str]:
+        changed_features = list_changed_features_inputs(lake, projections_state)
+        if changed_features:
+            return [
+                (
+                    f"gold/projections was built at {projections_state.built_at} from an earlier gold/features layer, "
+                    f"such as {changed_features[0]}; run gold build projections"
+                )
+            ]
+        if not snapshot and not projections_was_built_by_this_code(projections_state):
+            return [
+                (
+                    f"gold/projections was built at {projections_state.built_at} by other nfl_lake code or DraftKings rules "
+                    "than this checkout's; run gold build projections"
+                )
+            ]
+        return []
+
+    return verify_layer_tables(
         lake,
         PROJECTION_TABLE_SPECS,
         lake.gold_projections_dir,
-        projections_state,
+        lake.load_projections_state(),
         deep=deep,
         build_command="gold build projections",
         layer_label="gold/projections",
         state_filename="projections_state.json",
+        preflight_errors=preflight_errors,
+        build_checks=lambda conn, _state: build_projection_validation_checks(
+            lake.gold_projections_dir, lake.gold_features_dir, conn
+        ),
     )
-    if errors or projections_state is None:
-        return checked_files, errors
-
-    connection = open_utc_duckdb()
-    try:
-        errors = verify_layer_rows(
-            connection,
-            PROJECTION_TABLE_SPECS,
-            lake.gold_projections_dir,
-            projections_state,
-            "gold build projections",
-            layer_label="gold/projections",
-        )
-        if errors:
-            return checked_files, errors
-        changed_features = list_changed_features_inputs(lake, projections_state)
-        if changed_features:
-            built_from_earlier_features = (
-                f"gold/projections was built at {projections_state.built_at} from an earlier gold/features layer"
-            )
-            return checked_files, [
-                f"{built_from_earlier_features}, such as {changed_features[0]}; run gold build projections"
-            ]
-        if not snapshot and not projections_was_built_by_this_code(projections_state):
-            built_by_other_code = (
-                f"gold/projections was built at {projections_state.built_at} by other nfl_lake code or DraftKings rules "
-                "than this checkout's"
-            )
-            return checked_files, [f"{built_by_other_code}; run gold build projections"]
-        report = run_checks(
-            connection,
-            build_projection_validation_checks(lake.gold_projections_dir, lake.gold_features_dir, connection),
-        )
-    finally:
-        connection.close()
-    return checked_files, [format_check_outcome(outcome) for outcome in report.errors]

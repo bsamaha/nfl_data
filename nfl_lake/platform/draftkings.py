@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
 
@@ -62,8 +63,7 @@ def _parse_bracket_key(key: str, points: float) -> PointsAllowedBracket:
         bound = int(match.group(1))
         return PointsAllowedBracket(low=bound, high=bound, points=points)
     if match := _RANGE_PA_PATTERN.fullmatch(key):
-        low = int(match.group(1))
-        high = int(match.group(2))
+        low, high = int(match.group(1)), int(match.group(2))
         if high < low:
             raise ValueError(f"points_allowed_brackets range {key!r} has high < low")
         return PointsAllowedBracket(low=low, high=high, points=points)
@@ -83,14 +83,20 @@ class DstScoringRules(_StrictModel):
     two_point_returns: float
     points_allowed_brackets: dict[str, float]
 
+    def parsed_brackets(self) -> tuple[PointsAllowedBracket, ...]:
+        """Return validated points-allowed brackets in ascending order."""
+        return tuple(
+            sorted(
+                (_parse_bracket_key(key, points) for key, points in self.points_allowed_brackets.items()),
+                key=lambda bracket: (bracket.low, math.inf if bracket.high is None else bracket.high),
+            )
+        )
+
     @model_validator(mode="after")
     def _validate_points_allowed_brackets(self) -> DstScoringRules:
         if not self.points_allowed_brackets:
             raise ValueError("points_allowed_brackets must not be empty")
-        parsed = sorted(
-            (_parse_bracket_key(key, points) for key, points in self.points_allowed_brackets.items()),
-            key=lambda bracket: (bracket.low, math.inf if bracket.high is None else bracket.high),
-        )
+        parsed = self.parsed_brackets()
         expected_low = 0
         for index, bracket in enumerate(parsed):
             if bracket.low != expected_low:
@@ -106,15 +112,6 @@ class DstScoringRules(_StrictModel):
                     raise ValueError("highest points_allowed_brackets entry must be unbounded (e.g. '35+')")
                 expected_low = bracket.high + 1
         return self
-
-    def parsed_brackets(self) -> tuple[PointsAllowedBracket, ...]:
-        """Return validated points-allowed brackets in ascending order."""
-        return tuple(
-            sorted(
-                (_parse_bracket_key(key, points) for key, points in self.points_allowed_brackets.items()),
-                key=lambda bracket: (bracket.low, math.inf if bracket.high is None else bracket.high),
-            )
-        )
 
 
 class DraftKingsRules(_StrictModel):
@@ -134,10 +131,6 @@ def load_draftkings_rules(path: Path | str | None = None) -> DraftKingsRules:
     return DraftKingsRules.model_validate(yaml.safe_load(Path(path).read_text(encoding="utf-8")))
 
 
-def _resolve_rules(rules: DraftKingsRules | None) -> DraftKingsRules:
-    return _load_default_rules() if rules is None else rules
-
-
 def _col_prefix(alias: str) -> str:
     cleaned = alias.strip().rstrip(".")
     return f"{cleaned}." if cleaned else ""
@@ -151,46 +144,48 @@ def _sql_col(prefix: str, column: str) -> str:
     return f"CAST(coalesce({prefix}{column}, 0) AS DOUBLE)"
 
 
+def _yardage_bonus_sql(yards_expr: str, bonus: YardageBonus) -> str:
+    return f"(CASE WHEN {yards_expr} >= {bonus.threshold} THEN {_sql_double(bonus.points)} ELSE {_sql_double(0.0)} END)"
+
+
+def _weighted_sum_sql(terms: Sequence[tuple[float, str]]) -> str:
+    return "(" + " + ".join(f"{_sql_double(weight)} * {expr}" for weight, expr in terms) + ")"
+
+
 def offense_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> str:
     """DuckDB SQL expression for DraftKings offensive player points using `DOUBLE` arithmetic."""
-    o = _resolve_rules(rules).offense
+    o = (_load_default_rules() if rules is None else rules).offense
     p = _col_prefix(alias)
-    pass_yds = _sql_col(p, "passing_yards")
-    rush_yds = _sql_col(p, "rushing_yards")
-    rec_yds = _sql_col(p, "receiving_yards")
-    two_pts = (
-        f"({_sql_col(p, 'passing_2pt_conversions')} + {_sql_col(p, 'rushing_2pt_conversions')} "
-        f"+ {_sql_col(p, 'receiving_2pt_conversions')})"
+    pass_yds, rush_yds, rec_yds = (
+        _sql_col(p, "passing_yards"),
+        _sql_col(p, "rushing_yards"),
+        _sql_col(p, "receiving_yards"),
     )
-    pass_bonus = (
-        f"(CASE WHEN {pass_yds} >= {o.passing_300_yards_bonus.threshold} "
-        f"THEN {_sql_double(o.passing_300_yards_bonus.points)} ELSE {_sql_double(0.0)} END)"
+    two_pts = f"({_sql_col(p, 'passing_2pt_conversions')} + {_sql_col(p, 'rushing_2pt_conversions')} + {_sql_col(p, 'receiving_2pt_conversions')})"
+    base = _weighted_sum_sql(
+        (
+            (o.passing_yards, pass_yds),
+            (o.passing_tds, _sql_col(p, "passing_tds")),
+            (o.passing_interceptions, _sql_col(p, "passing_interceptions")),
+            (o.rushing_yards, rush_yds),
+            (o.rushing_tds, _sql_col(p, "rushing_tds")),
+            (o.receiving_yards, rec_yds),
+            (o.receiving_tds, _sql_col(p, "receiving_tds")),
+            (o.receptions, _sql_col(p, "receptions")),
+            (o.fumbles_lost, _sql_col(p, "fumbles_lost_total")),
+            (o.two_point_conversions, two_pts),
+            (o.return_tds, _sql_col(p, "special_teams_tds")),
+            (o.offensive_fumble_recovery_tds, _sql_col(p, "offensive_fumble_recovery_tds")),
+        )
     )
-    rush_bonus = (
-        f"(CASE WHEN {rush_yds} >= {o.rushing_100_yards_bonus.threshold} "
-        f"THEN {_sql_double(o.rushing_100_yards_bonus.points)} ELSE {_sql_double(0.0)} END)"
+    bonuses = " + ".join(
+        (
+            _yardage_bonus_sql(pass_yds, o.passing_300_yards_bonus),
+            _yardage_bonus_sql(rush_yds, o.rushing_100_yards_bonus),
+            _yardage_bonus_sql(rec_yds, o.receiving_100_yards_bonus),
+        )
     )
-    rec_bonus = (
-        f"(CASE WHEN {rec_yds} >= {o.receiving_100_yards_bonus.threshold} "
-        f"THEN {_sql_double(o.receiving_100_yards_bonus.points)} ELSE {_sql_double(0.0)} END)"
-    )
-    return (
-        f"({_sql_double(o.passing_yards)} * {pass_yds}"
-        f" + {_sql_double(o.passing_tds)} * {_sql_col(p, 'passing_tds')}"
-        f" + {pass_bonus}"
-        f" + {_sql_double(o.passing_interceptions)} * {_sql_col(p, 'passing_interceptions')}"
-        f" + {_sql_double(o.rushing_yards)} * {rush_yds}"
-        f" + {_sql_double(o.rushing_tds)} * {_sql_col(p, 'rushing_tds')}"
-        f" + {rush_bonus}"
-        f" + {_sql_double(o.receiving_yards)} * {rec_yds}"
-        f" + {_sql_double(o.receiving_tds)} * {_sql_col(p, 'receiving_tds')}"
-        f" + {rec_bonus}"
-        f" + {_sql_double(o.receptions)} * {_sql_col(p, 'receptions')}"
-        f" + {_sql_double(o.fumbles_lost)} * {_sql_col(p, 'fumbles_lost_total')}"
-        f" + {_sql_double(o.two_point_conversions)} * {two_pts}"
-        f" + {_sql_double(o.return_tds)} * {_sql_col(p, 'special_teams_tds')}"
-        f" + {_sql_double(o.offensive_fumble_recovery_tds)} * {_sql_col(p, 'offensive_fumble_recovery_tds')})"
-    )
+    return f"({base[1:-1]} + {bonuses})"
 
 
 def _defense_fumble_return_tds_sql(p: str) -> str:
@@ -206,10 +201,9 @@ def dst_touchdowns_sql(*, alias: str = "") -> str:
 
 def dst_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> str:
     """DuckDB SQL expression for DraftKings DST points (`NULL` when `points_allowed_excluding_offense` is NULL, non-finite, or negative)."""
-    d = _resolve_rules(rules).dst
+    d = (_load_default_rules() if rules is None else rules).dst
     p = _col_prefix(alias)
     pa_col = f"{p}points_allowed_excluding_offense"
-    dst_fr_tds = _defense_fumble_return_tds_sql(p)
     blocked_kicks = (
         f"({_sql_col(p, 'def_punt_blocks')} + {_sql_col(p, 'def_pat_blocks')} + {_sql_col(p, 'def_fg_blocks')})"
     )
@@ -218,23 +212,24 @@ def dst_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> 
     ]
     for bracket in d.parsed_brackets():
         if bracket.high is None:
-            bracket_clauses.append(f"WHEN {pa_col} >= {bracket.low} THEN {_sql_double(bracket.points)}")
+            cond = f"{pa_col} >= {bracket.low}"
         elif bracket.low == bracket.high:
-            bracket_clauses.append(f"WHEN {pa_col} = {bracket.low} THEN {_sql_double(bracket.points)}")
+            cond = f"{pa_col} = {bracket.low}"
         else:
-            bracket_clauses.append(
-                f"WHEN {pa_col} BETWEEN {bracket.low} AND {bracket.high} THEN {_sql_double(bracket.points)}"
-            )
+            cond = f"{pa_col} BETWEEN {bracket.low} AND {bracket.high}"
+        bracket_clauses.append(f"WHEN {cond} THEN {_sql_double(bracket.points)}")
     bracket_clauses.append("ELSE CAST(NULL AS DOUBLE)")
     pa_case = "(CASE " + " ".join(bracket_clauses) + " END)"
-    return (
-        f"({_sql_double(d.sacks)} * {_sql_col(p, 'team_def_sacks')}"
-        f" + {_sql_double(d.interceptions)} * {_sql_col(p, 'def_interceptions')}"
-        f" + {_sql_double(d.fumble_recoveries)} * {_sql_col(p, 'fumble_recovery_opp')}"
-        f" + {_sql_double(d.safeties)} * {_sql_col(p, 'def_safeties')}"
-        f" + {_sql_double(d.defensive_tds)} * ({_sql_col(p, 'def_tds')} + {dst_fr_tds})"
-        f" + {_sql_double(d.blocked_kicks)} * {blocked_kicks}"
-        f" + {_sql_double(d.kick_punt_return_tds)} * {_sql_col(p, 'special_teams_tds')}"
-        f" + {_sql_double(d.two_point_returns)} * {_sql_col(p, 'def_2pt_made')}"
-        f" + {pa_case})"
+    weighted = _weighted_sum_sql(
+        (
+            (d.sacks, _sql_col(p, "team_def_sacks")),
+            (d.interceptions, _sql_col(p, "def_interceptions")),
+            (d.fumble_recoveries, _sql_col(p, "fumble_recovery_opp")),
+            (d.safeties, _sql_col(p, "def_safeties")),
+            (d.defensive_tds, f"({_sql_col(p, 'def_tds')} + {_defense_fumble_return_tds_sql(p)})"),
+            (d.blocked_kicks, blocked_kicks),
+            (d.kick_punt_return_tds, _sql_col(p, "special_teams_tds")),
+            (d.two_point_returns, _sql_col(p, "def_2pt_made")),
+        )
     )
+    return f"({weighted[1:-1]} + {pa_case})"

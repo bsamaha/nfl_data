@@ -54,6 +54,7 @@ LISTING_RECHECKS_PER_DATASET = 1 + MAX_LISTING_WAITS_PER_RUN
 UNREADABLE_PARQUET_ERRORS = (pl.exceptions.PolarsError, pl.exceptions.PanicException, OSError)
 _REPAIR_ADVICE = "run bronze ingest to rebuild it"
 _OLD_SNAPSHOT_ADVICE = "if it is not the newest snapshot of its file, delete it; bronze ingest replaces the newest"
+_SNAPSHOT_HASH_PATTERN = re.compile("[0-9a-f]{12}")
 
 
 class ListingMismatch(SourceError):
@@ -211,14 +212,16 @@ def plan_ingest_targets(
         if release_files is None:
             errors.append(f"{dataset.name}: upstream has no release named {dataset.release!r}")
             continue
-        matched_files: list[tuple[UpstreamFile, int | None]] = []
-        for upstream_file in release_files.values():
-            is_match, season = dataset.match_filename(upstream_file.filename)
-            if is_match and (
+        matched_files = [
+            (upstream_file, season)
+            for upstream_file in release_files.values()
+            for is_match, season in (dataset.match_filename(upstream_file.filename),)
+            if is_match
+            and (
                 season is None
                 or (season >= dataset.min_season and (dataset.max_season is None or season <= dataset.max_season))
-            ):
-                matched_files.append((upstream_file, season))
+            )
+        ]
         if not matched_files:
             errors.append(
                 f"{dataset.name}: no upstream file matches {dataset.file_pattern!r} in release {dataset.release!r}"
@@ -226,29 +229,24 @@ def plan_ingest_targets(
             continue
         selected_filenames = {upstream_file.filename for upstream_file, _ in matched_files}
         published_filenames = sorted(
-            manifest_entry["filename"]
-            for manifest_entry in ingest_manifest.values()
-            if manifest_entry["dataset"] == dataset.name
+            entry["filename"] for entry in ingest_manifest.values() if entry["dataset"] == dataset.name
         )
-        missing_upstream_filenames = [name for name in published_filenames if name not in release_files]
-        if missing_upstream_filenames:
-            errors.append(f"{dataset.name}: upstream no longer lists {format_name_sample(missing_upstream_filenames)}")
+        if missing_upstream := [name for name in published_filenames if name not in release_files]:
+            errors.append(f"{dataset.name}: upstream no longer lists {format_name_sample(missing_upstream)}")
             continue
-        deselected_published_filenames = [
+        if deselected := [
             name for name in published_filenames if name in release_files and name not in selected_filenames
-        ]
-        if deselected_published_filenames:
+        ]:
             errors.append(
-                f"{dataset.name}: {format_name_sample(deselected_published_filenames)} is published but the catalog "
+                f"{dataset.name}: {format_name_sample(deselected)} is published but the catalog "
                 "no longer selects it (its seasons or file_pattern changed); restore the catalog entry, or delete the "
                 "file from bronze/nflverse/clean/ and bronze/nflverse/set_aside/ and its entry from "
                 "manifest/ingest_manifest.json"
             )
             continue
         for upstream_file, season in sorted(matched_files, key=lambda pair: pair[0].filename):
-            if season_filter and season is not None and season not in season_filter:
-                continue
-            targets.append(IngestTarget(dataset, upstream_file, season))
+            if not season_filter or season is None or season in season_filter:
+                targets.append(IngestTarget(dataset, upstream_file, season))
     if not errors:
         if not targets:
             errors.append("nothing to update: no upstream file matches the datasets and seasons selected")
@@ -276,16 +274,14 @@ def _file_matches_sha256(file_path: Path, expected_sha256: str | None) -> bool:
         return False
 
 
-def _is_valid_raw_snapshot(raw_path: Path) -> bool:
-    """Verify a stored raw snapshot against the 12-hex checksum in its name and Parquet footer readability.
-
-    Metadata-only upstream refreshes update `raw_sha256` in ingest_manifest.json without writing a second raw file,
-    so raw snapshots are always checked against the checksum embedded in their own filename.
-    """
-    if not raw_path.exists():
-        return False
+def _named_raw_snapshot_checksum(raw_path: Path) -> str | None:
     _, separator, named_checksum = raw_path.stem.rpartition("_")
-    if not separator or not re.fullmatch("[0-9a-f]{12}", named_checksum):
+    return named_checksum if separator and _SNAPSHOT_HASH_PATTERN.fullmatch(named_checksum) else None
+
+
+def _is_valid_raw_snapshot(raw_path: Path) -> bool:
+    """Verify a stored raw snapshot against the 12-hex checksum in its name and Parquet footer readability."""
+    if not raw_path.exists() or (named_checksum := _named_raw_snapshot_checksum(raw_path)) is None:
         return False
     try:
         if compute_file_sha256(raw_path)[:12] != named_checksum:
@@ -296,22 +292,12 @@ def _is_valid_raw_snapshot(raw_path: Path) -> bool:
     return True
 
 
-def _has_stored_raw(published_entry: dict | None, lake: LakeStore) -> bool:
-    return bool(
-        published_entry
-        and published_entry.get("raw_path")
-        and _is_valid_raw_snapshot(lake.root_dir / published_entry["raw_path"])
-    )
-
-
 def _probe_target_files(published_entry: dict | None, lake: LakeStore) -> TargetDiskIntegrity:
-    """Single upfront disk probe for one target so planning and staging decisions stay pure."""
     if published_entry is None:
         return TargetDiskIntegrity(published_files_exist=False, has_stored_raw=False)
     dataset_name, filename = published_entry["dataset"], published_entry["filename"]
-    clean_path = lake.clean_file_path(dataset_name, filename)
+    clean_ok = _file_matches_sha256(lake.clean_file_path(dataset_name, filename), published_entry.get("clean_sha256"))
     set_aside_path = lake.set_aside_file_path(dataset_name, filename)
-    clean_ok = _file_matches_sha256(clean_path, published_entry.get("clean_sha256"))
     expects_set_aside = bool(published_entry["set_aside_rows"] or published_entry.get("set_aside_sha256"))
     set_aside_ok = (not expects_set_aside and not set_aside_path.exists()) or (
         expects_set_aside and _file_matches_sha256(set_aside_path, published_entry.get("set_aside_sha256"))
@@ -350,7 +336,6 @@ def _fetch_one_target(
     target: IngestTarget,
     staging_dir: Path,
 ) -> FetchedRawFile:
-    """Runs in a worker thread. Shared parent folders already exist; see _fetch_targets."""
     staged_raw_path = staging_dir / "raw" / target.dataset.name / target.upstream_file.filename
     downloaded = source.fetch(target.upstream_file, staged_raw_path)
     if downloaded.size_bytes != target.upstream_file.size_bytes:
@@ -396,7 +381,6 @@ def _fetch_targets(
     fetched_by_file_id: dict[str, FetchedRawFile],
     workers: int,
 ) -> tuple[list[str], list[tuple[IngestTarget, str]]]:
-    """Fetch files in parallel into staging. Returns (errors, mismatched)."""
     if not targets_to_fetch:
         return [], []
     errors: list[str] = []
@@ -436,7 +420,6 @@ def _fetch_with_rechecks(
     summary: UpdateSummary,
     workers: int,
 ) -> tuple[list[IngestTarget], dict[str, FetchedRawFile]]:
-    """Phase 1: download changed files, listing upstream again if a file was replaced mid-run."""
     megabytes = sum(target.upstream_file.size_bytes for target in targets_to_fetch) / 1e6
     logger.info("fetching %d file(s) (%.1f MB)", len(targets_to_fetch), megabytes)
     fetched_by_file_id: dict[str, FetchedRawFile] = {}
@@ -481,28 +464,6 @@ def _fetch_with_rechecks(
     return [refreshed_by_file_id.get(target.file_id, target) for target in targets], fetched_by_file_id
 
 
-def _is_unchanged_republish(
-    target: IngestTarget,
-    previous_manifest_entry: dict | None,
-    contract_dict: dict,
-    clean_sha256: str,
-    set_aside_sha256: str | None,
-    deduped_row_count: int,
-    disk_integrity: TargetDiskIntegrity,
-) -> bool:
-    if previous_manifest_entry is None:
-        return False
-    every_raw_row_is_in_clean_or_set_aside = previous_manifest_entry["deduped_rows"] == deduped_row_count == 0
-    return (
-        previous_manifest_entry["contract"] == contract_dict
-        and previous_manifest_entry["clean_sha256"] == clean_sha256
-        and previous_manifest_entry.get("set_aside_sha256") == set_aside_sha256
-        and every_raw_row_is_in_clean_or_set_aside
-        and disk_integrity.published_files_exist
-        and (target.dataset.raw_history != "all" or disk_integrity.has_stored_raw)
-    )
-
-
 def _stage_one_target(
     lake: LakeStore,
     target: IngestTarget,
@@ -531,10 +492,11 @@ def _stage_one_target(
     try:
         raw_frame = pl.read_parquet(source_raw_path)
     except UNREADABLE_PARQUET_ERRORS as error:
-        if fetched is not None:
-            advice = "the downloaded file cannot be read; skip the dataset with --skip until upstream replaces it"
-        else:
-            advice = f"raw file {source_raw_path} cannot be read; delete it and run bronze ingest to fetch it again"
+        advice = (
+            "the downloaded file cannot be read; skip the dataset with --skip until upstream replaces it"
+            if fetched is not None
+            else f"raw file {source_raw_path} cannot be read; delete it and run bronze ingest to fetch it again"
+        )
         raise ContractError(f"{advice} ({type(error).__name__})") from error
 
     if fetched is not None and target.dataset.raw_history != "all":
@@ -550,21 +512,20 @@ def _stage_one_target(
         set_aside_sha256 = _write_parquet_and_sha256(contract_result.set_aside_frame, staged_set_aside_path)
 
     contract_dict = dataset_clean_contract(target.dataset)
-    if _is_unchanged_republish(
-        target,
-        previous_manifest_entry,
-        contract_dict,
-        clean_sha256,
-        set_aside_sha256,
-        contract_result.deduped_row_count,
-        disk_integrity,
+    if (
+        previous_manifest_entry is not None
+        and previous_manifest_entry["deduped_rows"] == contract_result.deduped_row_count == 0
+        and previous_manifest_entry["contract"] == contract_dict
+        and previous_manifest_entry["clean_sha256"] == clean_sha256
+        and previous_manifest_entry.get("set_aside_sha256") == set_aside_sha256
+        and disk_integrity.published_files_exist
+        and (target.dataset.raw_history != "all" or disk_integrity.has_stored_raw)
     ):
         for staged_path in (staged_clean_path, staged_set_aside_path, raw_snapshot_to_publish):
             if staged_path is not None:
                 staged_path.unlink()
-        refreshed_fields = ("raw_sha256", "raw_size", "upstream_updated_at", "upstream_built_at")
         refreshed_entry = previous_manifest_entry | {
-            field_name: raw_metadata[field_name] for field_name in refreshed_fields
+            k: raw_metadata[k] for k in ("raw_sha256", "raw_size", "upstream_updated_at", "upstream_built_at")
         }
         return StagedCleanFile(target, None, None, None, refreshed_entry, [])
 
@@ -598,7 +559,6 @@ def _stage_clean_targets(
     staging_dir: Path,
     accept_schema_change: bool,
 ) -> list[StagedCleanFile]:
-    """Phase 2: apply clean contracts into staging for every target that changed or has a new contract."""
     staged_files: list[StagedCleanFile] = []
     errors: list[str] = []
     for target in targets_to_stage:
@@ -632,7 +592,6 @@ def _publish_staged_files(
     summary: UpdateSummary,
     published_at: str,
 ) -> None:
-    """Phase 3: move staged files into bronze/nflverse/raw/ (for `raw_history: all`), set_aside/, and clean/."""
     manifest_updated = False
     try:
         for staged_file in staged_files:
@@ -664,23 +623,17 @@ def _publish_staged_files(
                     replace_with_retry(set_aside_backup_path, final_set_aside_path)
                 raise
             set_aside_backup_path.unlink(missing_ok=True)
-            ingest_manifest[target.file_id] = {
-                **staged_file.manifest_entry,
-                "published_at": published_at,
-                "run_id": summary.run_id,
-            }
+            entry = {**staged_file.manifest_entry, "published_at": published_at, "run_id": summary.run_id}
+            ingest_manifest[target.file_id] = entry
             manifest_updated = True
             summary.published_file_ids.append(target.file_id)
-            if staged_file.manifest_entry["set_aside_rows"]:
-                summary.set_aside_rows_by_file[target.file_id] = staged_file.manifest_entry["set_aside_rows"]
-            if staged_file.manifest_entry["dropped_duplicate_rows"]:
-                summary.dropped_duplicate_rows_by_file[target.file_id] = staged_file.manifest_entry[
-                    "dropped_duplicate_rows"
-                ]
-            if staged_file.manifest_entry["resolved_key_conflicts"]:
-                summary.resolved_key_conflicts_by_file[target.file_id] = staged_file.manifest_entry[
-                    "resolved_key_conflicts"
-                ]
+            for key, dest in (
+                ("set_aside_rows", summary.set_aside_rows_by_file),
+                ("dropped_duplicate_rows", summary.dropped_duplicate_rows_by_file),
+                ("resolved_key_conflicts", summary.resolved_key_conflicts_by_file),
+            ):
+                if entry[key]:
+                    dest[target.file_id] = entry[key]
             summary.notes += [f"{target.file_id}: {note}" for note in staged_file.notes]
     finally:
         if manifest_updated:
@@ -688,7 +641,6 @@ def _publish_staged_files(
 
 
 def _note_damage(summary: UpdateSummary, message: str) -> None:
-    """Damage found on disk is logged and kept in the run's notes, which the summary prints and runs.jsonl records."""
     logger.warning("%s", message)
     summary.notes.append(message)
 
@@ -710,22 +662,20 @@ def _execute_update(
     summary.target_file_count = len(targets)
     summary.dataset_count = len({target.dataset.name for target in targets})
 
-    disk_integrity_by_file_id = {
+    disk_integrity = {
         target.file_id: _probe_target_files(ingest_manifest.get(target.file_id), lake) for target in targets
     }
-    action_by_file_id = {
+    actions = {
         target.file_id: _decide_target_action(
-            target, ingest_manifest.get(target.file_id), disk_integrity_by_file_id[target.file_id]
+            target, ingest_manifest.get(target.file_id), disk_integrity[target.file_id]
         )
         for target in targets
     }
 
     if summary.dry_run:
-        targets_to_fetch = [target for target in targets if action_by_file_id[target.file_id] == "fetch"]
+        targets_to_fetch = [target for target in targets if actions[target.file_id] == "fetch"]
         summary.fetched_file_ids = sorted(target.file_id for target in targets_to_fetch)
-        summary.published_file_ids = sorted(
-            target.file_id for target in targets if action_by_file_id[target.file_id] != "skip"
-        )
+        summary.published_file_ids = sorted(target.file_id for target in targets if actions[target.file_id] != "skip")
         summary.bytes_fetched = sum(target.upstream_file.size_bytes for target in targets_to_fetch)
         summary.skipped_file_count = len(targets) - len(summary.published_file_ids)
         return
@@ -736,36 +686,36 @@ def _execute_update(
 
     errors = list(summary.plan_errors)
     for dataset_name, dataset_targets in targets_by_dataset.items():
-        dataset_to_fetch = [target for target in dataset_targets if action_by_file_id[target.file_id] == "fetch"]
-        dataset_to_stage = [target for target in dataset_targets if action_by_file_id[target.file_id] != "skip"]
+        dataset_to_fetch = [target for target in dataset_targets if actions[target.file_id] == "fetch"]
+        dataset_to_stage = [target for target in dataset_targets if actions[target.file_id] != "skip"]
         dataset_staging = staging_dir / dataset_name
         try:
             for target in dataset_to_stage:
-                if ingest_manifest.get(target.file_id) is not None and not (
-                    disk_integrity_by_file_id[target.file_id].published_files_exist
+                if (
+                    ingest_manifest.get(target.file_id) is not None
+                    and not disk_integrity[target.file_id].published_files_exist
                 ):
                     _note_damage(
                         summary,
                         f"{target.file_id}: the published clean or set-aside file was missing or did not match "
                         "its recorded checksum; rebuilding it",
                     )
+            fetched_by_file_id: dict[str, FetchedRawFile] = {}
             if dataset_to_fetch:
                 dataset_to_stage, fetched_by_file_id = _fetch_with_rechecks(
                     source, lake, dataset_to_stage, dataset_to_fetch, dataset_staging, summary, workers
                 )
-            else:
-                fetched_by_file_id = {}
             staged_files = _stage_clean_targets(
                 lake,
                 dataset_to_stage,
                 fetched_by_file_id,
                 ingest_manifest,
-                disk_integrity_by_file_id,
+                disk_integrity,
                 dataset_staging,
                 accept_schema_change,
             )
             for target in dataset_to_fetch:
-                damaged_raw_path = disk_integrity_by_file_id[target.file_id].damaged_raw_path
+                damaged_raw_path = disk_integrity[target.file_id].damaged_raw_path
                 if damaged_raw_path is not None and damaged_raw_path.exists():
                     quarantine_path = lake.quarantine_dir / damaged_raw_path.relative_to(lake.root_dir)
                     quarantine_path.parent.mkdir(parents=True, exist_ok=True)
@@ -807,11 +757,6 @@ def run_update(
     summary = UpdateSummary(run_id=f"run_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}", dry_run=dry_run)
     staging_dir = lake.staging_dir / summary.run_id
 
-    def execute() -> None:
-        _execute_update(
-            catalog, source, lake, summary, staging_dir, dataset_names, season_filter, accept_schema_change, workers
-        )
-
     def record_run(run_status: str, errors: list[str]) -> None:
         lake.append_run_record(
             {
@@ -839,7 +784,9 @@ def run_update(
         )
 
     if dry_run:
-        execute()
+        _execute_update(
+            catalog, source, lake, summary, staging_dir, dataset_names, season_filter, accept_schema_change, workers
+        )
         return summary
 
     with lake.acquire_lock("nflverse") as lock_note:
@@ -847,7 +794,9 @@ def run_update(
             summary.notes.append(lock_note)
         shutil.rmtree(staging_dir, ignore_errors=True)
         try:
-            execute()
+            _execute_update(
+                catalog, source, lake, summary, staging_dir, dataset_names, season_filter, accept_schema_change, workers
+            )
         except UpdateFailed as error:
             record_run("failed", error.errors)
             raise
@@ -939,7 +888,11 @@ def verify_lake(
             errors.append(f"{file_id}: set-aside file is missing; run bronze ingest to rebuild it")
         elif deep and recorded_set_aside_sha256:
             _verify_file_checksum(set_aside_path, recorded_set_aside_sha256, f"{file_id}: set-aside file", errors)
-        if deep and published_entry.get("raw_path") and not _has_stored_raw(published_entry, lake):
+        if (
+            deep
+            and published_entry.get("raw_path")
+            and not _is_valid_raw_snapshot(lake.root_dir / published_entry["raw_path"])
+        ):
             errors.append(f"{file_id}: raw file {published_entry['raw_path']} is missing or damaged")
     for folder, expected_by_dataset, label in (
         (lake.clean_dir, expected_clean_by_dataset, "clean"),
@@ -958,11 +911,8 @@ def verify_lake(
     if deep:
         for dataset_name in selected_datasets_by_name:
             for raw_path in sorted((lake.raw_dir / dataset_name).glob("*/*")):
-                if not raw_path.is_file():
+                if not raw_path.is_file() or (named_checksum := _named_raw_snapshot_checksum(raw_path)) is None:
                     continue
-                _, separator, named_checksum = raw_path.stem.rpartition("_")
-                if not separator or not re.fullmatch("[0-9a-f]{12}", named_checksum):
-                    continue  # not a snapshot: a file the lake did not write, such as desktop.ini
                 try:
                     actual_prefix = compute_file_sha256(raw_path)[:12]
                 except OSError as error:
@@ -993,25 +943,22 @@ def get_lake_status(catalog: Catalog, lake: LakeStore) -> LakeStatus:
 
     dataset_summaries: list[DatasetStatus] = []
     for dataset in catalog.select_datasets():
-        dataset_entries = entries_by_dataset.get(dataset.name, [])
-        seasons = sorted(entry["season"] for entry in dataset_entries if entry["season"] is not None)
+        entries = entries_by_dataset.get(dataset.name, [])
+        seasons = sorted(entry["season"] for entry in entries if entry["season"] is not None)
         season_span = f"{seasons[0]}-{seasons[-1]}" if seasons else "-"
         if seasons and len(seasons) <= seasons[-1] - seasons[0]:
             season_span += "*"
         dataset_summaries.append(
             DatasetStatus(
                 dataset_name=dataset.name,
-                file_count=len(dataset_entries),
+                file_count=len(entries),
                 season_span=season_span,
-                row_count=sum(entry["clean_rows"] for entry in dataset_entries),
-                set_aside_row_count=sum(entry["set_aside_rows"] for entry in dataset_entries),
-                latest_upstream_updated_at=max(
-                    (entry["upstream_updated_at"] for entry in dataset_entries), default="-"
-                ),
-                latest_published_at=max((entry["published_at"] for entry in dataset_entries), default="-"),
+                row_count=sum(entry["clean_rows"] for entry in entries),
+                set_aside_row_count=sum(entry["set_aside_rows"] for entry in entries),
+                latest_upstream_updated_at=max((entry["upstream_updated_at"] for entry in entries), default="-"),
+                latest_published_at=max((entry["published_at"] for entry in entries), default="-"),
                 latest_refreshed_at=max(
-                    (entry["refreshed_at"] for entry in dataset_entries if entry.get("refreshed_at")),
-                    default=None,
+                    (entry["refreshed_at"] for entry in entries if entry.get("refreshed_at")), default=None
                 ),
             )
         )

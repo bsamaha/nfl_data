@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import polars as pl
 
-from nfl_lake.bronze.streams.config import CadenceConfig
+from nfl_lake.bronze.streams.config import CadenceConfig, ensure_utc
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.platform.store import LakeStore, utc_now
 
@@ -45,19 +45,13 @@ class CadenceEvaluation:
         return job_name in self.due_jobs_by_source.get(source_name, ())
 
 
-def _ensure_utc(timestamp: datetime) -> datetime:
-    if timestamp.tzinfo is None:
-        return timestamp.replace(tzinfo=UTC)
-    return timestamp.astimezone(UTC)
-
-
 def _coerce_kickoff_utc(value: object) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
-        return _ensure_utc(value)
+        return ensure_utc(value)
     if isinstance(value, str) and value.strip():
-        return _ensure_utc(datetime.fromisoformat(value.strip()))
+        return ensure_utc(datetime.fromisoformat(value.strip()))
     return None
 
 
@@ -83,7 +77,7 @@ def find_nearest_upcoming_kickoff(
     now_utc: datetime | None = None,
 ) -> tuple[datetime | None, str]:
     """Return `(nearest_kickoff_utc, source_label)` for unplayed games within or ahead of the 4h live window."""
-    current_utc = _ensure_utc(now_utc or utc_now())
+    current_utc = ensure_utc(now_utc or utc_now())
     live_cutoff = current_utc - timedelta(hours=_LIVE_GAME_LOOKBACK_HOURS)
 
     silver_game_path = lake.silver_nfl_dir / "game.parquet"
@@ -128,8 +122,8 @@ def compute_snapshot_interval_seconds(
     """Compute the snapshot/depth polling interval in seconds from the nearest upcoming kickoff."""
     if nearest_kickoff_utc is None:
         return cadence_config.fallback_interval_seconds
-    current_utc = _ensure_utc(now_utc)
-    delta_seconds = (_ensure_utc(nearest_kickoff_utc) - current_utc).total_seconds()
+    current_utc = ensure_utc(now_utc)
+    delta_seconds = (ensure_utc(nearest_kickoff_utc) - current_utc).total_seconds()
     if delta_seconds <= cadence_config.prekick_window_minutes * 60:
         return cadence_config.snapshot_prekick_interval_seconds
     if delta_seconds <= cadence_config.gameday_window_hours * 3600:
@@ -147,7 +141,7 @@ def evaluate_due_jobs(
 ) -> CadenceEvaluation:
     """Evaluate which of `(catalog, snapshot, depth)` are due per source under kickoff-aware cadence."""
     config = cadence_config or CadenceConfig()
-    current_utc = _ensure_utc(now_utc or utc_now())
+    current_utc = ensure_utc(now_utc or utc_now())
     nearest_kickoff_utc, kickoff_source = find_nearest_upcoming_kickoff(lake, now_utc=current_utc)
     snapshot_interval = compute_snapshot_interval_seconds(nearest_kickoff_utc, config, now_utc=current_utc)
 
@@ -191,7 +185,7 @@ def is_backfill_due(
 ) -> bool:
     """Return True when `backfill` for `source_name` has never run or exceeded `backfill_interval_seconds`."""
     config = cadence_config or CadenceConfig()
-    current_utc = _ensure_utc(now_utc or utc_now())
+    current_utc = ensure_utc(now_utc or utc_now())
     watermark = spool.get_job_watermark(source_name, "backfill")
     if watermark is None:
         return True

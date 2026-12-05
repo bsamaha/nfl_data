@@ -7,7 +7,7 @@ import ast
 import json
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -79,6 +79,14 @@ _TYPED_DICT_NAMES = frozenset({"TypedDict", "typing.TypedDict", "typing_extensio
 _NAMED_TUPLE_NAMES = frozenset({"NamedTuple", "typing.NamedTuple"})
 _BASE_MODEL_NAMES = frozenset({"BaseModel", "pydantic.BaseModel"})
 _WINDOW_TOKEN_PATTERN = re.compile(r"^l\d+$")
+ModelKind = Literal["pydantic", "dataclass", "typed_dict", "named_tuple"]
+
+
+def _compile_regex(pattern: str, label: str, flags: int = 0) -> re.Pattern[str]:
+    try:
+        return re.compile(pattern, flags)
+    except re.error as error:
+        raise ValueError(f"invalid {label} regex {pattern!r}: {error}") from error
 
 
 class _StrictModel(BaseModel):
@@ -106,10 +114,7 @@ class PrefixSpec(_StrictModel):
     @model_validator(mode="after")
     def _validate_patterns(self) -> PrefixSpec:
         for pattern in self.forbidden_patterns:
-            try:
-                re.compile(pattern)
-            except re.error as error:
-                raise ValueError(f"invalid forbidden_patterns regex {pattern!r}: {error}") from error
+            _compile_regex(pattern, "forbidden_patterns")
         return self
 
 
@@ -121,10 +126,7 @@ class AbbreviationRule(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_pattern(self) -> AbbreviationRule:
-        try:
-            re.compile(rf"(?:^|_)({self.pattern})(?:_|$)")
-        except re.error as error:
-            raise ValueError(f"invalid abbreviation pattern {self.pattern!r}: {error}") from error
+        _compile_regex(rf"(?:^|_)({self.pattern})(?:_|$)", "abbreviation")
         return self
 
 
@@ -135,10 +137,7 @@ class RetiredTermRule(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_pattern(self) -> RetiredTermRule:
-        try:
-            re.compile(self.pattern, re.IGNORECASE)
-        except re.error as error:
-            raise ValueError(f"invalid retired term pattern {self.pattern!r}: {error}") from error
+        _compile_regex(self.pattern, "retired term", re.IGNORECASE)
         return self
 
 
@@ -156,12 +155,8 @@ class TimeBoundaryRules(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_rules(self) -> TimeBoundaryRules:
-        try:
-            re.compile(self.lookback_suffix_pattern)
-        except re.error as error:
-            raise ValueError(f"invalid lookback_suffix_pattern {self.lookback_suffix_pattern!r}: {error}") from error
-        overlap = sorted(set(self.post_kickoff_only) & set(self.today_snapshot_only))
-        if overlap:
+        _compile_regex(self.lookback_suffix_pattern, "lookback_suffix_pattern")
+        if overlap := sorted(set(self.post_kickoff_only) & set(self.today_snapshot_only)):
             raise ValueError(f"columns appear in both post_kickoff_only and today_snapshot_only: {', '.join(overlap)}")
         return self
 
@@ -184,6 +179,15 @@ class KnownBaseline(_StrictModel):
         return frozenset(getattr(self, category))
 
 
+def _check_schema_table_key(table_key: str, contexts: Mapping[str, ContextSpec], label: str) -> str:
+    parts = table_key.split(".", 1)
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"{label} key {table_key!r} must be formatted as 'schema.table'")
+    if parts[0] not in contexts:
+        raise ValueError(f"{label} key {table_key!r} references unknown context {parts[0]!r}")
+    return parts[0]
+
+
 class VocabularyContract(_StrictModel):
     contexts: dict[str, ContextSpec]
     table_contexts: dict[str, str] = Field(default_factory=dict)
@@ -200,42 +204,26 @@ class VocabularyContract(_StrictModel):
     @model_validator(mode="after")
     def _validate_references(self) -> VocabularyContract:
         for table_key, context_name in self.table_contexts.items():
-            parts = table_key.split(".", 1)
-            if len(parts) != 2 or not parts[0] or not parts[1]:
-                raise ValueError(f"table_contexts key {table_key!r} must be formatted as 'schema.table'")
-            if parts[0] not in self.contexts:
-                raise ValueError(f"table_contexts key {table_key!r} references unknown context {parts[0]!r}")
+            _check_schema_table_key(table_key, self.contexts, "table_contexts")
             if context_name not in self.contexts:
                 raise ValueError(f"table_contexts[{table_key!r}] references unknown context {context_name!r}")
         for prefix, spec in self.prefixes.items():
-            unknown = [schema for schema in spec.allowed_schemas if schema not in self.contexts]
-            if unknown:
+            if unknown := [s for s in spec.allowed_schemas if s not in self.contexts]:
                 raise ValueError(f"prefix {prefix!r} references unknown context(s): {', '.join(unknown)}")
             if spec.time_boundary == "post_game":
                 leaking = [
-                    schema
-                    for schema in spec.allowed_schemas
-                    if self.contexts[schema].time_boundary in _STRICT_PRE_EVENT_BOUNDARIES
+                    s for s in spec.allowed_schemas if self.contexts[s].time_boundary in _STRICT_PRE_EVENT_BOUNDARIES
                 ]
                 if leaking:
                     raise ValueError(
                         f"post_game prefix {prefix!r} cannot be allowed in pre-event context(s): {', '.join(leaking)}"
                     )
-        unknown_enforced = [
-            schema for schema in self.time_boundary_rules.enforced_schemas if schema not in self.contexts
-        ]
-        if unknown_enforced:
+        if unknown_enforced := [s for s in self.time_boundary_rules.enforced_schemas if s not in self.contexts]:
             raise ValueError(
                 f"time_boundary_rules.enforced_schemas references unknown context(s): {', '.join(unknown_enforced)}"
             )
         for source_table in self.time_boundary_rules.post_kickoff_source_tables:
-            parts = source_table.split(".", 1)
-            if len(parts) != 2 or not parts[0] or not parts[1]:
-                raise ValueError(f"post_kickoff_source_tables key {source_table!r} must be formatted as 'schema.table'")
-            if parts[0] not in self.contexts:
-                raise ValueError(
-                    f"post_kickoff_source_tables key {source_table!r} references unknown context {parts[0]!r}"
-                )
+            _check_schema_table_key(source_table, self.contexts, "post_kickoff_source_tables")
         for module, context_name in self.python_audit.module_contexts.items():
             if context_name not in self.contexts:
                 raise ValueError(
@@ -270,7 +258,7 @@ class PythonModelField:
     module: str
     class_name: str
     field_name: str
-    model_kind: Literal["pydantic", "dataclass", "typed_dict", "named_tuple"]
+    model_kind: ModelKind
     line_number: int
 
 
@@ -334,16 +322,26 @@ def _add_finding(
 
 
 def _compile_contract_patterns(vocab: VocabularyContract) -> tuple[Any, Any, Any, Any]:
-    compiled_prefix_patterns = {
-        prefix: [(pattern, re.compile(pattern)) for pattern in spec.forbidden_patterns]
-        for prefix, spec in vocab.prefixes.items()
-    }
-    compiled_abbreviations = [
-        (rule, re.compile(rf"(?:^|_)({rule.pattern})(?:_|$)")) for rule in vocab.forbidden_abbreviations
-    ]
-    compiled_retired = [(rule, re.compile(rule.pattern, re.IGNORECASE)) for rule in vocab.retired_terms]
-    lookback_regex = re.compile(vocab.time_boundary_rules.lookback_suffix_pattern)
-    return compiled_prefix_patterns, compiled_abbreviations, compiled_retired, lookback_regex
+    return (
+        {
+            prefix: [(pattern, re.compile(pattern)) for pattern in spec.forbidden_patterns]
+            for prefix, spec in vocab.prefixes.items()
+        },
+        [(rule, re.compile(rf"(?:^|_)({rule.pattern})(?:_|$)")) for rule in vocab.forbidden_abbreviations],
+        [(rule, re.compile(rule.pattern, re.IGNORECASE)) for rule in vocab.retired_terms],
+        re.compile(vocab.time_boundary_rules.lookback_suffix_pattern),
+    )
+
+
+def _check_retired(
+    merged: dict[tuple[FindingCategory, str], list[str]],
+    name: str,
+    key: str,
+    compiled_retired: Sequence[tuple[RetiredTermRule, re.Pattern[str]]],
+) -> None:
+    for rule, compiled in compiled_retired:
+        if compiled.search(name):
+            _add_finding(merged, "retired_terms", key, f"matches retired term {rule.pattern!r} -> {rule.replacement}")
 
 
 def _dynamic_post_kickoff_sources(
@@ -371,14 +369,9 @@ def _partition_findings(
         VocabularyFinding(category=category, key=key, detail="; ".join(details))
         for (category, key), details in sorted(merged.items())
     )
-    unexpected: list[VocabularyFinding] = []
-    baseline: list[VocabularyFinding] = []
-    for finding in findings:
-        if finding.key in baseline_lookup[finding.category]:
-            baseline.append(finding)
-        else:
-            unexpected.append(finding)
-    return findings, tuple(unexpected), tuple(baseline)
+    unexpected = tuple(f for f in findings if f.key not in baseline_lookup[f.category])
+    baseline = tuple(f for f in findings if f.key in baseline_lookup[f.category])
+    return findings, unexpected, baseline
 
 
 def audit_schemas(
@@ -411,14 +404,7 @@ def audit_schemas(
         owned_prefixes = context.owned_column_prefixes if context is not None else ()
         enforce_time_boundary = effective_schema in enforced_schemas
 
-        for rule, compiled in compiled_retired:
-            if compiled.search(table):
-                _add_finding(
-                    merged,
-                    "retired_terms",
-                    f"{schema}.{table}",
-                    f"matches retired term {rule.pattern!r} -> {rule.replacement}",
-                )
+        _check_retired(merged, table, f"{schema}.{table}", compiled_retired)
 
         for col, raw_type in sorted(cols.items()):
             columns_audited += 1
@@ -450,27 +436,12 @@ def audit_schemas(
             if check_bare and col in bare_set:
                 _add_finding(merged, "bare_homographs", fq_name, f"bare ambiguous column name {col!r}")
 
-            is_owned = bool(owned_prefixes) and col.startswith(owned_prefixes)
-            if is_strict or is_owned:
+            if is_strict or (bool(owned_prefixes) and col.startswith(owned_prefixes)):
                 for rule, compiled in compiled_abbreviations:
-                    if rule.strict_schemas_only and not is_strict:
-                        continue
-                    if compiled.search(col):
-                        _add_finding(
-                            merged,
-                            "abbreviation_drift",
-                            fq_name,
-                            f"{rule.pattern} -> {rule.canonical}",
-                        )
+                    if (not rule.strict_schemas_only or is_strict) and compiled.search(col):
+                        _add_finding(merged, "abbreviation_drift", fq_name, f"{rule.pattern} -> {rule.canonical}")
 
-            for rule, compiled in compiled_retired:
-                if compiled.search(col):
-                    _add_finding(
-                        merged,
-                        "retired_terms",
-                        fq_name,
-                        f"matches retired term {rule.pattern!r} -> {rule.replacement}",
-                    )
+            _check_retired(merged, col, fq_name, compiled_retired)
 
             if enforce_time_boundary:
                 if col in post_kickoff_only:
@@ -488,12 +459,11 @@ def audit_schemas(
                         f"today-snapshot-only column {col!r} exposed in {effective_schema}",
                     )
                 if col in dynamic_post_kickoff:
-                    sources = ", ".join(dynamic_post_kickoff[col])
                     _add_finding(
                         merged,
                         "time_boundary_violations",
                         fq_name,
-                        f"unwindowed post-kickoff column from {sources}",
+                        f"unwindowed post-kickoff column from {', '.join(dynamic_post_kickoff[col])}",
                     )
                 for prefix in boundary_rules.require_lookback_prefixes:
                     if col.startswith(prefix) and not lookback_regex.search(col):
@@ -505,19 +475,14 @@ def audit_schemas(
                         )
 
     for col, occurrences in sorted(type_occurrences.items()):
-        distinct_types = sorted({dtype for _, _, dtype in occurrences})
-        if len(distinct_types) > 1:
+        if len({dtype for _, _, dtype in occurrences}) > 1:
             summary = ", ".join(f"{schema}.{table}:{dtype}" for schema, table, dtype in occurrences)
             _add_finding(merged, "type_drift", col, f"mixed SQL types ({summary})")
         if col in vocab.canonical_keys:
             expected_type = _normalize_sql_type(vocab.canonical_keys[col].data_type)
-            mismatched = [f"{schema}.{table}:{dtype}" for schema, table, dtype in occurrences if dtype != expected_type]
-            if mismatched:
+            if mismatched := [f"{s}.{t}:{dt}" for s, t, dt in occurrences if dt != expected_type]:
                 _add_finding(
-                    merged,
-                    "type_drift",
-                    col,
-                    f"expected canonical {expected_type}, got {', '.join(mismatched)}",
+                    merged, "type_drift", col, f"expected canonical {expected_type}, got {', '.join(mismatched)}"
                 )
 
     baseline_lookup = {category: vocab.known_baseline.keys_for(category) for category in ALL_FINDING_CATEGORIES}
@@ -531,15 +496,12 @@ def audit_schemas(
     if check_stale_baseline:
         for category in _PER_COLUMN_CATEGORIES:
             for key in sorted(baseline_lookup[category]):
-                if key in active_by_category[category]:
-                    continue
-                parts = key.split(".", 2)
-                if len(parts) >= 2 and (parts[0], parts[1]) in table_columns:
-                    stale_baseline.append(f"{category}:{key}")
+                if key not in active_by_category[category]:
+                    parts = key.split(".", 2)
+                    if len(parts) >= 2 and (parts[0], parts[1]) in table_columns:
+                        stale_baseline.append(f"{category}:{key}")
         for key in sorted(vocab.known_baseline.type_drift):
-            if key in active_by_category["type_drift"]:
-                continue
-            if len(type_occurrences.get(key, ())) >= 2:
+            if key not in active_by_category["type_drift"] and len(type_occurrences.get(key, ())) >= 2:
                 stale_baseline.append(f"type_drift:{key}")
 
     return VocabularyAuditReport(
@@ -567,20 +529,14 @@ def _qualified_ast_name(node: ast.AST) -> str | None:
 
 def _is_classvar_annotation(annotation: ast.AST) -> bool:
     target = annotation.value if isinstance(annotation, ast.Subscript) else annotation
-    name = _qualified_ast_name(target)
-    return name in {"ClassVar", "typing.ClassVar"}
+    return _qualified_ast_name(target) in {"ClassVar", "typing.ClassVar"}
 
 
 def _resolve_relative_module(current_module: str, level: int, mod: str) -> str:
     pkg_parts = current_module.split(".")[:-1]
     ascend = level - 1
-    if ascend > len(pkg_parts):
-        base_parts: list[str] = []
-    else:
-        base_parts = pkg_parts[: len(pkg_parts) - ascend]
-    if mod:
-        return ".".join([*base_parts, mod])
-    return ".".join(base_parts)
+    base_parts = [] if ascend > len(pkg_parts) else pkg_parts[: len(pkg_parts) - ascend]
+    return ".".join([*base_parts, mod]) if mod else ".".join(base_parts)
 
 
 def _module_symbol_map(module_name: str, tree: ast.Module, package_prefix: str = "nfl_lake") -> dict[str, Any]:
@@ -588,27 +544,19 @@ def _module_symbol_map(module_name: str, tree: ast.Module, package_prefix: str =
     for stmt in tree.body:
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
-                local = alias.asname or alias.name.split(".", 1)[0]
-                symbols[local] = alias.name
+                symbols[alias.asname or alias.name.split(".", 1)[0]] = alias.name
         elif isinstance(stmt, ast.ImportFrom):
             mod = stmt.module or ""
-            if stmt.level >= 1:
-                target_mod = _resolve_relative_module(module_name, stmt.level, mod)
-                for alias in stmt.names:
-                    local = alias.asname or alias.name
+            for alias in stmt.names:
+                local = alias.asname or alias.name
+                if stmt.level >= 1:
+                    target_mod = _resolve_relative_module(module_name, stmt.level, mod)
                     symbols[local] = (target_mod, alias.name) if target_mod else alias.name
-            elif stmt.level == 0 and mod == package_prefix:
-                for alias in stmt.names:
-                    local = alias.asname or alias.name
+                elif mod == package_prefix:
                     symbols[local] = alias.name
-            elif stmt.level == 0 and mod.startswith(f"{package_prefix}."):
-                target_mod = mod[len(package_prefix) + 1 :]
-                for alias in stmt.names:
-                    local = alias.asname or alias.name
-                    symbols[local] = (target_mod, alias.name)
-            elif stmt.level == 0 and mod:
-                for alias in stmt.names:
-                    local = alias.asname or alias.name
+                elif mod.startswith(f"{package_prefix}."):
+                    symbols[local] = (mod[len(package_prefix) + 1 :], alias.name)
+                elif mod:
                     symbols[local] = f"{mod}.{alias.name}"
     return symbols
 
@@ -623,21 +571,17 @@ def _resolve_symbol(expr: ast.AST, current_module: str, symbols: Mapping[str, An
         return mapped if not tail else None
     if isinstance(mapped, str):
         return f"{mapped}.{tail}" if tail else mapped
-    if not tail:
-        return (current_module, head)
-    return qname
+    return (current_module, head) if not tail else qname
 
 
-def _direct_model_kind(
-    cls: ast.ClassDef,
-    current_module: str,
-    symbols: Mapping[str, Any],
-) -> Literal["pydantic", "dataclass", "typed_dict", "named_tuple"] | None:
+def _direct_model_kind(cls: ast.ClassDef, current_module: str, symbols: Mapping[str, Any]) -> ModelKind | None:
     for decorator in cls.decorator_list:
         resolved = _resolve_symbol(decorator, current_module, symbols)
-        if resolved in _DATACLASS_NAMES or (isinstance(resolved, tuple) and resolved == (current_module, "dataclass")):
-            return "dataclass"
-        if isinstance(resolved, str) and resolved.endswith(".dataclass"):
+        if (
+            resolved in _DATACLASS_NAMES
+            or resolved == (current_module, "dataclass")
+            or (isinstance(resolved, str) and resolved.endswith(".dataclass"))
+        ):
             return "dataclass"
     for base in cls.bases:
         resolved = _resolve_symbol(base, current_module, symbols)
@@ -664,10 +608,9 @@ def extract_python_model_fields(source_by_module: Mapping[str, str]) -> tuple[Py
             if isinstance(stmt, ast.ClassDef):
                 classes[(module, stmt.name)] = stmt
 
-    kinds: dict[tuple[str, str], Literal["pydantic", "dataclass", "typed_dict", "named_tuple"]] = {}
+    kinds: dict[tuple[str, str], ModelKind] = {}
     for key, cls in classes.items():
-        direct = _direct_model_kind(cls, key[0], symbols_by_module[key[0]])
-        if direct is not None:
+        if (direct := _direct_model_kind(cls, key[0], symbols_by_module[key[0]])) is not None:
             kinds[key] = direct
 
     for _ in range(len(classes)):
@@ -691,10 +634,7 @@ def extract_python_model_fields(source_by_module: Mapping[str, str]) -> tuple[Py
     extracted: list[PythonModelField] = []
     for module in sorted(source_by_module):
         for stmt in parsed_trees[module].body:
-            if not isinstance(stmt, ast.ClassDef):
-                continue
-            model_kind = kinds.get((module, stmt.name))
-            if model_kind is None:
+            if not isinstance(stmt, ast.ClassDef) or (model_kind := kinds.get((module, stmt.name))) is None:
                 continue
             for member in stmt.body:
                 if not isinstance(member, ast.AnnAssign) or not isinstance(member.target, ast.Name):
@@ -745,15 +685,7 @@ def audit_python_models(
     audited_modules = frozenset(source_by_module)
 
     for module, class_name in sorted(audited_classes):
-        class_key = f"{module}.{class_name}"
-        for rule, compiled in compiled_retired:
-            if compiled.search(class_name):
-                _add_finding(
-                    merged,
-                    "retired_terms",
-                    class_key,
-                    f"matches retired term {rule.pattern!r} -> {rule.replacement}",
-                )
+        _check_retired(merged, class_name, f"{module}.{class_name}", compiled_retired)
 
     for field in fields:
         fq_name = f"{field.module}.{field.class_name}.{field.field_name}"
@@ -763,24 +695,12 @@ def audit_python_models(
             mapped_context = field.module
 
         for rule, compiled in compiled_abbreviations:
-            if rule.strict_schemas_only and not is_domain_module and mapped_context is None:
-                continue
-            if compiled.search(field.field_name):
-                _add_finding(
-                    merged,
-                    "abbreviation_drift",
-                    fq_name,
-                    f"{rule.pattern} -> {rule.canonical}",
-                )
+            if (not rule.strict_schemas_only or is_domain_module or mapped_context is not None) and compiled.search(
+                field.field_name
+            ):
+                _add_finding(merged, "abbreviation_drift", fq_name, f"{rule.pattern} -> {rule.canonical}")
 
-        for rule, compiled in compiled_retired:
-            if compiled.search(field.field_name):
-                _add_finding(
-                    merged,
-                    "retired_terms",
-                    fq_name,
-                    f"matches retired term {rule.pattern!r} -> {rule.replacement}",
-                )
+        _check_retired(merged, field.field_name, fq_name, compiled_retired)
 
         for prefix, spec in vocab.prefixes.items():
             for pattern_text, compiled in compiled_prefix_patterns[prefix]:
@@ -805,24 +725,14 @@ def audit_python_models(
                 )
 
         if is_domain_module and field.field_name in bare_set:
-            _add_finding(
-                merged,
-                "bare_homographs",
-                fq_name,
-                f"bare ambiguous field name {field.field_name!r}",
-            )
+            _add_finding(merged, "bare_homographs", fq_name, f"bare ambiguous field name {field.field_name!r}")
 
     code_baseline = frozenset(vocab.known_baseline.code_fields)
-    findings = tuple(
-        VocabularyFinding(category=category, key=key, detail="; ".join(details))
-        for (category, key), details in sorted(merged.items())
-    )
-    active_keys = {finding.key for finding in findings}
-    unexpected = tuple(finding for finding in findings if finding.key not in code_baseline)
-    baseline = tuple(finding for finding in findings if finding.key in code_baseline)
+    findings, unexpected, baseline = _partition_findings(merged, defaultdict(lambda: code_baseline))
 
     stale_baseline: list[str] = []
     if check_stale_baseline:
+        active_keys = {finding.key for finding in findings}
         for key in sorted(code_baseline):
             module = key.rsplit(".", 2)[0] if key.count(".") >= 2 else key.split(".", 1)[0]
             if module in audited_modules and key not in active_keys:
@@ -854,10 +764,7 @@ def merge_audit_reports(
 
 
 def _is_edit_distance_one(first: str, second: str) -> bool:
-    if first == second:
-        return False
-    len_diff = abs(len(first) - len(second))
-    if len_diff > 1:
+    if first == second or abs(len(first) - len(second)) > 1:
         return False
     if len(first) == len(second):
         return sum(a != b for a, b in zip(first, second, strict=True)) == 1
@@ -888,18 +795,16 @@ def analyze_schema_tokens(
 ) -> TokenAnalysisReport:
     """Analyze `_`-delimited column tokens to surface rare terms, abbreviations, and near-synonyms."""
     vocab = _load_default_vocabulary() if vocabulary is None else vocabulary
-    token_counts: dict[str, int] = defaultdict(int)
+    token_counts: Counter[str] = Counter()
     token_examples: dict[str, list[str]] = defaultdict(list)
-    leading_counts: dict[str, int] = defaultdict(int)
-    trailing_counts: dict[str, int] = defaultdict(int)
+    leading_counts: Counter[str] = Counter()
+    trailing_counts: Counter[str] = Counter()
     silver_tokens: set[str] = set()
     strict_tokens: set[str] = set()
-    tables_analyzed = 0
-    columns_analyzed = 0
+    tables_analyzed = columns_analyzed = 0
 
     for (schema, table), cols in sorted(table_columns.items()):
-        effective_schema = vocab.table_contexts.get(f"{schema}.{table}", schema)
-        context = vocab.contexts.get(effective_schema)
+        context = vocab.contexts.get(vocab.table_contexts.get(f"{schema}.{table}", schema))
         is_pass_through = context is not None and table in context.pass_through_tables
         if not include_pass_through and is_pass_through:
             continue
@@ -907,10 +812,10 @@ def analyze_schema_tokens(
         tables_analyzed += 1
         for col in sorted(cols):
             columns_analyzed += 1
-            fq_name = f"{schema}.{table}.{col}"
             parts = [part for part in col.lower().split("_") if part]
             if not parts:
                 continue
+            fq_name = f"{schema}.{table}.{col}"
             leading_counts[parts[0]] += 1
             trailing_counts[parts[-1]] += 1
             for tok in parts:
@@ -928,26 +833,17 @@ def analyze_schema_tokens(
         key=lambda tok: (token_counts[tok], tok),
     )
     rare_names = sorted(
-        (tok for tok in all_tokens if token_counts[tok] <= max_rare_count),
-        key=lambda tok: (token_counts[tok], tok),
+        (tok for tok in all_tokens if token_counts[tok] <= max_rare_count), key=lambda tok: (token_counts[tok], tok)
     )
 
     singular_plural: list[TokenPair] = []
     plural_edges: set[tuple[str, str]] = set()
     for tok in all_tokens:
-        candidates = [f"{tok}s", f"{tok}es"]
-        if len(tok) >= 3 and tok.endswith("y"):
-            candidates.append(f"{tok[:-1]}ies")
+        candidates = [f"{tok}s", f"{tok}es", *([f"{tok[:-1]}ies"] if len(tok) >= 3 and tok.endswith("y") else [])]
         for candidate in candidates:
             if candidate in token_counts:
                 singular_plural.append(
-                    TokenPair(
-                        first=tok,
-                        second=candidate,
-                        first_count=token_counts[tok],
-                        second_count=token_counts[candidate],
-                        kind="singular_plural",
-                    )
+                    TokenPair(tok, candidate, token_counts[tok], token_counts[candidate], "singular_plural")
                 )
                 plural_edges.add((tok, candidate))
 
@@ -958,40 +854,25 @@ def analyze_schema_tokens(
         if len(first) < 3:
             continue
         for second in all_tokens:
-            if first == second or not second.startswith(first):
-                continue
-            if (first, second) in plural_edges or second[len(first) :] in inflection_suffixes:
-                continue
-            prefix_pairs.append(
-                TokenPair(
-                    first=first,
-                    second=second,
-                    first_count=token_counts[first],
-                    second_count=token_counts[second],
-                    kind="prefix",
-                )
-            )
-            prefix_edges.add((first, second))
+            if (
+                first != second
+                and second.startswith(first)
+                and (first, second) not in plural_edges
+                and second[len(first) :] not in inflection_suffixes
+            ):
+                prefix_pairs.append(TokenPair(first, second, token_counts[first], token_counts[second], "prefix"))
+                prefix_edges.add((first, second))
 
-    near_synonyms: list[TokenPair] = []
-    for index, first in enumerate(all_tokens):
-        if len(first) < 4:
-            continue
-        for second in all_tokens[index + 1 :]:
-            if len(second) < 4:
-                continue
-            if (first, second) in plural_edges or (first, second) in prefix_edges:
-                continue
-            if _is_edit_distance_one(first, second):
-                near_synonyms.append(
-                    TokenPair(
-                        first=first,
-                        second=second,
-                        first_count=token_counts[first],
-                        second_count=token_counts[second],
-                        kind="edit_distance_1",
-                    )
-                )
+    near_synonyms = tuple(
+        TokenPair(first, second, token_counts[first], token_counts[second], "edit_distance_1")
+        for index, first in enumerate(all_tokens)
+        if len(first) >= 4
+        for second in all_tokens[index + 1 :]
+        if len(second) >= 4
+        and (first, second) not in plural_edges
+        and (first, second) not in prefix_edges
+        and _is_edit_distance_one(first, second)
+    )
 
     leading_sorted = sorted(leading_counts, key=lambda tok: (-leading_counts[tok], tok))
     trailing_sorted = sorted(trailing_counts, key=lambda tok: (-trailing_counts[tok], tok))
@@ -1005,15 +886,9 @@ def analyze_schema_tokens(
         rare_tokens=_token_stats(rare_names, token_counts, token_examples),
         prefix_pairs=tuple(prefix_pairs),
         singular_plural_pairs=tuple(singular_plural),
-        near_synonyms=tuple(near_synonyms),
-        leading_tokens=tuple(
-            TokenStat(token=tok, count=leading_counts[tok], examples=tuple(token_examples[tok][:3]))
-            for tok in leading_sorted
-        ),
-        trailing_tokens=tuple(
-            TokenStat(token=tok, count=trailing_counts[tok], examples=tuple(token_examples[tok][:3]))
-            for tok in trailing_sorted
-        ),
+        near_synonyms=near_synonyms,
+        leading_tokens=_token_stats(leading_sorted, leading_counts, token_examples),
+        trailing_tokens=_token_stats(trailing_sorted, trailing_counts, token_examples),
         cross_layer_only_tokens=_token_stats(cross_only_sorted, token_counts, token_examples),
     )
 
@@ -1022,29 +897,24 @@ def format_token_report(report: TokenAnalysisReport, *, as_json: bool = False) -
     """Format a TokenAnalysisReport as human-readable text or JSON."""
     if as_json:
         return json.dumps(asdict(report), indent=2)
-    lines = [
-        (
-            f"Token discovery: {report.tables_analyzed} table(s), {report.columns_analyzed} column(s), "
-            f"{report.distinct_tokens} distinct token(s)"
-        ),
-        f"Short tokens (<=3 chars): {', '.join(f'{item.token}({item.count})' for item in report.short_tokens[:25])}",
-        f"Rare tokens: {', '.join(f'{item.token}({item.count})' for item in report.rare_tokens[:25])}",
-        (
+    return "\n".join(
+        [
+            (
+                f"Token discovery: {report.tables_analyzed} table(s), {report.columns_analyzed} column(s), "
+                f"{report.distinct_tokens} distinct token(s)"
+            ),
+            f"Short tokens (<=3 chars): {', '.join(f'{item.token}({item.count})' for item in report.short_tokens[:25])}",
+            f"Rare tokens: {', '.join(f'{item.token}({item.count})' for item in report.rare_tokens[:25])}",
             "Singular/plural pairs: "
             + ", ".join(
                 f"{p.first}({p.first_count})/{p.second}({p.second_count})" for p in report.singular_plural_pairs
-            )
-        ),
-        (
+            ),
             "Prefix pairs: "
-            + ", ".join(f"{p.first}({p.first_count})->{p.second}({p.second_count})" for p in report.prefix_pairs[:25])
-        ),
-        (
+            + ", ".join(f"{p.first}({p.first_count})->{p.second}({p.second_count})" for p in report.prefix_pairs[:25]),
             "Near-synonyms (edit distance 1): "
-            + ", ".join(f"{p.first}({p.first_count})~{p.second}({p.second_count})" for p in report.near_synonyms[:25])
-        ),
-    ]
-    return "\n".join(lines)
+            + ", ".join(f"{p.first}({p.first_count})~{p.second}({p.second_count})" for p in report.near_synonyms[:25]),
+        ]
+    )
 
 
 def _collect_connection_schemas(
@@ -1055,13 +925,8 @@ def _collect_connection_schemas(
         return {}
     schema_list_sql = ", ".join("'" + name.replace("'", "''") + "'" for name in schemas)
     rows = connection.execute(
-        f"""
-        SELECT schema_name, table_name, column_name, data_type
-        FROM duckdb_columns()
-        WHERE NOT internal
-          AND schema_name IN ({schema_list_sql})
-        ORDER BY schema_name, table_name, column_index
-        """
+        f"SELECT schema_name, table_name, column_name, data_type FROM duckdb_columns() "
+        f"WHERE NOT internal AND schema_name IN ({schema_list_sql}) ORDER BY schema_name, table_name, column_index"
     ).fetchall()
     table_columns: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
     for schema_name, table_name, column_name, data_type in rows:
@@ -1080,21 +945,6 @@ def collect_lake_schemas(
         return {}
     with connect_lake(root_dir, snapshot=snapshot) as connection:
         return _collect_connection_schemas(connection, schemas)
-
-
-def audit_connection_vocabulary(
-    connection: duckdb.DuckDBPyConnection,
-    vocabulary: VocabularyContract | None = None,
-    *,
-    schemas: Sequence[str] = DEFAULT_AUDIT_SCHEMAS,
-    check_stale_baseline: bool = True,
-) -> VocabularyAuditReport:
-    """Audit DuckDB view schemas on an already-open connection against `catalog/vocabulary.yml`."""
-    return audit_schemas(
-        _collect_connection_schemas(connection, schemas),
-        vocabulary,
-        check_stale_baseline=check_stale_baseline,
-    )
 
 
 def audit_lake_vocabulary(
@@ -1117,37 +967,38 @@ def format_audit_report(report: VocabularyAuditReport, *, as_json: bool = False)
         category: sum(1 for item in report.findings if item.category == category) for category in ALL_FINDING_CATEGORIES
     }
     if as_json:
-        payload = {
-            "passed": report.passed,
-            "tables_audited": report.tables_audited,
-            "columns_audited": report.columns_audited,
-            "counts": counts_by_category,
-            "unexpected": [{"category": f.category, "key": f.key, "detail": f.detail} for f in report.unexpected],
-            "baseline": [{"category": f.category, "key": f.key, "detail": f.detail} for f in report.baseline],
-            "stale_baseline": list(report.stale_baseline),
-        }
-        return json.dumps(payload, indent=2)
+        return json.dumps(
+            {
+                "passed": report.passed,
+                "tables_audited": report.tables_audited,
+                "columns_audited": report.columns_audited,
+                "counts": counts_by_category,
+                "unexpected": [{"category": f.category, "key": f.key, "detail": f.detail} for f in report.unexpected],
+                "baseline": [{"category": f.category, "key": f.key, "detail": f.detail} for f in report.baseline],
+                "stale_baseline": list(report.stale_baseline),
+            },
+            indent=2,
+        )
 
-    header = (
-        f"Vocabulary audit: {report.tables_audited} item(s), {report.columns_audited} field(s) "
-        f"[homographs={counts_by_category['homographs']}, bare={counts_by_category['bare_homographs']}, "
-        f"abbreviations={counts_by_category['abbreviation_drift']}, type_drift={counts_by_category['type_drift']}, "
-        f"time_boundary={counts_by_category['time_boundary_violations']}, "
-        f"retired={counts_by_category['retired_terms']}]"
-    )
-    summary = (
-        f"Unexpected: {len(report.unexpected)}, Baseline: {len(report.baseline)}, "
-        f"Stale baseline: {len(report.stale_baseline)}"
-    )
-    lines = [header, summary]
+    lines = [
+        (
+            f"Vocabulary audit: {report.tables_audited} item(s), {report.columns_audited} field(s) "
+            f"[homographs={counts_by_category['homographs']}, bare={counts_by_category['bare_homographs']}, "
+            f"abbreviations={counts_by_category['abbreviation_drift']}, type_drift={counts_by_category['type_drift']}, "
+            f"time_boundary={counts_by_category['time_boundary_violations']}, "
+            f"retired={counts_by_category['retired_terms']}]"
+        ),
+        (
+            f"Unexpected: {len(report.unexpected)}, Baseline: {len(report.baseline)}, "
+            f"Stale baseline: {len(report.stale_baseline)}"
+        ),
+    ]
     if report.unexpected:
         lines.append("Unexpected violations:")
-        for finding in report.unexpected:
-            lines.append(f"  - [{finding.category}] {finding.key}: {finding.detail}")
+        lines.extend(f"  - [{f.category}] {f.key}: {f.detail}" for f in report.unexpected)
     if report.stale_baseline:
         lines.append("Stale baseline entries (fixed; remove from catalog/vocabulary.yml):")
-        for stale in report.stale_baseline:
-            lines.append(f"  - {stale}")
+        lines.extend(f"  - {stale}" for stale in report.stale_baseline)
     return "\n".join(lines)
 
 
@@ -1186,18 +1037,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(format_token_report(token_report, as_json=args.json))
             return 0
 
-        code_only = args.code and args.root is None and args.snapshot is None and args.schemas is None
-        if code_only:
+        if args.code and args.root is None and args.snapshot is None and args.schemas is None:
             report = audit_python_models(vocabulary=vocab)
-        elif args.code:
-            schema_report = audit_lake_vocabulary(
-                root_dir=args.root,
-                vocabulary_path=args.vocabulary,
-                schemas=selected_schemas,
-                snapshot=args.snapshot,
-            )
-            code_report = audit_python_models(vocabulary=vocab)
-            report = merge_audit_reports(schema_report, code_report)
         else:
             report = audit_lake_vocabulary(
                 root_dir=args.root,
@@ -1205,6 +1046,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 schemas=selected_schemas,
                 snapshot=args.snapshot,
             )
+            if args.code:
+                report = merge_audit_reports(report, audit_python_models(vocabulary=vocab))
     except (FileNotFoundError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

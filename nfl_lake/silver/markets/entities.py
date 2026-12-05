@@ -7,13 +7,14 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
 from nfl_lake.platform.sql import NFL_FRANCHISE_CODES
+from nfl_lake.silver.markets.checks import ensure_utc as _checks_ensure_utc
 
 CANONICAL_TEAMS: frozenset[str] = frozenset(NFL_FRANCHISE_CODES)
 
@@ -98,14 +99,12 @@ class GameMatch:
 
 
 def _ensure_utc(value: object) -> datetime | None:
-    if isinstance(value, str) and value.strip():
-        try:
-            value = datetime.fromisoformat(value.strip())
-        except ValueError:
-            return None
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    return None
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        return _checks_ensure_utc(value.strip() if isinstance(value, str) else value)
+    except ValueError:
+        return None
 
 
 def _iter_parquet_rows(path: Path, col_names: str) -> Iterator[dict[str, Any]]:

@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 import urllib.parse
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -19,6 +20,13 @@ _SOURCE_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def ensure_utc(timestamp: datetime) -> datetime:
+    """Return `timestamp` normalized to UTC."""
+    if timestamp.tzinfo is None:
+        return timestamp.replace(tzinfo=UTC)
+    return timestamp.astimezone(UTC)
 
 
 def _require_http_url(url: str, field_name: str) -> None:
@@ -162,21 +170,21 @@ class StreamsCatalog(_StrictModel):
             raise KeyError(f"unknown stream source: {source_name!r}")
         return self.sources[source_name]
 
+    def _effective(self, source_name: str, field_name: str) -> Any:
+        value = getattr(self.get_source(source_name), field_name)
+        return getattr(self.defaults, field_name) if value is None else value
+
     def effective_timeout_seconds(self, source_name: str) -> float:
-        value = self.get_source(source_name).timeout_seconds
-        return self.defaults.timeout_seconds if value is None else value
+        return float(self._effective(source_name, "timeout_seconds"))
 
     def effective_cloudflare_403_cooldown_seconds(self, source_name: str) -> int:
-        value = self.get_source(source_name).cloudflare_403_cooldown_seconds
-        return self.defaults.cloudflare_403_cooldown_seconds if value is None else value
+        return int(self._effective(source_name, "cloudflare_403_cooldown_seconds"))
 
     def effective_circuit_breaker_failure_threshold(self, source_name: str) -> int:
-        value = self.get_source(source_name).circuit_breaker_failure_threshold
-        return self.defaults.circuit_breaker_failure_threshold if value is None else value
+        return int(self._effective(source_name, "circuit_breaker_failure_threshold"))
 
     def effective_circuit_breaker_cooldown_seconds(self, source_name: str) -> int:
-        value = self.get_source(source_name).circuit_breaker_cooldown_seconds
-        return self.defaults.circuit_breaker_cooldown_seconds if value is None else value
+        return int(self._effective(source_name, "circuit_breaker_cooldown_seconds"))
 
 
 class BovadaWatchlistConfig(_StrictModel):

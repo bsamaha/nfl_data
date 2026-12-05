@@ -11,10 +11,9 @@ import json
 import logging
 import urllib.error
 from contextlib import contextmanager
-from email.message import Message
 
 import pytest
-from conftest import make_catalog
+from conftest import FakeHttpResponse, make_catalog, make_http_error
 
 from nfl_lake.bronze.batch.source import (
     FetchResult,
@@ -54,13 +53,6 @@ def make_release_payload(release_tag, *filenames, digest="sha256:" + "ab" * 32):
     }
 
 
-def make_http_error(http_status, headers=None):
-    response_headers = Message()
-    for header_name, header_value in (headers or {}).items():
-        response_headers[header_name] = header_value
-    return urllib.error.HTTPError("https://api.github.com/x", http_status, "error", response_headers, None)
-
-
 def canned_opener(respond):
     """An `open_url` that answers every request with respond(attempt_number, request), counting from 1, and the
     list it records each request in."""
@@ -83,21 +75,6 @@ class NetworkGoneResponse(io.BytesIO):
 
     def read(self, *args):
         raise OSError(10051, "A socket operation was attempted to an unreachable network")
-
-
-class ResponseWithHeaders(io.BytesIO):
-    """A response body carrying HTTP headers (e.g. Content-Length or ETag)."""
-
-    def __init__(self, body: bytes, headers: dict[str, str]):
-        super().__init__(body)
-        self.headers = headers
-
-
-class ResponseWithLength(ResponseWithHeaders):
-    """A body that comes with a Content-Length header, as a real download does."""
-
-    def __init__(self, body: bytes, content_length: int):
-        super().__init__(body, {"Content-Length": str(content_length)})
 
 
 def raise_connection_refused():
@@ -138,8 +115,8 @@ def test_listing_caches_etags_and_reuses_cached_pages_on_304(tmp_path):
 
     def respond(attempt_number, request):
         if request.get_header("If-none-match") == '"etag-page-1"':
-            raise make_http_error(304)
-        return ResponseWithHeaders(json.dumps(release_page).encode(), {"ETag": '"etag-page-1"'})
+            raise make_http_error("https://api.github.com/x", 304)
+        return FakeHttpResponse(json.dumps(release_page).encode(), headers={"ETag": '"etag-page-1"'})
 
     open_url, requests = canned_opener(respond)
 
@@ -175,8 +152,8 @@ def test_two_repositories_keep_each_others_pages_in_the_listing_cache(tmp_path):
     def respond(attempt_number, request):
         repo = next(repo for repo in release_pages if f"/repos/{repo}/releases" in request.full_url)
         if request.get_header("If-none-match") == f'"etag-{repo}"':
-            raise make_http_error(304)
-        return ResponseWithHeaders(json.dumps(release_pages[repo]).encode(), {"ETag": f'"etag-{repo}"'})
+            raise make_http_error("https://api.github.com/x", 304)
+        return FakeHttpResponse(json.dumps(release_pages[repo]).encode(), headers={"ETag": f'"etag-{repo}"'})
 
     open_url, requests = canned_opener(respond)
     source = ReleaseRoutedSource(
@@ -195,7 +172,9 @@ def test_two_repositories_keep_each_others_pages_in_the_listing_cache(tmp_path):
 
 def test_rate_limit_is_final():
     def raise_rate_limited(attempt_number, request):
-        raise make_http_error(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1795300000"})
+        raise make_http_error(
+            "https://api.github.com/x", 403, headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1795300000"}
+        )
 
     open_url, requests = canned_opener(raise_rate_limited)
     with pytest.raises(SourceError):
@@ -210,7 +189,7 @@ def test_rate_limit_is_final():
         IncompleteReadResponse,
         NetworkGoneResponse,
         lambda: io.BytesIO(SAMPLE_PARQUET_BYTES[:4]),
-        lambda: ResponseWithLength(SAMPLE_PARQUET_BYTES[:4], content_length=10),
+        lambda: FakeHttpResponse(SAMPLE_PARQUET_BYTES[:4], headers={"Content-Length": "10"}),
     ],
     ids=[
         "connection refused",
@@ -236,7 +215,9 @@ def test_download_is_retried_and_sends_no_token(tmp_path, first_response):
 
 
 def test_complete_download_of_another_size_than_listed_is_left_to_the_run(tmp_path):
-    open_url, requests = canned_opener(lambda attempt_number, request: ResponseWithLength(b"PAR1", 4))
+    open_url, requests = canned_opener(
+        lambda attempt_number, request: FakeHttpResponse(b"PAR1", headers={"Content-Length": "4"})
+    )
 
     fetched = GitHubReleasesSource("o/r", backoff_seconds=0, open_url=open_url).fetch(
         SAMPLE_FILE, tmp_path / "a.parquet"
@@ -312,7 +293,7 @@ def test_cli_reads_each_catalog_repo_with_a_token_cleaned_of_its_line_break(monk
 )
 def test_download_gives_up(tmp_path, http_status, expected_attempts):
     def raise_error(attempt_number, request):
-        raise make_http_error(http_status)
+        raise make_http_error("https://api.github.com/x", http_status)
 
     open_url, requests = canned_opener(raise_error)
     with pytest.raises(SourceError):
@@ -351,8 +332,8 @@ def test_transient_retry_logs_warning_and_listing_logs_etag_debug(tmp_path):
 
     def respond_listing(attempt_number, request):
         if request.get_header("If-none-match") == '"etag-page-1"':
-            raise make_http_error(304)
-        return ResponseWithHeaders(json.dumps(release_page).encode(), {"ETag": '"etag-page-1"'})
+            raise make_http_error("https://api.github.com/x", 304)
+        return FakeHttpResponse(json.dumps(release_page).encode(), headers={"ETag": '"etag-page-1"'})
 
     listing_open_url, _ = canned_opener(respond_listing)
     source = GitHubReleasesSource("o/r", listing_cache_path=listing_cache_path, open_url=listing_open_url)
@@ -365,7 +346,7 @@ def test_transient_retry_logs_warning_and_listing_logs_etag_debug(tmp_path):
 
     def fail_first_fetch(attempt_number, request):
         if attempt_number == 1:
-            raise make_http_error(503)
+            raise make_http_error("https://api.github.com/x", 503)
         return io.BytesIO(SAMPLE_PARQUET_BYTES)
 
     fetch_open_url, _ = canned_opener(fail_first_fetch)

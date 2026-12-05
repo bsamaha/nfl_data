@@ -7,13 +7,13 @@ import os
 import re
 import subprocess
 import sys
-from pathlib import Path
 
 import polars as pl
 import pytest
 import yaml
 from conftest import (
     GAMES_DATASET_SPEC,
+    REPO_ROOT,
     STATS_DATASET_SPEC,
     STATS_FILE_ID,
     STATS_FILENAME,
@@ -275,7 +275,6 @@ def test_missing_source_folder_is_an_error_and_a_relative_one_works(cli, upstrea
     assert command_succeeded(result), result.output
 
 
-REPO_DIR = Path(__file__).resolve().parents[1]
 DIE_HOLDING_THE_LOCK = """\
 import os
 import signal
@@ -290,7 +289,7 @@ with LakeStore(Path(sys.argv[1])).acquire_lock():
 
 
 def kill_a_process_holding_the_lock(lake: LakeStore) -> int:
-    subprocess.run([sys.executable, "-c", DIE_HOLDING_THE_LOCK, str(lake.root_dir)], cwd=REPO_DIR, check=False)
+    subprocess.run([sys.executable, "-c", DIE_HOLDING_THE_LOCK, str(lake.root_dir)], cwd=REPO_ROOT, check=False)
     return json.loads(lake.lock_path().read_text())["pid"]
 
 
@@ -437,7 +436,7 @@ def test_python_module_entrypoint_runs_cli(tmp_path, lake, upstream):
 
     proc = subprocess.run(
         [sys.executable, "-m", "nfl_lake", "bronze", "ingest", "--catalog", str(catalog_path)],
-        cwd=REPO_DIR,
+        cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,

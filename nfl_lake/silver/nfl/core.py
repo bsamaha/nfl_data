@@ -32,7 +32,7 @@ from pathlib import Path
 
 import duckdb
 
-from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, TableChange, compare_table
+from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, TableChange, compare_table, format_table_change
 from nfl_lake.platform.sql import (
     NGS_WEEK_AS_SCHEDULE_WEEK,
     STRICT_MIN_SEASON,
@@ -69,7 +69,9 @@ from nfl_lake.platform.store import (
 )
 
 from .checks import (
+    CheckOutcome,
     CheckReport,
+    DataCheck,
     build_clean_readiness_checks,
     build_core_validation_checks,
     format_check_outcome,
@@ -184,6 +186,68 @@ _OPEN_AIR_STADIUMS_ABROAD = (
 _ABANDONED_GAMES = ((2022, "2023-01-02", "BUF"), (2022, "2023-01-02", "CIN"))
 # Excluded from personnel counts in all seasons; pre-2023 upstream omits special teams (section 2.11 of docs/DATA_VERIFICATION.md).
 _SPECIAL_TEAMS_PLAY_TYPES = "'kickoff', 'punt', 'extra_point', 'field_goal'"
+_PFR_SELECT_COLUMNS: tuple[tuple[str, str, bool], ...] = (
+    ("pfr_pass_drops", "pp.passing_drops", True),
+    ("pfr_pass_drop_pct", "pp.passing_drop_pct", False),
+    ("pfr_pass_bad_throws", "pp.passing_bad_throws", True),
+    ("pfr_pass_bad_throw_pct", "pp.passing_bad_throw_pct", False),
+    ("pfr_pass_times_sacked", "pp.times_sacked", True),
+    ("pfr_pass_times_blitzed", "pp.times_blitzed", True),
+    ("pfr_pass_times_hurried", "pp.times_hurried", True),
+    ("pfr_pass_times_hit", "pp.times_hit", True),
+    ("pfr_pass_times_pressured", "pp.times_pressured", True),
+    ("pfr_pass_times_pressured_pct", "pp.times_pressured_pct", False),
+    ("pfr_rush_yards_before_contact", "pru.rushing_yards_before_contact", True),
+    ("pfr_rush_yards_before_contact_avg", "pru.rushing_yards_before_contact_avg", False),
+    ("pfr_rush_yards_after_contact", "pru.rushing_yards_after_contact", True),
+    ("pfr_rush_yards_after_contact_avg", "pru.rushing_yards_after_contact_avg", False),
+    ("pfr_rush_broken_tackles", "pru.rushing_broken_tackles", True),
+    ("pfr_rec_broken_tackles", "pre.receiving_broken_tackles", True),
+    ("pfr_rec_drops", "pre.receiving_drop", True),
+    ("pfr_rec_drop_pct", "pre.receiving_drop_pct", False),
+    ("pfr_rec_int", "pre.receiving_int", True),
+    ("pfr_rec_target_passer_rating", "pre.receiving_rat", False),
+    ("pfr_def_ints", "pd.def_ints", True),
+    ("pfr_def_targets", "pd.def_targets", True),
+    ("pfr_def_completions_allowed", "pd.def_completions_allowed", True),
+    ("pfr_def_completion_pct", "pd.def_completion_pct", False),
+    ("pfr_def_yards_allowed", "pd.def_yards_allowed", True),
+    ("pfr_def_receiving_td_allowed", "pd.def_receiving_td_allowed", True),
+    ("pfr_def_passer_rating_allowed", "pd.def_passer_rating_allowed", False),
+    ("pfr_def_adot", "pd.def_adot", False),
+    ("pfr_def_times_blitzed", "pd.def_times_blitzed", True),
+    ("pfr_def_times_hurried", "pd.def_times_hurried", True),
+    ("pfr_def_times_hitqb", "pd.def_times_hitqb", True),
+    ("pfr_def_sacks", "pd.def_sacks", False),
+    ("pfr_def_pressures", "pd.def_pressures", True),
+    ("pfr_def_tackles_combined", "pd.def_tackles_combined", True),
+    ("pfr_def_missed_tackles", "pd.def_missed_tackles", True),
+    ("pfr_def_missed_tackle_pct", "pd.def_missed_tackle_pct", False),
+)
+_PLAY_FTN_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("ftn_starting_hash", "VARCHAR", "ftn.starting_hash"),
+    ("ftn_qb_location", "VARCHAR", "ftn.qb_location"),
+    ("ftn_n_offense_backfield", "INTEGER", "ftn.n_offense_backfield"),
+    ("ftn_n_defense_box", "INTEGER", "ftn.n_defense_box"),
+    ("ftn_is_no_huddle", "BOOLEAN", "ftn.is_no_huddle"),
+    ("ftn_is_motion", "BOOLEAN", "ftn.is_motion"),
+    ("ftn_is_play_action", "BOOLEAN", "ftn.is_play_action"),
+    ("ftn_is_screen_pass", "BOOLEAN", "ftn.is_screen_pass"),
+    ("ftn_is_rpo", "BOOLEAN", "ftn.is_rpo"),
+    ("ftn_is_trick_play", "BOOLEAN", "ftn.is_trick_play"),
+    ("ftn_is_qb_out_of_pocket", "BOOLEAN", "ftn.is_qb_out_of_pocket"),
+    ("ftn_is_interception_worthy", "BOOLEAN", "ftn.is_interception_worthy"),
+    ("ftn_is_throw_away", "BOOLEAN", "ftn.is_throw_away"),
+    ("ftn_read_thrown", "VARCHAR", "CASE WHEN p.play_type = 'pass' THEN ftn.read_thrown END"),
+    ("ftn_is_catchable_ball", "BOOLEAN", "ftn.is_catchable_ball"),
+    ("ftn_is_contested_ball", "BOOLEAN", "ftn.is_contested_ball"),
+    ("ftn_is_created_reception", "BOOLEAN", "ftn.is_created_reception"),
+    ("ftn_is_drop", "BOOLEAN", "ftn.is_drop"),
+    ("ftn_is_qb_sneak", "BOOLEAN", "ftn.is_qb_sneak"),
+    ("ftn_n_blitzers", "INTEGER", "ftn.n_blitzers"),
+    ("ftn_n_pass_rushers", "INTEGER", "ftn.n_pass_rushers"),
+    ("ftn_is_qb_fault_sack", "BOOLEAN", "ftn.is_qb_fault_sack"),
+)
 _RUN_ID_STARTED_AT_FORMAT = "core_%Y%m%dT%H%M%SZ"
 
 
@@ -262,6 +326,8 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
     open_air_stadiums = ", ".join(f"'{stadium}'" for stadium in _OPEN_AIR_STADIUMS_ABROAD)
     abandoned_games = ", ".join(f"({season}, '{gameday}', '{team}')" for season, gameday, team in _ABANDONED_GAMES)
     team_stats = sql_path(clean_dir / "stats_team_week" / "*.parquet")
+    home_prob = _american_odds_raw_prob_sql("home_moneyline")
+    away_prob = _american_odds_raw_prob_sql("away_moneyline")
     query = f"""
         WITH play_venue AS (
             SELECT game_id, min(stadium) AS stadium, min(weather) AS weather
@@ -466,15 +532,11 @@ def _build_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: Path, st
                  THEN (total_line - spread_line) / 2.0 END AS away_implied_total,
             home_moneyline,
             away_moneyline,
-            CASE WHEN {_american_odds_raw_prob_sql("home_moneyline")} IS NOT NULL
-                  AND {_american_odds_raw_prob_sql("away_moneyline")} IS NOT NULL
-                 THEN {_american_odds_raw_prob_sql("home_moneyline")}
-                      / ({_american_odds_raw_prob_sql("home_moneyline")} + {_american_odds_raw_prob_sql("away_moneyline")})
+            CASE WHEN {home_prob} IS NOT NULL AND {away_prob} IS NOT NULL
+                 THEN {home_prob} / ({home_prob} + {away_prob})
             END AS home_vig_free_win_probability,
-            CASE WHEN {_american_odds_raw_prob_sql("home_moneyline")} IS NOT NULL
-                  AND {_american_odds_raw_prob_sql("away_moneyline")} IS NOT NULL
-                 THEN {_american_odds_raw_prob_sql("away_moneyline")}
-                      / ({_american_odds_raw_prob_sql("home_moneyline")} + {_american_odds_raw_prob_sql("away_moneyline")})
+            CASE WHEN {home_prob} IS NOT NULL AND {away_prob} IS NOT NULL
+                 THEN {away_prob} / ({home_prob} + {away_prob})
             END AS away_vig_free_win_probability,
             home_spread_odds,
             away_spread_odds,
@@ -694,6 +756,9 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     opponent = f"coalesce({normalize_franchise_code_sql('s.opponent_team')}, snap.opponent)"
     # Prefer snap_counts's PFR id over players.pfr_id for PFR advanced-stats joins (section 2.8 of docs/DATA_VERIFICATION.md).
     pfr_id = "coalesce(snap.pfr_id, NULLIF(p.pfr_id, ''))"
+    pfr_selects = ",\n            ".join(
+        f"CAST({src} AS INTEGER) AS {out}" if is_int else f"{src} AS {out}" for out, src, is_int in _PFR_SELECT_COLUMNS
+    )
     expected_points_dir = clean_dir / "expected_fantasy_points_week"
     expected_points_columns = {f"expected_{column}": f"ep.{column}_exp" for column in _EXPECTED_POINTS_STAT_NAMES} | {
         "total_fantasy_points_over_expected": "ep.total_fantasy_points - ep.total_fantasy_points_exp"
@@ -812,42 +877,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             ngs_p.* EXCLUDE (season, week, player_id),
             ngs_ru.* EXCLUDE (season, week, player_id),
             ngs_re.* EXCLUDE (season, week, player_id),
-            CAST(pp.passing_drops AS INTEGER) AS pfr_pass_drops,
-            pp.passing_drop_pct AS pfr_pass_drop_pct,
-            CAST(pp.passing_bad_throws AS INTEGER) AS pfr_pass_bad_throws,
-            pp.passing_bad_throw_pct AS pfr_pass_bad_throw_pct,
-            CAST(pp.times_sacked AS INTEGER) AS pfr_pass_times_sacked,
-            CAST(pp.times_blitzed AS INTEGER) AS pfr_pass_times_blitzed,
-            CAST(pp.times_hurried AS INTEGER) AS pfr_pass_times_hurried,
-            CAST(pp.times_hit AS INTEGER) AS pfr_pass_times_hit,
-            CAST(pp.times_pressured AS INTEGER) AS pfr_pass_times_pressured,
-            pp.times_pressured_pct AS pfr_pass_times_pressured_pct,
-            CAST(pru.rushing_yards_before_contact AS INTEGER) AS pfr_rush_yards_before_contact,
-            pru.rushing_yards_before_contact_avg AS pfr_rush_yards_before_contact_avg,
-            CAST(pru.rushing_yards_after_contact AS INTEGER) AS pfr_rush_yards_after_contact,
-            pru.rushing_yards_after_contact_avg AS pfr_rush_yards_after_contact_avg,
-            CAST(pru.rushing_broken_tackles AS INTEGER) AS pfr_rush_broken_tackles,
-            CAST(pre.receiving_broken_tackles AS INTEGER) AS pfr_rec_broken_tackles,
-            CAST(pre.receiving_drop AS INTEGER) AS pfr_rec_drops,
-            pre.receiving_drop_pct AS pfr_rec_drop_pct,
-            CAST(pre.receiving_int AS INTEGER) AS pfr_rec_int,
-            pre.receiving_rat AS pfr_rec_target_passer_rating,
-            CAST(pd.def_ints AS INTEGER) AS pfr_def_ints,
-            CAST(pd.def_targets AS INTEGER) AS pfr_def_targets,
-            CAST(pd.def_completions_allowed AS INTEGER) AS pfr_def_completions_allowed,
-            pd.def_completion_pct AS pfr_def_completion_pct,
-            CAST(pd.def_yards_allowed AS INTEGER) AS pfr_def_yards_allowed,
-            CAST(pd.def_receiving_td_allowed AS INTEGER) AS pfr_def_receiving_td_allowed,
-            pd.def_passer_rating_allowed AS pfr_def_passer_rating_allowed,
-            pd.def_adot AS pfr_def_adot,
-            CAST(pd.def_times_blitzed AS INTEGER) AS pfr_def_times_blitzed,
-            CAST(pd.def_times_hurried AS INTEGER) AS pfr_def_times_hurried,
-            CAST(pd.def_times_hitqb AS INTEGER) AS pfr_def_times_hitqb,
-            pd.def_sacks AS pfr_def_sacks,
-            CAST(pd.def_pressures AS INTEGER) AS pfr_def_pressures,
-            CAST(pd.def_tackles_combined AS INTEGER) AS pfr_def_tackles_combined,
-            CAST(pd.def_missed_tackles AS INTEGER) AS pfr_def_missed_tackles,
-            pd.def_missed_tackle_pct AS pfr_def_missed_tackle_pct,
+            {pfr_selects},
             coalesce(pft.offensive_fumble_recovery_tds, 0) AS offensive_fumble_recovery_tds,
             coalesce(pft.defensive_fumble_recovery_tds, 0) AS defensive_fumble_recovery_tds,
             {expected_points_selects}
@@ -874,6 +904,12 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     return write_cleaned_text_parquet(connection, query, staged_core_dir / "player_game.parquet")
 
 
+def _optional_play_columns_sql(columns: Sequence[tuple[str, str, str]], available: bool) -> str:
+    return ",\n                ".join(
+        f"{expr} AS {name}" if available else f"CAST(NULL AS {sql_type}) AS {name}" for name, sql_type, expr in columns
+    )
+
+
 def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
     """Build per-season `core/play/play_<season>.parquet` so peak RAM stays low.
 
@@ -887,6 +923,36 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
     duplicate of `stadium`.
     """
     game_path = sql_path(staged_core_dir / "game.parquet")
+    on_dropback = "p.qb_dropback = 1"
+    part_columns: tuple[tuple[str, str, str], ...] = (
+        ("offense_formation", "VARCHAR", "part.offense_formation"),
+        ("offense_personnel", "VARCHAR", "part.offense_personnel"),
+        ("defenders_in_box", "INTEGER", "part.defenders_in_box"),
+        ("defense_personnel", "VARCHAR", "part.defense_personnel"),
+        *(
+            (
+                count_column,
+                "INTEGER",
+                f"""CASE WHEN p.play_type IN ({_SPECIAL_TEAMS_PLAY_TYPES}) THEN NULL
+                         WHEN NULLIF(trim(part.{personnel_column}), '') IS NOT NULL THEN CAST(coalesce(list_sum(list_transform(
+                             regexp_extract_all(part.{personnel_column}, '(\\d+) (?:{position_words})(?:,|$)', 1),
+                             lambda players: CAST(players AS INTEGER))), 0) AS INTEGER)
+                    END""",
+            )
+            for count_column, (personnel_column, position_words) in _PERSONNEL_COUNTS.items()
+        ),
+        ("number_of_pass_rushers", "INTEGER", f"CASE WHEN {on_dropback} THEN part.number_of_pass_rushers END"),
+        ("n_offense", "INTEGER", "NULLIF(part.n_offense, 0)"),
+        ("n_defense", "INTEGER", "NULLIF(part.n_defense, 0)"),
+        ("offense_players", "VARCHAR", "part.offense_players"),
+        ("defense_players", "VARCHAR", "part.defense_players"),
+        ("ngs_air_yards", "DOUBLE", f"CASE WHEN {on_dropback} THEN part.ngs_air_yards END"),
+        ("time_to_throw", "DOUBLE", f"CASE WHEN {on_dropback} THEN part.time_to_throw END"),
+        ("was_pressure", "BOOLEAN", "CASE WHEN p.play_type = 'pass' THEN part.was_pressure END"),
+        ("route", "VARCHAR", f"CASE WHEN {on_dropback} THEN part.route END"),
+        ("defense_man_zone_type", "VARCHAR", "CASE WHEN p.play_type = 'pass' THEN part.defense_man_zone_type END"),
+        ("defense_coverage_type", "VARCHAR", "CASE WHEN p.play_type = 'pass' THEN part.defense_coverage_type END"),
+    )
     total_rows = 0
     for pbp_path in sorted((clean_dir / "pbp").glob("*.parquet")):
         season_match = re.fullmatch(r"play_by_play_(\d{4})", pbp_path.stem)
@@ -902,120 +968,22 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
         season = int(season_match.group(1))
         part_path = clean_dir / "pbp_participation" / f"pbp_participation_{season}.parquet"
         ftn_path = clean_dir / "ftn_charting" / f"ftn_charting_{season}.parquet"
-
-        if part_path.exists():
-            personnel_counts = ",\n".join(
-                f"""CASE WHEN p.play_type IN ({_SPECIAL_TEAMS_PLAY_TYPES}) THEN NULL
-                         WHEN NULLIF(trim(part.{personnel_column}), '') IS NOT NULL THEN CAST(coalesce(list_sum(list_transform(
-                             regexp_extract_all(part.{personnel_column}, '(\\d+) (?:{position_words})(?:,|$)', 1),
-                             lambda players: CAST(players AS INTEGER))), 0) AS INTEGER)
-                    END AS {count_column}"""
-                for count_column, (personnel_column, position_words) in _PERSONNEL_COUNTS.items()
-            )
-            on_dropback = "p.qb_dropback = 1"
-            part_select = f"""
-                part.offense_formation,
-                part.offense_personnel,
-                part.defenders_in_box,
-                part.defense_personnel,
-                {personnel_counts},
-                CASE WHEN {on_dropback} THEN part.number_of_pass_rushers END AS number_of_pass_rushers,
-                NULLIF(part.n_offense, 0) AS n_offense,
-                NULLIF(part.n_defense, 0) AS n_defense,
-                part.offense_players,
-                part.defense_players,
-                CASE WHEN {on_dropback} THEN part.ngs_air_yards END AS ngs_air_yards,
-                CASE WHEN {on_dropback} THEN part.time_to_throw END AS time_to_throw,
-                CASE WHEN p.play_type = 'pass' THEN part.was_pressure END AS was_pressure,
-                CASE WHEN {on_dropback} THEN part.route END AS route,
-                CASE WHEN p.play_type = 'pass' THEN part.defense_man_zone_type END AS defense_man_zone_type,
-                CASE WHEN p.play_type = 'pass' THEN part.defense_coverage_type END AS defense_coverage_type
-            """
-            part_join = (
-                f"LEFT JOIN read_parquet('{sql_path(part_path)}') part "
-                "ON p.game_id = part.nflverse_game_id AND p.play_id = CAST(part.play_id AS DOUBLE)"
-            )
-        else:
-            part_select = """
-                CAST(NULL AS VARCHAR) AS offense_formation,
-                CAST(NULL AS VARCHAR) AS offense_personnel,
-                CAST(NULL AS INTEGER) AS defenders_in_box,
-                CAST(NULL AS VARCHAR) AS defense_personnel,
-                CAST(NULL AS INTEGER) AS offense_rb_count,
-                CAST(NULL AS INTEGER) AS offense_te_count,
-                CAST(NULL AS INTEGER) AS offense_wr_count,
-                CAST(NULL AS INTEGER) AS defense_dl_count,
-                CAST(NULL AS INTEGER) AS defense_lb_count,
-                CAST(NULL AS INTEGER) AS defense_db_count,
-                CAST(NULL AS INTEGER) AS number_of_pass_rushers,
-                CAST(NULL AS INTEGER) AS n_offense,
-                CAST(NULL AS INTEGER) AS n_defense,
-                CAST(NULL AS VARCHAR) AS offense_players,
-                CAST(NULL AS VARCHAR) AS defense_players,
-                CAST(NULL AS DOUBLE) AS ngs_air_yards,
-                CAST(NULL AS DOUBLE) AS time_to_throw,
-                CAST(NULL AS BOOLEAN) AS was_pressure,
-                CAST(NULL AS VARCHAR) AS route,
-                CAST(NULL AS VARCHAR) AS defense_man_zone_type,
-                CAST(NULL AS VARCHAR) AS defense_coverage_type
-            """
-            part_join = ""
-
-        if ftn_path.exists():
-            ftn_select = """
-                ftn.starting_hash AS ftn_starting_hash,
-                ftn.qb_location AS ftn_qb_location,
-                ftn.n_offense_backfield AS ftn_n_offense_backfield,
-                ftn.n_defense_box AS ftn_n_defense_box,
-                ftn.is_no_huddle AS ftn_is_no_huddle,
-                ftn.is_motion AS ftn_is_motion,
-                ftn.is_play_action AS ftn_is_play_action,
-                ftn.is_screen_pass AS ftn_is_screen_pass,
-                ftn.is_rpo AS ftn_is_rpo,
-                ftn.is_trick_play AS ftn_is_trick_play,
-                ftn.is_qb_out_of_pocket AS ftn_is_qb_out_of_pocket,
-                ftn.is_interception_worthy AS ftn_is_interception_worthy,
-                ftn.is_throw_away AS ftn_is_throw_away,
-                CASE WHEN p.play_type = 'pass' THEN ftn.read_thrown END AS ftn_read_thrown,
-                ftn.is_catchable_ball AS ftn_is_catchable_ball,
-                ftn.is_contested_ball AS ftn_is_contested_ball,
-                ftn.is_created_reception AS ftn_is_created_reception,
-                ftn.is_drop AS ftn_is_drop,
-                ftn.is_qb_sneak AS ftn_is_qb_sneak,
-                ftn.n_blitzers AS ftn_n_blitzers,
-                ftn.n_pass_rushers AS ftn_n_pass_rushers,
-                ftn.is_qb_fault_sack AS ftn_is_qb_fault_sack
-            """
-            ftn_join = (
-                f"LEFT JOIN read_parquet('{sql_path(ftn_path)}') ftn "
-                "ON p.game_id = ftn.nflverse_game_id AND p.play_id = CAST(ftn.nflverse_play_id AS DOUBLE)"
-            )
-        else:
-            ftn_select = """
-                CAST(NULL AS VARCHAR) AS ftn_starting_hash,
-                CAST(NULL AS VARCHAR) AS ftn_qb_location,
-                CAST(NULL AS INTEGER) AS ftn_n_offense_backfield,
-                CAST(NULL AS INTEGER) AS ftn_n_defense_box,
-                CAST(NULL AS BOOLEAN) AS ftn_is_no_huddle,
-                CAST(NULL AS BOOLEAN) AS ftn_is_motion,
-                CAST(NULL AS BOOLEAN) AS ftn_is_play_action,
-                CAST(NULL AS BOOLEAN) AS ftn_is_screen_pass,
-                CAST(NULL AS BOOLEAN) AS ftn_is_rpo,
-                CAST(NULL AS BOOLEAN) AS ftn_is_trick_play,
-                CAST(NULL AS BOOLEAN) AS ftn_is_qb_out_of_pocket,
-                CAST(NULL AS BOOLEAN) AS ftn_is_interception_worthy,
-                CAST(NULL AS BOOLEAN) AS ftn_is_throw_away,
-                CAST(NULL AS VARCHAR) AS ftn_read_thrown,
-                CAST(NULL AS BOOLEAN) AS ftn_is_catchable_ball,
-                CAST(NULL AS BOOLEAN) AS ftn_is_contested_ball,
-                CAST(NULL AS BOOLEAN) AS ftn_is_created_reception,
-                CAST(NULL AS BOOLEAN) AS ftn_is_drop,
-                CAST(NULL AS BOOLEAN) AS ftn_is_qb_sneak,
-                CAST(NULL AS INTEGER) AS ftn_n_blitzers,
-                CAST(NULL AS INTEGER) AS ftn_n_pass_rushers,
-                CAST(NULL AS BOOLEAN) AS ftn_is_qb_fault_sack
-            """
-            ftn_join = ""
+        has_part = part_path.exists()
+        has_ftn = ftn_path.exists()
+        part_select = _optional_play_columns_sql(part_columns, has_part)
+        ftn_select = _optional_play_columns_sql(_PLAY_FTN_COLUMNS, has_ftn)
+        part_join = (
+            f"LEFT JOIN read_parquet('{sql_path(part_path)}') part "
+            "ON p.game_id = part.nflverse_game_id AND p.play_id = CAST(part.play_id AS DOUBLE)"
+            if has_part
+            else ""
+        )
+        ftn_join = (
+            f"LEFT JOIN read_parquet('{sql_path(ftn_path)}') ftn "
+            "ON p.game_id = ftn.nflverse_game_id AND p.play_id = CAST(ftn.nflverse_play_id AS DOUBLE)"
+            if has_ftn
+            else ""
+        )
 
         query = f"""
             SELECT
@@ -1732,6 +1700,88 @@ def check_clean_readiness(lake: LakeStore, *, as_of_date: date | None = None) ->
     return clean_report
 
 
+def finalize_layer_build(
+    connection: duckdb.DuckDBPyConnection,
+    lake: LakeStore,
+    *,
+    run_id: str,
+    build_started: float,
+    check_label: str,
+    layer_label: str,
+    state_filename: str,
+    specs: Sequence[TableSpec],
+    published_dir: Path,
+    staged_dir: Path,
+    backup_dir: Path,
+    row_counts: dict[str, int],
+    checks: Sequence[DataCheck],
+    failed: type[BuildFailed],
+    dry_run: bool,
+    build_state: Callable[[dict[str, CoreTableRecord]], CoreState | FeaturesState | ProjectionsState],
+    save_state: Callable[[CoreState | FeaturesState | ProjectionsState], None],
+    save_quality_report: Callable[[QualityReport], None],
+    prior_outcomes: Sequence[CheckOutcome] = (),
+    float_tolerance: float = SAME_FLOAT_TOLERANCE,
+    determinism_error_prefix: str | None = None,
+) -> BuildSummary:
+    """Run layer checks, compare and profile staged tables, and publish atomically unless `dry_run`."""
+    try:
+        logger.info("running %d %s check(s)", len(checks), check_label)
+        checks_started = time.monotonic()
+        report = run_checks(connection, checks)
+        logger.info(
+            "%s checks finished in %.1fs (%d error(s), %d warning(s))",
+            check_label,
+            time.monotonic() - checks_started,
+            len(report.errors),
+            len(report.warnings),
+        )
+        table_changes = (
+            compare_with_published(
+                connection, specs, published_dir, staged_dir, float_tolerance=float_tolerance, layer_label=layer_label
+            )
+            if report.passed
+            else None
+        )
+        table_profiles = (
+            profile_tables(connection, specs, staged_dir, failed, layer_label=layer_label) if report.passed else None
+        )
+    finally:
+        connection.close()
+
+    combined_report = CheckReport(outcomes=[*prior_outcomes, *report.outcomes]) if prior_outcomes else report
+    for warning in report.warnings:
+        logger.warning("%s", format_check_outcome(warning))
+    if not report.passed:
+        raise failed([format_check_outcome(err) for err in report.errors], combined_report)
+    changed_tables = [change for change in table_changes or [] if not change.unchanged]
+    if determinism_error_prefix and changed_tables:
+        raise failed(
+            [
+                f"{determinism_error_prefix}: "
+                + "; ".join(" ".join(format_table_change(change).split()) for change in changed_tables)
+            ]
+        )
+    if dry_run:
+        logger.info("%s dry run finished in %.1fs", run_id, time.monotonic() - build_started)
+        return BuildSummary(run_id, row_counts, combined_report, published=False, changes=table_changes)
+
+    state = build_state(record_tables(lake, specs, staged_dir, published_dir, row_counts))
+    quality_report = assemble_quality_report(run_id, combined_report, table_profiles or {}, table_changes)
+    publish_staged_tables(
+        staged_dir,
+        published_dir,
+        backup_dir,
+        lambda: save_state(state),
+        lambda: save_quality_report(quality_report),
+        failed,
+        layer_label=layer_label,
+        state_filename=state_filename,
+    )
+    logger.info("%s published %s tables in %.1fs", run_id, layer_label, time.monotonic() - build_started)
+    return BuildSummary(run_id, row_counts, combined_report, published=True, changes=table_changes)
+
+
 def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_date: date | None = None) -> BuildSummary:
     """Build every Silver NFL table into staging, run the checks, and publish only if all errors pass.
 
@@ -1767,70 +1817,64 @@ def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_dat
                     table_keys=CORE_TABLE_KEYS,
                     connection=connection,
                 )
-                logger.info("running %d core check(s)", len(core_checks))
-                core_checks_started = time.monotonic()
-                core_report = run_checks(connection, core_checks)
-                logger.info(
-                    "core checks finished in %.1fs (%d error(s), %d warning(s))",
-                    time.monotonic() - core_checks_started,
-                    len(core_report.errors),
-                    len(core_report.warnings),
-                )
-                table_changes = (
-                    compare_with_published(
-                        connection,
-                        CORE_TABLE_SPECS,
-                        lake.silver_nfl_dir,
-                        staged_core_dir,
-                        layer_label="silver/nfl",
-                    )
-                    if core_report.passed
-                    else None
-                )
-                table_profiles = (
-                    profile_tables(
-                        connection, CORE_TABLE_SPECS, staged_core_dir, CoreBuildFailed, layer_label="silver/nfl"
-                    )
-                    if core_report.passed
-                    else None
-                )
-            finally:
+            except BaseException:
                 connection.close()
-
-            combined_report = CheckReport(outcomes=clean_report.outcomes + core_report.outcomes)
-            for warning in core_report.warnings:
-                logger.warning("%s", format_check_outcome(warning))
-            if not core_report.passed:
-                raise CoreBuildFailed([format_check_outcome(err) for err in core_report.errors], combined_report)
-            if dry_run:
-                logger.info("%s dry run finished in %.1fs", run_id, time.monotonic() - build_started)
-                return BuildSummary(run_id, row_counts, combined_report, published=False, changes=table_changes)
-
-            core_state = CoreState(
+                raise
+            return finalize_layer_build(
+                connection,
+                lake,
                 run_id=run_id,
-                built_at=format_utc_iso(utc_now()),
-                clean_inputs=clean_inputs,
-                tables=record_tables(lake, CORE_TABLE_SPECS, staged_core_dir, lake.silver_nfl_dir, row_counts),
-                code_sha256=hash_silver_nfl_code(),
-            )
-            quality_report = assemble_quality_report(run_id, combined_report, table_profiles or {}, table_changes)
-            publish_staged_tables(
-                staged_core_dir,
-                lake.silver_nfl_dir,
-                lake.silver_nfl_backup_dir,
-                lambda: lake.save_core_state(core_state),
-                lambda: lake.save_quality_report(quality_report),
-                CoreBuildFailed,
+                build_started=build_started,
+                check_label="core",
                 layer_label="silver/nfl",
                 state_filename="core_state.json",
+                specs=CORE_TABLE_SPECS,
+                published_dir=lake.silver_nfl_dir,
+                staged_dir=staged_core_dir,
+                backup_dir=lake.silver_nfl_backup_dir,
+                row_counts=row_counts,
+                checks=core_checks,
+                failed=CoreBuildFailed,
+                dry_run=dry_run,
+                build_state=lambda tables: CoreState(
+                    run_id=run_id,
+                    built_at=format_utc_iso(utc_now()),
+                    clean_inputs=clean_inputs,
+                    tables=tables,
+                    code_sha256=hash_silver_nfl_code(),
+                ),
+                save_state=lake.save_core_state,
+                save_quality_report=lake.save_quality_report,
+                prior_outcomes=clean_report.outcomes,
             )
-            logger.info("%s published silver/nfl tables in %.1fs", run_id, time.monotonic() - build_started)
-            return BuildSummary(run_id, row_counts, combined_report, published=True, changes=table_changes)
         finally:
             shutil.rmtree(run_staging_dir, ignore_errors=True)
 
 
 build_core_tables = build_silver_nfl_tables
+
+
+def layer_needs_rebuild(
+    *,
+    damage: str | None,
+    state: CoreState | FeaturesState | ProjectionsState | None,
+    layer_label: str,
+    list_changed_inputs: Callable[[], list[str]],
+    input_label: str,
+    was_built_by_this_code: Callable[[], bool],
+    code_mismatch_reason: str,
+) -> str | None:
+    """Return a short reason why a layer needs rebuilding, or None when intact and current."""
+    if damage is not None:
+        return damage
+    if state is None:
+        return f"{layer_label} tables have not been built yet"
+    changed_inputs = list_changed_inputs()
+    if changed_inputs:
+        return f"{len(changed_inputs)} {input_label} input file(s) changed"
+    if not was_built_by_this_code():
+        return code_mismatch_reason
+    return None
 
 
 def silver_nfl_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
@@ -1840,17 +1884,16 @@ def silver_nfl_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -
     recovery before it looks.
     """
     damage = find_silver_nfl_damage(lake, after_recovery=after_recovery)
-    if damage is not None:
-        return damage
-    core_state = lake.load_core_state()
-    if core_state is None:
-        return "silver/nfl tables have not been built yet"
-    changed_inputs = list_changed_clean_inputs(lake, core_state)
-    if changed_inputs:
-        return f"{len(changed_inputs)} clean input file(s) changed"
-    if not silver_nfl_was_built_by_this_code(core_state):
-        return "silver/nfl was built by other silver/nfl code or DraftKings rules"
-    return None
+    core_state = lake.load_core_state() if damage is None else None
+    return layer_needs_rebuild(
+        damage=damage,
+        state=core_state,
+        layer_label="silver/nfl",
+        list_changed_inputs=lambda: list_changed_clean_inputs(lake, core_state),
+        input_label="clean",
+        was_built_by_this_code=lambda: silver_nfl_was_built_by_this_code(core_state),
+        code_mismatch_reason="silver/nfl was built by other silver/nfl code or DraftKings rules",
+    )
 
 
 core_needs_rebuild = silver_nfl_needs_rebuild
@@ -1865,12 +1908,17 @@ def find_layer_damage(
     *,
     layer_label: str | None = None,
     state_filename: str | None = None,
+    require_state_if_files_exist: bool = False,
+    after_recovery: bool = False,
+    recovery_restores: Callable[[LakeStore], bool] | None = None,
 ) -> str | None:
     """Return a short reason when `published_dir` is not the files its state file records, or None when it is.
 
     A layer that is only behind the one below it, or was never built, is not damaged: its readers get what was
     published. A missing or changed file is damage, and waiting for a later build does not make it harmless.
     """
+    if after_recovery and recovery_restores is not None and recovery_restores(lake):
+        return None
     layer = layer_label or published_dir.name
     state_file = state_filename or f"{published_dir.name}_state.json"
     if not published_dir.exists() and backup_dir.exists():
@@ -1880,6 +1928,8 @@ def find_layer_damage(
     except ValueError:
         return f"manifest/{state_file} is damaged"
     if state is None:
+        if require_state_if_files_exist and published_dir.exists() and any(published_dir.rglob("*.parquet")):
+            return f"{layer}/ holds files not recorded in manifest/{state_file}"
         return None
     expected_root_files = {
         lake.relative_posix_path(published_dir / f"{spec.name}.parquet") for spec in specs if not spec.partitioned
@@ -1911,8 +1961,6 @@ def find_silver_nfl_damage(lake: LakeStore, *, after_recovery: bool = False) -> 
 
     With `after_recovery`, damage that `recover_interrupted_core_publish` repairs is not reported.
     """
-    if after_recovery and recovery_restores_recorded_core(lake):
-        return None
     return find_layer_damage(
         lake,
         CORE_TABLE_SPECS,
@@ -1921,6 +1969,8 @@ def find_silver_nfl_damage(lake: LakeStore, *, after_recovery: bool = False) -> 
         lake.load_core_state,
         layer_label="silver/nfl",
         state_filename="core_state.json",
+        after_recovery=after_recovery,
+        recovery_restores=recovery_restores_recorded_core,
     )
 
 
@@ -2014,6 +2064,49 @@ def verify_layer_rows(
     return errors
 
 
+def verify_layer_tables(
+    lake: LakeStore,
+    specs: Sequence[TableSpec],
+    published_dir: Path,
+    state: CoreState | FeaturesState | ProjectionsState | None,
+    *,
+    deep: bool,
+    build_command: str,
+    layer_label: str,
+    state_filename: str,
+    preflight_errors: Callable[[CoreState | FeaturesState | ProjectionsState], list[str]],
+    build_checks: Callable[
+        [duckdb.DuckDBPyConnection, CoreState | FeaturesState | ProjectionsState], Sequence[DataCheck]
+    ],
+) -> tuple[int, list[str]]:
+    """Verify published layer files, row counts, input freshness, code fingerprint, and DuckDB checks."""
+    checked_files, errors = verify_layer_files(
+        lake,
+        specs,
+        published_dir,
+        state,
+        deep=deep,
+        build_command=build_command,
+        layer_label=layer_label,
+        state_filename=state_filename,
+    )
+    if errors or state is None:
+        return checked_files, errors
+
+    connection = open_utc_duckdb()
+    try:
+        errors = verify_layer_rows(connection, specs, published_dir, state, build_command, layer_label=layer_label)
+        if errors:
+            return checked_files, errors
+        extra_errors = preflight_errors(state)
+        if extra_errors:
+            return checked_files, extra_errors
+        report = run_checks(connection, build_checks(connection, state))
+    finally:
+        connection.close()
+    return checked_files, [format_check_outcome(outcome) for outcome in report.errors]
+
+
 def verify_silver_nfl_tables(
     lake: LakeStore,
     *,
@@ -2028,44 +2121,25 @@ def verify_silver_nfl_tables(
     `include_clean_cross_checks` is False (or `snapshot=True` on a lean snapshot without `clean_dir`), clean-layer
     cross-checks are skipped and only self-contained `silver/nfl` checks run.
     """
-    core_state = lake.load_core_state()
-    checked_files, errors = verify_layer_files(
-        lake,
-        CORE_TABLE_SPECS,
-        lake.silver_nfl_dir,
-        core_state,
-        deep=deep,
-        build_command="silver build nfl",
-        layer_label="silver/nfl",
-        state_filename="core_state.json",
-    )
-    if errors or core_state is None:
-        return checked_files, errors
-
     run_clean_cross_checks = include_clean_cross_checks and not (snapshot and not lake.clean_dir.exists())
 
-    connection = open_utc_duckdb()
-    try:
-        errors = verify_layer_rows(
-            connection,
-            CORE_TABLE_SPECS,
-            lake.silver_nfl_dir,
-            core_state,
-            "silver build nfl",
-            layer_label="silver/nfl",
-        )
-        if errors:
-            return checked_files, errors
-        checks = []
+    def preflight_errors(core_state: CoreState) -> list[str]:
+        if not run_clean_cross_checks:
+            return []
+        changed_inputs = list_changed_clean_inputs(lake, core_state)
+        if not changed_inputs:
+            return []
+        return [
+            (
+                f"silver/nfl was built at {core_state.built_at} from an earlier clean layer: "
+                f"{len(changed_inputs)} clean file(s) have changed since, such as {changed_inputs[0]}; "
+                "run silver build nfl"
+            )
+        ]
+
+    def build_checks(connection: duckdb.DuckDBPyConnection, core_state: CoreState) -> list[DataCheck]:
+        checks: list[DataCheck] = []
         if run_clean_cross_checks:
-            changed_inputs = list_changed_clean_inputs(lake, core_state)
-            if changed_inputs:
-                stale_core = (
-                    f"silver/nfl was built at {core_state.built_at} from an earlier clean layer: "
-                    f"{len(changed_inputs)} clean file(s) have changed since, such as {changed_inputs[0]}; "
-                    "run silver build nfl"
-                )
-                return checked_files, [stale_core]
             build_started_at = datetime.strptime(core_state.run_id.rpartition("_")[0], _RUN_ID_STARTED_AT_FORMAT)
             checks.extend(build_clean_readiness_checks(lake.clean_dir, as_of_date=build_started_at.date()))
         checks.extend(
@@ -2078,10 +2152,20 @@ def verify_silver_nfl_tables(
                 include_clean_cross_checks=run_clean_cross_checks,
             )
         )
-        report = run_checks(connection, checks)
-    finally:
-        connection.close()
-    return checked_files, [format_check_outcome(outcome) for outcome in report.errors]
+        return checks
+
+    return verify_layer_tables(
+        lake,
+        CORE_TABLE_SPECS,
+        lake.silver_nfl_dir,
+        lake.load_core_state(),
+        deep=deep,
+        build_command="silver build nfl",
+        layer_label="silver/nfl",
+        state_filename="core_state.json",
+        preflight_errors=preflight_errors,
+        build_checks=build_checks,
+    )
 
 
 verify_core_tables = verify_silver_nfl_tables

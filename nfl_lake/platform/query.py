@@ -11,7 +11,7 @@ import re
 import shutil
 import tempfile
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -48,115 +48,51 @@ _NUMERIC_BASE_TYPES = frozenset(
 )
 _FLOAT_BASE_TYPES = frozenset({"FLOAT", "DOUBLE", "REAL"})
 _ASCII_DIGITS = re.compile(r"^[0-9]+$")
+_TYPE_ABBR = {
+    "t": "TIMESTAMP WITH TIME ZONE",
+    "b": "BIGINT",
+    "i": "INTEGER",
+    "d": "DOUBLE",
+    "bool": "BOOLEAN",
+    "blob": "BLOB",
+}
+
+
+def _market_cols(spec: str) -> tuple[tuple[str, str], ...]:
+    cols = []
+    for token in spec.split():
+        name, _, abbr = token.partition(":")
+        cols.append((name, _TYPE_ABBR[abbr] if abbr else "VARCHAR"))
+    return (*cols, ("source", "VARCHAR"), ("dt", "VARCHAR"), ("hr", "VARCHAR"))
+
 
 _BRONZE_MARKETS_TABLE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
-    "observations": (
-        ("observation_id", "VARCHAR"),
-        ("cycle_id", "VARCHAR"),
-        ("source_name", "VARCHAR"),
-        ("endpoint_name", "VARCHAR"),
-        ("job_name", "VARCHAR"),
-        ("request_url", "VARCHAR"),
-        ("request_key", "VARCHAR"),
-        ("captured_at_utc", "TIMESTAMP WITH TIME ZONE"),
-        ("utc_hour", "VARCHAR"),
-        ("http_status", "INTEGER"),
-        ("not_modified", "BOOLEAN"),
-        ("payload_sha256", "VARCHAR"),
-        ("previous_sha256", "VARCHAR"),
-        ("wire_bytes", "BIGINT"),
-        ("raw_byte_length", "BIGINT"),
-        ("elapsed_ms", "DOUBLE"),
-        ("completeness_status", "VARCHAR"),
-        ("completeness_detail", "VARCHAR"),
-        ("item_count", "BIGINT"),
-        ("schema_fingerprint", "VARCHAR"),
-        ("etag", "VARCHAR"),
-        ("last_modified", "VARCHAR"),
-        ("source", "VARCHAR"),
-        ("dt", "VARCHAR"),
-        ("hr", "VARCHAR"),
+    "observations": _market_cols(
+        "observation_id cycle_id source_name endpoint_name job_name request_url request_key "
+        "captured_at_utc:t utc_hour http_status:i not_modified:bool payload_sha256 previous_sha256 "
+        "wire_bytes:b raw_byte_length:b elapsed_ms:d completeness_status completeness_detail "
+        "item_count:b schema_fingerprint etag last_modified"
     ),
-    "blobs": (
-        ("payload_sha256", "VARCHAR"),
-        ("raw_byte_length", "BIGINT"),
-        ("zstd_byte_length", "BIGINT"),
-        ("first_seen_utc", "TIMESTAMP WITH TIME ZONE"),
-        ("utc_hour", "VARCHAR"),
-        ("source_name", "VARCHAR"),
-        ("endpoint_name", "VARCHAR"),
-        ("payload_zstd", "BLOB"),
-        ("source", "VARCHAR"),
-        ("dt", "VARCHAR"),
-        ("hr", "VARCHAR"),
+    "blobs": _market_cols(
+        "payload_sha256 raw_byte_length:b zstd_byte_length:b first_seen_utc:t utc_hour "
+        "source_name endpoint_name payload_zstd:blob"
     ),
-    "cycles": (
-        ("cycle_id", "VARCHAR"),
-        ("source_name", "VARCHAR"),
-        ("job_name", "VARCHAR"),
-        ("started_at_utc", "TIMESTAMP WITH TIME ZONE"),
-        ("finished_at_utc", "TIMESTAMP WITH TIME ZONE"),
-        ("utc_hour", "VARCHAR"),
-        ("cycle_status", "VARCHAR"),
-        ("request_count", "BIGINT"),
-        ("ok_count", "BIGINT"),
-        ("not_modified_count", "BIGINT"),
-        ("error_count", "BIGINT"),
-        ("total_wire_bytes", "BIGINT"),
-        ("completeness_status", "VARCHAR"),
-        ("detail", "VARCHAR"),
-        ("source", "VARCHAR"),
-        ("dt", "VARCHAR"),
-        ("hr", "VARCHAR"),
+    "cycles": _market_cols(
+        "cycle_id source_name job_name started_at_utc:t finished_at_utc:t utc_hour cycle_status "
+        "request_count:b ok_count:b not_modified_count:b error_count:b total_wire_bytes:b "
+        "completeness_status detail"
     ),
-    "backfill": (
-        ("backfill_id", "VARCHAR"),
-        ("source_name", "VARCHAR"),
-        ("entity_key", "VARCHAR"),
-        ("endpoint_name", "VARCHAR"),
-        ("window_start_utc", "TIMESTAMP WITH TIME ZONE"),
-        ("window_end_utc", "TIMESTAMP WITH TIME ZONE"),
-        ("captured_at_utc", "TIMESTAMP WITH TIME ZONE"),
-        ("utc_hour", "VARCHAR"),
-        ("payload_sha256", "VARCHAR"),
-        ("completeness_status", "VARCHAR"),
-        ("item_count", "BIGINT"),
-        ("cursor_value", "VARCHAR"),
-        ("source", "VARCHAR"),
-        ("dt", "VARCHAR"),
-        ("hr", "VARCHAR"),
+    "backfill": _market_cols(
+        "backfill_id source_name entity_key endpoint_name window_start_utc:t window_end_utc:t "
+        "captured_at_utc:t utc_hour payload_sha256 completeness_status item_count:b cursor_value"
     ),
-    "dlq": (
-        ("dlq_id", "VARCHAR"),
-        ("cycle_id", "VARCHAR"),
-        ("source_name", "VARCHAR"),
-        ("endpoint_name", "VARCHAR"),
-        ("request_url", "VARCHAR"),
-        ("captured_at_utc", "TIMESTAMP WITH TIME ZONE"),
-        ("utc_hour", "VARCHAR"),
-        ("error_kind", "VARCHAR"),
-        ("http_status", "INTEGER"),
-        ("error_message", "VARCHAR"),
-        ("body_snippet", "VARCHAR"),
-        ("source", "VARCHAR"),
-        ("dt", "VARCHAR"),
-        ("hr", "VARCHAR"),
+    "dlq": _market_cols(
+        "dlq_id cycle_id source_name endpoint_name request_url captured_at_utc:t utc_hour "
+        "error_kind http_status:i error_message body_snippet"
     ),
-    "drift": (
-        ("drift_id", "VARCHAR"),
-        ("cycle_id", "VARCHAR"),
-        ("source_name", "VARCHAR"),
-        ("endpoint_name", "VARCHAR"),
-        ("detected_at_utc", "TIMESTAMP WITH TIME ZONE"),
-        ("utc_hour", "VARCHAR"),
-        ("previous_fingerprint", "VARCHAR"),
-        ("current_fingerprint", "VARCHAR"),
-        ("added_paths_json", "VARCHAR"),
-        ("removed_paths_json", "VARCHAR"),
-        ("type_changes_json", "VARCHAR"),
-        ("source", "VARCHAR"),
-        ("dt", "VARCHAR"),
-        ("hr", "VARCHAR"),
+    "drift": _market_cols(
+        "drift_id cycle_id source_name endpoint_name detected_at_utc:t utc_hour "
+        "previous_fingerprint current_fingerprint added_paths_json removed_paths_json type_changes_json"
     ),
 }
 
@@ -188,31 +124,19 @@ class TableProfileResult:
     entries: tuple[ColumnSeasonProfile, ...]
 
 
-def _register_parquet_view(connection: duckdb.DuckDBPyConnection, schema: str, name: str, parquet_source: Path) -> None:
-    connection.execute(
-        f"CREATE VIEW {quote_name(schema)}.{quote_name(name)} AS "
-        f"SELECT * FROM read_parquet('{sql_path(parquet_source)}', union_by_name=true)"
-    )
-
-
-def _register_hive_parquet_view(
-    connection: duckdb.DuckDBPyConnection, schema: str, name: str, parquet_glob: Path
-) -> None:
-    connection.execute(
-        f"CREATE VIEW {quote_name(schema)}.{quote_name(name)} AS "
-        f"SELECT * FROM read_parquet('{sql_path(parquet_glob)}', "
-        "hive_partitioning=true, union_by_name=true, hive_types_autocast=false)"
-    )
-
-
-def _register_empty_typed_view(
+def _register_parquet_view(
     connection: duckdb.DuckDBPyConnection,
     schema: str,
     name: str,
-    columns: Sequence[tuple[str, str]],
+    parquet_source: Path,
+    *,
+    hive: bool = False,
 ) -> None:
-    selects = ", ".join(f"CAST(NULL AS {dtype}) AS {quote_name(col)}" for col, dtype in columns)
-    connection.execute(f"CREATE VIEW {quote_name(schema)}.{quote_name(name)} AS SELECT {selects} WHERE false")
+    options = "hive_partitioning=true, union_by_name=true, hive_types_autocast=false" if hive else "union_by_name=true"
+    connection.execute(
+        f"CREATE VIEW {quote_name(schema)}.{quote_name(name)} AS "
+        f"SELECT * FROM read_parquet('{sql_path(parquet_source)}', {options})"
+    )
 
 
 def _register_model_layer_views(
@@ -223,20 +147,20 @@ def _register_model_layer_views(
 ) -> None:
     if not layer_dir.is_dir():
         return
-    for parquet_file in sorted(layer_dir.glob("*.parquet")):
-        if parquet_file.is_file():
-            view_name = parquet_file.stem
-            if view_name in registered:
-                raise ValueError(f"duplicate {schema} table name {view_name!r} in {layer_dir}")
-            registered.add(view_name)
-            _register_parquet_view(connection, schema, view_name, parquet_file)
-    for subdir in sorted(layer_dir.iterdir()):
-        if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet")):
-            view_name = subdir.name
-            if view_name in registered:
-                raise ValueError(f"duplicate {schema} table name {view_name!r} in {layer_dir}")
-            registered.add(view_name)
-            _register_parquet_view(connection, schema, view_name, subdir / "*.parquet")
+    candidates: list[tuple[str, Path]] = [
+        (parquet_file.stem, parquet_file)
+        for parquet_file in sorted(layer_dir.glob("*.parquet"))
+        if parquet_file.is_file()
+    ] + [
+        (subdir.name, subdir / "*.parquet")
+        for subdir in sorted(layer_dir.iterdir())
+        if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet"))
+    ]
+    for view_name, source in candidates:
+        if view_name in registered:
+            raise ValueError(f"duplicate {schema} table name {view_name!r} in {layer_dir}")
+        registered.add(view_name)
+        _register_parquet_view(connection, schema, view_name, source)
 
 
 def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore) -> None:
@@ -248,24 +172,27 @@ def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore)
     _register_model_layer_views(connection, "silver", lake.silver_markets_dir, silver_registered)
 
     gold_registered: set[str] = set()
-    _register_model_layer_views(connection, "gold", lake.gold_features_dir, gold_registered)
-    _register_model_layer_views(connection, "gold", lake.gold_projections_dir, gold_registered)
-    _register_model_layer_views(connection, "gold", lake.gold_market_signals_dir, gold_registered)
+    for gold_dir in (lake.gold_features_dir, lake.gold_projections_dir, lake.gold_market_signals_dir):
+        _register_model_layer_views(connection, "gold", gold_dir, gold_registered)
 
     for schema, layer_dir in (("bronze_nflverse", lake.clean_dir), ("bronze_nflverse_set_aside", lake.set_aside_dir)):
-        if not layer_dir.is_dir():
-            continue
-        for subdir in sorted(layer_dir.iterdir()):
-            if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet")):
-                _register_parquet_view(connection, schema, subdir.name, subdir / "*.parquet")
+        if layer_dir.is_dir():
+            for subdir in sorted(layer_dir.iterdir()):
+                if subdir.is_dir() and any(path.is_file() for path in subdir.glob("*.parquet")):
+                    _register_parquet_view(connection, schema, subdir.name, subdir / "*.parquet")
 
     if lake.markets_dir.is_dir():
         for table_name, columns in _BRONZE_MARKETS_TABLE_COLUMNS.items():
             table_dir = lake.markets_dir / table_name
             if table_dir.is_dir() and any(path.is_file() for path in table_dir.rglob("*.parquet")):
-                _register_hive_parquet_view(connection, "bronze_markets", table_name, table_dir / "**" / "*.parquet")
+                _register_parquet_view(
+                    connection, "bronze_markets", table_name, table_dir / "**" / "*.parquet", hive=True
+                )
             else:
-                _register_empty_typed_view(connection, "bronze_markets", table_name, columns)
+                selects = ", ".join(f"CAST(NULL AS {dtype}) AS {quote_name(col)}" for col, dtype in columns)
+                connection.execute(
+                    f"CREATE VIEW {quote_name('bronze_markets')}.{quote_name(table_name)} AS SELECT {selects} WHERE false"
+                )
 
 
 def _cleanup_catalog(connection: duckdb.DuckDBPyConnection, catalog_dir: Path) -> None:
@@ -352,13 +279,8 @@ def _resolve_table(connection: duckdb.DuckDBPyConnection | LakeConnection, table
     if not table or not table.strip():
         raise ValueError("table name must not be empty")
     rows = connection.execute(
-        f"""
-        SELECT schema_name, view_name
-        FROM duckdb_views()
-        WHERE NOT internal
-          AND schema_name IN ({_SCHEMA_SQL_LIST})
-        ORDER BY schema_name, view_name
-        """
+        f"SELECT schema_name, view_name FROM duckdb_views() "
+        f"WHERE NOT internal AND schema_name IN ({_SCHEMA_SQL_LIST}) ORDER BY schema_name, view_name"
     ).fetchall()
     available = {(str(schema_name), str(view_name)) for schema_name, view_name in rows}
     if "." in table:
@@ -380,25 +302,15 @@ def _base_type(data_type: str) -> str:
 
 
 def _normalize_season(raw_season: object) -> int | str | None:
-    if raw_season is None:
-        return None
-    if isinstance(raw_season, bool):
-        return str(raw_season)
-    if isinstance(raw_season, int):
+    if raw_season is None or isinstance(raw_season, int) and not isinstance(raw_season, bool):
         return raw_season
-    if isinstance(raw_season, float):
-        if math.isfinite(raw_season) and raw_season.is_integer():
-            return int(raw_season)
-        return str(raw_season)
-    if isinstance(raw_season, Decimal):
-        if raw_season.is_finite() and raw_season == int(raw_season):
-            return int(raw_season)
-        return str(raw_season)
+    if isinstance(raw_season, float) and math.isfinite(raw_season) and raw_season.is_integer():
+        return int(raw_season)
+    if isinstance(raw_season, Decimal) and raw_season.is_finite() and raw_season == int(raw_season):
+        return int(raw_season)
     if isinstance(raw_season, str):
         stripped = raw_season.strip()
-        if _ASCII_DIGITS.match(stripped):
-            return int(stripped)
-        return raw_season
+        return int(stripped) if _ASCII_DIGITS.match(stripped) else raw_season
     return str(raw_season)
 
 
@@ -433,18 +345,15 @@ def profile_table(
 
     describe_rows = connection.execute(f"DESCRIBE {qualified_sql}").fetchall()
     column_types = {str(row[0]): str(row[1]) for row in describe_rows}
-    all_columns = [str(row[0]) for row in describe_rows]
     if columns:
         selected_columns: list[str] = []
-        seen_columns: set[str] = set()
         for col in columns:
             if col not in column_types:
                 raise ValueError(f"unknown column {col!r} in {canonical_table}")
-            if col not in seen_columns:
-                seen_columns.add(col)
+            if col not in selected_columns:
                 selected_columns.append(col)
     else:
-        selected_columns = all_columns
+        selected_columns = [str(row[0]) for row in describe_rows]
 
     has_season = "season" in column_types
     group_select = '"season", ' if has_season else ""
@@ -471,26 +380,23 @@ def profile_table(
                 metric_expr = (
                     f"CASE WHEN isfinite({col_ident}) THEN {col_ident} END" if base in _FLOAT_BASE_TYPES else col_ident
                 )
-                select_exprs.append(f"CAST(min({metric_expr}) AS DOUBLE) AS _min_{col_index}")
-                select_exprs.append(f"CAST(median({metric_expr}) AS DOUBLE) AS _med_{col_index}")
-                select_exprs.append(f"CAST(max({metric_expr}) AS DOUBLE) AS _max_{col_index}")
+                select_exprs.extend(
+                    (
+                        f"CAST(min({metric_expr}) AS DOUBLE) AS _min_{col_index}",
+                        f"CAST(median({metric_expr}) AS DOUBLE) AS _med_{col_index}",
+                        f"CAST(max({metric_expr}) AS DOUBLE) AS _max_{col_index}",
+                    )
+                )
 
-        sql = f"SELECT {', '.join(select_exprs)} FROM {qualified_sql}{group_clause}"
-        rows = connection.execute(sql).fetchall()
-        for row in rows:
-            offset = 0
-            if has_season:
-                raw_season = row[0]
-                group_key = _season_group_key(raw_season)
-                normalized_season = _normalize_season(raw_season)
-                offset = 1
-            else:
-                group_key = ("all",)
-                normalized_season = None
+        for row in connection.execute(
+            f"SELECT {', '.join(select_exprs)} FROM {qualified_sql}{group_clause}"
+        ).fetchall():
+            group_key = _season_group_key(row[0]) if has_season else ("all",)
+            offset = 1 if has_season else 0
             row_count = int(row[offset])
             offset += 1
             if batch_index == 0:
-                ordered_groups.append((group_key, normalized_season, row_count))
+                ordered_groups.append((group_key, _normalize_season(row[0]) if has_season else None, row_count))
                 stats_by_group[group_key] = {}
                 distinct_by_group[group_key] = {}
 
@@ -499,55 +405,44 @@ def profile_table(
                 non_null_count = int(row[offset])
                 offset += 1
                 if is_numeric:
-                    min_val = _finite_float(row[offset])
-                    median_val = _finite_float(row[offset + 1])
-                    max_val = _finite_float(row[offset + 2])
+                    vals = (_finite_float(row[offset]), _finite_float(row[offset + 1]), _finite_float(row[offset + 2]))
                     offset += 3
                 else:
-                    min_val = median_val = max_val = None
-                group_stats[col] = (non_null_count, min_val, median_val, max_val)
+                    vals = (None, None, None)
+                group_stats[col] = (non_null_count, *vals)
 
     if ordered_groups:
         for batch_columns in _chunked(selected_columns, _DISTINCT_BATCH_SIZE):
-            select_exprs = []
-            if has_season:
-                select_exprs.append('"season"')
-            for col_index, col in enumerate(batch_columns):
-                select_exprs.append(f"count(DISTINCT {quote_name(col)}) AS _distinct_{col_index}")
+            select_exprs = ['"season"'] if has_season else []
+            select_exprs.extend(
+                f"count(DISTINCT {quote_name(col)}) AS _distinct_{col_index}"
+                for col_index, col in enumerate(batch_columns)
+            )
             sql = f"SELECT {', '.join(select_exprs)} FROM {qualified_sql}{group_clause}"
             for row in connection.execute(sql).fetchall():
-                if has_season:
-                    group_key = _season_group_key(row[0])
-                    distinct_values = row[1:]
-                else:
-                    group_key = ("all",)
-                    distinct_values = row
-                group_distincts = distinct_by_group[group_key]
-                for col, distinct_val in zip(batch_columns, distinct_values, strict=True):
-                    group_distincts[col] = int(distinct_val)
-
-    entries: list[ColumnSeasonProfile] = []
-    for group_key, normalized_season, row_count in ordered_groups:
-        group_stats = stats_by_group[group_key]
-        group_distincts = distinct_by_group[group_key]
-        for col in selected_columns:
-            non_null_count, min_val, median_val, max_val = group_stats[col]
-            null_rate = 0.0 if row_count == 0 else (row_count - non_null_count) / row_count
-            entries.append(
-                ColumnSeasonProfile(
-                    season=normalized_season,
-                    column=col,
-                    data_type=column_types[col],
-                    row_count=row_count,
-                    non_null_count=non_null_count,
-                    null_rate=null_rate,
-                    distinct_count=group_distincts[col],
-                    min_value=min_val,
-                    median_value=median_val,
-                    max_value=max_val,
+                group_key = _season_group_key(row[0]) if has_season else ("all",)
+                distinct_values = row[1:] if has_season else row
+                distinct_by_group[group_key].update(
+                    {col: int(val) for col, val in zip(batch_columns, distinct_values, strict=True)}
                 )
-            )
-    return TableProfileResult(table=canonical_table, has_season=has_season, entries=tuple(entries))
+
+    entries = tuple(
+        ColumnSeasonProfile(
+            season=normalized_season,
+            column=col,
+            data_type=column_types[col],
+            row_count=row_count,
+            non_null_count=(stats := stats_by_group[group_key][col])[0],
+            null_rate=0.0 if row_count == 0 else (row_count - stats[0]) / row_count,
+            distinct_count=distinct_by_group[group_key][col],
+            min_value=stats[1],
+            median_value=stats[2],
+            max_value=stats[3],
+        )
+        for group_key, normalized_season, row_count in ordered_groups
+        for col in selected_columns
+    )
+    return TableProfileResult(table=canonical_table, has_season=has_season, entries=entries)
 
 
 def _unique_column_keys(columns: Sequence[str]) -> tuple[str, ...]:
@@ -564,26 +459,26 @@ def _unique_column_keys(columns: Sequence[str]) -> tuple[str, ...]:
     return tuple(keys)
 
 
+def _format_csv(headers: Sequence[str], rows: Iterable[Sequence[str]]) -> str:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(headers)
+    writer.writerows(rows)
+    return buffer.getvalue().rstrip("\n")
+
+
 def _format_table_grid(headers: Sequence[str], rows: Sequence[Sequence[str]], right_aligned: Sequence[bool]) -> str:
     widths = [
         max(len(header), *(len(row[col_index]) for row in rows)) if rows else len(header)
         for col_index, header in enumerate(headers)
     ]
-    lines = [
-        "  ".join(
-            header.rjust(widths[col_index]) if right_aligned[col_index] else header.ljust(widths[col_index])
-            for col_index, header in enumerate(headers)
-        ),
-        "  ".join("-" * widths[col_index] for col_index in range(len(headers))),
-    ]
-    for row in rows:
-        lines.append(
-            "  ".join(
-                cell.rjust(widths[col_index]) if right_aligned[col_index] else cell.ljust(widths[col_index])
-                for col_index, cell in enumerate(row)
-            )
+
+    def _join_row(cells: Sequence[str]) -> str:
+        return "  ".join(
+            cell.rjust(widths[i]) if right_aligned[i] else cell.ljust(widths[i]) for i, cell in enumerate(cells)
         )
-    return "\n".join(lines)
+
+    return "\n".join([_join_row(headers), "  ".join("-" * w for w in widths), *(_join_row(row) for row in rows)])
 
 
 def _is_numeric_cell(value: object) -> bool:
@@ -597,12 +492,9 @@ def format_query_result(result: QueryResult, output_format: OutputFormat) -> str
         payload = [{key: json_scalar(value) for key, value in zip(keys, row, strict=True)} for row in result.rows]
         return json.dumps(payload, indent=2, allow_nan=False)
     if output_format == "csv":
-        buffer = io.StringIO()
-        writer = csv.writer(buffer, lineterminator="\n")
-        writer.writerow(result.columns)
-        for row in result.rows:
-            writer.writerow(["" if value is None else str(value) for value in row])
-        return buffer.getvalue().rstrip("\n")
+        return _format_csv(
+            result.columns, (["" if value is None else str(value) for value in row] for row in result.rows)
+        )
     if output_format == "table":
         if not result.columns:
             return ""
@@ -649,25 +541,22 @@ def format_table_profile(profile: TableProfileResult, output_format: OutputForma
             ],
         }
         return json.dumps(payload, indent=2, allow_nan=False)
-
-    csv_headers = (
-        "season",
-        "column",
-        "data_type",
-        "row_count",
-        "non_null_count",
-        "null_rate",
-        "distinct_count",
-        "min_value",
-        "median_value",
-        "max_value",
-    )
     if output_format == "csv":
-        buffer = io.StringIO()
-        writer = csv.writer(buffer, lineterminator="\n")
-        writer.writerow(csv_headers)
-        for entry in profile.entries:
-            writer.writerow(
+        csv_headers = (
+            "season",
+            "column",
+            "data_type",
+            "row_count",
+            "non_null_count",
+            "null_rate",
+            "distinct_count",
+            "min_value",
+            "median_value",
+            "max_value",
+        )
+        return _format_csv(
+            csv_headers,
+            (
                 [
                     "" if entry.season is None else str(entry.season),
                     entry.column,
@@ -680,9 +569,9 @@ def format_table_profile(profile: TableProfileResult, output_format: OutputForma
                     "" if entry.median_value is None else str(entry.median_value),
                     "" if entry.max_value is None else str(entry.max_value),
                 ]
-            )
-        return buffer.getvalue().rstrip("\n")
-
+                for entry in profile.entries
+            ),
+        )
     if output_format == "table":
         table_headers = (
             "season",
@@ -712,7 +601,5 @@ def format_table_profile(profile: TableProfileResult, output_format: OutputForma
             for entry in profile.entries
         ]
         right_aligned = (True, False, False, True, True, True, True, True, True, True)
-        header_line = f"{profile.table} ({len(profile.entries)} entries)"
-        return f"{header_line}\n{_format_table_grid(table_headers, rows, right_aligned)}"
-
+        return f"{profile.table} ({len(profile.entries)} entries)\n{_format_table_grid(table_headers, rows, right_aligned)}"
     raise ValueError(f"unsupported output format: {output_format}")

@@ -43,6 +43,25 @@ def stored_raw_paths(lake, dataset_name="stats", filename=STATS_FILENAME) -> lis
     return sorted(raw_folder.iterdir()) if raw_folder.is_dir() else []
 
 
+def _id_frame(total: int, *leading: str | None) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "player_id": [*leading, *(f"p{index:03}" for index in range(total - len(leading)))],
+            "game_id": ["g1"] * total,
+        }
+    )
+
+
+def _write_stale_lock(lake: LakeStore) -> int:
+    exited = subprocess.Popen([sys.executable, "-c", "pass"])
+    exited.wait()
+    lake.lock_path().parent.mkdir(parents=True, exist_ok=True)
+    lake.lock_path().write_text(
+        json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
+    )
+    return exited.pid
+
+
 def test_first_run_publishes_and_an_identical_second_run_changes_nothing(upstream, lake):
     catalog = make_catalog(stats=STATS_DATASET_SPEC)
     upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
@@ -168,8 +187,7 @@ def test_one_bad_file_blocks_its_dataset_while_other_datasets_still_publish(upst
 
 def test_metadata_only_upstream_rebuild_skips_rewriting_clean_and_raw(upstream, lake):
     catalog = make_catalog(stats={**STATS_DATASET_SPEC, "raw_history": "all", "set_aside_null_keys": True})
-    player_ids = [None, *(f"p{index:03}" for index in range(199))]
-    frame = pl.DataFrame({"player_id": player_ids, "game_id": ["g1"] * 200})
+    frame = _id_frame(200, None)
 
     upstream.put("stats_player", STATS_FILENAME, frame, metadata={"nflverse_timestamp": "2026-11-21 10:00:00 UTC"})
     run_update(catalog, upstream.source, lake)
@@ -221,13 +239,9 @@ def test_failure_while_publishing_is_counted_and_the_next_run_finishes(upstream,
 
 
 def test_rows_with_no_key_are_set_aside_only_when_the_catalog_allows_it(upstream, lake):
-    def make_frame_with_missing_ids(*missing_ids):
-        player_ids = [*missing_ids, *(f"p{index:03}" for index in range(200 - len(missing_ids)))]
-        return pl.DataFrame({"player_id": player_ids, "game_id": ["g1"] * 200})
-
     allowing_null_keys = {**STATS_DATASET_SPEC, "set_aside_null_keys": True}
     set_aside_file_path = lake.set_aside_file_path("stats", STATS_FILENAME)
-    upstream.put("stats_player", STATS_FILENAME, make_frame_with_missing_ids(None, ""))
+    upstream.put("stats_player", STATS_FILENAME, _id_frame(200, None, ""))
 
     with pytest.raises(UpdateFailed):
         run_update(make_catalog(stats=STATS_DATASET_SPEC), upstream.source, lake)
@@ -243,13 +257,13 @@ def test_rows_with_no_key_are_set_aside_only_when_the_catalog_allows_it(upstream
     run_update(catalog, upstream.source, lake)
     assert pl.read_parquet(set_aside_file_path).height == 2 and verify_lake(catalog, lake, deep=True) == (1, [])
 
-    upstream.put("stats_player", STATS_FILENAME, make_frame_with_missing_ids(None, "", None))
+    upstream.put("stats_player", STATS_FILENAME, _id_frame(200, None, "", None))
     with pytest.raises(UpdateFailed):
         run_update(make_catalog(stats=allowing_null_keys), upstream.source, lake)
     run_update(make_catalog(stats={**allowing_null_keys, "max_set_aside_share": 0.02}), upstream.source, lake)
     assert read_clean_frame(lake).height == 197
 
-    upstream.put("stats_player", STATS_FILENAME, make_frame_with_missing_ids())
+    upstream.put("stats_player", STATS_FILENAME, _id_frame(200))
     run_update(make_catalog(stats=allowing_null_keys), upstream.source, lake)
     assert read_clean_frame(lake).height == 200 and not set_aside_file_path.exists()
 
@@ -290,28 +304,19 @@ def test_keep_last_by_resolves_a_repeated_key(upstream, lake):
 
 def test_file_that_lost_more_rows_than_the_limit_is_refused(upstream, lake):
     catalog = make_catalog(stats=STATS_DATASET_SPEC)
-
-    def make_rows(row_count):
-        return pl.DataFrame(
-            {
-                "player_id": [f"p{index:03}" for index in range(row_count)],
-                "game_id": ["g1"] * row_count,
-            }
-        )
-
-    upstream.put("stats_player", STATS_FILENAME, make_rows(100))
+    upstream.put("stats_player", STATS_FILENAME, _id_frame(100))
     run_update(catalog, upstream.source, lake)
 
-    upstream.put("stats_player", STATS_FILENAME, make_rows(97))
+    upstream.put("stats_player", STATS_FILENAME, _id_frame(97))
     with pytest.raises(UpdateFailed):
         run_update(catalog, upstream.source, lake)
     assert read_clean_frame(lake).height == 100
 
-    upstream.put("stats_player", STATS_FILENAME, make_rows(98))
+    upstream.put("stats_player", STATS_FILENAME, _id_frame(98))
     run_update(catalog, upstream.source, lake)
     assert read_clean_frame(lake).height == 98
 
-    upstream.put("stats_player", STATS_FILENAME, make_rows(49))
+    upstream.put("stats_player", STATS_FILENAME, _id_frame(49))
     run_update(make_catalog(stats={**STATS_DATASET_SPEC, "max_row_drop_share": 0.5}), upstream.source, lake)
     assert read_clean_frame(lake).height == 49
 
@@ -669,8 +674,7 @@ def test_verify_notices_a_changed_contract_and_a_dataset_dropped_from_the_catalo
 
 def test_damaged_clean_and_set_aside_auto_heal_on_update(upstream, lake):
     catalog = make_catalog(stats={**STATS_DATASET_SPEC, "raw_history": "all", "set_aside_null_keys": True})
-    player_ids = [None, *(f"p{index:03}" for index in range(199))]
-    frame = pl.DataFrame({"player_id": player_ids, "game_id": ["g1"] * 200})
+    frame = _id_frame(200, None)
     upstream.put("stats_player", STATS_FILENAME, frame, metadata={"nflverse_timestamp": "2026-11-21 10:00:00 UTC"})
     run_update(catalog, upstream.source, lake)
 
@@ -722,25 +726,13 @@ def test_damaged_raw_snapshot_is_quarantined_and_refetched(upstream, lake):
 
 def test_failed_clean_publish_restores_previous_set_aside_file(upstream, lake):
     catalog = make_catalog(stats={**STATS_DATASET_SPEC, "set_aside_null_keys": True})
-    initial_frame = pl.DataFrame(
-        {
-            "player_id": [None, "", *(f"p{index:03}" for index in range(198))],
-            "game_id": ["g1"] * 200,
-        }
-    )
-    upstream.put("stats_player", STATS_FILENAME, initial_frame)
+    upstream.put("stats_player", STATS_FILENAME, _id_frame(200, None, ""))
     run_update(catalog, upstream.source, lake)
 
     set_aside_path = lake.set_aside_file_path("stats", STATS_FILENAME)
     assert pl.read_parquet(set_aside_path).height == 2
 
-    updated_frame = pl.DataFrame(
-        {
-            "player_id": [None, *(f"p{index:03}" for index in range(199))],
-            "game_id": ["g1"] * 200,
-        }
-    )
-    upstream.put("stats_player", STATS_FILENAME, updated_frame)
+    upstream.put("stats_player", STATS_FILENAME, _id_frame(200, None))
     clean_path = lake.clean_file_path("stats", STATS_FILENAME)
     clean_path.unlink()
     clean_path.mkdir()
@@ -845,9 +837,8 @@ def test_clean_build_version_changes_whenever_the_clean_contract_writes_somethin
 
 def test_runs_jsonl_records_published_files_nonempty_set_aside_and_recovery_notes(upstream, lake):
     catalog = make_catalog(stats={**STATS_DATASET_SPEC, "set_aside_null_keys": True})
-    frame_2024 = pl.DataFrame({"player_id": [None, *(f"p{index:03}" for index in range(199))], "game_id": ["g1"] * 200})
     frame_2025 = make_stats_frame()
-    upstream.put("stats_player", STATS_FILENAME, frame_2024)
+    upstream.put("stats_player", STATS_FILENAME, _id_frame(200, None))
     upstream.put("stats_player", "stats_player_week_2025.parquet", frame_2025)
 
     first_summary = run_update(catalog, upstream.source, lake)
@@ -860,12 +851,7 @@ def test_runs_jsonl_records_published_files_nonempty_set_aside_and_recovery_note
     assert first_record["refreshed_files"] == []
     assert first_record["set_aside_rows_by_file"] == {STATS_FILE_ID: 1}
 
-    exited = subprocess.Popen([sys.executable, "-c", "pass"])
-    exited.wait()
-    lake.lock_path().parent.mkdir(parents=True, exist_ok=True)
-    lake.lock_path().write_text(
-        json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
-    )
+    stale_pid = _write_stale_lock(lake)
     lake.silver_nfl_backup_dir.mkdir(parents=True)
     (lake.silver_nfl_backup_dir / "game.parquet").write_bytes(b"backup")
 
@@ -879,7 +865,7 @@ def test_runs_jsonl_records_published_files_nonempty_set_aside_and_recovery_note
     second_record = lake.load_run_records()[-1]
     assert lake.silver_nfl_backup_dir.exists()
     assert len(second_summary.notes) == 1
-    assert any(str(exited.pid) in note for note in second_summary.notes)
+    assert any(str(stale_pid) in note for note in second_summary.notes)
     assert second_record["notes"] == second_summary.notes
     assert second_record["published_files"] == []
     assert second_record["refreshed_files"] == ["stats/stats_player_week_2025.parquet"]
@@ -890,12 +876,7 @@ def test_partial_failure_attaches_summary_with_run_id_and_notes(upstream, lake):
     catalog = make_catalog(games=GAMES_DATASET_SPEC, stats=STATS_DATASET_SPEC)
     upstream.put("schedules", "games.parquet", pl.DataFrame({"game_id": ["2024_01_BUF_MIA"]}))
     upstream.put("stats_player", STATS_FILENAME, pl.concat([make_stats_frame(), make_stats_frame()]))
-    exited = subprocess.Popen([sys.executable, "-c", "pass"])
-    exited.wait()
-    lake.lock_path().parent.mkdir(parents=True, exist_ok=True)
-    lake.lock_path().write_text(
-        json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
-    )
+    stale_pid = _write_stale_lock(lake)
 
     with pytest.raises(UpdateFailed) as failure:
         run_update(catalog, upstream.source, lake)
@@ -904,7 +885,7 @@ def test_partial_failure_attaches_summary_with_run_id_and_notes(upstream, lake):
     assert summary is not None
     assert summary.run_id == run_record["run_id"]
     assert summary.published_file_ids == [GAMES_FILE_ID]
-    assert len(summary.notes) == 1 and str(exited.pid) in summary.notes[0]
+    assert len(summary.notes) == 1 and str(stale_pid) in summary.notes[0]
     assert run_record["published_files"] == [GAMES_FILE_ID]
     assert run_record["notes"] == summary.notes
     assert recover_interrupted_core_publish(lake) is None
@@ -912,16 +893,11 @@ def test_partial_failure_attaches_summary_with_run_id_and_notes(upstream, lake):
 
 def test_source_error_after_recovery_still_persists_notes_in_runs_jsonl(tmp_path, lake):
     catalog = make_catalog(games=GAMES_DATASET_SPEC)
-    exited = subprocess.Popen([sys.executable, "-c", "pass"])
-    exited.wait()
-    lake.lock_path().parent.mkdir(parents=True, exist_ok=True)
-    lake.lock_path().write_text(
-        json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})
-    )
+    stale_pid = _write_stale_lock(lake)
 
     with pytest.raises(SourceError):
         run_update(catalog, LocalFolderSource(tmp_path / "missing_upstream"), lake)
     run_record = lake.load_run_records()[-1]
     assert run_record["status"] == "failed"
     assert len(run_record["notes"]) == 1
-    assert any(str(exited.pid) in note for note in run_record["notes"])
+    assert any(str(stale_pid) in note for note in run_record["notes"])

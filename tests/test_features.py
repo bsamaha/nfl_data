@@ -47,572 +47,229 @@ from nfl_lake.silver.nfl.checks import CheckOutcome
 from nfl_lake.silver.nfl.core import BuildSummary, build_core_tables
 
 
-def _populate_multiweek_lake(lake: LakeStore) -> None:
-    games = [
-        (
-            "2025_01_KC_BUF",
-            2025,
-            "REG",
-            1,
-            "2025-09-07",
-            "13:00",
-            "BUF",
-            "KC",
-            17,
-            24,
-            -2.5,
-            47.5,
-            120,
-            -140,
-            "00-BUFQB1",
-            "00-KCQB1",
-        ),
-        (
-            "2025_02_BUF_KC",
-            2025,
-            "REG",
-            2,
-            "2025-09-14",
-            "13:00",
-            "KC",
-            "BUF",
-            21,
-            14,
-            3.5,
-            45.5,
-            -165,
-            140,
-            "00-KCQB2",
-            "00-BUFQB1",
-        ),
-        (
-            "2025_02_MIA_NYJ",
-            2025,
-            "REG",
-            2,
-            "2025-09-14",
-            "13:00",
-            "NYJ",
-            "MIA",
-            14,
-            10,
-            1.5,
-            41.5,
-            -125,
-            105,
-            "00-NYJQB1",
-            "00-MIAQB1",
-        ),
-        (
-            "2025_03_KC_BUF",
-            2025,
-            "REG",
-            3,
-            "2025-09-21",
-            "13:00",
-            "BUF",
-            "KC",
-            20,
-            27,
-            -1.5,
-            48.5,
-            105,
-            -125,
-            "00-BUFQB1",
-            "00-KCQB1",
-        ),
-        (
-            "2025_04_KC_MIA",
-            2025,
-            "REG",
-            4,
-            "2025-09-28",
-            "13:00",
-            "MIA",
-            "KC",
-            None,
-            None,
-            -3.5,
-            46.5,
-            150,
-            -180,
-            "00-MIAQB1",
-            "00-KCQB1",
-        ),
-        (
-            "2025_19_BUF_KC",
-            2025,
-            "WC",
-            19,
-            "2026-01-11",
-            "16:30",
-            "KC",
-            "BUF",
-            None,
-            None,
-            2.5,
-            48.0,
-            -140,
-            120,
-            "00-KCQB1",
-            "00-BUFQB1",
-        ),
+def _lit_cols(mapping: dict[str, object], *, dtype: pl.DataType | None = None) -> list[pl.Expr]:
+    return [
+        pl.lit(val, dtype=dtype).alias(col) if dtype is not None else pl.lit(val).alias(col)
+        for col, val in mapping.items()
     ]
-    write_clean(
-        lake,
-        "schedules",
-        "games.parquet",
-        pl.DataFrame(
-            games,
-            schema=words(
-                """game_id season game_type week gameday gametime home_team away_team home_score away_score
-                spread_line total_line home_moneyline away_moneyline home_qb_id away_qb_id"""
-            ),
-            orient="row",
-        ).with_columns(
-            pl.lit("Home").alias("location"),
-            pl.col("home_qb_id").alias("home_qb_name"),
-            pl.col("away_qb_id").alias("away_qb_name"),
-            pl.lit(7).alias("home_rest"),
-            pl.lit(7).alias("away_rest"),
-            pl.lit("outdoors").alias("roof"),
-            pl.lit("grass").alias("surface"),
-            pl.when(pl.col("home_score").is_not_null())
-            .then(pl.lit(68))
-            .otherwise(pl.lit(None, dtype=pl.Int64))
-            .alias("temp"),
-            pl.when(pl.col("home_score").is_not_null())
-            .then(pl.lit(7))
-            .otherwise(pl.lit(None, dtype=pl.Int64))
-            .alias("wind"),
-            pl.col("home_team").alias("stadium_id"),
-            pl.col("home_team").alias("stadium"),
-            *[pl.lit("x").alias(col) for col in words("weekday home_coach away_coach referee old_game_id pfr espn")],
-            *[
-                pl.lit(0).alias(col)
-                for col in words(
-                    "result total overtime div_game home_spread_odds away_spread_odds over_odds under_odds"
-                )
-            ],
-        ),
-    )
 
+
+def _populate_multiweek_lake(lake: LakeStore) -> None:
+    sched_df = pl.DataFrame(
+        {
+            "game_id": [
+                "2025_01_KC_BUF",
+                "2025_02_BUF_KC",
+                "2025_02_MIA_NYJ",
+                "2025_03_KC_BUF",
+                "2025_04_KC_MIA",
+                "2025_19_BUF_KC",
+            ],
+            "season": [2025] * 6,
+            "game_type": ["REG", "REG", "REG", "REG", "REG", "WC"],
+            "week": [1, 2, 2, 3, 4, 19],
+            "gameday": ["2025-09-07", "2025-09-14", "2025-09-14", "2025-09-21", "2025-09-28", "2026-01-11"],
+            "gametime": ["13:00", "13:00", "13:00", "13:00", "13:00", "16:30"],
+            "home_team": ["BUF", "KC", "NYJ", "BUF", "MIA", "KC"],
+            "away_team": ["KC", "BUF", "MIA", "KC", "KC", "BUF"],
+            "home_score": [17, 21, 14, 20, None, None],
+            "away_score": [24, 14, 10, 27, None, None],
+            "spread_line": [-2.5, 3.5, 1.5, -1.5, -3.5, 2.5],
+            "total_line": [47.5, 45.5, 41.5, 48.5, 46.5, 48.0],
+            "home_moneyline": [120, -165, -125, 105, 150, -140],
+            "away_moneyline": [-140, 140, 105, -125, -180, 120],
+            "home_qb_id": ["00-BUFQB1", "00-KCQB2", "00-NYJQB1", "00-BUFQB1", "00-MIAQB1", "00-KCQB1"],
+            "away_qb_id": ["00-KCQB1", "00-BUFQB1", "00-MIAQB1", "00-KCQB1", "00-KCQB1", "00-BUFQB1"],
+        }
+    ).with_columns(
+        pl.col("home_qb_id").alias("home_qb_name"),
+        pl.col("away_qb_id").alias("away_qb_name"),
+        pl.col("home_team").alias("stadium_id"),
+        pl.col("home_team").alias("stadium"),
+        pl.when(pl.col("home_score").is_not_null())
+        .then(pl.lit(68))
+        .otherwise(pl.lit(None, dtype=pl.Int64))
+        .alias("temp"),
+        pl.when(pl.col("home_score").is_not_null())
+        .then(pl.lit(7))
+        .otherwise(pl.lit(None, dtype=pl.Int64))
+        .alias("wind"),
+        *_lit_cols({"location": "Home", "home_rest": 7, "away_rest": 7, "roof": "outdoors", "surface": "grass"}),
+        *[pl.lit("x").alias(c) for c in words("weekday home_coach away_coach referee old_game_id pfr espn")],
+        *[
+            pl.lit(0).alias(c)
+            for c in words("result total overtime div_game home_spread_odds away_spread_odds over_odds under_odds")
+        ],
+    )
+    write_clean(lake, "schedules", "games.parquet", sched_df)
+
+    roles = (
+        ("QB1", "QB", 1),
+        ("QB2", "QB", 2),
+        ("RB1", "RB", 3),
+        ("RB2", "RB", 4),
+        ("WR1", "WR", 5),
+        ("WR2", "WR", 6),
+        ("TE1", "TE", 7),
+    )
     teams = ("KC", "BUF", "MIA", "NYJ")
-    player_specs: list[tuple[str, str, str, str, str, str, str]] = []
-    for team in teams:
-        for role, pos, idx in (
-            ("QB1", "QB", 1),
-            ("QB2", "QB", 2),
-            ("RB1", "RB", 3),
-            ("RB2", "RB", 4),
-            ("WR1", "WR", 5),
-            ("WR2", "WR", 6),
-            ("TE1", "TE", 7),
-        ):
-            pid = f"00-{team}{role}"
-            player_specs.append((pid, f"{team} {role}", pos, team, team, f"{team}{role}P", f"8{team[:2]}{idx}"))
-        for slot in range(1, 9):
-            player_specs.append(
-                (f"00-{team}OL{slot}", f"{team} OL{slot}", "OL", team, team, f"{team}Ol0{slot}", f"9{team[:2]}{slot}")
-            )
+    player_specs = [
+        (f"00-{t}{r}", f"{t} {r}", pos, t, t, f"{t}{r}P", f"8{t[:2]}{i}") for t in teams for r, pos, i in roles
+    ] + [(f"00-{t}OL{s}", f"{t} OL{s}", "OL", t, t, f"{t}Ol0{s}", f"9{t[:2]}{s}") for t in teams for s in range(1, 9)]
     write_clean(
         lake,
         "players",
         "players.parquet",
         pl.DataFrame(
             player_specs,
-            schema=["gsis_id", "display_name", "position", "latest_team", "draft_team", "pfr_id", "espn_id"],
+            schema=words("gsis_id display_name position latest_team draft_team pfr_id espn_id"),
             orient="row",
         ).with_columns(
-            pl.lit(2021).alias("rookie_season"),
-            pl.lit(2025).alias("last_season"),
-            pl.lit("1999-04-15").alias("birth_date"),
-            pl.lit(2).alias("draft_round"),
-            pl.lit(45).alias("draft_pick"),
+            *_lit_cols(
+                {
+                    "rookie_season": 2021,
+                    "last_season": 2025,
+                    "birth_date": "1999-04-15",
+                    "draft_round": 2,
+                    "draft_pick": 45,
+                }
+            )
         ),
     )
 
     played_team_rows = [
-        ("2025_01_KC_BUF", 2025, 1, "KC", "BUF", 24, 17, "00-KCQB1", "00-KCRB1", "00-KCWR1", "00-KCTE1", 2, 1, 1, 0),
-        (
-            "2025_01_KC_BUF",
-            2025,
-            1,
-            "BUF",
-            "KC",
-            17,
-            24,
-            "00-BUFQB1",
-            "00-BUFRB1",
-            "00-BUFWR1",
-            "00-BUFTE1",
-            1,
-            1,
-            1,
-            1,
-        ),
-        ("2025_02_BUF_KC", 2025, 2, "KC", "BUF", 21, 14, "00-KCQB2", "00-KCRB2", "00-KCWR1", "00-KCTE1", 2, 1, 0, 0),
-        (
-            "2025_02_BUF_KC",
-            2025,
-            2,
-            "BUF",
-            "KC",
-            14,
-            21,
-            "00-BUFQB1",
-            "00-BUFRB1",
-            "00-BUFWR1",
-            "00-BUFTE1",
-            1,
-            1,
-            0,
-            1,
-        ),
-        (
-            "2025_02_MIA_NYJ",
-            2025,
-            2,
-            "NYJ",
-            "MIA",
-            14,
-            10,
-            "00-NYJQB1",
-            "00-NYJRB1",
-            "00-NYJWR1",
-            "00-NYJTE1",
-            1,
-            1,
-            0,
-            0,
-        ),
-        (
-            "2025_02_MIA_NYJ",
-            2025,
-            2,
-            "MIA",
-            "NYJ",
-            10,
-            14,
-            "00-MIAQB1",
-            "00-MIARB1",
-            "00-MIAWR1",
-            "00-MIATE1",
-            1,
-            0,
-            1,
-            1,
-        ),
-        ("2025_03_KC_BUF", 2025, 3, "KC", "BUF", 27, 20, "00-KCQB1", "00-KCRB1", "00-KCWR1", "00-KCTE1", 2, 1, 2, 0),
-        (
-            "2025_03_KC_BUF",
-            2025,
-            3,
-            "BUF",
-            "KC",
-            20,
-            27,
-            "00-BUFQB1",
-            "00-BUFRB1",
-            "00-BUFWR1",
-            "00-BUFTE1",
-            1,
-            1,
-            2,
-            1,
-        ),
+        ("2025_01_KC_BUF", 1, "KC", "BUF", 24, "QB1", "RB1", 2, 1, 1, 0),
+        ("2025_01_KC_BUF", 1, "BUF", "KC", 17, "QB1", "RB1", 1, 1, 1, 1),
+        ("2025_02_BUF_KC", 2, "KC", "BUF", 21, "QB2", "RB2", 2, 1, 0, 0),
+        ("2025_02_BUF_KC", 2, "BUF", "KC", 14, "QB1", "RB1", 1, 1, 0, 1),
+        ("2025_02_MIA_NYJ", 2, "NYJ", "MIA", 14, "QB1", "RB1", 1, 1, 0, 0),
+        ("2025_02_MIA_NYJ", 2, "MIA", "NYJ", 10, "QB1", "RB1", 1, 0, 1, 1),
+        ("2025_03_KC_BUF", 3, "KC", "BUF", 27, "QB1", "RB1", 2, 1, 2, 0),
+        ("2025_03_KC_BUF", 3, "BUF", "KC", 20, "QB1", "RB1", 1, 1, 2, 1),
     ]
-
-    team_records = []
-    player_records = []
-    snap_records = []
-    pbp_records = []
-    for (
-        game_id,
-        yr,
-        wk,
-        team,
-        opp,
-        pts,
-        _opp_pts,
-        qb_id,
-        rb_id,
-        wr_id,
-        te_id,
-        pass_tds,
-        rush_tds,
-        fg_made,
-        ints_thrown,
-    ) in played_team_rows:
-        pat_made = pass_tds + rush_tds
-        assert 6 * (pass_tds + rush_tds) + 3 * fg_made + pat_made == pts
-        opp_ints = next(r[14] for r in played_team_rows if r[0] == game_id and r[3] == opp)
-        team_records.append(
+    player_base = {
+        **dict.fromkeys(
+            words(
+                "completions attempts passing_yards passing_tds passing_interceptions carries rushing_yards "
+                "rushing_tds receptions targets receiving_yards receiving_tds fg_made pat_made"
+            ),
+            0,
+        ),
+        **dict.fromkeys(words("target_share air_yards_share wopr"), 0.0),
+    }
+    team_records, player_records, snap_records, pbp_records = [], [], [], []
+    by_gid_team = {(r[0], r[2]): r for r in played_team_rows}
+    for gid, wk, team, opp, pts, qb_r, rb_r, ptd, rtd, fgm, ints in played_team_rows:
+        pat = ptd + rtd
+        assert 6 * pat + 3 * fgm + pat == pts
+        qb, rb, wr, te = f"00-{team}{qb_r}", f"00-{team}{rb_r}", f"00-{team}WR1", f"00-{team}TE1"
+        opp_ints = by_gid_team[(gid, opp)][10]
+        team_records.append((gid, team, opp, 2025, wk, ptd, ints, rtd, ptd, fgm, pat, opp_ints))
+        common = {"game_id": gid, "season": 2025, "week": wk, "season_type": "REG", "team": team, "opponent_team": opp}
+        pos_lines = (
             (
-                game_id,
-                team,
-                opp,
-                yr,
-                wk,
-                "REG",
-                22,
-                32,
-                250,
-                pass_tds,
-                ints_thrown,
-                24,
-                115,
-                rush_tds,
-                22,
-                30,
-                250,
-                pass_tds,
-                fg_made,
-                pat_made,
-                2,
-                opp_ints,
-            )
+                qb,
+                "QB",
+                {
+                    "completions": 22,
+                    "attempts": 32,
+                    "passing_yards": 250,
+                    "passing_tds": ptd,
+                    "passing_interceptions": ints,
+                    "carries": 2,
+                    "rushing_yards": 10,
+                },
+            ),
+            (
+                rb,
+                "RB",
+                {
+                    "carries": 22,
+                    "rushing_yards": 105,
+                    "rushing_tds": rtd,
+                    "receptions": 4,
+                    "targets": 5,
+                    "receiving_yards": 30,
+                    "target_share": 5 / 30,
+                    "air_yards_share": 0.1,
+                    "wopr": 0.3,
+                },
+            ),
+            (
+                wr,
+                "WR",
+                {
+                    "receptions": 12,
+                    "targets": 17,
+                    "receiving_yards": 155,
+                    "receiving_tds": ptd,
+                    "target_share": 17 / 30,
+                    "air_yards_share": 0.65,
+                    "wopr": 1.4,
+                },
+            ),
+            (
+                te,
+                "TE",
+                {
+                    "receptions": 6,
+                    "targets": 8,
+                    "receiving_yards": 65,
+                    "target_share": 8 / 30,
+                    "air_yards_share": 0.25,
+                    "wopr": 0.55,
+                    "fg_made": fgm,
+                    "pat_made": pat,
+                },
+            ),
         )
         player_records.extend(
-            [
-                (
-                    game_id,
-                    qb_id,
-                    yr,
-                    wk,
-                    "REG",
-                    team,
-                    opp,
-                    "QB",
-                    22,
-                    32,
-                    250,
-                    pass_tds,
-                    ints_thrown,
-                    2,
-                    10,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0,
-                    0,
-                ),
-                (
-                    game_id,
-                    rb_id,
-                    yr,
-                    wk,
-                    "REG",
-                    team,
-                    opp,
-                    "RB",
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    22,
-                    105,
-                    rush_tds,
-                    4,
-                    5,
-                    30,
-                    0,
-                    5 / 30,
-                    0.1,
-                    0.3,
-                    0,
-                    0,
-                ),
-                (
-                    game_id,
-                    wr_id,
-                    yr,
-                    wk,
-                    "REG",
-                    team,
-                    opp,
-                    "WR",
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    12,
-                    17,
-                    155,
-                    pass_tds,
-                    17 / 30,
-                    0.65,
-                    1.4,
-                    0,
-                    0,
-                ),
-                (
-                    game_id,
-                    te_id,
-                    yr,
-                    wk,
-                    "REG",
-                    team,
-                    opp,
-                    "TE",
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    6,
-                    8,
-                    65,
-                    0,
-                    8 / 30,
-                    0.25,
-                    0.55,
-                    fg_made,
-                    pat_made,
-                ),
-            ]
+            {**player_base, **common, "player_id": pid, "position": pos, **vals} for pid, pos, vals in pos_lines
         )
-        for pid, pos in ((qb_id, "QB"), (rb_id, "RB"), (wr_id, "WR"), (te_id, "TE")):
-            snap_records.append((game_id, yr, team, opp, f"{pid[3:]}P", pos, 60, 1.0))
-        for slot in range(1, 9):
-            snap_records.append((game_id, yr, team, opp, f"{team}Ol0{slot}", "OL", 60, 1.0))
+        snap_records.extend((gid, 2025, team, opp, f"{pid[3:]}P", pos, 60, 1.0) for pid, pos, _ in pos_lines)
+        snap_records.extend((gid, 2025, team, opp, f"{team}Ol0{s}", "OL", 60, 1.0) for s in range(1, 9))
 
-    for game_id in sorted({r[0] for r in played_team_rows}):
-        g_rows = [r for r in played_team_rows if r[0] == game_id]
-        sched_row = next(g for g in games if g[0] == game_id)
-        home_team = sched_row[6]
-        home_r = next(r for r in g_rows if r[3] == home_team)
-        away_r = next(r for r in g_rows if r[3] != home_team)
-        gameday_str = sched_row[4]
-        pbp_records.extend(
-            [
-                (
-                    game_id,
-                    1.0,
-                    2025,
-                    home_r[2],
-                    home_r[3],
-                    away_r[3],
-                    home_r[3],
-                    away_r[3],
-                    250.0,
-                    0.0,
-                    0.0,
-                    home_r[11],
-                    0,
-                    "pass",
-                    1.0,
-                    home_r[7],
-                    None,
-                    home_r[9],
-                    15.0,
-                    0.5,
-                    1,
-                    7.0,
-                    0.0,
-                    gameday_str,
-                    2.0,
-                    home_r[14],
-                ),
-                (
-                    game_id,
-                    2.0,
-                    2025,
-                    home_r[2],
-                    home_r[3],
-                    away_r[3],
-                    home_r[3],
-                    away_r[3],
-                    0.0,
-                    115.0,
-                    0.0,
-                    0,
-                    home_r[12],
-                    "run",
-                    0.0,
-                    None,
-                    home_r[8],
-                    None,
-                    4.0,
-                    0.5,
-                    2,
-                    float(home_r[5]),
-                    0.0,
-                    gameday_str,
-                    0.0,
-                    0,
-                ),
-                (
-                    game_id,
-                    3.0,
-                    2025,
-                    away_r[2],
-                    home_r[3],
-                    away_r[3],
-                    away_r[3],
-                    home_r[3],
-                    250.0,
-                    0.0,
-                    0.0,
-                    away_r[11],
-                    0,
-                    "pass",
-                    1.0,
-                    away_r[7],
-                    None,
-                    away_r[9],
-                    12.0,
-                    0.5,
-                    2,
-                    float(home_r[5]),
-                    7.0,
-                    gameday_str,
-                    2.0,
-                    away_r[14],
-                ),
-                (
-                    game_id,
-                    4.0,
-                    2025,
-                    away_r[2],
-                    home_r[3],
-                    away_r[3],
-                    away_r[3],
-                    home_r[3],
-                    0.0,
-                    115.0,
-                    0.0,
-                    0,
-                    away_r[12],
-                    "run",
-                    0.0,
-                    None,
-                    away_r[8],
-                    None,
-                    8.0,
-                    0.5,
-                    3,
-                    float(home_r[5]),
-                    float(away_r[5]),
-                    gameday_str,
-                    0.0,
-                    0,
-                ),
-            ]
-        )
+    for row in sched_df.filter(pl.col("home_score").is_not_null()).iter_rows(named=True):
+        gid, ht, at, gd = row["game_id"], row["home_team"], row["away_team"], row["gameday"]
+        hr, ar = by_gid_team[(gid, ht)], by_gid_team[(gid, at)]
+        h_pts, a_pts = float(hr[4]), float(ar[4])
+        for pid, side, opp, ptype, yl, qtr, hs, as_ in (
+            (1.0, hr, ar, "pass", 15.0, 1, 7.0, 0.0),
+            (2.0, hr, ar, "run", 4.0, 2, h_pts, 0.0),
+            (3.0, ar, hr, "pass", 12.0, 2, h_pts, 7.0),
+            (4.0, ar, hr, "run", 8.0, 3, h_pts, a_pts),
+        ):
+            tm, is_pass = side[2], ptype == "pass"
+            pbp_records.append(
+                {
+                    "game_id": gid,
+                    "play_id": pid,
+                    "season": 2025,
+                    "week": side[1],
+                    "home_team": ht,
+                    "away_team": at,
+                    "posteam": tm,
+                    "defteam": opp[2],
+                    "passing_yards": 250.0 if is_pass else 0.0,
+                    "rushing_yards": 0.0 if is_pass else 115.0,
+                    "lateral_rushing_yards": 0.0,
+                    "pass_touchdown": side[7] if is_pass else 0,
+                    "rush_touchdown": 0 if is_pass else side[8],
+                    "play_type": ptype,
+                    "qb_dropback": 1.0 if is_pass else 0.0,
+                    "passer_player_id": f"00-{tm}{side[5]}" if is_pass else None,
+                    "rusher_player_id": None if is_pass else f"00-{tm}{side[6]}",
+                    "receiver_player_id": f"00-{tm}WR1" if is_pass else None,
+                    "yardline_100": yl,
+                    "wp": 0.5,
+                    "qtr": qtr,
+                    "total_home_score": hs,
+                    "total_away_score": as_,
+                    "game_date": gd,
+                    "sack": 2.0 if is_pass else 0.0,
+                    "interception": side[10] if is_pass else 0,
+                }
+            )
 
     write_clean(
         lake,
@@ -621,24 +278,34 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         pl.DataFrame(
             team_records,
             schema=words(
-                """game_id team opponent_team season week season_type completions attempts passing_yards
-                passing_tds passing_interceptions carries rushing_yards rushing_tds receptions targets
-                receiving_yards receiving_tds fg_made pat_made sacks_suffered def_interceptions"""
+                "game_id team opponent_team season week passing_tds passing_interceptions rushing_tds receiving_tds fg_made pat_made def_interceptions"
             ),
             orient="row",
         ).with_columns(
             pl.col("fg_made").alias("fg_att"),
             pl.col("pat_made").alias("pat_att"),
-            pl.lit(2.0).alias("passing_epa"),
-            pl.lit(1.0).alias("rushing_epa"),
-            pl.lit(0).alias("fumbles_lost_total"),
+            *_lit_cols(
+                {
+                    "season_type": "REG",
+                    "completions": 22,
+                    "attempts": 32,
+                    "passing_yards": 250,
+                    "carries": 24,
+                    "rushing_yards": 115,
+                    "receptions": 22,
+                    "targets": 30,
+                    "receiving_yards": 250,
+                    "sacks_suffered": 2,
+                    "passing_epa": 2.0,
+                    "rushing_epa": 1.0,
+                }
+            ),
             *[
-                pl.lit(0).alias(col)
-                for col in words(
-                    """def_tds special_teams_tds fumble_recovery_tds fumble_recovery_opp
-                    rushing_2pt_conversions receiving_2pt_conversions def_2pt_made def_safeties
-                    def_sacks def_punt_blocks def_pat_blocks def_fg_blocks
-                    sack_fumbles_lost rushing_fumbles_lost receiving_fumbles_lost"""
+                pl.lit(0).alias(c)
+                for c in words(
+                    "fumbles_lost_total def_tds special_teams_tds fumble_recovery_tds fumble_recovery_opp "
+                    "rushing_2pt_conversions receiving_2pt_conversions def_2pt_made def_safeties def_sacks "
+                    "def_punt_blocks def_pat_blocks def_fg_blocks sack_fumbles_lost rushing_fumbles_lost receiving_fumbles_lost"
                 )
             ],
         ),
@@ -649,34 +316,29 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         lake,
         "stats_player_week",
         "stats_player_week_2025.parquet",
-        pl.DataFrame(
-            player_records,
-            schema=words(
-                """game_id player_id season week season_type team opponent_team position completions attempts
-                passing_yards passing_tds passing_interceptions carries rushing_yards rushing_tds receptions
-                targets receiving_yards receiving_tds target_share air_yards_share wopr fg_made pat_made"""
-            ),
-            orient="row",
-        )
+        pl.DataFrame(player_records)
         .with_columns(
             pl.col("player_id").replace_strict(display_by_id).alias("player_display_name"),
             pl.col("fg_made").alias("fg_att"),
             pl.col("fg_made").alias("fg_made_30_39"),
             pl.col("pat_made").alias("pat_att"),
-            pl.lit(2).alias("sacks_suffered"),
-            pl.lit(-10).alias("sack_yards_lost"),
-            pl.lit(1.5).alias("passing_epa"),
-            pl.lit(2.0).alias("passing_cpoe"),
-            pl.lit(0.5).alias("rushing_epa"),
-            pl.lit(1.2).alias("receiving_epa"),
-            pl.lit(180.0).alias("passing_air_yards"),
+            *_lit_cols(
+                {
+                    "sacks_suffered": 2,
+                    "sack_yards_lost": -10,
+                    "passing_epa": 1.5,
+                    "passing_cpoe": 2.0,
+                    "rushing_epa": 0.5,
+                    "receiving_epa": 1.2,
+                    "passing_air_yards": 180.0,
+                }
+            ),
             *[
-                pl.lit(0).alias(col)
-                for col in words(
-                    """passing_2pt_conversions rushing_2pt_conversions receiving_2pt_conversions
-                    rushing_fumbles_lost sack_fumbles_lost receiving_fumbles_lost fumbles_lost_total
-                    fumble_recovery_tds special_teams_tds def_sack_yards
-                    fg_made_0_19 fg_made_20_29 fg_made_40_49 fg_made_50_59 fg_made_60_"""
+                pl.lit(0).alias(c)
+                for c in words(
+                    "passing_2pt_conversions rushing_2pt_conversions receiving_2pt_conversions "
+                    "rushing_fumbles_lost sack_fumbles_lost receiving_fumbles_lost fumbles_lost_total "
+                    "fumble_recovery_tds special_teams_tds def_sack_yards fg_made_0_19 fg_made_20_29 fg_made_40_49 fg_made_50_59 fg_made_60_"
                 )
             ],
         )
@@ -704,10 +366,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             orient="row",
         ).with_columns(
             pl.col("pfr_player_id").alias("player"),
-            pl.lit(0).alias("defense_snaps"),
-            pl.lit(0.0).alias("defense_pct"),
-            pl.lit(0).alias("st_snaps"),
-            pl.lit(0.0).alias("st_pct"),
+            *_lit_cols({"defense_snaps": 0, "defense_pct": 0.0, "st_snaps": 0, "st_pct": 0.0}),
         ),
     )
 
@@ -715,90 +374,74 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         lake,
         "pbp",
         "play_by_play_2025.parquet",
-        pl.DataFrame(
-            pbp_records,
-            schema=words(
-                """game_id play_id season week home_team away_team posteam defteam passing_yards rushing_yards
-                lateral_rushing_yards pass_touchdown rush_touchdown play_type qb_dropback passer_player_id
-                rusher_player_id receiver_player_id yardline_100 wp qtr total_home_score total_away_score
-                game_date sack interception"""
-            ),
-            orient="row",
-        ).with_columns(
+        pl.DataFrame(pbp_records).with_columns(
             pl.col("play_id").alias("order_sequence"),
             (pl.col("play_type") == "pass").cast(pl.Int32).alias("pass_attempt"),
             (pl.col("play_type") == "run").cast(pl.Int32).alias("rush_attempt"),
-            *[pl.lit(0.0).alias(col) for col in words("two_point_attempt qb_kneel qb_spike")],
             pl.col("passer_player_id").alias("passer_id"),
             (pl.col("pass_touchdown") + pl.col("rush_touchdown")).alias("touchdown"),
-            pl.lit(0.15).alias("epa"),
             pl.col("qb_dropback").alias("pass"),
-            pl.lit(0.6).alias("xpass"),
-            pl.lit(0.15).alias("qb_epa"),
-            pl.lit("Sunny Temp: 68° F, Wind: NW 7 mph").alias("weather"),
             pl.col("home_team").alias("stadium"),
             pl.col("home_team").alias("game_stadium"),
             pl.col("home_team").alias("stadium_id"),
-            pl.lit("outdoors").alias("roof"),
-            pl.lit("grass").alias("surface"),
-            pl.lit(68).alias("temp"),
-            pl.lit(7).alias("wind"),
-            pl.lit(0.0).alias("tackle_with_assist"),
-            pl.lit(None, dtype=pl.String).alias("tackle_with_assist_1_player_id"),
-            pl.lit(0).alias("fumble"),
-            pl.lit(0).alias("safety"),
-            pl.lit(0).alias("defensive_two_point_conv"),
-            pl.lit(0).alias("posteam_score"),
-            pl.lit(0).alias("posteam_score_post"),
-            pl.lit(None, dtype=pl.String).alias("fumble_recovery_1_player_id"),
-            pl.lit(None, dtype=pl.String).alias("fumbled_1_team"),
-            pl.lit(None, dtype=pl.String).alias("td_team"),
-            pl.lit(None, dtype=pl.String).alias("td_player_id"),
-            pl.lit(None, dtype=pl.String).alias("interception_player_id"),
-            pl.lit(None, dtype=pl.String).alias("extra_point_result"),
-            pl.lit(None, dtype=pl.String).alias("two_point_conv_result"),
+            *_lit_cols(
+                {
+                    "two_point_attempt": 0.0,
+                    "qb_kneel": 0.0,
+                    "qb_spike": 0.0,
+                    "epa": 0.15,
+                    "xpass": 0.6,
+                    "qb_epa": 0.15,
+                    "weather": "Sunny Temp: 68° F, Wind: NW 7 mph",
+                    "roof": "outdoors",
+                    "surface": "grass",
+                    "temp": 68,
+                    "wind": 7,
+                    "tackle_with_assist": 0.0,
+                }
+            ),
+            *[
+                pl.lit(0).alias(c)
+                for c in words("fumble safety defensive_two_point_conv posteam_score posteam_score_post")
+            ],
+            *[
+                pl.lit(None, dtype=pl.String).alias(c)
+                for c in words(
+                    "tackle_with_assist_1_player_id fumble_recovery_1_player_id fumbled_1_team td_team td_player_id interception_player_id extra_point_result two_point_conv_result"
+                )
+            ],
         ),
     )
 
-    r_rows = []
     active_weeks = [
         (1, "REG", ("KC", "BUF")),
-        (2, "REG", ("KC", "BUF", "MIA", "NYJ")),
+        (2, "REG", teams),
         (3, "REG", ("KC", "BUF")),
         (4, "REG", ("KC", "MIA")),
         (19, "WC", ("KC", "BUF")),
     ]
-    for wk, gtype, wk_teams in active_weeks:
-        for team in wk_teams:
-            for role, pos, idx in (
-                ("QB1", "QB", 1),
-                ("QB2", "QB", 2),
-                ("RB1", "RB", 3),
-                ("RB2", "RB", 4),
-                ("WR1", "WR", 5),
-                ("WR2", "WR", 6),
-                ("TE1", "TE", 7),
-            ):
-                status = "INA" if (wk == 2 and team == "KC" and role == "WR2") else "ACT"
-                r_rows.append(
-                    (
-                        2025,
-                        wk,
-                        gtype,
-                        team,
-                        f"00-{team}{role}",
-                        f"8{team[:2]}{idx}",
-                        f"{team} {role}",
-                        f"{team}{role}P",
-                        pos,
-                        pos,
-                        status,
-                        "A01",
-                        idx,
-                        f"S{team}{idx}",
-                        f"Y{team}{idx}",
-                    )
-                )
+    r_rows = [
+        (
+            2025,
+            wk,
+            gtype,
+            team,
+            f"00-{team}{role}",
+            f"8{team[:2]}{idx}",
+            f"{team} {role}",
+            f"{team}{role}P",
+            pos,
+            pos,
+            "INA" if (wk == 2 and team == "KC" and role == "WR2") else "ACT",
+            "A01",
+            idx,
+            f"S{team}{idx}",
+            f"Y{team}{idx}",
+        )
+        for wk, gtype, wk_teams in active_weeks
+        for team in wk_teams
+        for role, pos, idx in roles
+    ]
     write_clean(
         lake,
         "weekly_rosters",
@@ -806,8 +449,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         pl.DataFrame(
             r_rows,
             schema=words(
-                """season week game_type team gsis_id espn_id full_name pfr_id position depth_chart_position
-                status status_description_abbr jersey_number sleeper_id yahoo_id"""
+                "season week game_type team gsis_id espn_id full_name pfr_id position depth_chart_position status status_description_abbr jersey_number sleeper_id yahoo_id"
             ),
             orient="row",
         ),
@@ -819,23 +461,18 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         "injuries_2025.parquet",
         pl.DataFrame(
             {
-                "season": [2025, 2025, 2025, 2025],
+                "season": [2025] * 4,
                 "week": [2, 2, 2, 4],
-                "game_type": ["REG", "REG", "REG", "REG"],
+                "game_type": ["REG"] * 4,
                 "team": ["KC", "KC", "BUF", "KC"],
                 "gsis_id": ["00-KCQB1", "00-KCRB1", "00-BUFWR1", "00-KCRB1"],
                 "position": ["QB", "RB", "WR", "RB"],
                 "report_primary_injury": ["Ankle", "Hamstring", "Knee", "Shoulder"],
-                "report_secondary_injury": [None, None, None, None],
+                "report_secondary_injury": [None] * 4,
                 "report_status": ["Out", "Out", "Questionable", "Questionable"],
                 "practice_primary_injury": ["Ankle", "Hamstring", "Not injury related - resting p", "Shoulder"],
-                "practice_secondary_injury": [None, None, None, None],
-                "practice_status": [
-                    "Did Not Participate In Practice",
-                    "Did Not Participate In Practice",
-                    "Limited Participation in Practice",
-                    "Limited Participation in Practice",
-                ],
+                "practice_secondary_injury": [None] * 4,
+                "practice_status": ["Did Not Participate In Practice"] * 2 + ["Limited Participation in Practice"] * 2,
                 "date_modified": [
                     datetime(2025, 9, 12, 19, 30, tzinfo=UTC),
                     datetime(2025, 9, 12, 19, 30, tzinfo=UTC),
@@ -846,61 +483,20 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         ),
     )
 
-    dc_week_rows = []
-    for wk, wk_teams in ((1, ("KC", "BUF")), (2, ("KC", "BUF", "MIA", "NYJ")), (3, ("KC", "BUF"))):
-        for team in wk_teams:
-            qb_order = ("QB2", "QB1") if (wk == 3 and team == "KC") else ("QB1", "QB2")
-            for rank, role in enumerate(qb_order, start=1):
-                dc_week_rows.append(
-                    (
-                        2025,
-                        team,
-                        wk,
-                        "REG",
-                        str(rank),
-                        "Offense",
-                        "QB",
-                        f"00-{team}{role}",
-                        str(rank),
-                        "QB",
-                        f"{team} {role}",
-                    )
-                )
-            for rank, role in enumerate(("RB1", "RB2"), start=1):
-                dc_week_rows.append(
-                    (
-                        2025,
-                        team,
-                        wk,
-                        "REG",
-                        str(rank),
-                        "Offense",
-                        "RB",
-                        f"00-{team}{role}",
-                        str(rank + 20),
-                        "RB",
-                        f"{team} {role}",
-                    )
-                )
-            for rank, role in enumerate(("WR1", "WR2"), start=1):
-                dc_week_rows.append(
-                    (
-                        2025,
-                        team,
-                        wk,
-                        "REG",
-                        str(rank),
-                        "Offense",
-                        "WR",
-                        f"00-{team}{role}",
-                        str(rank + 80),
-                        "WR",
-                        f"{team} {role}",
-                    )
-                )
-            dc_week_rows.append(
-                (2025, team, wk, "REG", "1", "Offense", "TE", f"00-{team}TE1", "87", "TE", f"{team} TE1")
-            )
+    dc_week_rows = [
+        (2025, team, wk, "REG", str(rank), "Offense", pos, f"00-{team}{role}", jersey, pos, f"{team} {role}")
+        for wk, wk_teams in ((1, ("KC", "BUF")), (2, teams), (3, ("KC", "BUF")))
+        for team in wk_teams
+        for rank, pos, role, jersey in (
+            *(
+                (r, "QB", rl, str(r))
+                for r, rl in enumerate(("QB2", "QB1") if (wk == 3 and team == "KC") else ("QB1", "QB2"), 1)
+            ),
+            *((r, "RB", rl, str(r + 20)) for r, rl in enumerate(("RB1", "RB2"), 1)),
+            *((r, "WR", rl, str(r + 80)) for r, rl in enumerate(("WR1", "WR2"), 1)),
+            (1, "TE", "TE1", "87"),
+        )
+    ]
     write_clean(
         lake,
         "depth_charts_week",
@@ -914,44 +510,40 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         ).with_columns(
             pl.col("season").cast(pl.Int32),
             pl.col("week").cast(pl.Int32),
-            *[pl.lit("x").alias(col) for col in words("last_name first_name football_name elias_id")],
+            *[pl.lit("x").alias(c) for c in words("last_name first_name football_name elias_id")],
         ),
     )
 
-    snap_dc_rows = []
-    for dt_str, snap_teams in (
-        ("2025-09-21T14:00:00Z", ("KC", "BUF")),
-        ("2025-09-26T14:00:00Z", ("KC", "MIA")),
-    ):
-        for team in snap_teams:
-            slots = [
-                ("Offense", "9", "Quarterback", "QB", 9, 1, "QB1", 1),
-                ("Offense", "9", "Quarterback", "QB", 9, 2, "QB2", 2),
-                ("Offense", "11", "Running Back", "RB", 11, 1, "RB1", 3),
-                ("Offense", "11", "Running Back", "RB", 11, 2, "RB2", 4),
-                ("Offense", "1", "Wide Receiver", "WR", 1, 1, "WR1", 5),
-                ("Offense", "2", "Wide Receiver", "WR", 2, 2, "WR2", 6),
-                ("Offense", "10", "Tight End", "TE", 10, 1, "TE1", 7),
-                ("Defense", "30", "Cornerback", "CB", 30, 1, "OL1", 11),
-                ("Special Teams", "40", "Kicker", "PK", 40, 1, "TE1", 7),
-            ]
-            for grp, pid_code, pname, pabb, pslot, prank, role, idx in slots:
-                snap_dc_rows.append(
-                    (
-                        dt_str,
-                        team,
-                        f"00-{team}{role}",
-                        f"8{team[:2]}{idx}",
-                        f"{team} {role}",
-                        grp[:1],
-                        grp,
-                        pid_code,
-                        pname,
-                        pabb,
-                        pslot,
-                        prank,
-                    )
-                )
+    snap_slots = [
+        ("Offense", "9", "Quarterback", "QB", 9, 1, "QB1", 1),
+        ("Offense", "9", "Quarterback", "QB", 9, 2, "QB2", 2),
+        ("Offense", "11", "Running Back", "RB", 11, 1, "RB1", 3),
+        ("Offense", "11", "Running Back", "RB", 11, 2, "RB2", 4),
+        ("Offense", "1", "Wide Receiver", "WR", 1, 1, "WR1", 5),
+        ("Offense", "2", "Wide Receiver", "WR", 2, 2, "WR2", 6),
+        ("Offense", "10", "Tight End", "TE", 10, 1, "TE1", 7),
+        ("Defense", "30", "Cornerback", "CB", 30, 1, "OL1", 11),
+        ("Special Teams", "40", "Kicker", "PK", 40, 1, "TE1", 7),
+    ]
+    snap_dc_rows = [
+        (
+            dt_str,
+            team,
+            f"00-{team}{role}",
+            f"8{team[:2]}{idx}",
+            f"{team} {role}",
+            grp[:1],
+            grp,
+            pid_c,
+            pname,
+            pabb,
+            pslot,
+            prank,
+        )
+        for dt_str, snap_teams in (("2025-09-21T14:00:00Z", ("KC", "BUF")), ("2025-09-26T14:00:00Z", ("KC", "MIA")))
+        for team in snap_teams
+        for grp, pid_c, pname, pabb, pslot, prank, role, idx in snap_slots
+    ]
     write_clean(
         lake,
         "depth_charts_snapshot",
@@ -979,9 +571,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 "aggressiveness": [15.0],
                 "expected_completion_percentage": [66.0],
                 **filler(
-                    """avg_time_to_throw avg_completed_air_yards avg_intended_air_yards avg_air_yards_differential
-                    max_completed_air_distance avg_air_yards_to_sticks completion_percentage_above_expectation
-                    avg_air_distance max_air_distance""",
+                    "avg_time_to_throw avg_completed_air_yards avg_intended_air_yards avg_air_yards_differential max_completed_air_distance avg_air_yards_to_sticks completion_percentage_above_expectation avg_air_distance max_air_distance",
                     2.4,
                     1,
                 ),
@@ -1000,8 +590,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 "player_gsis_id": ["00-KCRB1"],
                 "percent_attempts_gte_eight_defenders": [20.0],
                 **filler(
-                    """efficiency avg_time_to_los expected_rush_yards rush_yards_over_expected
-                    rush_yards_over_expected_per_att rush_pct_over_expected""",
+                    "efficiency avg_time_to_los expected_rush_yards rush_yards_over_expected rush_yards_over_expected_per_att rush_pct_over_expected",
                     0.5,
                     1,
                 ),
@@ -1027,33 +616,28 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             }
         ),
     )
-    for ds_name, pos_code, role, stat_cols in (
+    for ds_name, pfr_pid, stat_cols in (
         (
             "pfr_week_pass",
-            "QB",
-            "QB1",
+            "KCQB1P",
             "passing_drops passing_drop_pct passing_bad_throws passing_bad_throw_pct times_sacked times_blitzed times_hurried times_hit times_pressured times_pressured_pct",
         ),
         (
             "pfr_week_rush",
-            "RB",
-            "RB1",
+            "KCRB1P",
             "rushing_yards_before_contact rushing_yards_before_contact_avg rushing_yards_after_contact rushing_yards_after_contact_avg rushing_broken_tackles",
         ),
         (
             "pfr_week_rec",
-            "WR",
-            "WR1",
+            "KCWR1P",
             "receiving_broken_tackles receiving_drop receiving_drop_pct receiving_int receiving_rat",
         ),
         (
             "pfr_week_def",
-            "OL",
-            "OL1",
+            "KCOl01",
             "def_ints def_targets def_completions_allowed def_completion_pct def_yards_allowed def_receiving_td_allowed def_passer_rating_allowed def_adot def_air_yards_completed def_yards_after_catch def_times_blitzed def_times_hurried def_times_hitqb def_sacks def_pressures def_tackles_combined def_missed_tackles def_missed_tackle_pct",
         ),
     ):
-        pfr_pid = f"KC{role}P" if pos_code != "OL" else "KCOl01"
         write_clean(
             lake,
             ds_name,
@@ -1077,9 +661,9 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         "ep_weekly_2025.parquet",
         pl.DataFrame(
             {
-                "game_id": ["2025_01_KC_BUF", "2025_01_KC_BUF"],
+                "game_id": ["2025_01_KC_BUF"] * 2,
                 "player_id": ["00-KCQB1", "00-KCWR1"],
-                "season": ["2025", "2025"],
+                "season": ["2025"] * 2,
                 "week": [1, 1],
                 "posteam": ["KC", "KC"],
                 "receptions": [0.0, 12.0],
@@ -1088,11 +672,11 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
                 "total_fantasy_points_exp": [18.5, 21.0],
                 "total_touchdown_exp": [1.8, 0.9],
                 **filler(
-                    """pass_completions_exp pass_yards_gained_exp rec_yards_gained_exp rush_yards_gained_exp
-                    pass_touchdown_exp rec_touchdown_exp rush_touchdown_exp pass_two_point_conv_exp
-                    rec_two_point_conv_exp rush_two_point_conv_exp pass_first_down_exp rec_first_down_exp
-                    rush_first_down_exp pass_interception_exp rec_interception_exp pass_fantasy_points_exp
-                    rec_fantasy_points_exp rush_fantasy_points_exp total_yards_gained_exp total_first_down_exp""",
+                    "pass_completions_exp pass_yards_gained_exp rec_yards_gained_exp rush_yards_gained_exp "
+                    "pass_touchdown_exp rec_touchdown_exp rush_touchdown_exp pass_two_point_conv_exp "
+                    "rec_two_point_conv_exp rush_two_point_conv_exp pass_first_down_exp rec_first_down_exp "
+                    "rush_first_down_exp pass_interception_exp rec_interception_exp pass_fantasy_points_exp "
+                    "rec_fantasy_points_exp rush_fantasy_points_exp total_yards_gained_exp total_first_down_exp",
                     1.0,
                     2,
                 ),
@@ -1100,8 +684,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         ),
     )
 
-    summary = build_core_tables(lake)
-    assert summary.published
+    assert build_core_tables(lake).published
 
 
 @pytest.fixture(scope="module")
@@ -1332,29 +915,39 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
     }
 
 
-def test_a_team_row_holding_the_total_line_of_a_later_weeks_game_publishes_nothing(
-    league_build: LeagueBuild, tmp_path: Path
-):
+def _run_broken_team_build(league_build: LeagueBuild, tmp_path: Path, mutate) -> dict[str, CheckOutcome]:
     lake = _lake_with_the_league_core(league_build, tmp_path)
     team_spec, player_spec = FEATURE_TABLE_SPECS
 
-    def build_team_rows_holding_the_total_line_of_their_next_game(connection, core_dir: Path, staged_dir: Path) -> int:
+    def build_broken(connection, core_dir: Path, staged_dir: Path) -> int:
         row_count = team_spec.build(connection, core_dir, staged_dir)
         team_path = staged_dir / "team_game_features.parquet"
-        pl.read_parquet(team_path).join(
-            _each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left"
-        ).with_columns(total_line=pl.col("next_game_total_line")).drop(
-            "next_game_points", "next_game_total_line"
-        ).write_parquet(team_path)
+        mutate(pl.read_parquet(team_path), core_dir).write_parquet(team_path)
         return row_count
 
-    misbehaving_specs = (
-        replace(team_spec, build=build_team_rows_holding_the_total_line_of_their_next_game),
-        player_spec,
-    )
     with pytest.raises(FeaturesBuildFailed) as failure:
-        build_feature_tables(lake, table_specs=misbehaving_specs)
-    errors = {outcome.name: outcome for outcome in failure.value.report.errors}
+        build_feature_tables(lake, table_specs=(replace(team_spec, build=build_broken), player_spec))
+    return {outcome.name: outcome for outcome in failure.value.report.errors}
+
+
+def _rebuild_multiweek(multiweek_lake: LakeStore) -> tuple[pl.DataFrame, pl.DataFrame]:
+    assert build_core_tables(multiweek_lake).published
+    assert build_feature_tables(multiweek_lake).published
+    return read_features(multiweek_lake, "team_game_features"), read_features(multiweek_lake, "player_game_features")
+
+
+def test_a_team_row_holding_the_total_line_of_a_later_weeks_game_publishes_nothing(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    errors = _run_broken_team_build(
+        league_build,
+        tmp_path,
+        lambda df, core_dir: (
+            df.join(_each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left")
+            .with_columns(total_line=pl.col("next_game_total_line"))
+            .drop("next_game_points", "next_game_total_line")
+        ),
+    )
     assert set(errors) == {"features_known_before_kickoff"}
     assert ("team_game_features", "total_line") in _columns_named_by(errors["features_known_before_kickoff"])
 
@@ -1362,26 +955,13 @@ def test_a_team_row_holding_the_total_line_of_a_later_weeks_game_publishes_nothi
 def test_a_team_row_counting_its_projected_quarterbacks_starts_twice_publishes_nothing(
     league_build: LeagueBuild, tmp_path: Path
 ):
-    lake = _lake_with_the_league_core(league_build, tmp_path)
-    team_spec, player_spec = FEATURE_TABLE_SPECS
-
-    def build_team_rows_counting_the_projected_quarterbacks_starts_twice(
-        connection, core_dir: Path, staged_dir: Path
-    ) -> int:
-        row_count = team_spec.build(connection, core_dir, staged_dir)
-        team_path = staged_dir / "team_game_features.parquet"
-        pl.read_parquet(team_path).with_columns(
+    errors = _run_broken_team_build(
+        league_build,
+        tmp_path,
+        lambda df, _core_dir: df.with_columns(
             projected_qb_prior_starts_l16=2 * pl.col("projected_qb_prior_starts_l16")
-        ).write_parquet(team_path)
-        return row_count
-
-    misbehaving_specs = (
-        replace(team_spec, build=build_team_rows_counting_the_projected_quarterbacks_starts_twice),
-        player_spec,
+        ),
     )
-    with pytest.raises(FeaturesBuildFailed) as failure:
-        build_feature_tables(lake, table_specs=misbehaving_specs)
-    errors = {outcome.name: outcome for outcome in failure.value.report.errors}
     assert set(errors) == {"features_windows_hold_their_games"}
     outcome = errors["features_windows_hold_their_games"]
     rows = [dict(zip(outcome.columns, row, strict=True)) for row in outcome.sample_rows]
@@ -2113,11 +1693,7 @@ def test_quarterback_traded_before_his_old_team_redraws_its_chart_is_not_its_exp
     pl.read_parquet(rosters_path).with_columns(
         pl.when(traded_to_nyj).then(pl.lit("NYJ")).otherwise(pl.col("team")).alias("team")
     ).write_parquet(rosters_path)
-    assert build_core_tables(multiweek_lake).published
-    assert build_feature_tables(multiweek_lake).published
-
-    team_features = pl.read_parquet(multiweek_lake.features_dir / "team_game_features.parquet")
-    player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
+    team_features, player_features = _rebuild_multiweek(multiweek_lake)
     buf_game = (pl.col("game_id") == "2025_19_BUF_KC") & (pl.col("team") == "BUF")
     assert team_features.filter(buf_game)["projected_starting_qb_id"].to_list() == ["00-BUFQB2"]
     assert player_features.filter(buf_game & pl.col("is_projected_starting_qb"))["gsis_id"].to_list() == ["00-BUFQB2"]
@@ -2129,11 +1705,7 @@ def test_team_whose_charted_quarterbacks_are_all_on_reserve_has_no_expected_star
     pl.read_parquet(rosters_path).with_columns(
         pl.when(on_reserve).then(pl.lit("RES")).otherwise(pl.col("status")).alias("status")
     ).write_parquet(rosters_path)
-    assert build_core_tables(multiweek_lake).published
-    assert build_feature_tables(multiweek_lake).published
-
-    team_features = pl.read_parquet(multiweek_lake.features_dir / "team_game_features.parquet")
-    player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
+    team_features, player_features = _rebuild_multiweek(multiweek_lake)
     buf_game = (pl.col("game_id") == "2025_19_BUF_KC") & (pl.col("team") == "BUF")
     assert team_features.filter(buf_game)["projected_starting_qb_id"].to_list() == [None]
     assert player_features.filter(buf_game & pl.col("is_projected_starting_qb")).height == 0
@@ -2152,10 +1724,7 @@ def test_fullback_listed_beside_the_halfback_ranks_behind_him(multiweek_lake: La
         .otherwise(pl.col("depth_team"))
         .alias("depth_team"),
     ).write_parquet(depth_path)
-    assert build_core_tables(multiweek_lake).published
-    assert build_feature_tables(multiweek_lake).published
-
-    player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
+    _, player_features = _rebuild_multiweek(multiweek_lake)
     kc_rbs = player_features.filter(
         (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC") & (pl.col("classic_position") == "RB")
     ).sort("position_order_rank")
@@ -2194,10 +1763,7 @@ def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_b
         .otherwise(pl.col("depth_team"))
         .alias("depth_team"),
     ).write_parquet(depth_path)
-    assert build_core_tables(multiweek_lake).published
-    assert build_feature_tables(multiweek_lake).published
-
-    player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
+    _, player_features = _rebuild_multiweek(multiweek_lake)
     kc_wrs = player_features.filter(
         (pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC") & (pl.col("classic_position") == "WR")
     ).sort("position_order_rank")
@@ -2233,29 +1799,21 @@ def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_p
         .otherwise(pl.col("position"))
         .alias("position")
     ).write_parquet(snaps_path)
-    assert build_core_tables(multiweek_lake).published
-    assert build_feature_tables(multiweek_lake).published
-
-    week_2 = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet").filter(
-        pl.col("game_id") == "2025_02_BUF_KC"
-    )
+    _, player_features = _rebuild_multiweek(multiweek_lake)
+    week_2 = player_features.filter(pl.col("game_id") == "2025_02_BUF_KC")
     vacated = dict(zip(week_2["gsis_id"], week_2["same_position_vacated_snap_share_l4"], strict=True))
     assert (vacated["00-KCWR1"], vacated["00-KCRB2"]) == pytest.approx((0.5, 0.0))
 
 
 def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(multiweek_lake: LakeStore):
     expected_points_path = multiweek_lake.clean_file_path("expected_fantasy_points_week", "ep_weekly_2025.parquet")
-    ffverse_counts_one_more_passing_yard = pl.col("player_id") == "00-KCQB1"
     pl.read_parquet(expected_points_path).with_columns(
-        pl.when(ffverse_counts_one_more_passing_yard)
+        pl.when(pl.col("player_id") == "00-KCQB1")
         .then(pl.col("total_fantasy_points") + 0.04)
         .otherwise(pl.col("total_fantasy_points"))
         .alias("total_fantasy_points")
     ).write_parquet(expected_points_path)
-    assert build_core_tables(multiweek_lake).published
-    assert build_feature_tables(multiweek_lake).published
-
-    player_features = pl.read_parquet(multiweek_lake.features_dir / "player_game_features.parquet")
+    _, player_features = _rebuild_multiweek(multiweek_lake)
     kc_qb1_wk3 = player_features.filter(
         (pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCQB1")
     ).row(0, named=True)

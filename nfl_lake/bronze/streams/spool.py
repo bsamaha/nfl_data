@@ -10,13 +10,14 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from compression import zstd
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, fields
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from nfl_lake.bronze.streams.config import ensure_utc
 from nfl_lake.bronze.streams.transport import CircuitBreakerState, DlqWriteRecord, EndpointValidators
 from nfl_lake.platform.store import LakeStore, replace_with_retry, utc_now
 
@@ -197,14 +198,8 @@ _DDL_STATEMENTS = (
 )
 
 
-def _ensure_utc(timestamp: datetime) -> datetime:
-    if timestamp.tzinfo is None:
-        return timestamp.replace(tzinfo=UTC)
-    return timestamp.astimezone(UTC)
-
-
 def _format_sqlite_utc(timestamp: datetime) -> str:
-    return _ensure_utc(timestamp).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return ensure_utc(timestamp).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _format_optional_sqlite_utc(timestamp: datetime | None) -> str | None:
@@ -214,8 +209,7 @@ def _format_optional_sqlite_utc(timestamp: datetime | None) -> str | None:
 def _parse_sqlite_utc(raw: str | None) -> datetime | None:
     if raw is None or not raw:
         return None
-    parsed = datetime.fromisoformat(raw)
-    return _ensure_utc(parsed)
+    return ensure_utc(datetime.fromisoformat(raw))
 
 
 def _validate_completeness(completeness_status: str) -> None:
@@ -255,7 +249,7 @@ def _row_to_job_watermark(row: Sequence[Any]) -> JobWatermarkRecord:
 
 
 def _utc_hour_key(timestamp: datetime) -> str:
-    return _ensure_utc(timestamp).strftime("%Y-%m-%dT%H")
+    return ensure_utc(timestamp).strftime("%Y-%m-%dT%H")
 
 
 def _chunked(values: Sequence[str], size: int = _SQLITE_CHUNK_SIZE) -> Iterator[Sequence[str]]:
@@ -601,7 +595,7 @@ class StreamSpool:
             finally:
                 temp_path.unlink(missing_ok=True)
 
-        seen_at = _ensure_utc(first_seen_utc or utc_now())
+        seen_at = ensure_utc(first_seen_utc or utc_now())
         with self._write_transaction() as connection:
             cursor = connection.execute(
                 """
@@ -733,33 +727,34 @@ class StreamSpool:
             return None
         return EndpointValidators(etag=row[0], last_modified=row[1], last_payload_sha256=row[2])
 
-    def record_dlq(self, entry: DlqWriteRecord) -> None:
-        """Append a dead-letter error record with bounded body snippet to `spooled_dlq`."""
-        dlq_id = f"dlq_{uuid.uuid4().hex}"
-        captured_utc = _ensure_utc(entry.captured_at_utc)
+    def _insert_spooled(self, table: str, values: Mapping[str, object]) -> None:
+        cols = ", ".join(values)
+        placeholders = ", ".join("?" for _ in values)
         with self._write_transaction() as connection:
             connection.execute(
-                """
-                INSERT INTO spooled_dlq (
-                    dlq_id, cycle_id, source_name, endpoint_name, request_url,
-                    captured_at_utc, utc_hour, error_kind, http_status,
-                    error_message, body_snippet, compacted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                """,
-                (
-                    dlq_id,
-                    entry.cycle_id,
-                    entry.source_name,
-                    entry.endpoint_name,
-                    entry.request_url,
-                    _format_sqlite_utc(captured_utc),
-                    _utc_hour_key(captured_utc),
-                    entry.error_kind,
-                    entry.http_status,
-                    entry.error_message,
-                    entry.body_snippet,
-                ),
+                f"INSERT INTO {table} ({cols}, compacted) VALUES ({placeholders}, 0)",
+                tuple(values.values()),
             )
+
+    def record_dlq(self, entry: DlqWriteRecord) -> None:
+        """Append a dead-letter error record with bounded body snippet to `spooled_dlq`."""
+        captured_utc = ensure_utc(entry.captured_at_utc)
+        self._insert_spooled(
+            "spooled_dlq",
+            {
+                "dlq_id": f"dlq_{uuid.uuid4().hex}",
+                "cycle_id": entry.cycle_id,
+                "source_name": entry.source_name,
+                "endpoint_name": entry.endpoint_name,
+                "request_url": entry.request_url,
+                "captured_at_utc": _format_sqlite_utc(captured_utc),
+                "utc_hour": _utc_hour_key(captured_utc),
+                "error_kind": entry.error_kind,
+                "http_status": entry.http_status,
+                "error_message": entry.error_message,
+                "body_snippet": entry.body_snippet,
+            },
+        )
 
     def record_observation(
         self,
@@ -789,44 +784,34 @@ class StreamSpool:
         """Append a captured HTTP observation or 304 heartbeat to `spooled_observations`."""
         _validate_completeness(completeness_status)
         obs_id = observation_id or f"obs_{uuid.uuid4().hex}"
-        captured_utc = _ensure_utc(captured_at_utc)
-        with self._write_transaction() as connection:
-            connection.execute(
-                """
-                INSERT INTO spooled_observations (
-                    observation_id, cycle_id, source_name, endpoint_name, job_name,
-                    request_url, request_key, captured_at_utc, utc_hour,
-                    http_status, not_modified, payload_sha256, previous_sha256,
-                    wire_bytes, raw_byte_length, elapsed_ms, completeness_status,
-                    completeness_detail, item_count, schema_fingerprint,
-                    etag, last_modified, compacted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                """,
-                (
-                    obs_id,
-                    cycle_id,
-                    source_name,
-                    endpoint_name,
-                    job_name,
-                    request_url,
-                    request_key,
-                    _format_sqlite_utc(captured_utc),
-                    _utc_hour_key(captured_utc),
-                    http_status,
-                    1 if not_modified else 0,
-                    payload_sha256,
-                    previous_sha256,
-                    wire_bytes,
-                    raw_byte_length,
-                    elapsed_ms,
-                    completeness_status,
-                    completeness_detail,
-                    item_count,
-                    schema_fingerprint,
-                    etag,
-                    last_modified,
-                ),
-            )
+        captured_utc = ensure_utc(captured_at_utc)
+        self._insert_spooled(
+            "spooled_observations",
+            {
+                "observation_id": obs_id,
+                "cycle_id": cycle_id,
+                "source_name": source_name,
+                "endpoint_name": endpoint_name,
+                "job_name": job_name,
+                "request_url": request_url,
+                "request_key": request_key,
+                "captured_at_utc": _format_sqlite_utc(captured_utc),
+                "utc_hour": _utc_hour_key(captured_utc),
+                "http_status": http_status,
+                "not_modified": 1 if not_modified else 0,
+                "payload_sha256": payload_sha256,
+                "previous_sha256": previous_sha256,
+                "wire_bytes": wire_bytes,
+                "raw_byte_length": raw_byte_length,
+                "elapsed_ms": elapsed_ms,
+                "completeness_status": completeness_status,
+                "completeness_detail": completeness_detail,
+                "item_count": item_count,
+                "schema_fingerprint": schema_fingerprint,
+                "etag": etag,
+                "last_modified": last_modified,
+            },
+        )
         return obs_id
 
     def record_cycle(
@@ -848,34 +833,26 @@ class StreamSpool:
     ) -> str:
         """Record a polling cycle summary in `spooled_cycles`."""
         _validate_completeness(completeness_status)
-        started_utc = _ensure_utc(started_at_utc)
-        finished_utc = _ensure_utc(finished_at_utc)
-        with self._write_transaction() as connection:
-            connection.execute(
-                """
-                INSERT INTO spooled_cycles (
-                    cycle_id, source_name, job_name, started_at_utc, finished_at_utc,
-                    utc_hour, cycle_status, request_count, ok_count, not_modified_count,
-                    error_count, total_wire_bytes, completeness_status, detail, compacted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                """,
-                (
-                    cycle_id,
-                    source_name,
-                    job_name,
-                    _format_sqlite_utc(started_utc),
-                    _format_sqlite_utc(finished_utc),
-                    _utc_hour_key(finished_utc),
-                    cycle_status,
-                    request_count,
-                    ok_count,
-                    not_modified_count,
-                    error_count,
-                    total_wire_bytes,
-                    completeness_status,
-                    detail,
-                ),
-            )
+        finished_utc = ensure_utc(finished_at_utc)
+        self._insert_spooled(
+            "spooled_cycles",
+            {
+                "cycle_id": cycle_id,
+                "source_name": source_name,
+                "job_name": job_name,
+                "started_at_utc": _format_sqlite_utc(ensure_utc(started_at_utc)),
+                "finished_at_utc": _format_sqlite_utc(finished_utc),
+                "utc_hour": _utc_hour_key(finished_utc),
+                "cycle_status": cycle_status,
+                "request_count": request_count,
+                "ok_count": ok_count,
+                "not_modified_count": not_modified_count,
+                "error_count": error_count,
+                "total_wire_bytes": total_wire_bytes,
+                "completeness_status": completeness_status,
+                "detail": detail,
+            },
+        )
         return cycle_id
 
     def record_backfill(
@@ -896,31 +873,24 @@ class StreamSpool:
         """Record an incremental historical backfill capture in `spooled_backfill`."""
         _validate_completeness(completeness_status)
         record_id = backfill_id or f"bf_{uuid.uuid4().hex}"
-        captured_utc = _ensure_utc(captured_at_utc)
-        with self._write_transaction() as connection:
-            connection.execute(
-                """
-                INSERT INTO spooled_backfill (
-                    backfill_id, source_name, entity_key, endpoint_name,
-                    window_start_utc, window_end_utc, captured_at_utc, utc_hour,
-                    payload_sha256, completeness_status, item_count, cursor_value, compacted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                """,
-                (
-                    record_id,
-                    source_name,
-                    entity_key,
-                    endpoint_name,
-                    _format_sqlite_utc(window_start_utc),
-                    _format_sqlite_utc(window_end_utc),
-                    _format_sqlite_utc(captured_utc),
-                    _utc_hour_key(captured_utc),
-                    payload_sha256,
-                    completeness_status,
-                    item_count,
-                    cursor_value,
-                ),
-            )
+        captured_utc = ensure_utc(captured_at_utc)
+        self._insert_spooled(
+            "spooled_backfill",
+            {
+                "backfill_id": record_id,
+                "source_name": source_name,
+                "entity_key": entity_key,
+                "endpoint_name": endpoint_name,
+                "window_start_utc": _format_sqlite_utc(window_start_utc),
+                "window_end_utc": _format_sqlite_utc(window_end_utc),
+                "captured_at_utc": _format_sqlite_utc(captured_utc),
+                "utc_hour": _utc_hour_key(captured_utc),
+                "payload_sha256": payload_sha256,
+                "completeness_status": completeness_status,
+                "item_count": item_count,
+                "cursor_value": cursor_value,
+            },
+        )
         return record_id
 
     def record_drift(
@@ -939,30 +909,23 @@ class StreamSpool:
     ) -> str:
         """Record a structural JSON schema drift event in `spooled_drift`."""
         record_id = drift_id or f"drift_{uuid.uuid4().hex}"
-        detected_utc = _ensure_utc(detected_at_utc)
-        with self._write_transaction() as connection:
-            connection.execute(
-                """
-                INSERT INTO spooled_drift (
-                    drift_id, cycle_id, source_name, endpoint_name, detected_at_utc,
-                    utc_hour, previous_fingerprint, current_fingerprint,
-                    added_paths_json, removed_paths_json, type_changes_json, compacted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                """,
-                (
-                    record_id,
-                    cycle_id,
-                    source_name,
-                    endpoint_name,
-                    _format_sqlite_utc(detected_utc),
-                    _utc_hour_key(detected_utc),
-                    previous_fingerprint,
-                    current_fingerprint,
-                    added_paths_json,
-                    removed_paths_json,
-                    type_changes_json,
-                ),
-            )
+        detected_utc = ensure_utc(detected_at_utc)
+        self._insert_spooled(
+            "spooled_drift",
+            {
+                "drift_id": record_id,
+                "cycle_id": cycle_id,
+                "source_name": source_name,
+                "endpoint_name": endpoint_name,
+                "detected_at_utc": _format_sqlite_utc(detected_utc),
+                "utc_hour": _utc_hour_key(detected_utc),
+                "previous_fingerprint": previous_fingerprint,
+                "current_fingerprint": current_fingerprint,
+                "added_paths_json": added_paths_json,
+                "removed_paths_json": removed_paths_json,
+                "type_changes_json": type_changes_json,
+            },
+        )
         return record_id
 
     def get_endpoint_state(self, source_name: str, endpoint_name: str, request_key: str) -> EndpointStateRecord | None:
@@ -1087,187 +1050,62 @@ class StreamSpool:
             if connection is None:
                 return UncompactedSpoolBatch((), (), (), (), (), ())
 
-            obs_rows = tuple(
-                SpooledObservationRow(
-                    observation_id=str(row[0]),
-                    cycle_id=str(row[1]),
-                    source_name=str(row[2]),
-                    endpoint_name=str(row[3]),
-                    job_name=str(row[4]),
-                    request_url=str(row[5]),
-                    request_key=str(row[6]),
-                    captured_at_utc=_require_utc_datetime(row[7], "spooled_observations.captured_at_utc"),
-                    utc_hour=str(row[8]),
-                    http_status=int(row[9]),
-                    not_modified=bool(row[10]),
-                    payload_sha256=row[11],
-                    previous_sha256=row[12],
-                    wire_bytes=int(row[13]),
-                    raw_byte_length=int(row[14]),
-                    elapsed_ms=float(row[15]),
-                    completeness_status=str(row[16]),
-                    completeness_detail=row[17],
-                    item_count=int(row[18]),
-                    schema_fingerprint=row[19],
-                    etag=row[20],
-                    last_modified=row[21],
-                )
-                for row in connection.execute(
-                    f"""
-                    SELECT observation_id, cycle_id, source_name, endpoint_name, job_name,
-                           request_url, request_key, captured_at_utc, utc_hour,
-                           http_status, not_modified, payload_sha256, previous_sha256,
-                           wire_bytes, raw_byte_length, elapsed_ms, completeness_status,
-                           completeness_detail, item_count, schema_fingerprint, etag, last_modified
-                    FROM spooled_observations
-                    WHERE compacted = 0 AND utc_hour {operator} ?
-                    ORDER BY captured_at_utc, observation_id
-                    """,
-                    (cutoff_utc_hour,),
-                ).fetchall()
+            return UncompactedSpoolBatch(
+                observations=_load_uncompacted_rows(
+                    connection,
+                    SpooledObservationRow,
+                    "spooled_observations",
+                    "compacted = 0",
+                    "captured_at_utc, observation_id",
+                    cutoff_utc_hour,
+                    operator,
+                ),
+                blobs=_load_uncompacted_rows(
+                    connection,
+                    KnownBlobRow,
+                    "known_blobs",
+                    "compacted_at_utc IS NULL",
+                    "first_seen_utc, payload_sha256",
+                    cutoff_utc_hour,
+                    operator,
+                ),
+                cycles=_load_uncompacted_rows(
+                    connection,
+                    SpooledCycleRow,
+                    "spooled_cycles",
+                    "compacted = 0",
+                    "finished_at_utc, cycle_id",
+                    cutoff_utc_hour,
+                    operator,
+                ),
+                backfill=_load_uncompacted_rows(
+                    connection,
+                    SpooledBackfillRow,
+                    "spooled_backfill",
+                    "compacted = 0",
+                    "captured_at_utc, backfill_id",
+                    cutoff_utc_hour,
+                    operator,
+                ),
+                dlq=_load_uncompacted_rows(
+                    connection,
+                    SpooledDlqRow,
+                    "spooled_dlq",
+                    "compacted = 0",
+                    "captured_at_utc, dlq_id",
+                    cutoff_utc_hour,
+                    operator,
+                ),
+                drift=_load_uncompacted_rows(
+                    connection,
+                    SpooledDriftRow,
+                    "spooled_drift",
+                    "compacted = 0",
+                    "detected_at_utc, drift_id",
+                    cutoff_utc_hour,
+                    operator,
+                ),
             )
-
-            blob_rows = tuple(
-                KnownBlobRow(
-                    payload_sha256=str(row[0]),
-                    raw_byte_length=int(row[1]),
-                    zstd_byte_length=int(row[2]),
-                    first_seen_utc=_require_utc_datetime(row[3], "known_blobs.first_seen_utc"),
-                    utc_hour=str(row[4]),
-                    source_name=str(row[5]),
-                    endpoint_name=str(row[6]),
-                )
-                for row in connection.execute(
-                    f"""
-                    SELECT payload_sha256, raw_byte_length, zstd_byte_length,
-                           first_seen_utc, utc_hour, source_name, endpoint_name
-                    FROM known_blobs
-                    WHERE compacted_at_utc IS NULL AND utc_hour {operator} ?
-                    ORDER BY first_seen_utc, payload_sha256
-                    """,
-                    (cutoff_utc_hour,),
-                ).fetchall()
-            )
-
-            cycle_rows = tuple(
-                SpooledCycleRow(
-                    cycle_id=str(row[0]),
-                    source_name=str(row[1]),
-                    job_name=str(row[2]),
-                    started_at_utc=_require_utc_datetime(row[3], "spooled_cycles.started_at_utc"),
-                    finished_at_utc=_require_utc_datetime(row[4], "spooled_cycles.finished_at_utc"),
-                    utc_hour=str(row[5]),
-                    cycle_status=str(row[6]),
-                    request_count=int(row[7]),
-                    ok_count=int(row[8]),
-                    not_modified_count=int(row[9]),
-                    error_count=int(row[10]),
-                    total_wire_bytes=int(row[11]),
-                    completeness_status=str(row[12]),
-                    detail=row[13],
-                )
-                for row in connection.execute(
-                    f"""
-                    SELECT cycle_id, source_name, job_name, started_at_utc, finished_at_utc,
-                           utc_hour, cycle_status, request_count, ok_count, not_modified_count,
-                           error_count, total_wire_bytes, completeness_status, detail
-                    FROM spooled_cycles
-                    WHERE compacted = 0 AND utc_hour {operator} ?
-                    ORDER BY finished_at_utc, cycle_id
-                    """,
-                    (cutoff_utc_hour,),
-                ).fetchall()
-            )
-
-            backfill_rows = tuple(
-                SpooledBackfillRow(
-                    backfill_id=str(row[0]),
-                    source_name=str(row[1]),
-                    entity_key=str(row[2]),
-                    endpoint_name=str(row[3]),
-                    window_start_utc=_require_utc_datetime(row[4], "spooled_backfill.window_start_utc"),
-                    window_end_utc=_require_utc_datetime(row[5], "spooled_backfill.window_end_utc"),
-                    captured_at_utc=_require_utc_datetime(row[6], "spooled_backfill.captured_at_utc"),
-                    utc_hour=str(row[7]),
-                    payload_sha256=str(row[8]),
-                    completeness_status=str(row[9]),
-                    item_count=int(row[10]),
-                    cursor_value=row[11],
-                )
-                for row in connection.execute(
-                    f"""
-                    SELECT backfill_id, source_name, entity_key, endpoint_name,
-                           window_start_utc, window_end_utc, captured_at_utc, utc_hour,
-                           payload_sha256, completeness_status, item_count, cursor_value
-                    FROM spooled_backfill
-                    WHERE compacted = 0 AND utc_hour {operator} ?
-                    ORDER BY captured_at_utc, backfill_id
-                    """,
-                    (cutoff_utc_hour,),
-                ).fetchall()
-            )
-
-            dlq_rows = tuple(
-                SpooledDlqRow(
-                    dlq_id=str(row[0]),
-                    cycle_id=row[1],
-                    source_name=str(row[2]),
-                    endpoint_name=str(row[3]),
-                    request_url=str(row[4]),
-                    captured_at_utc=_require_utc_datetime(row[5], "spooled_dlq.captured_at_utc"),
-                    utc_hour=str(row[6]),
-                    error_kind=str(row[7]),
-                    http_status=int(row[8]) if row[8] is not None else None,
-                    error_message=str(row[9]),
-                    body_snippet=str(row[10]),
-                )
-                for row in connection.execute(
-                    f"""
-                    SELECT dlq_id, cycle_id, source_name, endpoint_name, request_url,
-                           captured_at_utc, utc_hour, error_kind, http_status, error_message, body_snippet
-                    FROM spooled_dlq
-                    WHERE compacted = 0 AND utc_hour {operator} ?
-                    ORDER BY captured_at_utc, dlq_id
-                    """,
-                    (cutoff_utc_hour,),
-                ).fetchall()
-            )
-
-            drift_rows = tuple(
-                SpooledDriftRow(
-                    drift_id=str(row[0]),
-                    cycle_id=str(row[1]),
-                    source_name=str(row[2]),
-                    endpoint_name=str(row[3]),
-                    detected_at_utc=_require_utc_datetime(row[4], "spooled_drift.detected_at_utc"),
-                    utc_hour=str(row[5]),
-                    previous_fingerprint=row[6],
-                    current_fingerprint=str(row[7]),
-                    added_paths_json=str(row[8]),
-                    removed_paths_json=str(row[9]),
-                    type_changes_json=str(row[10]),
-                )
-                for row in connection.execute(
-                    f"""
-                    SELECT drift_id, cycle_id, source_name, endpoint_name, detected_at_utc,
-                           utc_hour, previous_fingerprint, current_fingerprint,
-                           added_paths_json, removed_paths_json, type_changes_json
-                    FROM spooled_drift
-                    WHERE compacted = 0 AND utc_hour {operator} ?
-                    ORDER BY detected_at_utc, drift_id
-                    """,
-                    (cutoff_utc_hour,),
-                ).fetchall()
-            )
-
-        return UncompactedSpoolBatch(
-            observations=obs_rows,
-            blobs=blob_rows,
-            cycles=cycle_rows,
-            backfill=backfill_rows,
-            dlq=dlq_rows,
-            drift=drift_rows,
-        )
 
     def mark_compacted(
         self,
@@ -1319,11 +1157,17 @@ class StreamSpool:
                     circuit_breakers=(),
                 )
 
-            obs_counts = _count_by_source(connection, "spooled_observations", "compacted = 0")
-            cycle_counts = _count_by_source(connection, "spooled_cycles", "compacted = 0")
-            backfill_counts = _count_by_source(connection, "spooled_backfill", "compacted = 0")
-            dlq_counts = _count_by_source(connection, "spooled_dlq", "compacted = 0")
-            drift_counts = _count_by_source(connection, "spooled_drift", "compacted = 0")
+            counts = {
+                name: _count_by_source(connection, f"spooled_{name}", "compacted = 0")
+                for name in ("observations", "cycles", "backfill", "dlq", "drift")
+            }
+            obs_counts, cycle_counts, backfill_counts, dlq_counts, drift_counts = (
+                counts["observations"],
+                counts["cycles"],
+                counts["backfill"],
+                counts["dlq"],
+                counts["drift"],
+            )
             blob_counts = _count_by_source(connection, "known_blobs", "compacted_at_utc IS NULL")
             total_known_blobs = int(connection.execute("SELECT count(*) FROM known_blobs").fetchone()[0])
 
@@ -1404,6 +1248,48 @@ class StreamSpool:
                 sources=sources_summary,
                 circuit_breakers=tuple(breakers),
             )
+
+
+def _coerce_spool_field(value: Any, field_type: object, label: str) -> Any:
+    if field_type == "str":
+        return str(value)
+    if field_type == "int":
+        return int(value)
+    if field_type == "float":
+        return float(value)
+    if field_type == "bool":
+        return bool(value)
+    if field_type == "datetime":
+        return _require_utc_datetime(value, label)
+    if field_type == "int | None":
+        return int(value) if value is not None else None
+    return value
+
+
+def _load_uncompacted_rows(
+    connection: sqlite3.Connection,
+    row_cls: type[Any],
+    table_name: str,
+    where_clause: str,
+    order_by: str,
+    cutoff_utc_hour: str,
+    operator: str,
+) -> tuple[Any, ...]:
+    cls_fields = fields(row_cls)
+    cols = ", ".join(f.name for f in cls_fields)
+    raw_rows = connection.execute(
+        f"SELECT {cols} FROM {table_name} WHERE {where_clause} AND utc_hour {operator} ? ORDER BY {order_by}",
+        (cutoff_utc_hour,),
+    ).fetchall()
+    return tuple(
+        row_cls(
+            *(
+                _coerce_spool_field(val, f.type, f"{table_name}.{f.name}")
+                for f, val in zip(cls_fields, row, strict=True)
+            )
+        )
+        for row in raw_rows
+    )
 
 
 def _require_utc_datetime(raw: str | None, field_label: str) -> datetime:

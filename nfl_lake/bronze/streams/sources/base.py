@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import threading
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any, Protocol
 
-from nfl_lake.bronze.streams.config import StreamsCatalog, WatchlistCatalog
+from nfl_lake.bronze.streams.cadence import CAPTURE_JOB_NAMES
+from nfl_lake.bronze.streams.config import StreamsCatalog, WatchlistCatalog, ensure_utc
 from nfl_lake.bronze.streams.drift import (
     detect_schema_drift,
     extract_schema_signature,
@@ -19,13 +22,6 @@ from nfl_lake.bronze.streams.drift import (
 from nfl_lake.bronze.streams.spool import CompletenessStatus, EndpointStateRecord, StreamSpool
 from nfl_lake.bronze.streams.transport import DlqWriteRecord, HttpTransport, TransportError, truncate_utf8_snippet
 from nfl_lake.platform.store import LakeStore
-
-
-def ensure_utc(timestamp: datetime) -> datetime:
-    """Return `timestamp` normalized to UTC."""
-    if timestamp.tzinfo is None:
-        return timestamp.replace(tzinfo=UTC)
-    return timestamp.astimezone(UTC)
 
 
 @dataclass(frozen=True)
@@ -62,15 +58,15 @@ class CapturedEndpointResult:
     job_name: str
     request_url: str
     request_key: str
-    http_status: int | None
-    not_modified: bool
-    payload_sha256: str | None
-    wire_bytes: int
-    raw_byte_length: int
-    completeness_status: CompletenessStatus
-    completeness_detail: str | None
-    item_count: int
-    has_drift: bool
+    http_status: int | None = None
+    not_modified: bool = False
+    payload_sha256: str | None = None
+    wire_bytes: int = 0
+    raw_byte_length: int = 0
+    completeness_status: CompletenessStatus = "partial"
+    completeness_detail: str | None = None
+    item_count: int = 0
+    has_drift: bool = False
     payload: Any = None
     error_kind: str | None = None
     error_message: str | None = None
@@ -247,30 +243,31 @@ def capture_endpoint_json(
             request_url=request_url,
             request_key=effective_key,
             http_status=error.http_status,
-            not_modified=False,
-            payload_sha256=None,
-            wire_bytes=0,
-            raw_byte_length=0,
-            completeness_status="partial",
             completeness_detail=str(error),
-            item_count=0,
-            has_drift=False,
-            payload=None,
             error_kind=error.error_kind,
             error_message=str(error),
             cooldown_until_utc=error.cooldown_until_utc,
-            observation_id=None,
         )
 
     existing_state = context.spool.get_endpoint_state(source_name, endpoint_name, response.request_key)
 
-    if response.not_modified:
-        preserved_fingerprint = existing_state.last_schema_fingerprint if existing_state is not None else None
-        preserved_schema_json = existing_state.last_schema_json if existing_state is not None else None
-        preserved_cursor = existing_state.last_cursor if existing_state is not None else None
-        preserved_sha = response.payload_sha256 or (
-            existing_state.last_payload_sha256 if existing_state is not None else None
-        )
+    def _record_and_build(
+        *,
+        http_status: int,
+        not_modified: bool,
+        payload_sha256: str | None,
+        wire_bytes: int,
+        raw_byte_length: int,
+        completeness_status: CompletenessStatus,
+        completeness_detail: str | None,
+        item_count: int,
+        obs_fingerprint: str | None,
+        state_fingerprint: str | None,
+        state_schema_json: str | None,
+        cursor: str | None,
+        has_drift: bool = False,
+        payload: Any = None,
+    ) -> CapturedEndpointResult:
         observation_id = context.spool.record_observation(
             cycle_id=context.cycle_id,
             source_name=source_name,
@@ -279,17 +276,17 @@ def capture_endpoint_json(
             request_url=response.request_url,
             request_key=response.request_key,
             captured_at_utc=response.captured_at_utc,
-            http_status=304,
-            not_modified=True,
-            payload_sha256=preserved_sha,
+            http_status=http_status,
+            not_modified=not_modified,
+            payload_sha256=payload_sha256,
             previous_sha256=response.previous_sha256,
-            wire_bytes=0,
-            raw_byte_length=0,
+            wire_bytes=wire_bytes,
+            raw_byte_length=raw_byte_length,
             elapsed_ms=float(response.elapsed_ms),
-            completeness_status="complete",
-            completeness_detail="not_modified_304",
-            item_count=0,
-            schema_fingerprint=preserved_fingerprint,
+            completeness_status=completeness_status,
+            completeness_detail=completeness_detail,
+            item_count=item_count,
+            schema_fingerprint=obs_fingerprint,
             etag=response.etag,
             last_modified=response.last_modified,
         )
@@ -297,13 +294,13 @@ def capture_endpoint_json(
             source_name=source_name,
             endpoint_name=endpoint_name,
             request_key=response.request_key,
-            last_payload_sha256=preserved_sha,
+            last_payload_sha256=payload_sha256,
             etag=response.etag,
             last_modified=response.last_modified,
-            last_schema_fingerprint=preserved_fingerprint,
-            last_schema_json=preserved_schema_json,
+            last_schema_fingerprint=state_fingerprint,
+            last_schema_json=state_schema_json,
             last_captured_at_utc=response.captured_at_utc,
-            last_cursor=preserved_cursor,
+            last_cursor=cursor,
         )
         return CapturedEndpointResult(
             source_name=source_name,
@@ -311,6 +308,27 @@ def capture_endpoint_json(
             job_name=job_name,
             request_url=response.request_url,
             request_key=response.request_key,
+            http_status=http_status,
+            not_modified=not_modified,
+            payload_sha256=payload_sha256,
+            wire_bytes=wire_bytes,
+            raw_byte_length=raw_byte_length,
+            completeness_status=completeness_status,
+            completeness_detail=completeness_detail,
+            item_count=item_count,
+            has_drift=has_drift,
+            payload=payload,
+            observation_id=observation_id,
+        )
+
+    if response.not_modified:
+        preserved_fingerprint = existing_state.last_schema_fingerprint if existing_state is not None else None
+        preserved_schema_json = existing_state.last_schema_json if existing_state is not None else None
+        preserved_cursor = existing_state.last_cursor if existing_state is not None else None
+        preserved_sha = response.payload_sha256 or (
+            existing_state.last_payload_sha256 if existing_state is not None else None
+        )
+        return _record_and_build(
             http_status=304,
             not_modified=True,
             payload_sha256=preserved_sha,
@@ -319,9 +337,10 @@ def capture_endpoint_json(
             completeness_status="complete",
             completeness_detail="not_modified_304",
             item_count=0,
-            has_drift=False,
-            payload=None,
-            observation_id=observation_id,
+            obs_fingerprint=preserved_fingerprint,
+            state_fingerprint=preserved_fingerprint,
+            state_schema_json=preserved_schema_json,
+            cursor=preserved_cursor,
         )
 
     try:
@@ -351,15 +370,10 @@ def capture_endpoint_json(
             request_url=response.request_url,
             request_key=response.request_key,
             http_status=response.http_status,
-            not_modified=False,
             payload_sha256=response.payload_sha256,
             wire_bytes=response.wire_bytes,
             raw_byte_length=response.raw_byte_length,
-            completeness_status="partial",
             completeness_detail=message,
-            item_count=0,
-            has_drift=False,
-            payload=None,
             error_kind="invalid_json",
             error_message=message,
         )
@@ -422,46 +436,7 @@ def capture_endpoint_json(
     else:
         cursor_to_store = None
 
-    observation_id = context.spool.record_observation(
-        cycle_id=context.cycle_id,
-        source_name=source_name,
-        endpoint_name=endpoint_name,
-        job_name=job_name,
-        request_url=response.request_url,
-        request_key=response.request_key,
-        captured_at_utc=response.captured_at_utc,
-        http_status=response.http_status,
-        not_modified=False,
-        payload_sha256=blob_result.payload_sha256,
-        previous_sha256=response.previous_sha256,
-        wire_bytes=response.wire_bytes,
-        raw_byte_length=response.raw_byte_length,
-        elapsed_ms=float(response.elapsed_ms),
-        completeness_status=assessment.completeness_status,
-        completeness_detail=assessment.completeness_detail,
-        item_count=assessment.item_count,
-        schema_fingerprint=current_fingerprint,
-        etag=response.etag,
-        last_modified=response.last_modified,
-    )
-    context.spool.upsert_endpoint_state(
-        source_name=source_name,
-        endpoint_name=endpoint_name,
-        request_key=response.request_key,
-        last_payload_sha256=blob_result.payload_sha256,
-        etag=response.etag,
-        last_modified=response.last_modified,
-        last_schema_fingerprint=stored_fingerprint,
-        last_schema_json=stored_schema_json,
-        last_captured_at_utc=response.captured_at_utc,
-        last_cursor=cursor_to_store,
-    )
-    return CapturedEndpointResult(
-        source_name=source_name,
-        endpoint_name=endpoint_name,
-        job_name=job_name,
-        request_url=response.request_url,
-        request_key=response.request_key,
+    return _record_and_build(
         http_status=response.http_status,
         not_modified=False,
         payload_sha256=blob_result.payload_sha256,
@@ -470,9 +445,12 @@ def capture_endpoint_json(
         completeness_status=assessment.completeness_status,
         completeness_detail=assessment.completeness_detail,
         item_count=assessment.item_count,
+        obs_fingerprint=current_fingerprint,
+        state_fingerprint=stored_fingerprint,
+        state_schema_json=stored_schema_json,
+        cursor=cursor_to_store,
         has_drift=has_drift,
         payload=payload,
-        observation_id=observation_id,
     )
 
 
@@ -567,8 +545,425 @@ def is_cooldown_error(error_kind: str | None) -> bool:
     return error_kind in {"cloudflare_403", "source_cooldown"}
 
 
+def parse_optional_float(value: object) -> float | None:
+    """Parse an optional numeric value into float, returning None if blank or invalid."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(str(value).strip())
+    except ValueError:
+        return None
+
+
+def parse_utc_iso(value: object) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC datetime, returning None if invalid."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return ensure_utc(datetime.fromisoformat(value.strip()))
+    except ValueError:
+        return None
+
+
+def parse_int_cursor(raw_cursor: str | None) -> int | None:
+    """Parse an integer cursor string, returning None if absent or non-numeric."""
+    if not raw_cursor:
+        return None
+    try:
+        return int(raw_cursor)
+    except ValueError:
+        return None
+
+
+def run_workers[T, R](
+    items: Sequence[T],
+    worker: Callable[[T], R],
+    max_workers: int,
+    stop_event: threading.Event,
+) -> list[R]:
+    """Execute `worker` across `items` concurrently when live pooling is enabled, else sequentially."""
+    if max_workers > 1 and len(items) > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as executor:
+            return list(executor.map(worker, items))
+    outputs: list[R] = []
+    for item in items:
+        outputs.append(worker(item))
+        if stop_event.is_set():
+            break
+    return outputs
+
+
+def summarize_endpoint_results(results: Sequence[CapturedEndpointResult]) -> tuple[int, int, int, int, int]:
+    """Return `(ok_count, not_modified_count, error_count, total_wire_bytes, drift_count)`."""
+    return (
+        sum(1 for r in results if r.succeeded and not r.not_modified),
+        sum(1 for r in results if r.not_modified),
+        sum(1 for r in results if not r.succeeded),
+        sum(r.wire_bytes for r in results),
+        sum(1 for r in results if r.has_drift),
+    )
+
+
+def collect_worker_results(
+    endpoint_results: Sequence[CapturedEndpointResult],
+) -> tuple[str, bool, datetime | None, list[str]]:
+    """Aggregate completeness, cooldown status, and error notes across captured worker results."""
+    cooldown_until_utc: datetime | None = None
+    blocked = False
+    completeness = "complete"
+    detail_notes: list[str] = []
+    for result in endpoint_results:
+        if not result.succeeded:
+            completeness = "partial"
+            if result.error_message:
+                detail_notes.append(result.error_message)
+            if is_cooldown_error(result.error_kind):
+                blocked = True
+                if result.cooldown_until_utc is not None and (
+                    cooldown_until_utc is None or result.cooldown_until_utc > cooldown_until_utc
+                ):
+                    cooldown_until_utc = result.cooldown_until_utc
+        elif result.completeness_status == "partial":
+            completeness = "partial"
+            if result.completeness_detail:
+                detail_notes.append(result.completeness_detail)
+    return completeness, blocked, cooldown_until_utc, detail_notes
+
+
+def cooldown_job_result(
+    source_name: str,
+    job_name: str,
+    discovery_results: Sequence[CapturedEndpointResult],
+    cooldown_until_utc: datetime | None,
+    detail: str,
+) -> SourceJobResult:
+    """Build a cooldown `SourceJobResult` after an auto-discovery step hit a cooldown."""
+    ok_count, not_modified_count, error_count, total_wire_bytes, drift_count = summarize_endpoint_results(
+        discovery_results
+    )
+    return SourceJobResult(
+        source_name=source_name,
+        job_names=(job_name,),
+        cycle_status="cooldown",
+        completeness_status="partial",
+        request_count=len(discovery_results),
+        ok_count=ok_count,
+        not_modified_count=not_modified_count,
+        error_count=error_count,
+        total_wire_bytes=total_wire_bytes,
+        item_count=0,
+        drift_count=drift_count,
+        detail=detail,
+        cooldown_until_utc=cooldown_until_utc,
+        endpoint_results=tuple(discovery_results),
+    )
+
+
+def finalize_job_result(
+    context: StreamRunContext,
+    *,
+    source_name: str,
+    job_name: str,
+    started_at_utc: datetime,
+    finished_at_utc: datetime,
+    endpoint_results: Sequence[CapturedEndpointResult],
+    discovery_results: Sequence[CapturedEndpointResult],
+    discovery_label: str,
+    completeness: str,
+    blocked: bool,
+    cooldown_until_utc: datetime | None,
+    detail_notes: list[str],
+    default_detail: str,
+    item_count: int,
+) -> SourceJobResult:
+    """Persist cycle/watermark records and assemble a `SourceJobResult`."""
+    ok_count, not_modified_count, error_count, total_wire_bytes, _ = summarize_endpoint_results(endpoint_results)
+    disc_ok, disc_nm, disc_errors, _, _ = summarize_endpoint_results(discovery_results)
+    disc_partial = any(r.completeness_status == "partial" for r in discovery_results)
+    for disc_result in discovery_results:
+        if not disc_result.succeeded and disc_result.error_message:
+            detail_notes.append(f"{discovery_label}:{disc_result.error_message}")
+
+    is_partial = completeness == "partial" or error_count > 0 or disc_errors > 0 or disc_partial
+    if blocked:
+        status_label = "cooldown"
+    elif (endpoint_results and error_count == len(endpoint_results)) or (
+        not endpoint_results and disc_errors > 0 and disc_ok == 0 and disc_nm == 0
+    ):
+        status_label = "error"
+    elif is_partial:
+        status_label = "partial"
+    else:
+        status_label = "ok"
+
+    final_completeness: CompletenessStatus = "partial" if is_partial else "complete"
+    detail_text = "; ".join(detail_notes) if detail_notes else default_detail
+
+    record_cycle_and_watermark(
+        context,
+        source_name=source_name,
+        job_name=job_name,
+        cycle_id=context.cycle_id,
+        started_at_utc=started_at_utc,
+        finished_at_utc=finished_at_utc,
+        cycle_status=status_label,
+        request_count=len(endpoint_results),
+        ok_count=ok_count,
+        not_modified_count=not_modified_count,
+        error_count=error_count,
+        total_wire_bytes=total_wire_bytes,
+        completeness_status=final_completeness,
+        detail=detail_text,
+        update_watermark=not blocked,
+    )
+
+    combined = tuple(discovery_results) + tuple(endpoint_results)
+    c_ok, c_nm, c_err, c_bytes, c_drift = summarize_endpoint_results(combined)
+    return SourceJobResult(
+        source_name=source_name,
+        job_names=(job_name,),
+        cycle_status=status_label,
+        completeness_status=final_completeness,
+        request_count=len(combined),
+        ok_count=c_ok,
+        not_modified_count=c_nm,
+        error_count=c_err,
+        total_wire_bytes=c_bytes,
+        item_count=item_count,
+        drift_count=c_drift,
+        detail=detail_text,
+        cooldown_until_utc=cooldown_until_utc,
+        endpoint_results=combined,
+    )
+
+
+def run_ordered_source_jobs(
+    source_name: str,
+    context: StreamRunContext,
+    job_names: Sequence[str],
+    handlers: Mapping[str, Callable[[StreamRunContext], SourceJobResult]],
+) -> SourceJobResult:
+    """Execute one or more capture jobs in canonical `catalog -> snapshot -> depth` dependency order."""
+    ordered_jobs = tuple(job for job in CAPTURE_JOB_NAMES if job in job_names)
+    if not ordered_jobs:
+        raise ValueError(f"unsupported {source_name} capture job(s): {list(job_names)!r}")
+
+    all_endpoint_results: list[CapturedEndpointResult] = []
+    total_requests = total_ok = total_not_modified = total_errors = total_wire_bytes = total_items = total_drift = 0
+    overall_completeness: CompletenessStatus = "complete"
+    overall_status = "ok"
+    cooldown_until_utc: datetime | None = None
+    details: list[str] = []
+
+    for index, job_name in enumerate(ordered_jobs):
+        job_cycle_id = context.cycle_id if len(ordered_jobs) == 1 and index == 0 else f"{context.cycle_id}_{job_name}"
+        job_result = handlers[job_name](replace(context, cycle_id=job_cycle_id))
+
+        all_endpoint_results.extend(job_result.endpoint_results)
+        total_requests += job_result.request_count
+        total_ok += job_result.ok_count
+        total_not_modified += job_result.not_modified_count
+        total_errors += job_result.error_count
+        total_wire_bytes += job_result.total_wire_bytes
+        total_items += job_result.item_count
+        total_drift += job_result.drift_count
+        if job_result.completeness_status == "partial":
+            overall_completeness = "partial"
+        if job_result.detail:
+            details.append(f"{job_name}:{job_result.detail}")
+        if job_result.cycle_status == "cooldown":
+            overall_status = "cooldown"
+            cooldown_until_utc = job_result.cooldown_until_utc
+            break
+        if job_result.cycle_status in {"error", "partial"} and overall_status == "ok":
+            overall_status = job_result.cycle_status
+
+    if overall_status == "ok" and overall_completeness == "partial":
+        overall_status = "partial"
+
+    return SourceJobResult(
+        source_name=source_name,
+        job_names=ordered_jobs,
+        cycle_status=overall_status,
+        completeness_status=overall_completeness,
+        request_count=total_requests,
+        ok_count=total_ok,
+        not_modified_count=total_not_modified,
+        error_count=total_errors,
+        total_wire_bytes=total_wire_bytes,
+        item_count=total_items,
+        drift_count=total_drift,
+        detail="; ".join(details) if details else None,
+        cooldown_until_utc=cooldown_until_utc,
+        endpoint_results=tuple(all_endpoint_results),
+    )
+
+
+class BackfillTracker:
+    """Mutable accumulator for incremental backfill requests, spool writes, and final summary."""
+
+    def __init__(
+        self,
+        context: StreamRunContext,
+        source_name: str,
+        started_at_utc: datetime,
+        window_end_utc: datetime,
+        discovery_results: Sequence[CapturedEndpointResult] = (),
+    ) -> None:
+        self.context = context
+        self.source_name = source_name
+        self.started_at_utc = started_at_utc
+        self.window_end_utc = window_end_utc
+        ok_c, nm_c, err_c, wire_b, _ = summarize_endpoint_results(discovery_results)
+        self.request_count = len(discovery_results)
+        self.ok_count = ok_c
+        self.not_modified_count = nm_c
+        self.error_count = err_c
+        self.total_wire_bytes = wire_b
+        self.written_backfill_rows = 0
+        self.total_items = 0
+        self.blocked = False
+        self.cooldown_until_utc: datetime | None = None
+        self.completeness = (
+            "partial"
+            if (err_c > 0 or any(r.completeness_status == "partial" for r in discovery_results))
+            else "complete"
+        )
+        self.detail_notes = [
+            f"catalog:{r.error_message}" for r in discovery_results if not r.succeeded and r.error_message
+        ]
+        self.results: list[BackfillEndpointResult] = []
+
+    def record_step(
+        self,
+        endpoint_name: str,
+        entity_key: str,
+        window_start_utc: datetime,
+        result: CapturedEndpointResult,
+        cursor_value: str,
+    ) -> bool:
+        self.request_count += 1
+        self.total_wire_bytes += result.wire_bytes
+        if not result.succeeded:
+            self.error_count += 1
+            self.completeness = "partial"
+            if result.error_message:
+                self.detail_notes.append(result.error_message)
+            self.results.append(
+                BackfillEndpointResult(
+                    source_name=self.source_name,
+                    endpoint_name=endpoint_name,
+                    entity_key=entity_key,
+                    window_start_utc=window_start_utc,
+                    window_end_utc=self.window_end_utc,
+                    payload_sha256=None,
+                    wire_bytes=result.wire_bytes,
+                    completeness_status="partial",
+                    item_count=0,
+                    cursor_value=None,
+                    error_kind=result.error_kind,
+                    error_message=result.error_message,
+                    cooldown_until_utc=result.cooldown_until_utc,
+                )
+            )
+            if is_cooldown_error(result.error_kind):
+                self.blocked = True
+                self.cooldown_until_utc = result.cooldown_until_utc
+            return False
+
+        if result.not_modified:
+            self.not_modified_count += 1
+        else:
+            self.ok_count += 1
+        self.total_items += result.item_count
+        if result.completeness_status == "partial":
+            self.completeness = "partial"
+        if result.payload_sha256 is not None and not result.not_modified:
+            backfill_id = self.context.spool.record_backfill(
+                source_name=self.source_name,
+                entity_key=entity_key,
+                endpoint_name=endpoint_name,
+                window_start_utc=window_start_utc,
+                window_end_utc=self.window_end_utc,
+                captured_at_utc=self.context.now_utc(),
+                payload_sha256=result.payload_sha256,
+                completeness_status=result.completeness_status,
+                item_count=result.item_count,
+                cursor_value=cursor_value,
+            )
+            self.written_backfill_rows += 1
+            self.results.append(
+                BackfillEndpointResult(
+                    source_name=self.source_name,
+                    endpoint_name=endpoint_name,
+                    entity_key=entity_key,
+                    window_start_utc=window_start_utc,
+                    window_end_utc=self.window_end_utc,
+                    payload_sha256=result.payload_sha256,
+                    wire_bytes=result.wire_bytes,
+                    completeness_status=result.completeness_status,
+                    item_count=result.item_count,
+                    cursor_value=cursor_value,
+                    backfill_id=backfill_id,
+                )
+            )
+        return True
+
+    def finalize(self) -> SourceBackfillResult:
+        finished_at_utc = self.context.now_utc()
+        if self.blocked:
+            status_label = "cooldown"
+        elif self.request_count > 0 and self.error_count == self.request_count:
+            status_label = "error"
+        elif self.completeness == "partial" or self.error_count > 0:
+            status_label = "partial"
+        else:
+            status_label = "ok"
+
+        final_completeness: CompletenessStatus = (
+            "partial" if self.completeness == "partial" or self.error_count > 0 else "complete"
+        )
+        detail_text = (
+            "; ".join(self.detail_notes) if self.detail_notes else f"backfill_rows={self.written_backfill_rows}"
+        )
+
+        record_cycle_and_watermark(
+            self.context,
+            source_name=self.source_name,
+            job_name="backfill",
+            cycle_id=self.context.cycle_id,
+            started_at_utc=self.started_at_utc,
+            finished_at_utc=finished_at_utc,
+            cycle_status=status_label,
+            request_count=self.request_count,
+            ok_count=self.ok_count,
+            not_modified_count=self.not_modified_count,
+            error_count=self.error_count,
+            total_wire_bytes=self.total_wire_bytes,
+            completeness_status=final_completeness,
+            detail=detail_text,
+            update_watermark=not self.blocked,
+        )
+
+        return SourceBackfillResult(
+            source_name=self.source_name,
+            cycle_status=status_label,
+            completeness_status=final_completeness,
+            request_count=self.request_count,
+            ok_count=self.ok_count,
+            error_count=self.error_count,
+            total_wire_bytes=self.total_wire_bytes,
+            written_backfill_rows=self.written_backfill_rows,
+            item_count=self.total_items,
+            detail=detail_text,
+            cooldown_until_utc=self.cooldown_until_utc,
+            endpoint_results=tuple(self.results),
+        )
+
+
 __all__ = [
     "BackfillEndpointResult",
+    "BackfillTracker",
     "CapturedEndpointResult",
     "CompletenessAssessment",
     "SourceBackfillResult",
@@ -577,9 +972,18 @@ __all__ = [
     "StreamSource",
     "build_custom_url",
     "capture_endpoint_json",
+    "collect_worker_results",
+    "cooldown_job_result",
     "ensure_utc",
+    "finalize_job_result",
     "is_cooldown_error",
     "load_cached_json_cursor",
+    "parse_int_cursor",
+    "parse_optional_float",
+    "parse_utc_iso",
     "record_cycle_and_watermark",
+    "run_ordered_source_jobs",
+    "run_workers",
     "save_cached_json_cursor",
+    "summarize_endpoint_results",
 ]

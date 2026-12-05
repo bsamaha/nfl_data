@@ -21,87 +21,45 @@ from .base import (
 
 def _assess_bovada_payload(payload: object) -> CompletenessAssessment:
     if is_empty_payload(payload):
-        return CompletenessAssessment(
-            completeness_status="complete",
-            item_count=0,
-            completeness_detail="empty_prematch_coupon",
-        )
+        return CompletenessAssessment("complete", 0, "empty_prematch_coupon")
+
+    if isinstance(payload, list):
+        groups = payload
+    elif isinstance(payload, Mapping):
+        groups = [payload]
+    else:
+        return CompletenessAssessment("partial", 0, f"unexpected_payload_type:{type(payload).__name__}")
 
     events: list[object] = []
-    if isinstance(payload, list):
-        for group in payload:
-            if not isinstance(group, Mapping):
-                return CompletenessAssessment(
-                    completeness_status="partial",
-                    item_count=len(events),
-                    completeness_detail="unexpected_non_object_coupon_group",
-                )
-            if "events" in group:
-                group_events = group["events"]
-                if not isinstance(group_events, list):
-                    return CompletenessAssessment(
-                        completeness_status="partial",
-                        item_count=len(events),
-                        completeness_detail="coupon_group_events_not_list",
-                    )
-                events.extend(group_events)
-            elif "displayGroups" in group:
-                events.append(group)
-            else:
-                return CompletenessAssessment(
-                    completeness_status="partial",
-                    item_count=len(events),
-                    completeness_detail="coupon_group_missing_events",
-                )
-    elif isinstance(payload, Mapping):
-        if "events" in payload:
-            group_events = payload["events"]
+    for group in groups:
+        if not isinstance(group, Mapping):
+            return CompletenessAssessment("partial", len(events), "unexpected_non_object_coupon_group")
+        if "events" in group:
+            group_events = group["events"]
             if not isinstance(group_events, list):
-                return CompletenessAssessment(
-                    completeness_status="partial",
-                    item_count=0,
-                    completeness_detail="coupon_events_not_list",
-                )
+                return CompletenessAssessment("partial", len(events), "coupon_group_events_not_list")
             events.extend(group_events)
-        elif "displayGroups" in payload:
-            events.append(payload)
+        elif "displayGroups" in group:
+            events.append(group)
         else:
-            return CompletenessAssessment(
-                completeness_status="partial",
-                item_count=0,
-                completeness_detail="coupon_object_missing_events",
-            )
-    else:
-        return CompletenessAssessment(
-            completeness_status="partial",
-            item_count=0,
-            completeness_detail=f"unexpected_payload_type:{type(payload).__name__}",
-        )
+            return CompletenessAssessment("partial", len(events), "coupon_group_missing_events")
 
-    invalid_events = 0
-    missing_display_groups = 0
-    for event in events:
-        if not isinstance(event, Mapping):
-            invalid_events += 1
-            continue
-        display_groups = event.get("displayGroups")
-        if not isinstance(display_groups, list) or len(display_groups) == 0:
-            missing_display_groups += 1
+    invalid_events = sum(1 for event in events if not isinstance(event, Mapping))
+    missing_display_groups = sum(
+        1
+        for event in events
+        if isinstance(event, Mapping)
+        and (not isinstance(event.get("displayGroups"), list) or len(event["displayGroups"]) == 0)
+    )
 
     if invalid_events > 0 or missing_display_groups > 0:
         return CompletenessAssessment(
-            completeness_status="partial",
-            item_count=len(events),
-            completeness_detail=(
-                f"events={len(events)},invalid_events={invalid_events},missing_display_groups={missing_display_groups}"
-            ),
+            "partial",
+            len(events),
+            f"events={len(events)},invalid_events={invalid_events},missing_display_groups={missing_display_groups}",
         )
 
-    return CompletenessAssessment(
-        completeness_status="complete",
-        item_count=len(events),
-        completeness_detail=f"events={len(events)}",
-    )
+    return CompletenessAssessment("complete", len(events), f"events={len(events)}")
 
 
 class BovadaSource:

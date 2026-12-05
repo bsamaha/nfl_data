@@ -191,6 +191,54 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
     pfr_def = sql_path(clean_dir / "pfr_week_def" / "*.parquet")
     expected_points = sql_path(clean_dir / "expected_fantasy_points_week" / "*.parquet")
 
+    orphan_sources = " UNION ".join(
+        f"SELECT '{name}' AS source, game_id FROM read_parquet('{path}')"
+        for name, path in (
+            ("pbp", pbp),
+            ("stats_player_week", player_stats),
+            ("stats_team_week", team_stats),
+            ("snap_counts", snaps),
+            ("pfr_week_pass", pfr_pass),
+            ("pfr_week_rush", pfr_rush),
+            ("pfr_week_rec", pfr_rec),
+            ("pfr_week_def", pfr_def),
+        )
+    )
+    missing_core_feeds_cte = f"""
+        WITH played AS (
+            SELECT game_id, season, CAST(gameday AS DATE) AS gameday,
+                   max(season) OVER () AS latest_season
+            FROM read_parquet('{sched}')
+            WHERE home_score IS NOT NULL
+        ),
+        {
+        " , ".join(
+            f"{alias} AS (SELECT DISTINCT game_id FROM read_parquet('{path}'))"
+            for alias, path in (
+                ("pbp_games", pbp),
+                ("player_games", player_stats),
+                ("team_games", team_stats),
+                ("snap_games", snaps),
+            )
+        )
+    },
+        missing AS (
+            {
+        " UNION ALL ".join(
+            f"SELECT '{name}' AS missing_from, p.game_id, p.season, p.gameday, p.latest_season "
+            f"FROM played p LEFT JOIN {alias} x USING (game_id) "
+            f"WHERE {cond} AND x.game_id IS NULL"
+            for name, alias, cond in (
+                ("pbp", "pbp_games", f"p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})"),
+                ("stats_player_week", "player_games", f"p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})"),
+                ("stats_team_week", "team_games", f"p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})"),
+                ("snap_counts", "snap_games", "p.season >= 2013"),
+            )
+        )
+    }
+        )
+    """
+
     checks = [
         DataCheck(
             name="clean_reg_game_counts",
@@ -224,23 +272,7 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
             severity="error",
             description="Every game_id in pbp, stats_player_week, stats_team_week, snap_counts, and pfr_week_* exists in schedules",
             query=f"""
-                WITH all_game_ids AS (
-                    SELECT 'pbp' AS source, game_id FROM read_parquet('{pbp}')
-                    UNION
-                    SELECT 'stats_player_week' AS source, game_id FROM read_parquet('{player_stats}')
-                    UNION
-                    SELECT 'stats_team_week' AS source, game_id FROM read_parquet('{team_stats}')
-                    UNION
-                    SELECT 'snap_counts' AS source, game_id FROM read_parquet('{snaps}')
-                    UNION
-                    SELECT 'pfr_week_pass' AS source, game_id FROM read_parquet('{pfr_pass}')
-                    UNION
-                    SELECT 'pfr_week_rush' AS source, game_id FROM read_parquet('{pfr_rush}')
-                    UNION
-                    SELECT 'pfr_week_rec' AS source, game_id FROM read_parquet('{pfr_rec}')
-                    UNION
-                    SELECT 'pfr_week_def' AS source, game_id FROM read_parquet('{pfr_def}')
-                )
+                WITH all_game_ids AS ({orphan_sources})
                 SELECT all_game_ids.source, all_game_ids.game_id
                 FROM all_game_ids
                 LEFT JOIN read_parquet('{sched}') g USING (game_id)
@@ -251,75 +283,13 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
             name="clean_played_games_in_core_feeds",
             severity="error",
             description="Every played game from before the latest season, or played more than two days before today's UTC date, appears in pbp, stats_player_week, stats_team_week, and snap_counts (2013+)",
-            query=f"""
-                WITH played AS (
-                    SELECT game_id, season, CAST(gameday AS DATE) AS gameday,
-                           max(season) OVER () AS latest_season
-                    FROM read_parquet('{sched}')
-                    WHERE home_score IS NOT NULL
-                ),
-                pbp_games AS (SELECT DISTINCT game_id FROM read_parquet('{pbp}')),
-                player_games AS (SELECT DISTINCT game_id FROM read_parquet('{player_stats}')),
-                team_games AS (SELECT DISTINCT game_id FROM read_parquet('{team_stats}')),
-                snap_games AS (SELECT DISTINCT game_id FROM read_parquet('{snaps}')),
-                missing AS (
-                    SELECT 'pbp' AS missing_from, p.game_id, p.season, p.gameday, p.latest_season
-                    FROM played p LEFT JOIN pbp_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
-                    UNION ALL
-                    SELECT 'stats_player_week', p.game_id, p.season, p.gameday, p.latest_season
-                    FROM played p LEFT JOIN player_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
-                    UNION ALL
-                    SELECT 'stats_team_week', p.game_id, p.season, p.gameday, p.latest_season
-                    FROM played p LEFT JOIN team_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
-                    UNION ALL
-                    SELECT 'snap_counts', p.game_id, p.season, p.gameday, p.latest_season
-                    FROM played p LEFT JOIN snap_games x USING (game_id)
-                    WHERE p.season >= 2013 AND x.game_id IS NULL
-                )
-                SELECT missing_from, game_id
-                FROM missing
-                WHERE season < latest_season OR gameday < DATE '{cutoff_sql}'
-            """,
+            query=f"{missing_core_feeds_cte} SELECT missing_from, game_id FROM missing WHERE season < latest_season OR gameday < DATE '{cutoff_sql}'",
         ),
         DataCheck(
             name="clean_played_games_in_core_feeds_recent_lag",
             severity="warn",
             description="Latest-season games played today or on the two days before (UTC dates) that are still missing from pbp, stats_player_week, stats_team_week or snap_counts",
-            query=f"""
-                WITH played AS (
-                    SELECT game_id, season, CAST(gameday AS DATE) AS gameday,
-                           max(season) OVER () AS latest_season
-                    FROM read_parquet('{sched}')
-                    WHERE home_score IS NOT NULL
-                ),
-                pbp_games AS (SELECT DISTINCT game_id FROM read_parquet('{pbp}')),
-                player_games AS (SELECT DISTINCT game_id FROM read_parquet('{player_stats}')),
-                team_games AS (SELECT DISTINCT game_id FROM read_parquet('{team_stats}')),
-                snap_games AS (SELECT DISTINCT game_id FROM read_parquet('{snaps}')),
-                missing AS (
-                    SELECT 'pbp' AS missing_from, p.game_id, p.season, p.gameday, p.latest_season
-                    FROM played p LEFT JOIN pbp_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
-                    UNION ALL
-                    SELECT 'stats_player_week', p.game_id, p.season, p.gameday, p.latest_season
-                    FROM played p LEFT JOIN player_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
-                    UNION ALL
-                    SELECT 'stats_team_week', p.game_id, p.season, p.gameday, p.latest_season
-                    FROM played p LEFT JOIN team_games x USING (game_id)
-                    WHERE x.game_id IS NULL AND p.game_id NOT IN ({_HISTORICAL_PLAYLESS_GAMES_SQL_LIST})
-                    UNION ALL
-                    SELECT 'snap_counts', p.game_id, p.season, p.gameday, p.latest_season
-                    FROM played p LEFT JOIN snap_games x USING (game_id)
-                    WHERE p.season >= 2013 AND x.game_id IS NULL
-                )
-                SELECT missing_from, game_id, gameday
-                FROM missing
-                WHERE season = latest_season AND gameday >= DATE '{cutoff_sql}'
-            """,
+            query=f"{missing_core_feeds_cte} SELECT missing_from, game_id, gameday FROM missing WHERE season = latest_season AND gameday >= DATE '{cutoff_sql}'",
         ),
     ]
 
@@ -385,38 +355,26 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
             )
         )
 
-    if any((clean_dir / "expected_fantasy_points_week").glob("*.parquet")):
-        checks.append(
-            DataCheck(
-                name="clean_expected_points_in_season_lag",
-                severity="warn",
-                description="Played games since 2016 not yet in expected_fantasy_points_week",
-                query=f"""
-                    SELECT g.game_id, g.season, g.week
-                    FROM read_parquet('{sched}') g
-                    LEFT JOIN (SELECT DISTINCT game_id FROM read_parquet('{expected_points}', union_by_name=true)) e
-                        USING (game_id)
-                    WHERE g.season >= 2016 AND g.home_score IS NOT NULL AND e.game_id IS NULL
-                    ORDER BY g.season, g.week, g.game_id
-                """,
+    for name, min_season, feed_path, feed_name, union_flag in (
+        ("clean_expected_points_in_season_lag", 2016, expected_points, "expected_fantasy_points_week", True),
+        ("clean_pfr_in_season_lag", 2018, pfr_pass, "pfr_week_pass", False),
+    ):
+        if any((clean_dir / feed_name).glob("*.parquet")):
+            union_opt = ", union_by_name=true" if union_flag else ""
+            checks.append(
+                DataCheck(
+                    name=name,
+                    severity="warn",
+                    description=f"Played games since {min_season} not yet {'in' if union_flag else 'published in'} {feed_name}",
+                    query=f"""
+                        SELECT g.game_id, g.season, g.week
+                        FROM read_parquet('{sched}') g
+                        LEFT JOIN (SELECT DISTINCT game_id FROM read_parquet('{feed_path}'{union_opt})) f USING (game_id)
+                        WHERE g.season >= {min_season} AND g.home_score IS NOT NULL AND f.game_id IS NULL
+                        ORDER BY g.season, g.week, g.game_id
+                    """,
+                )
             )
-        )
-
-    if any((clean_dir / "pfr_week_pass").glob("*.parquet")):
-        checks.append(
-            DataCheck(
-                name="clean_pfr_in_season_lag",
-                severity="warn",
-                description="Played games since 2018 not yet published in pfr_week_pass",
-                query=f"""
-                    SELECT g.game_id, g.season, g.week
-                    FROM read_parquet('{sched}') g
-                    LEFT JOIN (SELECT DISTINCT game_id FROM read_parquet('{pfr_pass}')) p USING (game_id)
-                    WHERE g.season >= 2018 AND g.home_score IS NOT NULL AND p.game_id IS NULL
-                    ORDER BY g.season, g.week, g.game_id
-                """,
-            )
-        )
 
     return checks
 
@@ -439,18 +397,62 @@ _DK_DST_ANCHORS = (
 )
 
 
-def _float_columns(
+def parquet_column_types(
     connection: duckdb.DuckDBPyConnection, parquet_glob: str, *, union_by_name: bool = False
-) -> list[str]:
+) -> dict[str, str]:
     read_options = ", union_by_name=true" if union_by_name else ""
     rows = connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{parquet_glob}'{read_options})").fetchall()
-    return [str(row[0]) for row in rows if str(row[1]) in ("FLOAT", "DOUBLE")]
+    return {str(row[0]): str(row[1]) for row in rows}
 
 
 def _nonfinite_where_sql(columns: Sequence[str]) -> str:
     if not columns:
         return "false"
     return "\n                   OR ".join(f'("{col}" IS NOT NULL AND NOT isfinite("{col}"))' for col in columns)
+
+
+def _pct_selects(columns: Sequence[str], *, alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return ",\n                       ".join(
+        f"round(100.0 * count({prefix}{col}) / count(*), 3) AS pct_{col}" for col in columns
+    )
+
+
+def _coverage_having(pairs: Sequence[tuple[str, float]], *, alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return "\n                       OR ".join(f"count({prefix}{col}) < {floor} * count(*)" for col, floor in pairs)
+
+
+def _pg_anchor(label: str, game_id: str, gsis_id: str, checks: Sequence[tuple[str, object]]) -> str:
+    preds = " OR ".join(f"{expr} IS DISTINCT FROM {repr(val) if isinstance(val, str) else val}" for expr, val in checks)
+    return (
+        f"SELECT '{label}' AS anchor, g.game_id AS key_id FROM g "
+        f"LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '{gsis_id}' "
+        f"WHERE g.game_id = '{game_id}' AND (pg.gsis_id IS NULL OR {preds})"
+    )
+
+
+def _tg_anchor(
+    label: str, game_id: str, team: str, checks: Sequence[tuple[str, object]], *, check_null: bool = True
+) -> str:
+    preds = " OR ".join(f"tg.{col} IS DISTINCT FROM {val}" for col, val in checks)
+    null_guard = "tg.team IS NULL OR " if check_null else ""
+    return (
+        f"SELECT '{label}' AS anchor, g.game_id AS key_id FROM g "
+        f"LEFT JOIN tg ON g.game_id = tg.game_id AND tg.team = '{team}' "
+        f"WHERE g.game_id = '{game_id}' AND ({null_guard}{preds})"
+    )
+
+
+def _ppr_delta(coeff: float, expr: str) -> str:
+    return f"(CAST({float(coeff)!r} AS DOUBLE) * CAST({expr} AS DOUBLE))"
+
+
+def _ppr_bonus(col: str, bonus: object) -> str:
+    return (
+        f"(CASE WHEN coalesce(pg.{col}, 0) >= {bonus.threshold} "
+        f"THEN CAST({float(bonus.points)!r} AS DOUBLE) ELSE 0.0 END)"
+    )
 
 
 def build_core_validation_checks(
@@ -491,8 +493,14 @@ def build_core_validation_checks(
     if set(table_keys) != set(table_paths):
         raise ValueError(f"table_keys {sorted(table_keys)} does not match {sorted(table_paths)}")
 
-    player_game_float_columns = _float_columns(connection, player_game)
-    play_float_columns = _float_columns(connection, play, union_by_name=True)
+    player_game_float_columns = [
+        col for col, dtype in parquet_column_types(connection, player_game).items() if dtype in ("FLOAT", "DOUBLE")
+    ]
+    play_float_columns = [
+        col
+        for col, dtype in parquet_column_types(connection, play, union_by_name=True).items()
+        if dtype in ("FLOAT", "DOUBLE")
+    ]
     if include_clean_cross_checks:
         clean_schedules = sql_path(clean_dir / "schedules" / "games.parquet")
         clean_players = sql_path(clean_dir / "players" / "players.parquet")
@@ -524,10 +532,98 @@ def build_core_validation_checks(
         if has_expected_points
         else ""
     )
+    fk_checks = " UNION ALL ".join(
+        f"""
+        SELECT '{label}' AS fk, c.{col} AS bad_key
+        FROM read_parquet('{child}') c LEFT JOIN read_parquet('{parent}') p ON c.{col} = p.{pcol}
+        WHERE {extra} p.{pcol} IS NULL
+        """
+        for label, child, col, parent, pcol, extra in (
+            ("team_game.game_id", team_game, "game_id", game, "game_id", ""),
+            ("player_game.game_id", player_game, "game_id", game, "game_id", ""),
+            ("play.game_id", play, "game_id", game, "game_id", ""),
+            ("depth_chart_week.game_id", depth_week, "game_id", game, "game_id", "c.game_id IS NOT NULL AND"),
+            ("game_depth_chart.game_id", game_depth, "game_id", game, "game_id", ""),
+            ("player_game.gsis_id", player_game, "gsis_id", player, "gsis_id", f"c.season >= {STRICT_MIN_SEASON} AND"),
+        )
+    )
+    team_col_unions = "\n                    UNION ALL ".join(
+        f"SELECT '{tbl}.{col}' AS col_name, {col} AS team_code FROM read_parquet('{path}')"
+        for tbl, path, col in (
+            ("game", game, "home_team"),
+            ("game", game, "away_team"),
+            ("team_game", team_game, "team"),
+            ("team_game", team_game, "opponent"),
+            ("player", player, "latest_team"),
+            ("player", player, "draft_team"),
+            ("player_game", player_game, "team"),
+            ("player_game", player_game, "opponent"),
+            ("play", play, "home_team"),
+            ("play", play, "away_team"),
+            ("play", play, "posteam"),
+            ("play", play, "defteam"),
+            ("player_week_availability", player_week_availability, "team"),
+            ("depth_chart_snapshot", depth, "team"),
+            ("depth_chart_week", depth_week, "team"),
+            ("game_depth_chart", game_depth, "team"),
+        )
+    )
+    team_sum_cols = (
+        "completions",
+        "attempts",
+        "passing_yards",
+        "passing_tds",
+        "passing_interceptions",
+        "carries",
+        "rushing_yards",
+        "rushing_tds",
+        "receptions",
+        "targets",
+        "receiving_yards",
+        "receiving_tds",
+    )
+    pg_pass_through_cols = (
+        "target_share",
+        "air_yards_share",
+        "wopr",
+        "roster_position",
+        "offense_snaps",
+        "defense_snaps",
+        "st_snaps",
+    )
+    pg_feed_cols = (
+        "ngs_pass_cpoe",
+        "ngs_rush_efficiency",
+        "ngs_rec_avg_separation",
+        "expected_total_fantasy_points",
+        "ngs_rush_ryoe",
+        "pfr_pass_times_pressured",
+        "pfr_rush_yards_before_contact",
+        "pfr_rec_drops",
+        "pfr_def_pressures",
+    )
+    stat_nonneg = ("completions", "attempts", "carries", "receptions", "targets")
+    stat_nonnull = (*stat_nonneg, "passing_yards", "rushing_yards", "receiving_yards")
+    stat_pct_cols = ("offense_pct", "defense_pct", "st_pct")
+    stat_range_preds = [
+        *(f"{c} IS NULL" for c in stat_nonnull),
+        *(f"{c} < 0" for c in stat_nonneg),
+        "completions > attempts",
+        "receptions > targets",
+        "fg_made > fg_att",
+        "pat_made > pat_att",
+        "sack_yards_lost > 0",
+        "def_sack_yards < 0",
+        "passing_yards < -50 OR passing_yards > 650",
+        "rushing_yards < -60 OR rushing_yards > 350",
+        "receiving_yards < -50 OR receiving_yards > 380",
+        *(f"({c} IS NOT NULL AND ({c} < 0 OR {c} > 1))" for c in stat_pct_cols),
+        "NOT has_stat_line AND coalesce(offense_snaps, 0) + coalesce(defense_snaps, 0) + coalesce(st_snaps, 0) = 0",
+    ]
+
     season_after_the_known_box_score_games = 1 + max(
         int(game_id.split("_")[0]) for game_id in _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP
     )
-
     checks = [
         DataCheck(
             name="core_keys_unique",
@@ -773,31 +869,7 @@ def build_core_validation_checks(
                 f"Every game_id in team_game/player_game/play/game_depth_chart and every non-null "
                 f"depth_chart_week.game_id exists in game, and every {STRICT_MIN_SEASON}+ player_game.gsis_id exists in player"
             ),
-            query=f"""
-                SELECT 'team_game.game_id' AS fk, tg.game_id AS bad_key
-                FROM read_parquet('{team_game}') tg LEFT JOIN read_parquet('{game}') g USING (game_id)
-                WHERE g.game_id IS NULL
-                UNION ALL
-                SELECT 'player_game.game_id', pg.game_id
-                FROM read_parquet('{player_game}') pg LEFT JOIN read_parquet('{game}') g USING (game_id)
-                WHERE g.game_id IS NULL
-                UNION ALL
-                SELECT 'play.game_id', pl.game_id
-                FROM read_parquet('{play}') pl LEFT JOIN read_parquet('{game}') g USING (game_id)
-                WHERE g.game_id IS NULL
-                UNION ALL
-                SELECT 'depth_chart_week.game_id', dcw.game_id
-                FROM read_parquet('{depth_week}') dcw LEFT JOIN read_parquet('{game}') g USING (game_id)
-                WHERE dcw.game_id IS NOT NULL AND g.game_id IS NULL
-                UNION ALL
-                SELECT 'game_depth_chart.game_id', gdc.game_id
-                FROM read_parquet('{game_depth}') gdc LEFT JOIN read_parquet('{game}') g USING (game_id)
-                WHERE g.game_id IS NULL
-                UNION ALL
-                SELECT 'player_game.gsis_id', pg.gsis_id
-                FROM read_parquet('{player_game}') pg LEFT JOIN read_parquet('{player}') p ON pg.gsis_id = p.gsis_id
-                WHERE pg.season >= {STRICT_MIN_SEASON} AND p.gsis_id IS NULL
-            """,
+            query=fk_checks,
         ),
         DataCheck(
             name="core_snap_rows_not_given_to_a_namesake",
@@ -913,24 +985,7 @@ def build_core_validation_checks(
             severity="error",
             description="Every non-null team column across every core table uses only the 32 current NFL team codes",
             query=f"""
-                WITH team_vals AS (
-                    SELECT 'game.home_team' AS col_name, home_team AS team_code FROM read_parquet('{game}')
-                    UNION ALL SELECT 'game.away_team', away_team FROM read_parquet('{game}')
-                    UNION ALL SELECT 'team_game.team', team FROM read_parquet('{team_game}')
-                    UNION ALL SELECT 'team_game.opponent', opponent FROM read_parquet('{team_game}')
-                    UNION ALL SELECT 'player.latest_team', latest_team FROM read_parquet('{player}')
-                    UNION ALL SELECT 'player.draft_team', draft_team FROM read_parquet('{player}')
-                    UNION ALL SELECT 'player_game.team', team FROM read_parquet('{player_game}')
-                    UNION ALL SELECT 'player_game.opponent', opponent FROM read_parquet('{player_game}')
-                    UNION ALL SELECT 'play.home_team', home_team FROM read_parquet('{play}')
-                    UNION ALL SELECT 'play.away_team', away_team FROM read_parquet('{play}')
-                    UNION ALL SELECT 'play.posteam', posteam FROM read_parquet('{play}')
-                    UNION ALL SELECT 'play.defteam', defteam FROM read_parquet('{play}')
-                    UNION ALL SELECT 'player_week_availability.team', team FROM read_parquet('{player_week_availability}')
-                    UNION ALL SELECT 'depth_chart_snapshot.team', team FROM read_parquet('{depth}')
-                    UNION ALL SELECT 'depth_chart_week.team', team FROM read_parquet('{depth_week}')
-                    UNION ALL SELECT 'game_depth_chart.team', team FROM read_parquet('{game_depth}')
-                )
+                WITH team_vals AS ({team_col_unions})
                 SELECT col_name, team_code, count(*) AS cnt
                 FROM team_vals
                 WHERE team_code IS NOT NULL AND team_code NOT IN ({_TEAM_SQL_LIST})
@@ -995,18 +1050,7 @@ def build_core_validation_checks(
             query=f"""
                 WITH p AS (
                     SELECT game_id, team,
-                           sum(coalesce(completions, 0)) AS completions,
-                           sum(coalesce(attempts, 0)) AS attempts,
-                           sum(coalesce(passing_yards, 0)) AS passing_yards,
-                           sum(coalesce(passing_tds, 0)) AS passing_tds,
-                           sum(coalesce(passing_interceptions, 0)) AS passing_interceptions,
-                           sum(coalesce(carries, 0)) AS carries,
-                           sum(coalesce(rushing_yards, 0)) AS rushing_yards,
-                           sum(coalesce(rushing_tds, 0)) AS rushing_tds,
-                           sum(coalesce(receptions, 0)) AS receptions,
-                           sum(coalesce(targets, 0)) AS targets,
-                           sum(coalesce(receiving_yards, 0)) AS receiving_yards,
-                           sum(coalesce(receiving_tds, 0)) AS receiving_tds
+                           {", ".join(f"sum(coalesce({col}, 0)) AS {col}" for col in team_sum_cols)}
                     FROM read_parquet('{player_game}')
                     WHERE season >= {STRICT_MIN_SEASON}
                     GROUP BY game_id, team
@@ -1018,20 +1062,7 @@ def build_core_validation_checks(
                 FROM read_parquet('{team_game}') t
                 LEFT JOIN p USING (game_id, team)
                 WHERE t.season >= {STRICT_MIN_SEASON}
-                  AND (
-                      coalesce(p.completions, 0) != coalesce(t.completions, 0)
-                      OR coalesce(p.attempts, 0) != coalesce(t.attempts, 0)
-                      OR coalesce(p.passing_yards, 0) != coalesce(t.passing_yards, 0)
-                      OR coalesce(p.passing_tds, 0) != coalesce(t.passing_tds, 0)
-                      OR coalesce(p.passing_interceptions, 0) != coalesce(t.passing_interceptions, 0)
-                      OR coalesce(p.carries, 0) != coalesce(t.carries, 0)
-                      OR coalesce(p.rushing_yards, 0) != coalesce(t.rushing_yards, 0)
-                      OR coalesce(p.rushing_tds, 0) != coalesce(t.rushing_tds, 0)
-                      OR coalesce(p.receptions, 0) != coalesce(t.receptions, 0)
-                      OR coalesce(p.targets, 0) != coalesce(t.targets, 0)
-                      OR coalesce(p.receiving_yards, 0) != coalesce(t.receiving_yards, 0)
-                      OR coalesce(p.receiving_tds, 0) != coalesce(t.receiving_tds, 0)
-                  )
+                  AND ({" OR ".join(f"coalesce(p.{col}, 0) != coalesce(t.{col}, 0)" for col in team_sum_cols)})
             """,
         ),
         DataCheck(
@@ -1138,24 +1169,7 @@ def build_core_validation_checks(
                        passing_yards, rushing_yards, receiving_yards, offense_pct, defense_pct, st_pct
                 FROM read_parquet('{player_game}')
                 WHERE season >= {STRICT_MIN_SEASON}
-                  AND (
-                      completions IS NULL OR attempts IS NULL OR carries IS NULL OR receptions IS NULL OR targets IS NULL
-                      OR passing_yards IS NULL OR rushing_yards IS NULL OR receiving_yards IS NULL
-                      OR completions < 0 OR attempts < 0 OR carries < 0 OR receptions < 0 OR targets < 0
-                      OR completions > attempts
-                      OR receptions > targets
-                      OR fg_made > fg_att
-                      OR pat_made > pat_att
-                      OR sack_yards_lost > 0
-                      OR def_sack_yards < 0
-                      OR passing_yards < -50 OR passing_yards > 650
-                      OR rushing_yards < -60 OR rushing_yards > 350
-                      OR receiving_yards < -50 OR receiving_yards > 380
-                      OR (offense_pct IS NOT NULL AND (offense_pct < 0 OR offense_pct > 1))
-                      OR (defense_pct IS NOT NULL AND (defense_pct < 0 OR defense_pct > 1))
-                      OR (st_pct IS NOT NULL AND (st_pct < 0 OR st_pct > 1))
-                      OR (NOT has_stat_line AND coalesce(offense_snaps, 0) + coalesce(defense_snaps, 0) + coalesce(st_snaps, 0) = 0)
-                  )
+                  AND ({" OR ".join(f"({pred})" for pred in stat_range_preds)})
             """,
         ),
         DataCheck(
@@ -1240,37 +1254,20 @@ def build_core_validation_checks(
             ),
             query=f"""
                 SELECT season, count(*) AS n_rows,
-                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share,
-                       round(100.0 * count(air_yards_share) / count(*), 3) AS pct_air_yards_share,
-                       round(100.0 * count(wopr) / count(*), 3) AS pct_wopr,
-                       round(100.0 * count(roster_position) / count(*), 3) AS pct_roster_position,
-                       round(100.0 * count(offense_snaps) / count(*), 3) AS pct_offense_snaps,
-                       round(100.0 * count(defense_snaps) / count(*), 3) AS pct_defense_snaps,
-                       round(100.0 * count(st_snaps) / count(*), 3) AS pct_st_snaps
+                       {_pct_selects(pg_pass_through_cols)}
                 FROM read_parquet('{player_game}')
                 WHERE season >= 2009
                 GROUP BY season
                 HAVING count(*) >= 1000
                    AND (
-                       count(target_share) < 0.99 * count(*)
-                       OR count(air_yards_share) < 0.99 * count(*)
-                       OR count(wopr) < 0.99 * count(*)
+                       {_coverage_having((("target_share", 0.99), ("air_yards_share", 0.99), ("wopr", 0.99)))}
                        OR (season >= {STRICT_MIN_SEASON} AND (
-                           count(roster_position) < 0.99 * count(*)
-                           OR count(offense_snaps) < 0.99 * count(*)
-                           OR count(defense_snaps) < 0.99 * count(*)
-                           OR count(st_snaps) < 0.99 * count(*)
+                           {_coverage_having((("roster_position", 0.99), ("offense_snaps", 0.99), ("defense_snaps", 0.99), ("st_snaps", 0.99)))}
                        ))
                    )
                 UNION ALL
                 SELECT season, count(*) AS n_rows,
-                       round(100.0 * count(target_share) / count(*), 3) AS pct_target_share,
-                       round(100.0 * count(air_yards_share) / count(*), 3) AS pct_air_yards_share,
-                       round(100.0 * count(wopr) / count(*), 3) AS pct_wopr,
-                       round(100.0 * count(roster_position) / count(*), 3) AS pct_roster_position,
-                       round(100.0 * count(offense_snaps) / count(*), 3) AS pct_offense_snaps,
-                       round(100.0 * count(defense_snaps) / count(*), 3) AS pct_defense_snaps,
-                       round(100.0 * count(st_snaps) / count(*), 3) AS pct_st_snaps
+                       {_pct_selects(pg_pass_through_cols)}
                 FROM read_parquet('{player_game}')
                 WHERE (offense_snaps IS NULL) != (defense_snaps IS NULL)
                    OR (offense_snaps IS NULL) != (st_snaps IS NULL)
@@ -1295,17 +1292,7 @@ def build_core_validation_checks(
                 SELECT pg.season,
                        CASE WHEN pg.game_type = 'REG' THEN 'week ' || pg.week ELSE 'postseason' END AS period,
                        count(*) AS n_rows,
-                       round(100.0 * count(pg.ngs_pass_cpoe) / count(*), 3) AS pct_ngs_pass_cpoe,
-                       round(100.0 * count(pg.ngs_rush_efficiency) / count(*), 3) AS pct_ngs_rush_efficiency,
-                       round(100.0 * count(pg.ngs_rec_avg_separation) / count(*), 3) AS pct_ngs_rec_avg_separation,
-                       round(100.0 * count(pg.expected_total_fantasy_points) / count(*), 3)
-                           AS pct_expected_total_fantasy_points,
-                       round(100.0 * count(pg.ngs_rush_ryoe) / count(*), 3) AS pct_ngs_rush_ryoe,
-                       round(100.0 * count(pg.pfr_pass_times_pressured) / count(*), 3) AS pct_pfr_pass_times_pressured,
-                       round(100.0 * count(pg.pfr_rush_yards_before_contact) / count(*), 3)
-                           AS pct_pfr_rush_yards_before_contact,
-                       round(100.0 * count(pg.pfr_rec_drops) / count(*), 3) AS pct_pfr_rec_drops,
-                       round(100.0 * count(pg.pfr_def_pressures) / count(*), 3) AS pct_pfr_def_pressures
+                       {_pct_selects(pg_feed_cols, alias="pg")}
                 FROM read_parquet('{player_game}') pg
                 CROSS JOIN latest_week
                 WHERE pg.season >= {STRICT_MIN_SEASON}
@@ -1313,15 +1300,9 @@ def build_core_validation_checks(
                 GROUP BY pg.season, period
                 HAVING count(*) >= 500
                    AND (
-                       count(pg.ngs_pass_cpoe) < 0.01 * count(*)
-                       OR count(pg.ngs_rush_efficiency) < 0.01 * count(*)
-                       OR count(pg.ngs_rec_avg_separation) < 0.01 * count(*){expected_points_coverage_sql}
+                       {_coverage_having((("ngs_pass_cpoe", 0.01), ("ngs_rush_efficiency", 0.01), ("ngs_rec_avg_separation", 0.01)), alias="pg")}{expected_points_coverage_sql}
                        OR (pg.season >= 2018 AND (
-                           count(pg.ngs_rush_ryoe) < 0.01 * count(*)
-                           OR count(pg.pfr_pass_times_pressured) < 0.01 * count(*)
-                           OR count(pg.pfr_rush_yards_before_contact) < 0.05 * count(*)
-                           OR count(pg.pfr_rec_drops) < 0.10 * count(*)
-                           OR count(pg.pfr_def_pressures) < 0.20 * count(*)
+                           {_coverage_having((("ngs_rush_ryoe", 0.01), ("pfr_pass_times_pressured", 0.01), ("pfr_rush_yards_before_contact", 0.05), ("pfr_rec_drops", 0.10), ("pfr_def_pressures", 0.20)), alias="pg")}
                        ))
                    )
             """,
@@ -1333,16 +1314,32 @@ def build_core_validation_checks(
             query=f"""
                 SELECT game_id, play_id, play_type, qb_dropback
                 FROM read_parquet('{play}', union_by_name=true)
-                WHERE (play_type IS DISTINCT FROM 'pass'
-                       AND (was_pressure IS NOT NULL OR defense_man_zone_type IS NOT NULL
-                            OR defense_coverage_type IS NOT NULL OR ftn_read_thrown IS NOT NULL))
-                   OR (qb_dropback IS DISTINCT FROM 1
-                       AND (number_of_pass_rushers IS NOT NULL OR time_to_throw IS NOT NULL
-                            OR route IS NOT NULL OR ngs_air_yards IS NOT NULL))
-                   OR (play_type IN ('kickoff', 'punt', 'extra_point', 'field_goal')
-                       AND (offense_rb_count IS NOT NULL OR offense_te_count IS NOT NULL
-                            OR offense_wr_count IS NOT NULL OR defense_dl_count IS NOT NULL
-                            OR defense_lb_count IS NOT NULL OR defense_db_count IS NOT NULL))
+                WHERE {
+                " OR ".join(
+                    f"({gate} AND ({' OR '.join(f'{c} IS NOT NULL' for c in cols)}))"
+                    for gate, cols in (
+                        (
+                            "play_type IS DISTINCT FROM 'pass'",
+                            ("was_pressure", "defense_man_zone_type", "defense_coverage_type", "ftn_read_thrown"),
+                        ),
+                        (
+                            "qb_dropback IS DISTINCT FROM 1",
+                            ("number_of_pass_rushers", "time_to_throw", "route", "ngs_air_yards"),
+                        ),
+                        (
+                            "play_type IN ('kickoff', 'punt', 'extra_point', 'field_goal')",
+                            (
+                                "offense_rb_count",
+                                "offense_te_count",
+                                "offense_wr_count",
+                                "defense_dl_count",
+                                "defense_lb_count",
+                                "defense_db_count",
+                            ),
+                        ),
+                    )
+                )
+            }
             """,
         ),
         DataCheck(
@@ -1505,177 +1502,101 @@ def build_core_validation_checks(
                      tg AS (SELECT * FROM read_parquet('{team_game}')),
                      pg AS (SELECT * FROM read_parquet('{player_game}')),
                      dc AS (SELECT * FROM read_parquet('{depth}'))
-                -- Anchor 1: 2015_01_CIN_OAK (OAK -> LV, EDT 16:25 -> 20:25Z, Derek Carr snaps)
                 SELECT 'anchor_1_2015_oak_game' AS anchor, g.game_id AS key_id
                 FROM g
                 WHERE g.game_id = '2015_01_CIN_OAK'
-                  AND (
-                      g.home_team IS DISTINCT FROM 'LV'
-                      OR g.away_team IS DISTINCT FROM 'CIN'
-                      OR g.home_score IS DISTINCT FROM 13
-                      OR g.away_score IS DISTINCT FROM 33
-                      OR strftime(g.kickoff_utc AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%SZ') IS DISTINCT FROM '2015-09-13T20:25:00Z'
-                  )
+                  AND (g.home_team IS DISTINCT FROM 'LV' OR g.away_team IS DISTINCT FROM 'CIN'
+                       OR g.home_score IS DISTINCT FROM 13 OR g.away_score IS DISTINCT FROM 33
+                       OR strftime(g.kickoff_utc AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%SZ') IS DISTINCT FROM '2015-09-13T20:25:00Z')
                 UNION ALL
-                SELECT 'anchor_1_2015_oak_carr', g.game_id
-                FROM g
-                LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '00-0031280'
-                WHERE g.game_id = '2015_01_CIN_OAK'
-                  AND (
-                      pg.gsis_id IS NULL
-                      OR pg.team IS DISTINCT FROM 'LV'
-                      OR pg.passing_yards IS DISTINCT FROM 61
-                      OR pg.offense_snaps IS DISTINCT FROM 23
-                  )
+                {_pg_anchor("anchor_1_2015_oak_carr", "2015_01_CIN_OAK", "00-0031280", (("pg.team", "LV"), ("pg.passing_yards", 61), ("pg.offense_snaps", 23)))}
                 UNION ALL
-                -- Anchor 2a & 2b: EDT (17:00Z) vs EST (18:00Z) for 13:00 ET kickoffs
-                SELECT 'anchor_2a_edt_kickoff', g.game_id
-                FROM g
+                SELECT 'anchor_2a_edt_kickoff', g.game_id FROM g
                 WHERE g.game_id = '2025_01_ARI_NO'
                   AND strftime(g.kickoff_utc AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%SZ') IS DISTINCT FROM '2025-09-07T17:00:00Z'
                 UNION ALL
-                SELECT 'anchor_2b_est_kickoff', g.game_id
-                FROM g
+                SELECT 'anchor_2b_est_kickoff', g.game_id FROM g
                 WHERE g.game_id = '2025_10_BAL_MIN'
                   AND strftime(g.kickoff_utc AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%SZ') IS DISTINCT FROM '2025-11-09T18:00:00Z'
                 UNION ALL
-                -- Anchor 3: Davante Adams 2024 trade (LV -> NYJ, snaps & stats exact)
-                SELECT 'anchor_3_adams_trade', g.game_id
-                FROM g
-                LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '00-0031381'
-                WHERE g.game_id = '2024_03_CAR_LV'
-                  AND (
-                      pg.gsis_id IS NULL
-                      OR pg.team IS DISTINCT FROM 'LV'
-                      OR pg.receiving_yards IS DISTINCT FROM 40
-                      OR pg.offense_snaps IS DISTINCT FROM 61
-                  )
+                {_pg_anchor("anchor_3_adams_trade", "2024_03_CAR_LV", "00-0031381", (("pg.team", "LV"), ("pg.receiving_yards", 40), ("pg.offense_snaps", 61)))}
                 UNION ALL
-                SELECT 'anchor_3_adams_trade', g.game_id
-                FROM g
-                LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '00-0031381'
-                WHERE g.game_id = '2024_15_NYJ_JAX'
-                  AND (
-                      pg.gsis_id IS NULL
-                      OR pg.team IS DISTINCT FROM 'NYJ'
-                      OR pg.receiving_yards IS DISTINCT FROM 198
-                      OR pg.receiving_tds IS DISTINCT FROM 2
-                      OR pg.offense_snaps IS DISTINCT FROM 54
-                  )
+                {_pg_anchor("anchor_3_adams_trade", "2024_15_NYJ_JAX", "00-0031381", (("pg.team", "NYJ"), ("pg.receiving_yards", 198), ("pg.receiving_tds", 2), ("pg.offense_snaps", 54)))}
                 UNION ALL
-                -- Anchor 4: Super Bowl LVIII OT (2023_22_SF_KC) + NGS SB week 23->22 join
-                SELECT 'anchor_4_sb58_mahomes', g.game_id
-                FROM g
-                LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '00-0033873'
-                WHERE g.game_id = '2023_22_SF_KC'
-                  AND (
-                      pg.gsis_id IS NULL
-                      OR pg.passing_yards IS DISTINCT FROM 333
-                      OR pg.rushing_yards IS DISTINCT FROM 66
-                      OR pg.offense_snaps IS DISTINCT FROM 79
-                      OR pg.ngs_pass_attempts IS DISTINCT FROM 46
-                  )
+                {_pg_anchor("anchor_4_sb58_mahomes", "2023_22_SF_KC", "00-0033873", (("pg.passing_yards", 333), ("pg.rushing_yards", 66), ("pg.offense_snaps", 79), ("pg.ngs_pass_attempts", 46)))}
                 UNION ALL
-                -- Anchor 5: 2025 snapshot depth chart strictly before kickoff
                 SELECT 'anchor_5_depth_chart_asof', g.game_id
                 FROM g
                 WHERE g.game_id = '2025_10_ARI_SEA'
                   AND NOT EXISTS (
                       SELECT 1 FROM dc
-                      WHERE dc.team = 'SEA' AND dc.depth_position = 'QB' AND dc.pos_rank = 1
-                        AND dc.gsis_id = '00-0034869'
+                      WHERE dc.team = 'SEA' AND dc.depth_position = 'QB' AND dc.pos_rank = 1 AND dc.gsis_id = '00-0034869'
                         AND dc.snapshot_utc = (
                             SELECT max(dc2.snapshot_utc) FROM dc dc2
                             WHERE dc2.team = 'SEA' AND dc2.snapshot_utc < g.kickoff_utc
                         )
                   )
                 UNION ALL
-                -- Anchor 6 & 8: 2024_13_CLE_DEN (Jameis Winston 497 yds + DEN team defense 2 pick-sixes)
-                SELECT 'anchor_6_winston_497', g.game_id
-                FROM g
-                LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '00-0031503'
-                WHERE g.game_id = '2024_13_CLE_DEN'
-                  AND (
-                      pg.gsis_id IS NULL
-                      OR pg.passing_yards IS DISTINCT FROM 497
-                      OR pg.passing_tds IS DISTINCT FROM 4
-                      OR pg.passing_interceptions IS DISTINCT FROM 3
-                      OR pg.passing_2pt_conversions IS DISTINCT FROM 1
-                  )
+                {_pg_anchor("anchor_6_winston_497", "2024_13_CLE_DEN", "00-0031503", (("pg.passing_yards", 497), ("pg.passing_tds", 4), ("pg.passing_interceptions", 3), ("pg.passing_2pt_conversions", 1)))}
                 UNION ALL
-                SELECT 'anchor_8_den_team_defense', g.game_id
-                FROM g
-                LEFT JOIN tg ON g.game_id = tg.game_id AND tg.team = 'DEN'
-                WHERE g.game_id = '2024_13_CLE_DEN'
-                  AND (
-                      tg.team IS NULL
-                      OR tg.points_scored IS DISTINCT FROM 41
-                      OR tg.points_allowed IS DISTINCT FROM 32
-                      OR tg.def_sacks IS DISTINCT FROM 3
-                      OR tg.def_interceptions IS DISTINCT FROM 3
-                      OR tg.def_tds IS DISTINCT FROM 2
-                  )
+                {_tg_anchor("anchor_8_den_team_defense", "2024_13_CLE_DEN", "DEN", (("points_scored", 41), ("points_allowed", 32), ("def_sacks", 3), ("def_interceptions", 3), ("def_tds", 2)))}
                 UNION ALL
-                -- Cleveland allowed 41, 12 of them on Denver's two interception returns; the two kicks after count.
-                SELECT 'anchor_8_cle_points_allowed_excluding_offense', g.game_id
-                FROM g
-                LEFT JOIN tg ON g.game_id = tg.game_id AND tg.team = 'CLE'
-                WHERE g.game_id = '2024_13_CLE_DEN'
-                  AND (
-                      tg.points_allowed IS DISTINCT FROM 41
-                      OR tg.points_allowed_excluding_offense IS DISTINCT FROM 29
-                  )
+                {_tg_anchor("anchor_8_cle_points_allowed_excluding_offense", "2024_13_CLE_DEN", "CLE", (("points_allowed", 41), ("points_allowed_excluding_offense", 29)), check_null=False)}
                 UNION ALL
-                -- Anchor 7: Saquon Barkley 2024_09_JAX_PHI
-                SELECT 'anchor_7_barkley_159', g.game_id
-                FROM g
-                LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '00-0034844'
-                WHERE g.game_id = '2024_09_JAX_PHI'
-                  AND (
-                      pg.gsis_id IS NULL
-                      OR pg.rushing_yards IS DISTINCT FROM 159
-                      OR pg.receiving_yards IS DISTINCT FROM 40
-                      OR pg.rushing_fumbles_lost IS DISTINCT FROM 1
-                  )
+                {_pg_anchor("anchor_7_barkley_159", "2024_09_JAX_PHI", "00-0034844", (("pg.rushing_yards", 159), ("pg.receiving_yards", 40), ("pg.rushing_fumbles_lost", 1)))}
                 UNION ALL
-                -- Anchor 9: Jake Moody 2024_01_NYJ_SF (2 FG in every DK distance bracket + 2 PAT)
-                SELECT 'anchor_9_moody_kicker', g.game_id
-                FROM g
-                LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '00-0038562'
-                WHERE g.game_id = '2024_01_NYJ_SF'
-                  AND (
-                      pg.gsis_id IS NULL
-                      OR pg.fg_made IS DISTINCT FROM 6
-                      OR pg.pat_made IS DISTINCT FROM 2
-                      OR (coalesce(pg.fg_made_0_19, 0) + coalesce(pg.fg_made_20_29, 0) + coalesce(pg.fg_made_30_39, 0)) IS DISTINCT FROM 2
-                      OR pg.fg_made_40_49 IS DISTINCT FROM 2
-                      OR (coalesce(pg.fg_made_50_59, 0) + coalesce(pg.fg_made_60_, 0)) IS DISTINCT FROM 2
-                  )
+                {_pg_anchor("anchor_9_moody_kicker", "2024_01_NYJ_SF", "00-0038562", (("pg.fg_made", 6), ("pg.pat_made", 2), ("(coalesce(pg.fg_made_0_19, 0) + coalesce(pg.fg_made_20_29, 0) + coalesce(pg.fg_made_30_39, 0))", 2), ("pg.fg_made_40_49", 2), ("(coalesce(pg.fg_made_50_59, 0) + coalesce(pg.fg_made_60_, 0))", 2)))}
                 UNION ALL
-                -- Anchor 10: Cade Otton 2025_03_NYJ_TB (66 snaps, no target: a row that only snap_counts supplies)
-                SELECT 'anchor_10_otton_snaps_without_a_stat', g.game_id
-                FROM g
-                LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '00-0038129'
-                WHERE g.game_id = '2025_03_NYJ_TB'
-                  AND (
-                      pg.gsis_id IS NULL
-                      OR pg.team IS DISTINCT FROM 'TB'
-                      OR pg.offense_snaps IS DISTINCT FROM 66
-                      OR pg.targets IS DISTINCT FROM 0
-                  )
+                {_pg_anchor("anchor_10_otton_snaps_without_a_stat", "2025_03_NYJ_TB", "00-0038129", (("pg.team", "TB"), ("pg.offense_snaps", 66), ("pg.targets", 0)))}
                 UNION ALL
-                SELECT 'anchor_11_brees_started', g.game_id
-                FROM g
+                SELECT 'anchor_11_brees_started', g.game_id FROM g
                 WHERE g.game_id = '2019_18_MIN_NO' AND g.home_qb_id IS DISTINCT FROM '00-0020531'
                 UNION ALL
-                SELECT 'anchor_12_pryor_started', g.game_id
-                FROM g
+                SELECT 'anchor_12_pryor_started', g.game_id FROM g
                 WHERE g.game_id = '2013_03_OAK_DEN' AND g.away_qb_id IS DISTINCT FROM '00-0028825'
             """,
         ),
     ]
 
+    def _weather_check(
+        name: str, desc: str, col: str, regex: str, extra_filter: str, min_cov: float, tol: int, tol_label: str
+    ) -> DataCheck:
+        return DataCheck(
+            name=name,
+            severity="error",
+            description=desc,
+            query=f"""
+                WITH both_sources AS (
+                    SELECT s.{col} AS schedule_val,
+                           TRY_CAST(regexp_extract(w.weather, '{regex}', 1) AS INTEGER) AS text_val
+                    FROM read_parquet('{clean_schedules}') s
+                    JOIN (SELECT game_id, min(weather) AS weather FROM read_parquet('{clean_pbp}') GROUP BY game_id) w
+                      USING (game_id)
+                    WHERE s.{col} IS NOT NULL{extra_filter}
+                )
+                SELECT count(*) AS games_with_schedule_{col}, count(text_val) AS with_text_{col},
+                       count(*) FILTER (WHERE abs(schedule_val - text_val) <= {tol}) AS within_{tol_label}
+                FROM both_sources
+                HAVING count(*) >= 100
+                   AND (count(text_val) < {min_cov} * count(*)
+                        OR count(*) FILTER (WHERE abs(schedule_val - text_val) <= {tol}) < 0.95 * count(text_val))
+            """,
+        )
+
     if include_clean_cross_checks:
+        fanout_pairs = (
+            ("game", game, clean_schedules, ""),
+            ("player", player, clean_players, ""),
+            ("player_game_stat_lines", player_game, clean_player_stats, " WHERE has_stat_line"),
+            ("play", play, clean_pbp, ""),
+            ("depth_chart_snapshot", depth, clean_depth, ""),
+        )
+        fanout_unions = "\n                            UNION ALL\n".join(
+            f"""                            SELECT '{name}' AS table_name,
+                                   (SELECT count(*) FROM read_parquet('{core_p}'){extra}) AS core_rows,
+                                   (SELECT count(*) FROM read_parquet('{clean_p}')) AS source_rows"""
+            for name, core_p, clean_p, extra in fanout_pairs
+        )
         checks.extend(
             [
                 DataCheck(
@@ -1684,19 +1605,8 @@ def build_core_validation_checks(
                     description="Core tables hold exactly the rows of their sources (zero fan-out or accidental row drops)",
                     query=f"""
                         WITH row_counts AS (
-                            SELECT 'game' AS table_name,
-                                   (SELECT count(*) FROM read_parquet('{game}')) AS core_rows,
-                                   (SELECT count(*) FROM read_parquet('{clean_schedules}')) AS source_rows
+{fanout_unions}
                             UNION ALL
-                            SELECT 'player',
-                                   (SELECT count(*) FROM read_parquet('{player}')),
-                                   (SELECT count(*) FROM read_parquet('{clean_players}'))
-                            UNION ALL
-                            SELECT 'player_game_stat_lines',
-                                   (SELECT count(*) FROM read_parquet('{player_game}') WHERE has_stat_line),
-                                   (SELECT count(*) FROM read_parquet('{clean_player_stats}'))
-                            UNION ALL
-                            -- every stat line, plus every snap_counts row whose player can be named and has no stat line there
                             SELECT 'player_game',
                                    (SELECT count(*) FROM read_parquet('{player_game}')),
                                    (SELECT count(*) FROM (
@@ -1706,15 +1616,6 @@ def build_core_validation_checks(
                                         WHERE player_id IS NOT NULL
                                    ))
                             UNION ALL
-                            SELECT 'play',
-                                   (SELECT count(*) FROM read_parquet('{play}')),
-                                   (SELECT count(*) FROM read_parquet('{clean_pbp}'))
-                            UNION ALL
-                            SELECT 'depth_chart_snapshot',
-                                   (SELECT count(*) FROM read_parquet('{depth}')),
-                                   (SELECT count(*) FROM read_parquet('{clean_depth}'))
-                            UNION ALL
-                            -- a player listed twice in one slot at one depth, once with no slot named, has one row
                             SELECT 'depth_chart_week',
                                    (SELECT count(*) FROM read_parquet('{depth_week}')),
                                    (SELECT count(*) FROM (
@@ -1730,26 +1631,15 @@ def build_core_validation_checks(
                         SELECT table_name, core_rows, source_rows FROM row_counts WHERE core_rows != source_rows
                     """,
                 ),
-                DataCheck(
-                    name="core_weather_text_agrees_with_schedule",
-                    severity="error",
-                    description="Where the schedule has a temperature, the weather text has one for at least half of the games and agrees within 3 degrees F for at least 95% of those",
-                    query=f"""
-                        WITH both_sources AS (
-                            SELECT s.temp AS schedule_temp,
-                                   TRY_CAST(regexp_extract(w.weather, '{TEMPERATURE_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_temp
-                            FROM read_parquet('{clean_schedules}') s
-                            JOIN (SELECT game_id, min(weather) AS weather FROM read_parquet('{clean_pbp}') GROUP BY game_id) w
-                              USING (game_id)
-                            WHERE s.temp IS NOT NULL
-                        )
-                        SELECT count(*) AS games_with_schedule_temp, count(text_temp) AS with_text_temp,
-                               count(*) FILTER (WHERE abs(schedule_temp - text_temp) <= 3) AS within_3_degrees
-                        FROM both_sources
-                        HAVING count(*) >= 100
-                           AND (count(text_temp) < 0.5 * count(*)
-                                OR count(*) FILTER (WHERE abs(schedule_temp - text_temp) <= 3) < 0.95 * count(text_temp))
-                    """,
+                _weather_check(
+                    "core_weather_text_agrees_with_schedule",
+                    "Where the schedule has a temperature, the weather text has one for at least half of the games and agrees within 3 degrees F for at least 95% of those",
+                    "temp",
+                    TEMPERATURE_IN_WEATHER_TEXT,
+                    "",
+                    0.5,
+                    3,
+                    "3_degrees",
                 ),
                 DataCheck(
                     name="core_snap_join_coverage",
@@ -1835,26 +1725,15 @@ def build_core_validation_checks(
                            AND count(*) FILTER (WHERE built_rest IS DISTINCT FROM listed_rest) > 0.05 * count(*)
                     """,
                 ),
-                DataCheck(
-                    name="core_wind_text_agrees_with_schedule",
-                    severity="error",
-                    description="Where the schedule has a valid wind, the weather text has one for at least 75% of games and agrees within 5 mph for at least 95% of those",
-                    query=f"""
-                        WITH both_sources AS (
-                            SELECT s.wind AS schedule_wind,
-                                   TRY_CAST(regexp_extract(w.weather, '{WIND_IN_WEATHER_TEXT}', 1) AS INTEGER) AS text_wind
-                            FROM read_parquet('{clean_schedules}') s
-                            JOIN (SELECT game_id, min(weather) AS weather FROM read_parquet('{clean_pbp}') GROUP BY game_id) w
-                              USING (game_id)
-                            WHERE s.wind IS NOT NULL AND s.wind BETWEEN 0 AND 55
-                        )
-                        SELECT count(*) AS games_with_schedule_wind, count(text_wind) AS with_text_wind,
-                               count(*) FILTER (WHERE abs(schedule_wind - text_wind) <= 5) AS within_5_mph
-                        FROM both_sources
-                        HAVING count(*) >= 100
-                           AND (count(text_wind) < 0.75 * count(*)
-                                OR count(*) FILTER (WHERE abs(schedule_wind - text_wind) <= 5) < 0.95 * count(text_wind))
-                    """,
+                _weather_check(
+                    "core_wind_text_agrees_with_schedule",
+                    "Where the schedule has a valid wind, the weather text has one for at least 75% of games and agrees within 5 mph for at least 95% of those",
+                    "wind",
+                    WIND_IN_WEATHER_TEXT,
+                    " AND s.wind BETWEEN 0 AND 55",
+                    0.75,
+                    5,
+                    "5_mph",
                 ),
             ]
         )
@@ -2065,33 +1944,55 @@ def build_core_validation_checks(
                     description="In seasons where pbp_participation is published, at least 98% of pass and run plays carry participation fields and derived counts",
                     query=f"""
                         SELECT season, count(*) AS scrimmage_plays,
-                               count(offense_personnel) AS with_off_personnel,
-                               count(defense_personnel) AS with_def_personnel,
-                               count(offense_formation) AS with_off_formation,
-                               count(defenders_in_box) AS with_box,
-                               count(offense_players) AS with_off_players,
-                               count(defense_players) AS with_def_players,
-                               count(offense_rb_count) AS with_off_rb_count,
-                               count(defense_db_count) AS with_def_db_count
+                               {
+                        ", ".join(
+                            f"count({col}) AS {alias}"
+                            for col, alias in (
+                                ("offense_personnel", "with_off_personnel"),
+                                ("defense_personnel", "with_def_personnel"),
+                                ("offense_formation", "with_off_formation"),
+                                ("defenders_in_box", "with_box"),
+                                ("offense_players", "with_off_players"),
+                                ("defense_players", "with_def_players"),
+                                ("offense_rb_count", "with_off_rb_count"),
+                                ("defense_db_count", "with_def_db_count"),
+                            )
+                        )
+                    }
                         FROM read_parquet('{play}', union_by_name=true)
                         WHERE season IN ({participation_seasons_sql})
                           AND play_type IN ('pass', 'run')
                         GROUP BY season
                         HAVING count(*) >= 1000
-                           AND (count(offense_personnel) < 0.98 * count(*)
-                                OR count(defense_personnel) < 0.98 * count(*)
-                                OR count(offense_formation) < 0.98 * count(*)
-                                OR count(defenders_in_box) < 0.98 * count(*)
-                                OR count(offense_players) < 0.98 * count(*)
-                                OR count(defense_players) < 0.98 * count(*)
-                                OR count(offense_rb_count) < 0.98 * count(*)
-                                OR count(defense_db_count) < 0.98 * count(*))
+                           AND ({
+                        _coverage_having(
+                            (
+                                ("offense_personnel", 0.98),
+                                ("defense_personnel", 0.98),
+                                ("offense_formation", 0.98),
+                                ("defenders_in_box", 0.98),
+                                ("offense_players", 0.98),
+                                ("defense_players", 0.98),
+                                ("offense_rb_count", 0.98),
+                                ("defense_db_count", 0.98),
+                            )
+                        )
+                    })
                     """,
                 ),
             ]
         )
 
     if include_clean_cross_checks and any((clean_dir / "ftn_charting").glob("*.parquet")):
+        ftn_cols = (
+            ("ftn_is_play_action", "with_pa"),
+            ("ftn_starting_hash", "with_hash"),
+            ("ftn_qb_location", "with_qb_loc"),
+        )
+        ftn_selects = ",\n                           ".join(
+            f"count(p.{col}) FILTER (WHERE p.play_type IN ({_FTN_CHARTED_PLAY_TYPES})) AS {alias}"
+            for col, alias in ftn_cols
+        )
         checks.append(
             DataCheck(
                 name="core_play_ftn_coverage_since_2023",
@@ -2104,18 +2005,14 @@ def build_core_validation_checks(
                     )
                     SELECT p.season, p.game_id,
                            count(*) FILTER (WHERE p.play_type IN ({_FTN_CHARTED_PLAY_TYPES})) AS eligible_plays,
-                           count(p.ftn_is_play_action) FILTER (WHERE p.play_type IN ({_FTN_CHARTED_PLAY_TYPES})) AS with_pa,
-                           count(p.ftn_starting_hash) FILTER (WHERE p.play_type IN ({_FTN_CHARTED_PLAY_TYPES})) AS with_hash,
-                           count(p.ftn_qb_location) FILTER (WHERE p.play_type IN ({_FTN_CHARTED_PLAY_TYPES})) AS with_qb_loc,
+                           {ftn_selects},
                            count(*) FILTER (WHERE p.play_type = 'pass') AS pass_plays,
                            count(p.ftn_read_thrown) FILTER (WHERE p.play_type = 'pass') AS with_read_thrown
                     FROM read_parquet('{play}', union_by_name=true) p
                     JOIN charted_games cg USING (game_id)
                     WHERE p.season >= 2023
                     GROUP BY p.season, p.game_id
-                    HAVING with_pa != eligible_plays
-                        OR with_hash != eligible_plays
-                        OR with_qb_loc != eligible_plays
+                    HAVING {" OR ".join(f"{alias} != eligible_plays" for _, alias in ftn_cols)}
                         OR with_read_thrown != pass_plays
                 """,
             )
@@ -2158,28 +2055,28 @@ def build_core_validation_checks(
     dk_rules = load_draftkings_rules()
     dk_offense_pg_sql = offense_points_sql(dk_rules, alias="pg")
     o = dk_rules.offense
-    ppr_expected_dk_sql = (
-        f"(CAST(pg.fantasy_points_ppr AS DOUBLE)"
-        f" + (CAST({float(o.passing_yards) - 0.04!r} AS DOUBLE) * CAST(coalesce(pg.passing_yards, 0) AS DOUBLE))"
-        f" + (CAST({float(o.passing_tds) - 4.0!r} AS DOUBLE) * CAST(coalesce(pg.passing_tds, 0) AS DOUBLE))"
-        f" + (CASE WHEN coalesce(pg.passing_yards, 0) >= {o.passing_300_yards_bonus.threshold}"
-        f" THEN CAST({float(o.passing_300_yards_bonus.points)!r} AS DOUBLE) ELSE 0.0 END)"
-        f" + (CAST({float(o.passing_interceptions) + 2.0!r} AS DOUBLE) * CAST(coalesce(pg.passing_interceptions, 0) AS DOUBLE))"
-        f" + (CAST({float(o.rushing_yards) - 0.1!r} AS DOUBLE) * CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE))"
-        f" + (CAST({float(o.rushing_tds) - 6.0!r} AS DOUBLE) * CAST(coalesce(pg.rushing_tds, 0) AS DOUBLE))"
-        f" + (CASE WHEN coalesce(pg.rushing_yards, 0) >= {o.rushing_100_yards_bonus.threshold}"
-        f" THEN CAST({float(o.rushing_100_yards_bonus.points)!r} AS DOUBLE) ELSE 0.0 END)"
-        f" + (CAST({float(o.receiving_yards) - 0.1!r} AS DOUBLE) * CAST(coalesce(pg.receiving_yards, 0) AS DOUBLE))"
-        f" + (CAST({float(o.receiving_tds) - 6.0!r} AS DOUBLE) * CAST(coalesce(pg.receiving_tds, 0) AS DOUBLE))"
-        f" + (CASE WHEN coalesce(pg.receiving_yards, 0) >= {o.receiving_100_yards_bonus.threshold}"
-        f" THEN CAST({float(o.receiving_100_yards_bonus.points)!r} AS DOUBLE) ELSE 0.0 END)"
-        f" + (CAST({float(o.receptions) - 1.0!r} AS DOUBLE) * CAST(coalesce(pg.receptions, 0) AS DOUBLE))"
-        f" + (CAST({float(o.fumbles_lost)!r} AS DOUBLE) * CAST(coalesce(pg.fumbles_lost_total, 0) AS DOUBLE)"
-        f"    + 2.0 * CAST(coalesce(pg.sack_fumbles_lost, 0) + coalesce(pg.rushing_fumbles_lost, 0) + coalesce(pg.receiving_fumbles_lost, 0) AS DOUBLE))"
-        f" + (CAST({float(o.two_point_conversions) - 2.0!r} AS DOUBLE) * CAST(coalesce(pg.passing_2pt_conversions, 0) + coalesce(pg.rushing_2pt_conversions, 0) + coalesce(pg.receiving_2pt_conversions, 0) AS DOUBLE))"
-        f" + (CAST({float(o.return_tds) - 6.0!r} AS DOUBLE) * CAST(coalesce(pg.special_teams_tds, 0) AS DOUBLE))"
-        f" + (CAST({float(o.offensive_fumble_recovery_tds)!r} AS DOUBLE) * CAST(coalesce(pg.offensive_fumble_recovery_tds, 0) AS DOUBLE)))"
-    )
+    ppr_terms = [
+        "CAST(pg.fantasy_points_ppr AS DOUBLE)",
+        _ppr_delta(float(o.passing_yards) - 0.04, "coalesce(pg.passing_yards, 0)"),
+        _ppr_delta(float(o.passing_tds) - 4.0, "coalesce(pg.passing_tds, 0)"),
+        _ppr_bonus("passing_yards", o.passing_300_yards_bonus),
+        _ppr_delta(float(o.passing_interceptions) + 2.0, "coalesce(pg.passing_interceptions, 0)"),
+        _ppr_delta(float(o.rushing_yards) - 0.1, "coalesce(pg.rushing_yards, 0)"),
+        _ppr_delta(float(o.rushing_tds) - 6.0, "coalesce(pg.rushing_tds, 0)"),
+        _ppr_bonus("rushing_yards", o.rushing_100_yards_bonus),
+        _ppr_delta(float(o.receiving_yards) - 0.1, "coalesce(pg.receiving_yards, 0)"),
+        _ppr_delta(float(o.receiving_tds) - 6.0, "coalesce(pg.receiving_tds, 0)"),
+        _ppr_bonus("receiving_yards", o.receiving_100_yards_bonus),
+        _ppr_delta(float(o.receptions) - 1.0, "coalesce(pg.receptions, 0)"),
+        f"({_ppr_delta(float(o.fumbles_lost), 'coalesce(pg.fumbles_lost_total, 0)')} + 2.0 * CAST(coalesce(pg.sack_fumbles_lost, 0) + coalesce(pg.rushing_fumbles_lost, 0) + coalesce(pg.receiving_fumbles_lost, 0) AS DOUBLE))",
+        _ppr_delta(
+            float(o.two_point_conversions) - 2.0,
+            "coalesce(pg.passing_2pt_conversions, 0) + coalesce(pg.rushing_2pt_conversions, 0) + coalesce(pg.receiving_2pt_conversions, 0)",
+        ),
+        _ppr_delta(float(o.return_tds) - 6.0, "coalesce(pg.special_teams_tds, 0)"),
+        _ppr_delta(float(o.offensive_fumble_recovery_tds), "coalesce(pg.offensive_fumble_recovery_tds, 0)"),
+    ]
+    ppr_expected_dk_sql = f"({' + '.join(ppr_terms)})"
     checks.append(
         DataCheck(
             name="dk_offense_reconciles_ppr",

@@ -16,12 +16,12 @@ import urllib.request
 import zlib
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
-from .config import StreamsCatalog
+from .config import StreamsCatalog, ensure_utc
 
 _READ_CHUNK_BYTES = 65536
 _MAX_POOL_PER_HOST = 8
@@ -172,12 +172,6 @@ def _default_utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _ensure_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
-
-
 def truncate_utf8_snippet(data: bytes | str, max_bytes: int) -> str:
     """Truncate text or raw bytes to at most `max_bytes` valid UTF-8 bytes."""
     if max_bytes <= 0:
@@ -217,8 +211,8 @@ def parse_retry_after(header_value: str | None, *, now_utc: datetime, max_second
         target = parsedate_to_datetime(stripped)
     except TypeError, ValueError, OverflowError:
         return None
-    target_utc = _ensure_utc(target)
-    delay = (target_utc - _ensure_utc(now_utc)).total_seconds()
+    target_utc = ensure_utc(target)
+    delay = (target_utc - ensure_utc(now_utc)).total_seconds()
     return max(0.0, min(max_seconds, delay))
 
 
@@ -350,7 +344,7 @@ class InMemoryTransportStateStore:
     def get_source_cooldown_until(self, source_name: str) -> datetime | None:
         with self._lock:
             cooldowns = [
-                _ensure_utc(record.cooldown_until_utc)
+                ensure_utc(record.cooldown_until_utc)
                 for (src, _), record in self._breakers.items()
                 if src == source_name and record.cooldown_until_utc is not None
             ]
@@ -372,9 +366,9 @@ class InMemoryTransportStateStore:
                 state=existing.state if existing is not None else "closed",
                 consecutive_failures=existing.consecutive_failures if existing is not None else 0,
                 open_until_utc=existing.open_until_utc if existing is not None else None,
-                cooldown_until_utc=_ensure_utc(cooldown_until_utc),
+                cooldown_until_utc=ensure_utc(cooldown_until_utc),
                 last_error=last_error,
-                updated_at_utc=_ensure_utc(updated_at_utc),
+                updated_at_utc=ensure_utc(updated_at_utc),
             )
 
     def get_circuit_breaker(self, source_name: str, endpoint_name: str) -> CircuitBreakerState | None:
@@ -589,14 +583,14 @@ class HttpTransport:
         return self._state_store
 
     def _now_utc(self) -> datetime:
-        return _ensure_utc(self._utc_clock())
+        return ensure_utc(self._utc_clock())
 
     def _begin_circuit_check(
         self, source_name: str, endpoint_name: str, now_utc: datetime
     ) -> tuple[bool, CircuitBreakerState | None]:
         cooldown_until = self._state_store.get_source_cooldown_until(source_name)
         if cooldown_until is not None:
-            cooldown_utc = _ensure_utc(cooldown_until)
+            cooldown_utc = ensure_utc(cooldown_until)
             if now_utc < cooldown_utc:
                 raise TransportError(
                     f"source {source_name!r} is in Cloudflare 403 cooldown until {cooldown_utc.isoformat()}",
@@ -615,7 +609,7 @@ class HttpTransport:
             if (
                 breaker.state == "open"
                 and breaker.open_until_utc is not None
-                and now_utc < _ensure_utc(breaker.open_until_utc)
+                and now_utc < ensure_utc(breaker.open_until_utc)
             ):
                 raise TransportError(
                     f"circuit breaker open for {source_name}.{endpoint_name} until {breaker.open_until_utc.isoformat()}",
@@ -633,16 +627,7 @@ class HttpTransport:
                     )
                 self._half_open_in_flight.add(probe_key)
             if breaker.state == "open":
-                breaker = CircuitBreakerState(
-                    source_name=source_name,
-                    endpoint_name=endpoint_name,
-                    state="half_open",
-                    consecutive_failures=breaker.consecutive_failures,
-                    open_until_utc=breaker.open_until_utc,
-                    cooldown_until_utc=breaker.cooldown_until_utc,
-                    last_error=breaker.last_error,
-                    updated_at_utc=now_utc,
-                )
+                breaker = replace(breaker, state="half_open", updated_at_utc=now_utc)
                 self._state_store.upsert_circuit_breaker(breaker)
             return True, breaker
 
@@ -664,13 +649,11 @@ class HttpTransport:
             or breaker.last_error is not None
         ):
             self._state_store.upsert_circuit_breaker(
-                CircuitBreakerState(
-                    source_name=source_name,
-                    endpoint_name=endpoint_name,
+                replace(
+                    breaker,
                     state="closed",
                     consecutive_failures=0,
                     open_until_utc=None,
-                    cooldown_until_utc=breaker.cooldown_until_utc,
                     last_error=None,
                     updated_at_utc=now_utc,
                 )

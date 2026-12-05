@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import io
 import json
 import sqlite3
-import urllib.error
 import urllib.parse
-from datetime import UTC, datetime, timedelta
-from email.message import Message
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from conftest import FakeClock, FakeHttpResponse, json_response, make_http_error
 
 from nfl_lake.bronze.streams.config import load_streams_catalog, load_watchlist_catalog
 from nfl_lake.bronze.streams.runner import (
@@ -36,51 +34,6 @@ from nfl_lake.platform.store import LakeStore
 @pytest.fixture
 def lake(tmp_path: Path) -> LakeStore:
     return LakeStore(tmp_path / "lake")
-
-
-class FakeClock:
-    """Deterministic monotonic/UTC clock with sleep tracking."""
-
-    def __init__(self, start_utc: datetime | None = None, start_mono: float = 1000.0) -> None:
-        self.utc = start_utc or datetime(2026, 12, 4, 15, 0, 0, tzinfo=UTC)
-        self.mono = start_mono
-        self.sleeps: list[float] = []
-
-    def monotonic(self) -> float:
-        return self.mono
-
-    def utc_now(self) -> datetime:
-        return self.utc
-
-    def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.advance(seconds)
-
-    def advance(self, seconds: float) -> None:
-        self.mono += seconds
-        self.utc = self.utc + timedelta(seconds=seconds)
-
-
-class FakeHttpResponse(io.BytesIO):
-    """In-memory HTTP response stream."""
-
-    def __init__(self, body: bytes, *, status: int = 200, headers: dict[str, str] | None = None) -> None:
-        super().__init__(body)
-        self.status = status
-        self.headers = dict(headers or {})
-
-
-def make_http_error(
-    url: str, status: int, body: bytes = b"", headers: dict[str, str] | None = None
-) -> urllib.error.HTTPError:
-    message = Message()
-    for key, value in (headers or {}).items():
-        message[key] = value
-    return urllib.error.HTTPError(url, status, f"HTTP {status}", message, io.BytesIO(body))
-
-
-def json_response(payload: object, *, headers: dict[str, str] | None = None) -> FakeHttpResponse:
-    return FakeHttpResponse(json.dumps(payload).encode("utf-8"), status=200, headers=headers)
 
 
 class RecordedRequest:

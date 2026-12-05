@@ -28,6 +28,10 @@ logger = logging.getLogger("nfl_lake")
 USER_AGENT = "nfl-lake-ingest"
 DOWNLOAD_CHUNK_BYTES = 1 << 20
 ResultT = TypeVar("ResultT")
+_NOT_A_LISTING = (ValueError, LookupError, TypeError, AttributeError)
+
+ReleaseTag = str
+Filename = str
 
 
 class SourceError(RuntimeError):
@@ -42,9 +46,6 @@ class _NotModified(Exception):
     """Raised when a conditional request with `If-None-Match` returns HTTP 304."""
 
 
-_NOT_A_LISTING = (ValueError, LookupError, TypeError, AttributeError)
-
-
 @contextlib.contextmanager
 def _network() -> Iterator[None]:
     """Wrap code that only talks to the network: any OS or HTTP error raised inside is transient.
@@ -56,10 +57,6 @@ def _network() -> Iterator[None]:
         yield
     except (OSError, http.client.HTTPException) as error:
         raise _Transient(str(error) or type(error).__name__) from error
-
-
-ReleaseTag = str
-Filename = str
 
 
 @dataclass(frozen=True)
@@ -89,19 +86,15 @@ class UpstreamSource(Protocol):
 
 
 def _format_rate_limit_reset(reset_epoch: str | None) -> str:
-    if not reset_epoch:
-        return "later"
     try:
-        return datetime.fromtimestamp(int(reset_epoch), UTC).strftime("%H:%M UTC")
+        return datetime.fromtimestamp(int(reset_epoch or ""), UTC).strftime("%H:%M UTC")
     except ValueError, OverflowError, OSError:
         return "later"
 
 
 def _parse_content_length(raw_length: str | None, fallback_bytes: int) -> int:
-    if raw_length is None:
-        return fallback_bytes
     try:
-        parsed_length = int(raw_length)
+        parsed_length = int(raw_length or "")
     except ValueError:
         return fallback_bytes
     return parsed_length if parsed_length > 0 else fallback_bytes
@@ -112,28 +105,28 @@ def _slim_release_payload(release_payload: dict) -> dict:
         "tag_name": release_payload["tag_name"],
         "assets": [
             {
-                "name": asset_payload["name"],
-                "size": int(asset_payload["size"]),
-                "updated_at": asset_payload["updated_at"],
-                "digest": asset_payload.get("digest"),
-                "browser_download_url": asset_payload["browser_download_url"],
+                "name": asset["name"],
+                "size": int(asset["size"]),
+                "updated_at": asset["updated_at"],
+                "digest": asset.get("digest"),
+                "browser_download_url": asset["browser_download_url"],
             }
-            for asset_payload in release_payload.get("assets", [])
+            for asset in release_payload.get("assets", [])
         ],
     }
 
 
 def _parse_release_files(release_tag: str, release_payload: dict) -> dict[str, UpstreamFile]:
     files_by_name: dict[str, UpstreamFile] = {}
-    for asset_payload in release_payload.get("assets", []):
-        raw_digest = asset_payload.get("digest") or ""
-        files_by_name[asset_payload["name"]] = UpstreamFile(
+    for asset in release_payload.get("assets", []):
+        raw_digest = asset.get("digest") or ""
+        files_by_name[asset["name"]] = UpstreamFile(
             release_tag=release_tag,
-            filename=asset_payload["name"],
-            size_bytes=int(asset_payload["size"]),
-            upstream_updated_at=asset_payload["updated_at"],
+            filename=asset["name"],
+            size_bytes=int(asset["size"]),
+            upstream_updated_at=asset["updated_at"],
             sha256=raw_digest.split(":", 1)[1] if raw_digest.startswith("sha256:") else None,
-            download_url=asset_payload["browser_download_url"],
+            download_url=asset["browser_download_url"],
         )
     return files_by_name
 
@@ -171,7 +164,6 @@ class GitHubReleasesSource:
         return headers
 
     def _load_listing_cache(self) -> dict[str, dict]:
-        """Release pages by URL, each {"etag": ..., "releases": [...]}."""
         if self.listing_cache_path is None:
             return {}
         try:
@@ -189,7 +181,6 @@ class GitHubReleasesSource:
         return page_url.startswith(f"https://api.github.com/repos/{self.repo}/releases?")
 
     def _save_listing_cache(self, own_pages: dict[str, dict], cached_pages: dict[str, dict]) -> None:
-        """Write this repository's pages, keeping the pages of the other repositories that share the file."""
         if self.listing_cache_path is None or not self.write_cache:
             return
         cache = {url: page for url, page in cached_pages.items() if not self._is_own_page(url)} | own_pages
@@ -265,12 +256,7 @@ class GitHubReleasesSource:
                 cached_page: dict | None = cached_page,
                 cached_etag: str | None = cached_etag,
             ) -> tuple[list[dict], str | None]:
-                logger.debug(
-                    "listing %s page %d (If-None-Match=%s)",
-                    self.repo,
-                    page_number,
-                    cached_etag or "none",
-                )
+                logger.debug("listing %s page %d (If-None-Match=%s)", self.repo, page_number, cached_etag or "none")
                 page_request = urllib.request.Request(page_url, headers=headers)
                 try:
                     with self._open_request(
@@ -311,15 +297,9 @@ class GitHubReleasesSource:
                 release_tag = release_payload["tag_name"]
                 listing.setdefault(release_tag, {}).update(_parse_release_files(release_tag, release_payload))
             if len(release_page) < 100:
-                own_cached_pages = {url: page for url, page in cached_pages.items() if self._is_own_page(url)}
-                if updated_cache != own_cached_pages and updated_cache:
+                own_cached_pages = {url: pg for url, pg in cached_pages.items() if self._is_own_page(url)}
+                if updated_cache and updated_cache != own_cached_pages:
                     self._save_listing_cache(updated_cache, cached_pages)
-                logger.debug(
-                    "listed %s: %d release(s), %d file(s)",
-                    self.repo,
-                    len(listing),
-                    sum(len(files) for files in listing.values()),
-                )
                 return listing
             page += 1
 
@@ -351,14 +331,12 @@ class GitHubReleasesSource:
 
         try:
             return self._retry_transient_errors(operation, download_once)
-        except OSError as error:
+        except (OSError, SourceError) as error:
             with contextlib.suppress(OSError):
                 dest_path.unlink()
+            if isinstance(error, SourceError):
+                raise
             raise SourceError(f"cannot write {dest_path}: {error}") from error
-        except SourceError:
-            with contextlib.suppress(OSError):
-                dest_path.unlink()
-            raise
 
 
 class ReleaseRoutedSource:
@@ -406,21 +384,14 @@ class LocalFolderSource:
             files_by_name = listing.setdefault(release_dir.name, {})
             for file_path in sorted(path for path in release_dir.iterdir() if path.is_file()):
                 file_stat = file_path.stat()
-                upstream_updated_at = format_utc_iso(datetime.fromtimestamp(file_stat.st_mtime, UTC))
                 files_by_name[file_path.name] = UpstreamFile(
                     release_tag=release_dir.name,
                     filename=file_path.name,
                     size_bytes=file_stat.st_size,
-                    upstream_updated_at=upstream_updated_at,
+                    upstream_updated_at=format_utc_iso(datetime.fromtimestamp(file_stat.st_mtime, UTC)),
                     sha256=compute_file_sha256(file_path),
                     download_url=file_path.as_uri(),
                 )
-        logger.debug(
-            "listed %s: %d release(s), %d file(s)",
-            self.root_dir,
-            len(listing),
-            sum(len(files) for files in listing.values()),
-        )
         return listing
 
     def fetch(self, upstream_file: UpstreamFile, dest_path: Path) -> FetchResult:

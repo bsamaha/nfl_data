@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,16 +14,17 @@ from .store import (
     ProjectionsState,
     SnapshotFileEntry,
     SnapshotRecord,
-    _lock_holder_is_running,
+    _lock_file_is_held,
     compute_file_sha256,
     hash_features_code,
     hash_projections_code,
     hash_silver_nfl_code,
     replace_with_retry,
     validate_snapshot_id,
+    write_json_atomic,
 )
 
-_DIR_MOVES: tuple[tuple[str, str], ...] = (
+_LEGACY_LAYOUT_MOVES: tuple[tuple[str, str], ...] = (
     ("raw", "bronze/nflverse/raw"),
     ("clean", "bronze/nflverse/clean"),
     ("set_aside", "bronze/nflverse/set_aside"),
@@ -33,24 +32,8 @@ _DIR_MOVES: tuple[tuple[str, str], ...] = (
     ("features", "gold/features"),
     ("projections", "gold/projections"),
 )
-
-_SNAPSHOT_DIR_MOVES: tuple[tuple[str, str], ...] = (
-    ("raw", "bronze/nflverse/raw"),
-    ("clean", "bronze/nflverse/clean"),
-    ("set_aside", "bronze/nflverse/set_aside"),
-    ("core", "silver/nfl"),
-    ("features", "gold/features"),
-    ("projections", "gold/projections"),
-)
-
-_MEDALLION_CHECK_DIRS: tuple[str, ...] = (
-    "bronze/nflverse",
-    "silver/nfl",
-    "gold/features",
-    "gold/projections",
-)
-
-_BACKUP_DIR_NAMES: tuple[str, ...] = (
+_MEDALLION_CHECK_DIRS = ("bronze/nflverse", "silver/nfl", "gold/features", "gold/projections")
+_BACKUP_DIR_NAMES = (
     "_core_backup",
     "_features_backup",
     "_projections_backup",
@@ -58,24 +41,9 @@ _BACKUP_DIR_NAMES: tuple[str, ...] = (
     "_gold_features_backup",
     "_gold_projections_backup",
 )
+_LEGACY_PREFIXES = tuple(f"{legacy}/" for legacy, _ in _LEGACY_LAYOUT_MOVES)
 
-_LEGACY_PATH_REWRITES: tuple[tuple[str, str], ...] = (
-    ("raw/", "bronze/nflverse/raw/"),
-    ("clean/", "bronze/nflverse/clean/"),
-    ("set_aside/", "bronze/nflverse/set_aside/"),
-    ("core/", "silver/nfl/"),
-    ("features/", "gold/features/"),
-    ("projections/", "gold/projections/"),
-)
-
-_LEGACY_SNAPSHOT_PREFIXES: tuple[str, ...] = (
-    "raw/",
-    "clean/",
-    "set_aside/",
-    "core/",
-    "features/",
-    "projections/",
-)
+type _MigratedState = CoreState | FeaturesState | ProjectionsState
 
 
 @dataclass(frozen=True)
@@ -92,51 +60,24 @@ class MigrationSummary:
 
 
 def _rewrite_prefix(path_value: str, old_prefix: str, new_prefix: str) -> str:
-    if path_value.startswith(old_prefix):
-        return f"{new_prefix}{path_value[len(old_prefix) :]}"
-    return path_value
+    return f"{new_prefix}{path_value[len(old_prefix) :]}" if path_value.startswith(old_prefix) else path_value
 
 
 def _rewrite_legacy_rel_path(rel_path: str) -> str:
-    for old_prefix, new_prefix in _LEGACY_PATH_REWRITES:
+    for legacy, medallion in _LEGACY_LAYOUT_MOVES:
+        old_prefix = f"{legacy}/"
         if rel_path.startswith(old_prefix):
-            return f"{new_prefix}{rel_path[len(old_prefix) :]}"
+            return f"{medallion}/{rel_path[len(old_prefix) :]}"
     return rel_path
 
 
-def _legacy_lock_is_held(lock_file: Path) -> bool:
-    if not lock_file.exists():
-        return False
-    try:
-        lock_info = json.loads(lock_file.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return False
-    except OSError, ValueError:
-        return True
-    if not isinstance(lock_info, dict):
-        return True
-    return _lock_holder_is_running(lock_info)
-
-
-def _write_json_atomic(dest_path: Path, payload: dict) -> None:
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = dest_path.parent / f"{dest_path.name}.tmp"
-    with open(temp_path, "w", encoding="utf-8") as file_handle:
-        file_handle.write(json.dumps(payload, indent=1, sort_keys=True))
-        file_handle.flush()
-        os.fsync(file_handle.fileno())
-    replace_with_retry(temp_path, dest_path)
-
-
 def _check_locks_and_backups(lake: LakeStore) -> None:
-    other_locks = [resource for resource in lake.list_active_lock_resources() if resource != "migrate"]
-    if other_locks:
+    if other_locks := [resource for resource in lake.list_active_lock_resources() if resource != "migrate"]:
         raise LakeLocked(f"cannot migrate while active lake lock(s) exist: {', '.join(other_locks)}")
     legacy_lock = lake.root_dir / ".lake.lock"
-    if _legacy_lock_is_held(legacy_lock):
+    if _lock_file_is_held(legacy_lock):
         raise LakeLocked(f"cannot migrate while legacy lock {legacy_lock} is held")
-    existing_backups = [name for name in _BACKUP_DIR_NAMES if (lake.root_dir / name).exists()]
-    if existing_backups:
+    if existing_backups := [name for name in _BACKUP_DIR_NAMES if (lake.root_dir / name).exists()]:
         raise ValueError(
             f"cannot migrate while interrupted publish backup directory exists: {', '.join(existing_backups)}"
         )
@@ -146,202 +87,140 @@ def _rewrite_ingest_manifest_payload(ingest_manifest: dict[str, dict]) -> dict[s
     rewritten: dict[str, dict] = {}
     for file_id, entry in ingest_manifest.items():
         updated = dict(entry)
-        raw_path = updated.get("raw_path")
-        if isinstance(raw_path, str):
+        if isinstance(raw_path := updated.get("raw_path"), str):
             updated["raw_path"] = _rewrite_prefix(raw_path, "raw/", "bronze/nflverse/raw/")
         rewritten[file_id] = updated
     return rewritten
 
 
-def _rewrite_core_state(core_state: CoreState, *, update_code_hash: bool) -> CoreState:
-    return CoreState(
-        run_id=core_state.run_id,
-        built_at=core_state.built_at,
-        clean_inputs={
-            _rewrite_prefix(rel_path, "clean/", "bronze/nflverse/clean/"): digest
-            for rel_path, digest in core_state.clean_inputs.items()
-        },
-        tables={
-            table_name: CoreTableRecord(
-                rows=table_record.rows,
-                files={
-                    _rewrite_prefix(rel_path, "core/", "silver/nfl/"): digest
-                    for rel_path, digest in table_record.files.items()
-                },
-            )
-            for table_name, table_record in core_state.tables.items()
-        },
-        code_sha256=hash_silver_nfl_code() if update_code_hash else core_state.code_sha256,
-    )
+def _rewrite_layer_state[StateT: _MigratedState](
+    state: StateT,
+    input_field: str,
+    old_input_prefix: str,
+    new_input_prefix: str,
+    old_table_prefix: str,
+    new_table_prefix: str,
+    code_hash: str | None,
+) -> StateT:
+    rewritten_inputs = {
+        _rewrite_prefix(rel_path, old_input_prefix, new_input_prefix): digest
+        for rel_path, digest in getattr(state, input_field).items()
+    }
+    rewritten_tables = {
+        table_name: CoreTableRecord(
+            rows=table_record.rows,
+            files={
+                _rewrite_prefix(rel_path, old_table_prefix, new_table_prefix): digest
+                for rel_path, digest in table_record.files.items()
+            },
+        )
+        for table_name, table_record in state.tables.items()
+    }
+    updates: dict[str, object] = {input_field: rewritten_inputs, "tables": rewritten_tables}
+    if code_hash is not None:
+        updates["code_sha256"] = code_hash
+    return state.model_copy(update=updates)
 
 
-def _rewrite_features_state(features_state: FeaturesState, *, update_code_hash: bool) -> FeaturesState:
-    return FeaturesState(
-        run_id=features_state.run_id,
-        built_at=features_state.built_at,
-        core_run_id=features_state.core_run_id,
-        core_inputs={
-            _rewrite_prefix(rel_path, "core/", "silver/nfl/"): digest
-            for rel_path, digest in features_state.core_inputs.items()
-        },
-        draftkings_sha256=features_state.draftkings_sha256,
-        tables={
-            table_name: CoreTableRecord(
-                rows=table_record.rows,
-                files={
-                    _rewrite_prefix(rel_path, "features/", "gold/features/"): digest
-                    for rel_path, digest in table_record.files.items()
-                },
-            )
-            for table_name, table_record in features_state.tables.items()
-        },
-        code_sha256=hash_features_code() if update_code_hash else features_state.code_sha256,
-        duckdb_version=features_state.duckdb_version,
-    )
-
-
-def _rewrite_projections_state(projections_state: ProjectionsState, *, update_code_hash: bool) -> ProjectionsState:
-    return ProjectionsState(
-        run_id=projections_state.run_id,
-        built_at=projections_state.built_at,
-        features_run_id=projections_state.features_run_id,
-        features_inputs={
-            _rewrite_prefix(rel_path, "features/", "gold/features/"): digest
-            for rel_path, digest in projections_state.features_inputs.items()
-        },
-        draftkings_sha256=projections_state.draftkings_sha256,
-        model_id=projections_state.model_id,
-        projection_run_id=projections_state.projection_run_id,
-        tables={
-            table_name: CoreTableRecord(
-                rows=table_record.rows,
-                files={
-                    _rewrite_prefix(rel_path, "projections/", "gold/projections/"): digest
-                    for rel_path, digest in table_record.files.items()
-                },
-            )
-            for table_name, table_record in projections_state.tables.items()
-        },
-        code_sha256=hash_projections_code() if update_code_hash else projections_state.code_sha256,
-        numpy_version=projections_state.numpy_version,
-    )
+_STATE_LAYER_SPECS = (
+    (
+        "core_state.json",
+        "load_core_state",
+        "save_core_state",
+        "clean_inputs",
+        "clean/",
+        "bronze/nflverse/clean/",
+        "core/",
+        "silver/nfl/",
+        hash_silver_nfl_code,
+    ),
+    (
+        "features_state.json",
+        "load_features_state",
+        "save_features_state",
+        "core_inputs",
+        "core/",
+        "silver/nfl/",
+        "features/",
+        "gold/features/",
+        hash_features_code,
+    ),
+    (
+        "projections_state.json",
+        "load_projections_state",
+        "save_projections_state",
+        "features_inputs",
+        "features/",
+        "gold/features/",
+        "projections/",
+        "gold/projections/",
+        hash_projections_code,
+    ),
+)
 
 
 def _manifest_has_legacy_paths(lake: LakeStore) -> list[str]:
     found: list[str] = []
-    if (lake.manifest_dir / "ingest_manifest.json").is_file():
-        ingest_manifest = lake.load_ingest_manifest()
-        if any(
-            isinstance(entry.get("raw_path"), str) and entry["raw_path"].startswith("raw/")
-            for entry in ingest_manifest.values()
+    if (lake.manifest_dir / "ingest_manifest.json").is_file() and any(
+        isinstance(entry.get("raw_path"), str) and entry["raw_path"].startswith("raw/")
+        for entry in lake.load_ingest_manifest().values()
+    ):
+        found.append("ingest_manifest.json")
+    for filename, load_attr, _, input_field, old_in, _, old_tbl, _, _ in _STATE_LAYER_SPECS:
+        state = getattr(lake, load_attr)()
+        if state is not None and (
+            any(key.startswith(old_in) for key in getattr(state, input_field))
+            or any(key.startswith(old_tbl) for table in state.tables.values() for key in table.files)
         ):
-            found.append("ingest_manifest.json")
-    core_state = lake.load_core_state()
-    if core_state is not None and (
-        any(key.startswith("clean/") for key in core_state.clean_inputs)
-        or any(key.startswith("core/") for table in core_state.tables.values() for key in table.files)
-    ):
-        found.append("core_state.json")
-    features_state = lake.load_features_state()
-    if features_state is not None and (
-        any(key.startswith("core/") for key in features_state.core_inputs)
-        or any(key.startswith("features/") for table in features_state.tables.values() for key in table.files)
-    ):
-        found.append("features_state.json")
-    projections_state = lake.load_projections_state()
-    if projections_state is not None and (
-        any(key.startswith("features/") for key in projections_state.features_inputs)
-        or any(key.startswith("projections/") for table in projections_state.tables.values() for key in table.files)
-    ):
-        found.append("projections_state.json")
+            found.append(filename)
     return found
 
 
-def _validate_legacy_lake_layers(
-    lake: LakeStore,
-) -> tuple[
-    dict[str, dict] | None,
-    CoreState | None,
-    FeaturesState | None,
-    ProjectionsState | None,
-]:
+def _verify_file_checksum(root_dir: Path, rel_path: str, expected_sha256: str | None, manifest_label: str) -> None:
+    file_path = root_dir / rel_path
+    if not file_path.is_file():
+        raise ValueError(f"pre-flight validation failed: missing {rel_path} recorded in {manifest_label}")
+    if expected_sha256 and compute_file_sha256(file_path) != expected_sha256:
+        raise ValueError(f"pre-flight validation failed: {rel_path} checksum does not match {manifest_label}")
+
+
+def _validate_legacy_lake_layers(lake: LakeStore) -> tuple[dict[str, dict] | None, list[tuple[tuple, _MigratedState]]]:
     ingest_manifest: dict[str, dict] | None = None
     if (lake.manifest_dir / "ingest_manifest.json").is_file():
         ingest_manifest = lake.load_ingest_manifest()
         for entry in ingest_manifest.values():
-            clean_rel = f"clean/{entry['dataset']}/{entry['filename']}"
-            clean_path = lake.root_dir / clean_rel
-            if not clean_path.is_file():
-                raise ValueError(
-                    f"pre-flight validation failed: missing {clean_rel} recorded in manifest/ingest_manifest.json"
-                )
-            expected_clean_sha = entry.get("clean_sha256")
-            if expected_clean_sha and compute_file_sha256(clean_path) != expected_clean_sha:
-                raise ValueError(
-                    f"pre-flight validation failed: {clean_rel} checksum does not match manifest/ingest_manifest.json"
-                )
+            _verify_file_checksum(
+                lake.root_dir,
+                f"clean/{entry['dataset']}/{entry['filename']}",
+                entry.get("clean_sha256"),
+                "manifest/ingest_manifest.json",
+            )
             if entry.get("set_aside_rows") or entry.get("set_aside_sha256"):
-                set_aside_rel = f"set_aside/{entry['dataset']}/{entry['filename']}"
-                set_aside_path = lake.root_dir / set_aside_rel
-                if not set_aside_path.is_file():
-                    raise ValueError(
-                        f"pre-flight validation failed: missing {set_aside_rel} recorded in manifest/ingest_manifest.json"
-                    )
-                expected_sa_sha = entry.get("set_aside_sha256")
-                if expected_sa_sha and compute_file_sha256(set_aside_path) != expected_sa_sha:
-                    raise ValueError(
-                        f"pre-flight validation failed: {set_aside_rel} checksum does not match manifest/ingest_manifest.json"
-                    )
+                _verify_file_checksum(
+                    lake.root_dir,
+                    f"set_aside/{entry['dataset']}/{entry['filename']}",
+                    entry.get("set_aside_sha256"),
+                    "manifest/ingest_manifest.json",
+                )
 
-    core_state = lake.load_core_state()
-    if core_state is not None:
-        for table_name, table_record in sorted(core_state.tables.items()):
-            for rel_path, expected_sha256 in sorted(table_record.files.items()):
-                file_path = lake.root_dir / rel_path
-                if not file_path.is_file():
-                    raise ValueError(
-                        f"pre-flight validation failed: missing {rel_path} recorded in manifest/core_state.json ({table_name})"
-                    )
-                if compute_file_sha256(file_path) != expected_sha256:
-                    raise ValueError(
-                        f"pre-flight validation failed: {rel_path} checksum does not match manifest/core_state.json"
-                    )
-
-    features_state = lake.load_features_state()
-    if features_state is not None:
-        for table_name, table_record in sorted(features_state.tables.items()):
-            for rel_path, expected_sha256 in sorted(table_record.files.items()):
-                file_path = lake.root_dir / rel_path
-                if not file_path.is_file():
-                    raise ValueError(
-                        f"pre-flight validation failed: missing {rel_path} recorded in manifest/features_state.json ({table_name})"
-                    )
-                if compute_file_sha256(file_path) != expected_sha256:
-                    raise ValueError(
-                        f"pre-flight validation failed: {rel_path} checksum does not match manifest/features_state.json"
-                    )
-
-    projections_state = lake.load_projections_state()
-    if projections_state is not None:
-        for table_name, table_record in sorted(projections_state.tables.items()):
-            for rel_path, expected_sha256 in sorted(table_record.files.items()):
-                file_path = lake.root_dir / rel_path
-                if not file_path.is_file():
-                    raise ValueError(
-                        f"pre-flight validation failed: missing {rel_path} recorded in manifest/projections_state.json ({table_name})"
-                    )
-                if compute_file_sha256(file_path) != expected_sha256:
-                    raise ValueError(
-                        f"pre-flight validation failed: {rel_path} checksum does not match manifest/projections_state.json"
-                    )
-
-    return ingest_manifest, core_state, features_state, projections_state
-
-
-def _snapshot_needs_migration(snap_dir: Path, record: SnapshotRecord) -> bool:
-    if any(entry.relative_path.startswith(_LEGACY_SNAPSHOT_PREFIXES) for entry in record.files):
-        return True
-    return any((snap_dir / legacy).exists() for legacy, _ in _SNAPSHOT_DIR_MOVES)
+    loaded_states: list[tuple[tuple, _MigratedState]] = []
+    for spec in _STATE_LAYER_SPECS:
+        filename, load_attr = spec[0], spec[1]
+        state = getattr(lake, load_attr)()
+        if state is not None:
+            for table_name, table_record in sorted(state.tables.items()):
+                for rel_path, expected_sha256 in sorted(table_record.files.items()):
+                    file_path = lake.root_dir / rel_path
+                    if not file_path.is_file():
+                        raise ValueError(
+                            f"pre-flight validation failed: missing {rel_path} recorded in manifest/{filename} ({table_name})"
+                        )
+                    if compute_file_sha256(file_path) != expected_sha256:
+                        raise ValueError(
+                            f"pre-flight validation failed: {rel_path} checksum does not match manifest/{filename}"
+                        )
+            loaded_states.append((spec, state))
+    return ingest_manifest, loaded_states
 
 
 def _find_and_validate_legacy_snapshots(lake: LakeStore) -> list[tuple[Path, SnapshotRecord]]:
@@ -360,18 +239,18 @@ def _find_and_validate_legacy_snapshots(lake: LakeStore) -> list[tuple[Path, Sna
             record = SnapshotRecord.model_validate_json(manifest_path.read_text(encoding="utf-8"))
         except OSError, ValueError:
             continue
-        if record.snapshot_id != child.name:
-            continue
-        if not _snapshot_needs_migration(child, record):
+        if record.snapshot_id != child.name or not (
+            any(entry.relative_path.startswith(_LEGACY_PREFIXES) for entry in record.files)
+            or any((child / legacy).exists() for legacy, _ in _LEGACY_LAYOUT_MOVES)
+        ):
             continue
 
-        for legacy_rel, medallion_rel in _SNAPSHOT_DIR_MOVES:
+        for legacy_rel, medallion_rel in _LEGACY_LAYOUT_MOVES:
             if (child / legacy_rel).exists() and (child / medallion_rel).exists():
                 raise ValueError(
                     f"snapshot {child.name!r} has conflicting legacy and medallion directories: "
                     f"{legacy_rel} and {medallion_rel}"
                 )
-
         if record.file_count != len(record.files):
             raise ValueError(f"snapshot {child.name!r} failed pre-flight validation: file_count mismatch")
         if record.total_bytes != sum(entry.size_bytes for entry in record.files):
@@ -389,12 +268,11 @@ def _find_and_validate_legacy_snapshots(lake: LakeStore) -> list[tuple[Path, Sna
                     f"snapshot {child.name!r} failed pre-flight validation: checksum mismatch for {entry.relative_path}"
                 )
         legacy_snapshots.append((child, record))
-
     return legacy_snapshots
 
 
 def _migrate_one_snapshot(snap_dir: Path, record: SnapshotRecord) -> None:
-    for legacy_rel, medallion_rel in _SNAPSHOT_DIR_MOVES:
+    for legacy_rel, medallion_rel in _LEGACY_LAYOUT_MOVES:
         src = snap_dir / legacy_rel
         if src.exists():
             dst = snap_dir / medallion_rel
@@ -403,26 +281,16 @@ def _migrate_one_snapshot(snap_dir: Path, record: SnapshotRecord) -> None:
 
     snap_store = LakeStore(snap_dir)
     if (snap_store.manifest_dir / "ingest_manifest.json").is_file():
-        rewritten_ingest = _rewrite_ingest_manifest_payload(snap_store.load_ingest_manifest())
-        _write_json_atomic(snap_store.manifest_dir / "ingest_manifest.json", rewritten_ingest)
-
-    if (snap_store.manifest_dir / "core_state.json").is_file():
-        snap_core = snap_store.load_core_state()
-        if snap_core is not None:
-            rewritten_core = _rewrite_core_state(snap_core, update_code_hash=False)
-            _write_json_atomic(snap_store.manifest_dir / "core_state.json", rewritten_core.model_dump())
-
-    if (snap_store.manifest_dir / "features_state.json").is_file():
-        snap_features = snap_store.load_features_state()
-        if snap_features is not None:
-            rewritten_features = _rewrite_features_state(snap_features, update_code_hash=False)
-            _write_json_atomic(snap_store.manifest_dir / "features_state.json", rewritten_features.model_dump())
-
-    if (snap_store.manifest_dir / "projections_state.json").is_file():
-        snap_projections = snap_store.load_projections_state()
-        if snap_projections is not None:
-            rewritten_projections = _rewrite_projections_state(snap_projections, update_code_hash=False)
-            _write_json_atomic(snap_store.manifest_dir / "projections_state.json", rewritten_projections.model_dump())
+        write_json_atomic(
+            snap_store.manifest_dir / "ingest_manifest.json",
+            _rewrite_ingest_manifest_payload(snap_store.load_ingest_manifest()),
+        )
+    for filename, load_attr, _, input_field, old_in, new_in, old_tbl, new_tbl, _ in _STATE_LAYER_SPECS:
+        if (snap_store.manifest_dir / filename).is_file():
+            state = getattr(snap_store, load_attr)()
+            if state is not None:
+                rewritten = _rewrite_layer_state(state, input_field, old_in, new_in, old_tbl, new_tbl, None)
+                write_json_atomic(snap_store.manifest_dir / filename, rewritten.model_dump())
 
     updated_entries: list[SnapshotFileEntry] = []
     bronze_clean_checksums: dict[str, str] = {}
@@ -436,57 +304,40 @@ def _migrate_one_snapshot(snap_dir: Path, record: SnapshotRecord) -> None:
         else:
             size_bytes = entry.size_bytes
             sha256 = entry.sha256
-        updated_entries.append(
-            SnapshotFileEntry(
-                relative_path=new_rel,
-                size_bytes=size_bytes,
-                sha256=sha256,
-            )
-        )
+        updated_entries.append(SnapshotFileEntry(relative_path=new_rel, size_bytes=size_bytes, sha256=sha256))
         if new_rel.startswith("bronze/nflverse/clean/"):
             bronze_clean_checksums[new_rel] = sha256
         elif new_rel.startswith("bronze/nflverse/set_aside/"):
             bronze_set_aside_checksums[new_rel] = sha256
 
     updated_entries.sort(key=lambda item: item.relative_path)
-    updated_record = SnapshotRecord(
-        snapshot_id=record.snapshot_id,
-        created_at=record.created_at,
-        snapshot_format="legacy_full",
-        core_run_id=record.core_run_id,
-        core_built_at=record.core_built_at,
-        features_run_id=record.features_run_id,
-        features_built_at=record.features_built_at,
-        projections_run_id=record.projections_run_id,
-        projections_built_at=record.projections_built_at,
-        code_sha256=record.code_sha256,
-        features_code_sha256=record.features_code_sha256,
-        projections_code_sha256=record.projections_code_sha256,
-        bronze_clean_checksums=bronze_clean_checksums or dict(record.bronze_clean_checksums),
-        bronze_set_aside_checksums=bronze_set_aside_checksums or dict(record.bronze_set_aside_checksums),
-        bronze_market_watermarks=dict(record.bronze_market_watermarks),
-        note=record.note,
-        file_count=len(updated_entries),
-        total_bytes=sum(item.size_bytes for item in updated_entries),
-        files=updated_entries,
+    updated_record = record.model_copy(
+        update={
+            "snapshot_format": "legacy_full",
+            "bronze_clean_checksums": bronze_clean_checksums or dict(record.bronze_clean_checksums),
+            "bronze_set_aside_checksums": bronze_set_aside_checksums or dict(record.bronze_set_aside_checksums),
+            "bronze_market_watermarks": dict(record.bronze_market_watermarks),
+            "file_count": len(updated_entries),
+            "total_bytes": sum(item.size_bytes for item in updated_entries),
+            "files": updated_entries,
+        }
     )
-    _write_json_atomic(snap_dir / "snapshot.json", updated_record.model_dump())
+    write_json_atomic(snap_dir / "snapshot.json", updated_record.model_dump())
 
 
 def _execute_migration(lake: LakeStore, *, dry_run: bool) -> MigrationSummary:
     _check_locks_and_backups(lake)
 
-    pair_conflicts = [
+    if pair_conflicts := [
         f"{legacy} -> {medallion}"
-        for legacy, medallion in _DIR_MOVES
+        for legacy, medallion in _LEGACY_LAYOUT_MOVES
         if (lake.root_dir / legacy).exists() and (lake.root_dir / medallion).exists()
-    ]
-    if pair_conflicts:
+    ]:
         raise ValueError(
             f"partial/conflicting lake state: both legacy and medallion directories exist for {', '.join(pair_conflicts)}"
         )
 
-    legacy_present = [legacy for legacy, _ in _DIR_MOVES if (lake.root_dir / legacy).exists()]
+    legacy_present = [legacy for legacy, _ in _LEGACY_LAYOUT_MOVES if (lake.root_dir / legacy).exists()]
     medallion_present = [rel for rel in _MEDALLION_CHECK_DIRS if (lake.root_dir / rel).exists()]
     if legacy_present and medallion_present:
         raise ValueError(
@@ -497,21 +348,10 @@ def _execute_migration(lake: LakeStore, *, dry_run: bool) -> MigrationSummary:
     legacy_snapshots = _find_and_validate_legacy_snapshots(lake)
 
     if not legacy_present:
-        legacy_manifests = _manifest_has_legacy_paths(lake)
-        if legacy_manifests:
+        if legacy_manifests := _manifest_has_legacy_paths(lake):
             raise ValueError(
                 "inconsistent lake state: manifest file(s) contain legacy paths without legacy directories "
                 f"({', '.join(legacy_manifests)})"
-            )
-        if not legacy_snapshots:
-            return MigrationSummary(
-                root_dir=str(lake.root_dir),
-                dry_run=dry_run,
-                already_migrated=True,
-                moved_directories=(),
-                created_directories=(),
-                rewritten_manifests=(),
-                migrated_snapshots=(),
             )
         if not dry_run:
             for snap_dir, record in legacy_snapshots:
@@ -519,50 +359,41 @@ def _execute_migration(lake: LakeStore, *, dry_run: bool) -> MigrationSummary:
         return MigrationSummary(
             root_dir=str(lake.root_dir),
             dry_run=dry_run,
-            already_migrated=False,
+            already_migrated=not legacy_snapshots,
             moved_directories=(),
             created_directories=(),
             rewritten_manifests=(),
             migrated_snapshots=tuple(record.snapshot_id for _, record in legacy_snapshots),
         )
 
-    ingest_manifest, core_state, features_state, projections_state = _validate_legacy_lake_layers(lake)
-
-    planned_moves = tuple((legacy, medallion) for legacy, medallion in _DIR_MOVES if (lake.root_dir / legacy).exists())
+    ingest_manifest, loaded_states = _validate_legacy_lake_layers(lake)
+    planned_moves = tuple(
+        (legacy, medallion) for legacy, medallion in _LEGACY_LAYOUT_MOVES if (lake.root_dir / legacy).exists()
+    )
     planned_creations = tuple(
         lake.relative_posix_path(path)
         for path in (lake.markets_spool_dir, lake.silver_markets_dir)
         if not path.exists()
     )
-    planned_manifests: list[str] = []
-    if ingest_manifest is not None:
-        planned_manifests.append("ingest_manifest.json")
-    if core_state is not None:
-        planned_manifests.append("core_state.json")
-    if features_state is not None:
-        planned_manifests.append("features_state.json")
-    if projections_state is not None:
-        planned_manifests.append("projections_state.json")
+    planned_manifests = [
+        *(["ingest_manifest.json"] if ingest_manifest is not None else []),
+        *(spec[0] for spec, _ in loaded_states),
+    ]
 
     if not dry_run:
         for legacy_rel, medallion_rel in planned_moves:
-            src = lake.root_dir / legacy_rel
             dst = lake.root_dir / medallion_rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            replace_with_retry(src, dst)
-
+            replace_with_retry(lake.root_dir / legacy_rel, dst)
         lake.markets_spool_dir.mkdir(parents=True, exist_ok=True)
         lake.silver_markets_dir.mkdir(parents=True, exist_ok=True)
-
         if ingest_manifest is not None:
             lake.save_ingest_manifest(_rewrite_ingest_manifest_payload(ingest_manifest))
-        if core_state is not None:
-            lake.save_core_state(_rewrite_core_state(core_state, update_code_hash=True))
-        if features_state is not None:
-            lake.save_features_state(_rewrite_features_state(features_state, update_code_hash=True))
-        if projections_state is not None:
-            lake.save_projections_state(_rewrite_projections_state(projections_state, update_code_hash=True))
-
+        for spec, state in loaded_states:
+            _, _, save_attr, input_field, old_in, new_in, old_tbl, new_tbl, hash_fn = spec
+            getattr(lake, save_attr)(
+                _rewrite_layer_state(state, input_field, old_in, new_in, old_tbl, new_tbl, hash_fn())
+            )
         for snap_dir, record in legacy_snapshots:
             _migrate_one_snapshot(snap_dir, record)
 

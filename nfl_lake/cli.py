@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import duckdb
 import yaml
@@ -288,20 +288,25 @@ def _handle_cli_errors() -> Iterator[None]:
         _exit_with_errors([str(message)])
 
 
-def _print_update_summary(summary, lake: LakeStore, *, failed: bool = False) -> None:
+def _print_dry_run_update(summary) -> None:
     fetched_megabytes = summary.bytes_fetched / 1e6
+    print(
+        f"dry run: {summary.target_file_count} files in {summary.dataset_count} datasets; "
+        f"would fetch {len(summary.fetched_file_ids)} ({fetched_megabytes:.1f} MB) "
+        f"and publish {len(summary.published_file_ids)}"
+    )
+    for file_id in summary.fetched_file_ids:
+        print(f"  fetch {file_id}")
+
+
+def _print_update_summary(summary, lake: LakeStore, *, failed: bool = False) -> None:
     if summary.dry_run:
         if summary.target_file_count or not summary.plan_errors:
-            print(
-                f"dry run: {summary.target_file_count} files in {summary.dataset_count} datasets; "
-                f"would fetch {len(summary.fetched_file_ids)} ({fetched_megabytes:.1f} MB) "
-                f"and publish {len(summary.published_file_ids)}"
-            )
-            for file_id in summary.fetched_file_ids:
-                print(f"  fetch {file_id}")
+            _print_dry_run_update(summary)
         if summary.plan_errors:
             _exit_with_errors(summary.plan_errors)
         return
+    fetched_megabytes = summary.bytes_fetched / 1e6
     print(f"{summary.run_id}: {'failed' if failed else 'ok'}")
     print(
         f"  {summary.target_file_count} files in {summary.dataset_count} datasets: "
@@ -309,21 +314,16 @@ def _print_update_summary(summary, lake: LakeStore, *, failed: bool = False) -> 
         f"published {len(summary.published_file_ids)}, refreshed {summary.refreshed_file_count}, "
         f"skipped {summary.skipped_file_count}"
     )
-    if summary.set_aside_rows_by_file:
-        print(
-            f"  rows set aside for a null key: {sum(summary.set_aside_rows_by_file.values())} "
-            f"in {len(summary.set_aside_rows_by_file)} file(s), see {lake.set_aside_dir}"
-        )
-    if summary.dropped_duplicate_rows_by_file:
-        print(
-            f"  exact duplicate rows dropped: {sum(summary.dropped_duplicate_rows_by_file.values())} row(s) "
-            f"in {len(summary.dropped_duplicate_rows_by_file)} file(s)"
-        )
-    if summary.resolved_key_conflicts_by_file:
-        print(
-            f"  repeated keys resolved: {sum(summary.resolved_key_conflicts_by_file.values())} row(s) "
-            f"in {len(summary.resolved_key_conflicts_by_file)} file(s)"
-        )
+    for attr, label, suffix in (
+        ("set_aside_rows_by_file", "rows set aside for a null key", f", see {lake.set_aside_dir}"),
+        ("dropped_duplicate_rows_by_file", "exact duplicate rows dropped", ""),
+        ("resolved_key_conflicts_by_file", "repeated keys resolved", ""),
+    ):
+        counts_by_file = getattr(summary, attr)
+        if counts_by_file:
+            unit = "row(s)" if attr != "set_aside_rows_by_file" else ""
+            unit_part = f" {unit}" if unit else ""
+            print(f"  {label}: {sum(counts_by_file.values())}{unit_part} in {len(counts_by_file)} file(s){suffix}")
     for note in summary.notes:
         print(f"  note: {note}")
 
@@ -351,6 +351,12 @@ def _cmd_bronze_ingest(args: argparse.Namespace) -> None:
     _print_update_summary(summary, lake)
 
 
+def _format_outcome_suffix(cooldown_until_utc, detail: str | None) -> str:
+    cooldown_part = f" cooldown_until={format_utc_iso(cooldown_until_utc)}" if cooldown_until_utc is not None else ""
+    detail_part = f" detail={detail}" if detail else ""
+    return f"{cooldown_part}{detail_part}"
+
+
 def _print_capture_summary(summary: CaptureRunSummary) -> None:
     kickoff = format_utc_iso(summary.nearest_kickoff_utc) if summary.nearest_kickoff_utc is not None else "none"
     print(
@@ -359,27 +365,22 @@ def _print_capture_summary(summary: CaptureRunSummary) -> None:
     )
     for outcome in summary.outcomes:
         jobs = ",".join(outcome.job_names) or "-"
-        cooldown_part = (
-            f" cooldown_until={format_utc_iso(outcome.cooldown_until_utc)}"
-            if outcome.cooldown_until_utc is not None
-            else ""
-        )
-        detail_part = f" detail={outcome.detail}" if outcome.detail else ""
+        suffix = _format_outcome_suffix(outcome.cooldown_until_utc, outcome.detail)
         print(
             f"  {outcome.source_name}: status={outcome.capture_status} jobs={jobs} "
             f"completeness={outcome.completeness_status} req={outcome.request_count} ok={outcome.ok_count} "
             f"304={outcome.not_modified_count} err={outcome.error_count} wire_bytes={outcome.total_wire_bytes} "
-            f"items={outcome.item_count} drift={outcome.drift_count}{cooldown_part}{detail_part}"
+            f"items={outcome.item_count} drift={outcome.drift_count}{suffix}"
         )
 
 
-def _exit_on_capture_errors(summary: CaptureRunSummary, prefix: str) -> None:
-    if summary.has_errors:
+def _exit_on_stream_errors(has_errors: bool, outcomes: Sequence[Any], status_attr: str, prefix: str) -> None:
+    if has_errors:
         _exit_with_errors(
             [
-                f"{prefix} {outcome.source_name}: {outcome.detail or outcome.capture_status}"
-                for outcome in summary.outcomes
-                if outcome.capture_status == "error" or outcome.error_count > 0
+                f"{prefix} {outcome.source_name}: {outcome.detail or getattr(outcome, status_attr)}"
+                for outcome in outcomes
+                if getattr(outcome, status_attr) == "error" or outcome.error_count > 0
             ]
         )
 
@@ -395,7 +396,7 @@ def _cmd_bronze_capture(args: argparse.Namespace) -> None:
         watchlist_path=args.watchlist,
     )
     _print_capture_summary(summary)
-    _exit_on_capture_errors(summary, "bronze capture")
+    _exit_on_stream_errors(summary.has_errors, summary.outcomes, "capture_status", "bronze capture")
 
 
 def _cmd_bronze_compact(args: argparse.Namespace) -> None:
@@ -418,17 +419,12 @@ def _cmd_bronze_compact(args: argparse.Namespace) -> None:
 def _print_backfill_summary(summary: BackfillRunSummary) -> None:
     print(f"{summary.run_id}: backfill")
     for outcome in summary.outcomes:
-        cooldown_part = (
-            f" cooldown_until={format_utc_iso(outcome.cooldown_until_utc)}"
-            if outcome.cooldown_until_utc is not None
-            else ""
-        )
-        detail_part = f" detail={outcome.detail}" if outcome.detail else ""
+        suffix = _format_outcome_suffix(outcome.cooldown_until_utc, outcome.detail)
         print(
             f"  {outcome.source_name}: status={outcome.backfill_status} completeness={outcome.completeness_status} "
             f"req={outcome.request_count} ok={outcome.ok_count} err={outcome.error_count} "
             f"wire_bytes={outcome.total_wire_bytes} rows={outcome.written_backfill_rows} "
-            f"items={outcome.item_count}{cooldown_part}{detail_part}"
+            f"items={outcome.item_count}{suffix}"
         )
 
 
@@ -441,14 +437,7 @@ def _cmd_bronze_backfill(args: argparse.Namespace) -> None:
         watchlist_path=args.watchlist,
     )
     _print_backfill_summary(summary)
-    if summary.has_errors:
-        _exit_with_errors(
-            [
-                f"bronze backfill {outcome.source_name}: {outcome.detail or outcome.backfill_status}"
-                for outcome in summary.outcomes
-                if outcome.backfill_status == "error" or outcome.error_count > 0
-            ]
-        )
+    _exit_on_stream_errors(summary.has_errors, summary.outcomes, "backfill_status", "bronze backfill")
 
 
 def _format_season_list(seasons: list[int]) -> str:
@@ -835,7 +824,9 @@ def _cmd_markets_refresh(args: argparse.Namespace) -> None:
             watchlist_path=args.watchlist,
         )
         _print_capture_summary(capture_summary)
-        _exit_on_capture_errors(capture_summary, "markets refresh capture")
+        _exit_on_stream_errors(
+            capture_summary.has_errors, capture_summary.outcomes, "capture_status", "markets refresh capture"
+        )
         compact_summary = run_compact(lake, include_open_hour=True)
         hours = ",".join(compact_summary.compacted_hours) or "-"
         print(
@@ -884,16 +875,36 @@ def _cmd_sync(args: argparse.Namespace) -> None:
     except SourceError as error:
         update_errors = [str(error)]
 
+    gold_sync_layers = (
+        (
+            "gold/features",
+            "gold build features",
+            "feature",
+            find_features_damage,
+            lake.load_features_state,
+            features_needs_rebuild,
+            build_feature_tables,
+            FeaturesBuildFailed,
+            "_gold_features_backup/",
+            "gold/features: would rebuild if the silver/nfl build changes a file of a Silver NFL table they are built from",
+        ),
+        (
+            "gold/projections",
+            "gold build projections",
+            "projection",
+            find_projections_damage,
+            lake.load_projections_state,
+            projections_needs_rebuild,
+            build_projection_tables,
+            ProjectionsBuildFailed,
+            "_gold_projections_backup/",
+            "gold/projections: would rebuild if the gold/features build changes a feature file they are built from",
+        ),
+    )
+
     if args.dry_run:
         if update_summary is not None:
-            fetched_megabytes = update_summary.bytes_fetched / 1e6
-            print(
-                f"dry run: {update_summary.target_file_count} files in {update_summary.dataset_count} datasets; "
-                f"would fetch {len(update_summary.fetched_file_ids)} ({fetched_megabytes:.1f} MB) "
-                f"and publish {len(update_summary.published_file_ids)}"
-            )
-            for file_id in update_summary.fetched_file_ids:
-                print(f"  fetch {file_id}")
+            _print_dry_run_update(update_summary)
             update_errors.extend(update_summary.plan_errors)
         update_would_publish = update_summary is not None and bool(update_summary.published_file_ids)
         rebuild_reason = silver_nfl_needs_rebuild(lake, after_recovery=True)
@@ -921,44 +932,35 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             print("silver/nfl: up to date once silver build nfl puts back silver/nfl/ from _silver_nfl_backup/")
         else:
             print("silver/nfl: up to date")
-        core_would_rebuild = update_would_publish or (rebuild_reason is not None and core_deferred is None)
-        features_damage = find_features_damage(lake)
-        features_would_rebuild = False
-        if features_damage is not None or lake.load_features_state() is not None:
-            feat_reason = features_needs_rebuild(lake, after_recovery=True)
-            if feat_reason is not None:
-                print(f"gold/features: would rebuild ({feat_reason})")
-                features_would_rebuild = True
-            elif core_would_rebuild:
-                print(
-                    "gold/features: would rebuild if the silver/nfl build changes a file of a Silver NFL table "
-                    "they are built from"
-                )
-                features_would_rebuild = True
-            elif features_damage is not None:
-                print(
-                    "gold/features: up to date once gold build features puts back gold/features/ from "
-                    "_gold_features_backup/"
-                )
-            else:
-                print("gold/features: up to date")
-        projections_damage = find_projections_damage(lake)
-        if projections_damage is not None or lake.load_projections_state() is not None:
-            proj_reason = projections_needs_rebuild(lake, after_recovery=True)
-            if proj_reason is not None:
-                print(f"gold/projections: would rebuild ({proj_reason})")
-            elif features_would_rebuild:
-                print(
-                    "gold/projections: would rebuild if the gold/features build changes a feature file they are "
-                    "built from"
-                )
-            elif projections_damage is not None:
-                print(
-                    "gold/projections: up to date once gold build projections puts back gold/projections/ from "
-                    "_gold_projections_backup/"
-                )
-            else:
-                print("gold/projections: up to date")
+
+        upstream_would_rebuild = update_would_publish or (rebuild_reason is not None and core_deferred is None)
+        for (
+            layer,
+            build_cmd,
+            _label,
+            find_dmg,
+            load_st,
+            needs_reb,
+            _build_fn,
+            _err_cls,
+            backup_name,
+            upstream_msg,
+        ) in gold_sync_layers:
+            damage = find_dmg(lake)
+            layer_would_rebuild = False
+            if damage is not None or load_st() is not None:
+                reason = needs_reb(lake, after_recovery=True)
+                if reason is not None:
+                    print(f"{layer}: would rebuild ({reason})")
+                    layer_would_rebuild = True
+                elif upstream_would_rebuild:
+                    print(upstream_msg)
+                    layer_would_rebuild = True
+                elif damage is not None:
+                    print(f"{layer}: up to date once {build_cmd} puts back {layer}/ from {backup_name}")
+                else:
+                    print(f"{layer}: up to date")
+            upstream_would_rebuild = layer_would_rebuild
         _exit_after_sync(update_errors, core_deferred)
         return
 
@@ -981,34 +983,21 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             _print_build_summary(core_summary, "silver/nfl", "silver/nfl table")
     else:
         print("silver/nfl: up to date")
-    if find_features_damage(lake) is not None or lake.load_features_state() is not None:
-        feat_reason = features_needs_rebuild(lake)
-        if feat_reason is not None:
-            print(f"gold/features: rebuilding ({feat_reason})")
-            try:
-                features_summary = build_feature_tables(lake)
-            except FeaturesBuildFailed as feat_error:
-                _exit_with_errors(
-                    update_errors + feat_error.errors + ["nothing was published; the gold/features layer is unchanged"]
-                )
-            _print_build_summary(features_summary, "gold/features", "feature table")
-        else:
-            print("gold/features: up to date")
-    if find_projections_damage(lake) is not None or lake.load_projections_state() is not None:
-        proj_reason = projections_needs_rebuild(lake)
-        if proj_reason is not None:
-            print(f"gold/projections: rebuilding ({proj_reason})")
-            try:
-                projections_summary = build_projection_tables(lake)
-            except ProjectionsBuildFailed as proj_error:
-                _exit_with_errors(
-                    update_errors
-                    + proj_error.errors
-                    + ["nothing was published; the gold/projections layer is unchanged"]
-                )
-            _print_build_summary(projections_summary, "gold/projections", "projection table")
-        else:
-            print("gold/projections: up to date")
+
+    for layer, _build_cmd, table_label, find_dmg, load_st, needs_reb, build_fn, err_cls, _, _ in gold_sync_layers:
+        if find_dmg(lake) is not None or load_st() is not None:
+            reason = needs_reb(lake)
+            if reason is not None:
+                print(f"{layer}: rebuilding ({reason})")
+                try:
+                    layer_summary = build_fn(lake)
+                except err_cls as layer_error:
+                    _exit_with_errors(
+                        update_errors + layer_error.errors + [f"nothing was published; the {layer} layer is unchanged"]
+                    )
+                _print_build_summary(layer_summary, layer, f"{table_label} table")
+            else:
+                print(f"{layer}: up to date")
     _exit_after_sync(update_errors, core_deferred)
 
 
@@ -1055,33 +1044,45 @@ def _note_derived_layers_skipped(lake: LakeStore) -> None:
 def _cmd_verify(args: argparse.Namespace) -> None:
     catalog = load_catalog(args.catalog)
     lake = _open_lake()
+
+    def _run_full_verify(
+        target: LakeStore, *, check_clean: bool, deep_clean: bool, snapshot: bool, cross_checks: bool
+    ) -> tuple[int, list[str]]:
+        checked = 0
+        errs: list[str] = []
+        if check_clean:
+            verification = verify_lake(catalog, target, args.datasets, deep_clean)
+            errs.extend(verification.errors)
+            checked += verification.checked_file_count
+        if args.datasets is None and not errs:
+            derived_checked, derived_errors = _verify_derived_layers(
+                target, deep=args.deep, snapshot=snapshot, include_clean_cross_checks=cross_checks
+            )
+            checked += derived_checked
+            errs.extend(derived_errors)
+        elif args.datasets is not None:
+            _note_derived_layers_skipped(target)
+        return checked, errs
+
     if args.snapshot is not None:
         snap_verification = lake.verify_snapshot(args.snapshot)
         if snap_verification.errors:
             _exit_with_errors(snap_verification.errors)
         record = snap_verification.record
         target_lake = lake.snapshot_store(args.snapshot)
-        errors: list[str] = []
-        checked_file_count = 0
-        is_legacy_full = target_lake.clean_dir.exists()
-        if is_legacy_full:
-            if (target_lake.manifest_dir / "ingest_manifest.json").exists() or args.datasets is not None:
-                verification = verify_lake(catalog, target_lake, args.datasets, False)
-                errors.extend(verification.errors)
-                checked_file_count += verification.checked_file_count
-            if args.datasets is None and not errors:
-                derived_checked, derived_errors = _verify_derived_layers(
-                    target_lake, deep=args.deep, snapshot=True, include_clean_cross_checks=True
-                )
-                checked_file_count += derived_checked
-                errors.extend(derived_errors)
-            elif args.datasets is not None:
-                _note_derived_layers_skipped(target_lake)
-        elif args.datasets is not None:
-            errors.append(
-                f"snapshot {args.snapshot!r} is a lean snapshot and omits bronze/nflverse/clean; "
-                f"run verify --snapshot {args.snapshot} without --datasets"
+        if target_lake.clean_dir.exists():
+            has_clean = (target_lake.manifest_dir / "ingest_manifest.json").exists() or args.datasets is not None
+            checked_file_count, errors = _run_full_verify(
+                target_lake, check_clean=has_clean, deep_clean=False, snapshot=True, cross_checks=True
             )
+        elif args.datasets is not None:
+            checked_file_count = 0
+            errors = [
+                (
+                    f"snapshot {args.snapshot!r} is a lean snapshot and omits bronze/nflverse/clean; "
+                    f"run verify --snapshot {args.snapshot} without --datasets"
+                )
+            ]
         else:
             core_state = target_lake.load_core_state()
             if (
@@ -1089,31 +1090,26 @@ def _cmd_verify(args: argparse.Namespace) -> None:
                 and record is not None
                 and core_state.clean_inputs != record.bronze_clean_checksums
             ):
-                errors.append(
-                    f"snapshot {args.snapshot!r}: manifest/core_state.json clean_inputs do not match "
-                    "snapshot.json bronze_clean_checksums"
+                checked_file_count = 0
+                errors = [
+                    (
+                        f"snapshot {args.snapshot!r}: manifest/core_state.json clean_inputs do not match "
+                        "snapshot.json bronze_clean_checksums"
+                    )
+                ]
+            else:
+                checked_file_count, errors = _run_full_verify(
+                    target_lake, check_clean=False, deep_clean=False, snapshot=True, cross_checks=False
                 )
-            if not errors:
-                derived_checked, derived_errors = _verify_derived_layers(
-                    target_lake, deep=args.deep, snapshot=True, include_clean_cross_checks=False
-                )
-                checked_file_count += derived_checked
-                errors.extend(derived_errors)
         if errors:
             _exit_with_errors(errors)
         checked_file_count = max(checked_file_count, snap_verification.checked_file_count)
         print(f"verified snapshot {args.snapshot} ({checked_file_count} file(s)): ok")
         return
 
-    verification = verify_lake(catalog, lake, args.datasets, args.deep)
-    errors = list(verification.errors)
-    checked_file_count = verification.checked_file_count
-    if args.datasets is None and not errors:
-        derived_checked, derived_errors = _verify_derived_layers(lake, deep=args.deep, snapshot=False)
-        checked_file_count += derived_checked
-        errors.extend(derived_errors)
-    elif args.datasets is not None:
-        _note_derived_layers_skipped(lake)
+    checked_file_count, errors = _run_full_verify(
+        lake, check_clean=True, deep_clean=args.deep, snapshot=False, cross_checks=True
+    )
     if errors:
         _exit_with_errors(errors)
     print(f"verified {checked_file_count} file(s): ok")
@@ -1243,257 +1239,210 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    def add_group(target, name: str, dest: str, help_text: str):
+        group_parser = target.add_parser(name, help=help_text, allow_abbrev=False)
+        return group_parser.add_subparsers(dest=dest, required=True)
+
     def add_command(
-        target_subparsers: argparse._SubParsersAction,
+        target,
         name: str,
         handler: Callable[[argparse.Namespace], None],
         help_text: str,
         *,
         uses_catalog: bool = False,
+        dry_run_help: str | None = None,
+        stream_catalog: bool = False,
     ) -> argparse.ArgumentParser:
-        command_parser = target_subparsers.add_parser(name, help=help_text, allow_abbrev=False)
-        command_parser.set_defaults(handler=handler)
+        cmd = target.add_parser(name, help=help_text, allow_abbrev=False)
+        cmd.set_defaults(handler=handler)
         if uses_catalog:
-            command_parser.add_argument(
-                "--catalog", default="catalog/datasets.yml", help="Path to the dataset catalog."
+            cmd.add_argument("--catalog", default="catalog/datasets.yml", help="Path to the dataset catalog.")
+        if dry_run_help is not None:
+            cmd.add_argument("--dry-run", action="store_true", help=dry_run_help)
+        if stream_catalog:
+            cmd.add_argument(
+                "--streams-catalog",
+                type=Path,
+                default=None,
+                help="Path to the streams catalog. Default: catalog/streams.yml.",
             )
-        return command_parser
+            cmd.add_argument(
+                "--watchlist",
+                type=Path,
+                default=None,
+                help="Path to the watchlist catalog. Default: catalog/watchlist.yml.",
+            )
+        return cmd
 
-    def add_stream_catalog_args(command_parser: argparse.ArgumentParser) -> None:
-        command_parser.add_argument(
-            "--streams-catalog",
-            type=Path,
-            default=None,
-            help="Path to the streams catalog. Default: catalog/streams.yml.",
+    def add_ingest_flags(cmd: argparse.ArgumentParser, *, allow_datasets_and_seasons: bool = False) -> None:
+        if allow_datasets_and_seasons:
+            cmd.add_argument(
+                "--datasets", type=_parse_dataset_names, help="Comma-separated dataset names. Default: every dataset."
+            )
+        cmd.add_argument(
+            "--skip",
+            type=_parse_dataset_names,
+            help="Comma-separated dataset names to leave out, e.g. one that is broken upstream.",
         )
-        command_parser.add_argument(
-            "--watchlist",
-            type=Path,
-            default=None,
-            help="Path to the watchlist catalog. Default: catalog/watchlist.yml.",
+        if allow_datasets_and_seasons:
+            cmd.add_argument(
+                "--seasons",
+                type=parse_season_filter,
+                help="Seasons to consider: 2026, 2015-2026 or 2024,2026. Default: all.",
+            )
+        cmd.add_argument(
+            "--accept-schema-change",
+            action="store_true",
+            help="Publish files whose columns were removed or changed type."
+            if allow_datasets_and_seasons
+            else "Publish clean files whose columns were removed or changed type.",
         )
+        cmd.add_argument("--workers", type=_parse_workers, default=8, help="Parallel downloads (1-16).")
 
-    bronze_parser = subparsers.add_parser(
+    def add_sources_arg(cmd: argparse.ArgumentParser, help_text: str) -> None:
+        cmd.add_argument("--sources", type=_parse_source_names, default=None, help=help_text)
+
+    def add_query_output_args(cmd: argparse.ArgumentParser, snapshot_help: str) -> None:
+        cmd.add_argument(
+            "--format",
+            choices=("table", "csv", "json"),
+            default="table",
+            help="Output format (table, csv, json). Default: table.",
+        )
+        cmd.add_argument("--snapshot", help=snapshot_help)
+
+    bronze_subs = add_group(
+        subparsers,
         "bronze",
-        help="Ingest batch nflverse/ffopportunity datasets and capture/compact/backfill NFL market streams.",
-        allow_abbrev=False,
+        "bronze_command",
+        "Ingest batch nflverse/ffopportunity datasets and capture/compact/backfill NFL market streams.",
     )
-    bronze_subparsers = bronze_parser.add_subparsers(dest="bronze_command", required=True)
-
-    bronze_ingest_parser = add_command(
-        bronze_subparsers,
-        "ingest",
-        _cmd_bronze_ingest,
-        "Fetch what changed upstream, rebuild damaged files, apply clean contracts, and publish each passing dataset.",
-        uses_catalog=True,
+    add_ingest_flags(
+        add_command(
+            bronze_subs,
+            "ingest",
+            _cmd_bronze_ingest,
+            "Fetch what changed upstream, rebuild damaged files, apply clean contracts, and publish each passing dataset.",
+            uses_catalog=True,
+            dry_run_help="Show what would be fetched and published, and change nothing.",
+        ),
+        allow_datasets_and_seasons=True,
     )
-    bronze_ingest_parser.add_argument(
-        "--datasets", type=_parse_dataset_names, help="Comma-separated dataset names. Default: every dataset."
-    )
-    bronze_ingest_parser.add_argument(
-        "--skip",
-        type=_parse_dataset_names,
-        help="Comma-separated dataset names to leave out, e.g. one that is broken upstream.",
-    )
-    bronze_ingest_parser.add_argument(
-        "--seasons",
-        type=parse_season_filter,
-        help="Seasons to consider: 2026, 2015-2026 or 2024,2026. Default: all.",
-    )
-    bronze_ingest_parser.add_argument(
-        "--accept-schema-change",
-        action="store_true",
-        help="Publish files whose columns were removed or changed type.",
-    )
-    bronze_ingest_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show what would be fetched and published, and change nothing.",
-    )
-    bronze_ingest_parser.add_argument("--workers", type=_parse_workers, default=8, help="Parallel downloads (1-16).")
-
-    bronze_capture_parser = add_command(
-        bronze_subparsers,
+    bronze_capture = add_command(
+        bronze_subs,
         "capture",
         _cmd_bronze_capture,
         "Capture NFL market streams into the SQLite spool on kickoff-aware cadence or for an explicit job.",
+        stream_catalog=True,
     )
-    capture_mode_group = bronze_capture_parser.add_mutually_exclusive_group(required=True)
+    capture_mode_group = bronze_capture.add_mutually_exclusive_group(required=True)
     capture_mode_group.add_argument(
         "--auto",
         action="store_true",
         help="Evaluate kickoff-aware cadence across sources and run due catalog, snapshot, and depth jobs.",
     )
     capture_mode_group.add_argument(
-        "--job",
-        choices=("catalog", "snapshot", "depth"),
-        help="Explicit capture job to run.",
+        "--job", choices=("catalog", "snapshot", "depth"), help="Explicit capture job to run."
     )
-    bronze_capture_parser.add_argument(
-        "--sources",
-        type=_parse_source_names,
-        help="Comma-separated stream source names (e.g. bovada,kalshi,polymarket). Default: all enabled sources.",
+    add_sources_arg(
+        bronze_capture,
+        "Comma-separated stream source names (e.g. bovada,kalshi,polymarket). Default: all enabled sources.",
     )
-    add_stream_catalog_args(bronze_capture_parser)
-
-    bronze_compact_parser = add_command(
-        bronze_subparsers,
+    bronze_compact = add_command(
+        bronze_subs,
         "compact",
         _cmd_bronze_compact,
         "Atomically compact closed UTC hours from the market spool into Hive-partitioned Zstd Parquet.",
     )
-    bronze_compact_parser.add_argument(
+    bronze_compact.add_argument(
         "--include-open-hour",
         action="store_true",
         help="Also compact rows and blobs from the current open UTC hour.",
     )
-
-    bronze_backfill_parser = add_command(
-        bronze_subparsers,
+    bronze_backfill = add_command(
+        bronze_subs,
         "backfill",
         _cmd_bronze_backfill,
         "Run incremental historical backfill for configured NFL market streams.",
+        stream_catalog=True,
     )
-    bronze_backfill_parser.add_argument(
-        "--sources",
-        type=_parse_source_names,
-        help="Comma-separated stream source names (e.g. kalshi,polymarket). Default: all enabled sources.",
-    )
-    add_stream_catalog_args(bronze_backfill_parser)
-
-    silver_parser = subparsers.add_parser(
-        "silver",
-        help="Build normalized Silver tables.",
-        allow_abbrev=False,
-    )
-    silver_subparsers = silver_parser.add_subparsers(dest="silver_command", required=True)
-    silver_build_parser = silver_subparsers.add_parser(
-        "build",
-        help="Build a Silver layer domain.",
-        allow_abbrev=False,
-    )
-    silver_build_subparsers = silver_build_parser.add_subparsers(dest="silver_build_target", required=True)
-    silver_build_nfl_parser = add_command(
-        silver_build_subparsers,
-        "nfl",
-        _cmd_silver_build_nfl,
-        "Build the normalized Silver NFL tables into data/silver/nfl/, publishing only if every check passes.",
-    )
-    silver_build_nfl_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Build and check the tables, show what would change against the published ones, and publish nothing.",
-    )
-    silver_build_markets_parser = add_command(
-        silver_build_subparsers,
-        "markets",
-        _cmd_silver_build_markets,
-        "Build normalized Silver Market tables into data/silver/markets/ from Bronze markets and Silver NFL.",
-    )
-    silver_build_markets_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Build and check the market tables, show what would change against the published ones, and publish nothing.",
+    add_sources_arg(
+        bronze_backfill,
+        "Comma-separated stream source names (e.g. kalshi,polymarket). Default: all enabled sources.",
     )
 
-    gold_parser = subparsers.add_parser(
-        "gold",
-        help="Build derived Gold feature, projection, and market signal tables.",
-        allow_abbrev=False,
-    )
-    gold_subparsers = gold_parser.add_subparsers(dest="gold_command", required=True)
-    gold_build_parser = gold_subparsers.add_parser(
-        "build",
-        help="Build a Gold layer table set.",
-        allow_abbrev=False,
-    )
-    gold_build_subparsers = gold_build_parser.add_subparsers(dest="gold_build_target", required=True)
-    gold_build_features_parser = add_command(
-        gold_build_subparsers,
-        "features",
-        _cmd_gold_build_features,
-        "Build the pre-kickoff Classic feature tables into data/gold/features/, publishing only if every check passes.",
-    )
-    gold_build_features_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Build and check the feature tables, show what would change against the published ones, and publish nothing.",
-    )
-    gold_build_projections_parser = add_command(
-        gold_build_subparsers,
-        "projections",
-        _cmd_gold_build_projections,
-        "Build the walk-forward pre-kickoff Classic projection tables into data/gold/projections/, publishing only if "
-        "every check passes.",
-    )
-    gold_build_projections_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Build and check the projection tables, show what would change against the published ones, and publish "
-        "nothing.",
-    )
-    gold_build_signals_parser = add_command(
-        gold_build_subparsers,
-        "market-signals",
-        _cmd_gold_build_market_signals,
-        "Build pre-kickoff cross-source consensus and steam signals into data/gold/market_signals/.",
-    )
-    gold_build_signals_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Build and check market signals, show what would change against the published table, and publish nothing.",
-    )
+    silver_subs = add_group(subparsers, "silver", "silver_command", "Build normalized Silver tables.")
+    silver_build_subs = add_group(silver_subs, "build", "silver_build_target", "Build a Silver layer domain.")
+    for name, handler, help_text, dry_help in (
+        (
+            "nfl",
+            _cmd_silver_build_nfl,
+            "Build the normalized Silver NFL tables into data/silver/nfl/, publishing only if every check passes.",
+            "Build and check the tables, show what would change against the published ones, and publish nothing.",
+        ),
+        (
+            "markets",
+            _cmd_silver_build_markets,
+            "Build normalized Silver Market tables into data/silver/markets/ from Bronze markets and Silver NFL.",
+            "Build and check the market tables, show what would change against the published ones, and publish nothing.",
+        ),
+    ):
+        add_command(silver_build_subs, name, handler, help_text, dry_run_help=dry_help)
 
-    markets_parser = subparsers.add_parser(
-        "markets",
-        help="Run end-to-end NFL market refresh workflows.",
-        allow_abbrev=False,
+    gold_subs = add_group(
+        subparsers, "gold", "gold_command", "Build derived Gold feature, projection, and market signal tables."
     )
-    markets_subparsers = markets_parser.add_subparsers(dest="markets_command", required=True)
-    markets_refresh_parser = add_command(
-        markets_subparsers,
+    gold_build_subs = add_group(gold_subs, "build", "gold_build_target", "Build a Gold layer table set.")
+    for name, handler, help_text, dry_help in (
+        (
+            "features",
+            _cmd_gold_build_features,
+            "Build the pre-kickoff Classic feature tables into data/gold/features/, publishing only if every check passes.",
+            "Build and check the feature tables, show what would change against the published ones, and publish nothing.",
+        ),
+        (
+            "projections",
+            _cmd_gold_build_projections,
+            (
+                "Build the walk-forward pre-kickoff Classic projection tables into data/gold/projections/, publishing "
+                "only if every check passes."
+            ),
+            "Build and check the projection tables, show what would change against the published ones, and publish nothing.",
+        ),
+        (
+            "market-signals",
+            _cmd_gold_build_market_signals,
+            "Build pre-kickoff cross-source consensus and steam signals into data/gold/market_signals/.",
+            "Build and check market signals, show what would change against the published table, and publish nothing.",
+        ),
+    ):
+        add_command(gold_build_subs, name, handler, help_text, dry_run_help=dry_help)
+
+    markets_subs = add_group(subparsers, "markets", "markets_command", "Run end-to-end NFL market refresh workflows.")
+    markets_refresh = add_command(
+        markets_subs,
         "refresh",
         _cmd_markets_refresh,
         "Capture a fresh market snapshot, compact including the current open UTC hour, and rebuild Silver and Gold markets.",
+        dry_run_help="Preview Silver and Gold market rebuilds without capturing, compacting, or publishing.",
+        stream_catalog=True,
     )
-    markets_refresh_parser.add_argument(
-        "--sources",
-        type=_parse_source_names,
-        default=None,
-        help="Comma-separated stream source names to capture before rebuilding. Default: bovada.",
+    add_sources_arg(
+        markets_refresh, "Comma-separated stream source names to capture before rebuilding. Default: bovada."
     )
-    markets_refresh_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Preview Silver and Gold market rebuilds without capturing, compacting, or publishing.",
-    )
-    add_stream_catalog_args(markets_refresh_parser)
 
-    sync_parser = add_command(
-        subparsers,
-        "sync",
-        _cmd_sync,
-        "Run bronze ingest, then silver build nfl (and gold build features / projections when initialized) when inputs "
-        "changed or tables need repair.",
-        uses_catalog=True,
+    add_ingest_flags(
+        add_command(
+            subparsers,
+            "sync",
+            _cmd_sync,
+            "Run bronze ingest, then silver build nfl (and gold build features / projections when initialized) when inputs "
+            "changed or tables need repair.",
+            uses_catalog=True,
+            dry_run_help="Show what bronze ingest, silver build nfl, gold build features, and gold build projections "
+            "would do, and change nothing.",
+        )
     )
-    sync_parser.add_argument(
-        "--skip",
-        type=_parse_dataset_names,
-        help="Comma-separated dataset names to leave out, e.g. one that is broken upstream.",
-    )
-    sync_parser.add_argument(
-        "--accept-schema-change",
-        action="store_true",
-        help="Publish clean files whose columns were removed or changed type.",
-    )
-    sync_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show what bronze ingest, silver build nfl, gold build features, and gold build projections would do, and "
-        "change nothing.",
-    )
-    sync_parser.add_argument("--workers", type=_parse_workers, default=8, help="Parallel downloads (1-16).")
 
     status_parser = add_command(
         subparsers,
@@ -1503,10 +1452,7 @@ def _build_parser() -> argparse.ArgumentParser:
         uses_catalog=True,
     )
     status_parser.add_argument(
-        "--streams-catalog",
-        type=Path,
-        default=None,
-        help="Path to the streams catalog. Default: catalog/streams.yml.",
+        "--streams-catalog", type=Path, default=None, help="Path to the streams catalog. Default: catalog/streams.yml."
     )
 
     verify_parser = add_command(
@@ -1526,10 +1472,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also re-hash every clean file, set-aside file, raw snapshot, and published Silver/Gold file.",
     )
-    verify_parser.add_argument(
-        "--snapshot",
-        help="Frozen snapshot ID to verify instead of the live lake.",
-    )
+    verify_parser.add_argument("--snapshot", help="Frozen snapshot ID to verify instead of the live lake.")
 
     query_parser = add_command(
         subparsers,
@@ -1541,16 +1484,7 @@ def _build_parser() -> argparse.ArgumentParser:
     query_source_group = query_parser.add_mutually_exclusive_group(required=True)
     query_source_group.add_argument("sql", nargs="?", help="Inline SQL query to run.")
     query_source_group.add_argument("--file", type=Path, help="Path to a SQL file to run.")
-    query_parser.add_argument(
-        "--format",
-        choices=("table", "csv", "json"),
-        default="table",
-        help="Output format (table, csv, json). Default: table.",
-    )
-    query_parser.add_argument(
-        "--snapshot",
-        help="Frozen snapshot ID to query instead of the live lake.",
-    )
+    add_query_output_args(query_parser, "Frozen snapshot ID to query instead of the live lake.")
 
     profile_parser = add_command(
         subparsers,
@@ -1560,58 +1494,31 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     profile_parser.add_argument("table", help="Table name (e.g. silver.game, bronze_nflverse.pbp, or game).")
     profile_parser.add_argument("columns", nargs="*", help="Columns to profile. Default: all columns.")
-    profile_parser.add_argument(
-        "--format",
-        choices=("table", "csv", "json"),
-        default="table",
-        help="Output format (table, csv, json). Default: table.",
-    )
-    profile_parser.add_argument(
-        "--snapshot",
-        help="Frozen snapshot ID to profile instead of the live lake.",
-    )
+    add_query_output_args(profile_parser, "Frozen snapshot ID to profile instead of the live lake.")
 
-    snapshot_parser = subparsers.add_parser(
-        "snapshot",
-        help="Create, list, or verify frozen consumer snapshots.",
-        allow_abbrev=False,
+    snapshot_subs = add_group(
+        subparsers, "snapshot", "snapshot_command", "Create, list, or verify frozen consumer snapshots."
     )
-    snapshot_subparsers = snapshot_parser.add_subparsers(dest="snapshot_command", required=True)
-
-    snapshot_create_parser = snapshot_subparsers.add_parser(
+    snapshot_create = add_command(
+        snapshot_subs,
         "create",
-        help="Create an immutable lean snapshot of silver/, gold/, and allowlisted manifests.",
-        allow_abbrev=False,
+        _cmd_snapshot_create,
+        "Create an immutable lean snapshot of silver/, gold/, and allowlisted manifests.",
     )
-    snapshot_create_parser.set_defaults(handler=_cmd_snapshot_create)
-    snapshot_create_parser.add_argument("--name", help="Snapshot identifier. Default: generated UTC timestamp ID.")
-    snapshot_create_parser.add_argument("--note", help="Optional note stored in snapshot.json.")
-
-    snapshot_list_parser = snapshot_subparsers.add_parser(
-        "list",
-        help="List frozen consumer snapshots.",
-        allow_abbrev=False,
+    snapshot_create.add_argument("--name", help="Snapshot identifier. Default: generated UTC timestamp ID.")
+    snapshot_create.add_argument("--note", help="Optional note stored in snapshot.json.")
+    add_command(snapshot_subs, "list", _cmd_snapshot_list, "List frozen consumer snapshots.")
+    snapshot_verify = add_command(
+        snapshot_subs, "verify", _cmd_snapshot_verify, "Verify a snapshot's manifest and file checksums."
     )
-    snapshot_list_parser.set_defaults(handler=_cmd_snapshot_list)
+    snapshot_verify.add_argument("snapshot_id", help="Snapshot identifier to verify.")
 
-    snapshot_verify_parser = snapshot_subparsers.add_parser(
-        "verify",
-        help="Verify a snapshot's manifest and file checksums.",
-        allow_abbrev=False,
-    )
-    snapshot_verify_parser.set_defaults(handler=_cmd_snapshot_verify)
-    snapshot_verify_parser.add_argument("snapshot_id", help="Snapshot identifier to verify.")
-
-    migrate_parser = add_command(
+    add_command(
         subparsers,
         "migrate",
         _cmd_migrate,
         "Migrate a legacy flat lake directory layout and its snapshots into the Medallion layout.",
-    )
-    migrate_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Preview planned moves and manifest rewrites without changing anything on disk.",
+        dry_run_help="Preview planned moves and manifest rewrites without changing anything on disk.",
     )
 
     unlock_parser = add_command(
@@ -1627,9 +1534,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "silver_markets, gold_features, gold_projections, gold_market_signals, snapshot, migrate).",
     )
     unlock_scope_group.add_argument(
-        "--all",
-        action="store_true",
-        help="Clear all lock files under _locks/ and any legacy .lake.lock.",
+        "--all", action="store_true", help="Clear all lock files under _locks/ and any legacy .lake.lock."
     )
     return parser
 

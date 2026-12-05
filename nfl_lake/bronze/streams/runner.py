@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
 import time
 import urllib.request
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,13 +24,14 @@ from nfl_lake.bronze.streams.cadence import (
 from nfl_lake.bronze.streams.compact import CompactionSummary, compact_market_spool
 from nfl_lake.bronze.streams.config import (
     StreamsCatalog,
+    WatchlistCatalog,
+    ensure_utc,
     load_streams_catalog,
     load_watchlist_catalog,
 )
 from nfl_lake.bronze.streams.sources.base import (
     StreamRunContext,
     StreamSource,
-    ensure_utc,
     is_cooldown_error,
 )
 from nfl_lake.bronze.streams.sources.bovada import BovadaSource
@@ -67,14 +69,14 @@ class SourceCaptureOutcome:
     source_name: str
     capture_status: str
     job_names: tuple[str, ...]
-    completeness_status: CompletenessStatus
-    request_count: int
-    ok_count: int
-    not_modified_count: int
-    error_count: int
-    total_wire_bytes: int
-    item_count: int
-    drift_count: int
+    completeness_status: CompletenessStatus = "partial"
+    request_count: int = 0
+    ok_count: int = 0
+    not_modified_count: int = 0
+    error_count: int = 0
+    total_wire_bytes: int = 0
+    item_count: int = 0
+    drift_count: int = 0
     detail: str | None = None
     cooldown_until_utc: datetime | None = None
 
@@ -103,13 +105,13 @@ class SourceBackfillOutcome:
 
     source_name: str
     backfill_status: str
-    completeness_status: CompletenessStatus
-    request_count: int
-    ok_count: int
-    error_count: int
-    total_wire_bytes: int
-    written_backfill_rows: int
-    item_count: int
+    completeness_status: CompletenessStatus = "partial"
+    request_count: int = 0
+    ok_count: int = 0
+    error_count: int = 0
+    total_wire_bytes: int = 0
+    written_backfill_rows: int = 0
+    item_count: int = 0
     detail: str | None = None
     cooldown_until_utc: datetime | None = None
 
@@ -216,68 +218,6 @@ def _scan_compacted_observations(lake: LakeStore, source_name: str) -> tuple[str
     return latest_hour, file_count
 
 
-def _capture_outcome(
-    source_name: str,
-    capture_status: str,
-    job_names: tuple[str, ...],
-    *,
-    completeness_status: CompletenessStatus = "partial",
-    request_count: int = 0,
-    ok_count: int = 0,
-    not_modified_count: int = 0,
-    error_count: int = 0,
-    total_wire_bytes: int = 0,
-    item_count: int = 0,
-    drift_count: int = 0,
-    detail: str | None = None,
-    cooldown_until_utc: datetime | None = None,
-) -> SourceCaptureOutcome:
-    return SourceCaptureOutcome(
-        source_name=source_name,
-        capture_status=capture_status,
-        job_names=job_names,
-        completeness_status=completeness_status,
-        request_count=request_count,
-        ok_count=ok_count,
-        not_modified_count=not_modified_count,
-        error_count=error_count,
-        total_wire_bytes=total_wire_bytes,
-        item_count=item_count,
-        drift_count=drift_count,
-        detail=detail,
-        cooldown_until_utc=cooldown_until_utc,
-    )
-
-
-def _backfill_outcome(
-    source_name: str,
-    backfill_status: str,
-    *,
-    completeness_status: CompletenessStatus = "partial",
-    request_count: int = 0,
-    ok_count: int = 0,
-    error_count: int = 0,
-    total_wire_bytes: int = 0,
-    written_backfill_rows: int = 0,
-    item_count: int = 0,
-    detail: str | None = None,
-    cooldown_until_utc: datetime | None = None,
-) -> SourceBackfillOutcome:
-    return SourceBackfillOutcome(
-        source_name=source_name,
-        backfill_status=backfill_status,
-        completeness_status=completeness_status,
-        request_count=request_count,
-        ok_count=ok_count,
-        error_count=error_count,
-        total_wire_bytes=total_wire_bytes,
-        written_backfill_rows=written_backfill_rows,
-        item_count=item_count,
-        detail=detail,
-        cooldown_until_utc=cooldown_until_utc,
-    )
-
-
 def _dispatch_sources[T](
     target_sources: Sequence[str],
     worker: Callable[[str], T],
@@ -288,6 +228,106 @@ def _dispatch_sources[T](
         with ThreadPoolExecutor(max_workers=len(target_sources)) as executor:
             return tuple(executor.map(worker, target_sources))
     return tuple(worker(source_name) for source_name in target_sources)
+
+
+@dataclass(frozen=True)
+class _StreamRunEnv:
+    lake: LakeStore
+    streams_catalog: StreamsCatalog
+    watchlist: WatchlistCatalog
+    spool: StreamSpool
+    transport: HttpTransport
+    utc_clock: Callable[[], datetime]
+    plugin_map: Mapping[str, StreamSource]
+    run_id: str
+
+
+@contextlib.contextmanager
+def _open_stream_env(
+    lake: LakeStore,
+    *,
+    run_prefix: str,
+    sources: Sequence[str] | None,
+    streams_catalog_path: Path | str | None,
+    watchlist_path: Path | str | None,
+    open_url: Callable[..., Any],
+    clock: Callable[[], float],
+    utc_clock: Callable[[], datetime],
+    sleep_fn: Callable[[float], None],
+    now_utc: datetime | None,
+    plugins: Mapping[str, StreamSource] | None,
+) -> Iterator[tuple[_StreamRunEnv, tuple[str, ...], datetime]]:
+    if lake.read_only:
+        raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
+    effective_utc_clock = (lambda: ensure_utc(now_utc)) if now_utc is not None else utc_clock
+    started_at_utc = ensure_utc(effective_utc_clock())
+    run_id = f"{run_prefix}_{started_at_utc:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
+
+    streams_catalog = load_streams_catalog(streams_catalog_path)
+    watchlist = load_watchlist_catalog(watchlist_path)
+    plugin_map = DEFAULT_SOURCE_PLUGINS if plugins is None else plugins
+    target_sources = _resolve_target_sources(streams_catalog, sources, plugin_map)
+
+    spool = StreamSpool(lake)
+    transport = HttpTransport(
+        streams_catalog,
+        state_store=spool,
+        open_url=open_url,
+        clock=clock,
+        utc_clock=effective_utc_clock,
+        sleep_fn=sleep_fn,
+    )
+    try:
+        yield (
+            _StreamRunEnv(
+                lake=lake,
+                streams_catalog=streams_catalog,
+                watchlist=watchlist,
+                spool=spool,
+                transport=transport,
+                utc_clock=effective_utc_clock,
+                plugin_map=plugin_map,
+                run_id=run_id,
+            ),
+            target_sources,
+            started_at_utc,
+        )
+    finally:
+        transport.close()
+
+
+def _run_locked_source[T](
+    env: _StreamRunEnv,
+    source_name: str,
+    *,
+    execute_fn: Callable[[StreamSource, StreamRunContext], T],
+    fallback_fn: Callable[[str, CompletenessStatus, int, int, str, datetime | None], T],
+) -> T:
+    if not env.streams_catalog.get_source(source_name).enabled:
+        return fallback_fn("disabled", "complete", 0, 0, "source_disabled_in_catalog", None)
+    try:
+        with env.lake.acquire_lock(source_name):
+            cooldown_until = env.spool.get_source_cooldown_until(source_name)
+            if cooldown_until is not None and ensure_utc(env.utc_clock()) < ensure_utc(cooldown_until):
+                return fallback_fn("cooldown", "partial", 0, 0, "source_in_403_cooldown", ensure_utc(cooldown_until))
+            context = StreamRunContext(
+                lake=env.lake,
+                streams_catalog=env.streams_catalog,
+                watchlist=env.watchlist,
+                spool=env.spool,
+                transport=env.transport,
+                utc_clock=env.utc_clock,
+                cycle_id=f"{env.run_id}_{source_name}",
+            )
+            try:
+                return execute_fn(get_source_plugin(source_name, env.plugin_map), context)
+            except TransportError as error:
+                status = "cooldown" if is_cooldown_error(error.error_kind) else "error"
+                return fallback_fn(status, "partial", 1, 1, str(error), error.cooldown_until_utc)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error, json.JSONDecodeError) as error:
+                return fallback_fn("error", "partial", 0, 1, str(error), None)
+    except LakeLocked as lock_error:
+        return fallback_fn("locked", "partial", 0, 0, str(lock_error), None)
 
 
 def run_capture(
@@ -307,8 +347,6 @@ def run_capture(
     parallel: bool | None = None,
 ) -> CaptureRunSummary:
     """Run Bronze market stream capture in `--auto` cadence mode or for one explicit `--job`."""
-    if lake.read_only:
-        raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
     if auto and job is not None:
         raise ValueError("specify either auto=True or job=..., not both")
     if not auto and job is None:
@@ -316,116 +354,76 @@ def run_capture(
     if job is not None and job not in CAPTURE_JOB_NAMES:
         raise ValueError(f"unsupported capture job {job!r}; expected one of {CAPTURE_JOB_NAMES}")
 
-    effective_utc_clock = (lambda: ensure_utc(now_utc)) if now_utc is not None else utc_clock
-    started_at_utc = ensure_utc(effective_utc_clock())
-    run_id = f"cap_{started_at_utc:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
-
-    streams_catalog = load_streams_catalog(streams_catalog_path)
-    watchlist = load_watchlist_catalog(watchlist_path)
-    plugin_map = DEFAULT_SOURCE_PLUGINS if plugins is None else plugins
-    target_sources = _resolve_target_sources(streams_catalog, sources, plugin_map)
-
-    spool = StreamSpool(lake)
-    transport = HttpTransport(
-        streams_catalog,
-        state_store=spool,
+    with _open_stream_env(
+        lake,
+        run_prefix="cap",
+        sources=sources,
+        streams_catalog_path=streams_catalog_path,
+        watchlist_path=watchlist_path,
         open_url=open_url,
         clock=clock,
-        utc_clock=effective_utc_clock,
+        utc_clock=utc_clock,
         sleep_fn=sleep_fn,
-    )
-
-    try:
+        now_utc=now_utc,
+        plugins=plugins,
+    ) as (env, target_sources, started_at_utc):
         cadence_eval = evaluate_due_jobs(
-            lake,
-            spool,
-            streams_catalog.defaults.cadence,
-            now_utc=started_at_utc,
-            sources=target_sources,
+            lake, env.spool, env.streams_catalog.defaults.cadence, now_utc=started_at_utc, sources=target_sources
         )
 
         def _capture_one(source_name: str) -> SourceCaptureOutcome:
-            source_cfg = streams_catalog.get_source(source_name)
             due_jobs = cadence_eval.due_jobs_by_source.get(source_name, ()) if auto else (str(job),)
-            if not source_cfg.enabled:
-                return _capture_outcome(
-                    source_name,
-                    "disabled",
-                    due_jobs,
-                    completeness_status="complete",
-                    detail="source_disabled_in_catalog",
-                )
-            if auto and not due_jobs:
-                return _capture_outcome(
+            if auto and env.streams_catalog.get_source(source_name).enabled and not due_jobs:
+                return SourceCaptureOutcome(
                     source_name, "not_due", (), completeness_status="complete", detail="no_jobs_due"
                 )
-            try:
-                with lake.acquire_lock(source_name):
-                    cooldown_until = spool.get_source_cooldown_until(source_name)
-                    if cooldown_until is not None and ensure_utc(effective_utc_clock()) < ensure_utc(cooldown_until):
-                        return _capture_outcome(
-                            source_name,
-                            "cooldown",
-                            due_jobs,
-                            detail="source_in_403_cooldown",
-                            cooldown_until_utc=ensure_utc(cooldown_until),
-                        )
-                    context = StreamRunContext(
-                        lake=lake,
-                        streams_catalog=streams_catalog,
-                        watchlist=watchlist,
-                        spool=spool,
-                        transport=transport,
-                        utc_clock=effective_utc_clock,
-                        cycle_id=f"{run_id}_{source_name}",
-                    )
-                    try:
-                        res = get_source_plugin(source_name, plugin_map).run_jobs(context, due_jobs)
-                    except TransportError as error:
-                        status = "cooldown" if is_cooldown_error(error.error_kind) else "error"
-                        return _capture_outcome(
-                            source_name,
-                            status,
-                            due_jobs,
-                            request_count=1,
-                            error_count=1,
-                            detail=str(error),
-                            cooldown_until_utc=error.cooldown_until_utc,
-                        )
-                    except (OSError, ValueError, RuntimeError, sqlite3.Error, json.JSONDecodeError) as error:
-                        return _capture_outcome(source_name, "error", due_jobs, error_count=1, detail=str(error))
 
-                    return _capture_outcome(
-                        source_name,
-                        res.cycle_status,
-                        res.job_names,
-                        completeness_status=res.completeness_status,
-                        request_count=res.request_count,
-                        ok_count=res.ok_count,
-                        not_modified_count=res.not_modified_count,
-                        error_count=res.error_count,
-                        total_wire_bytes=res.total_wire_bytes,
-                        item_count=res.item_count,
-                        drift_count=res.drift_count,
-                        detail=res.detail,
-                        cooldown_until_utc=res.cooldown_until_utc,
-                    )
-            except LakeLocked as lock_error:
-                return _capture_outcome(source_name, "locked", due_jobs, detail=str(lock_error))
+            def _exec(plugin: StreamSource, context: StreamRunContext) -> SourceCaptureOutcome:
+                res = plugin.run_jobs(context, due_jobs)
+                return SourceCaptureOutcome(
+                    source_name=source_name,
+                    capture_status=res.cycle_status,
+                    job_names=res.job_names,
+                    completeness_status=res.completeness_status,
+                    request_count=res.request_count,
+                    ok_count=res.ok_count,
+                    not_modified_count=res.not_modified_count,
+                    error_count=res.error_count,
+                    total_wire_bytes=res.total_wire_bytes,
+                    item_count=res.item_count,
+                    drift_count=res.drift_count,
+                    detail=res.detail,
+                    cooldown_until_utc=res.cooldown_until_utc,
+                )
+
+            return _run_locked_source(
+                env,
+                source_name,
+                execute_fn=_exec,
+                fallback_fn=lambda st, comp, req, err, dtl, cd: SourceCaptureOutcome(
+                    source_name,
+                    st,
+                    due_jobs,
+                    completeness_status=comp,
+                    request_count=req,
+                    error_count=err,
+                    detail=dtl,
+                    cooldown_until_utc=cd,
+                ),
+            )
 
         outcomes = _dispatch_sources(
             target_sources,
             _capture_one,
-            parallel=transport.uses_live_pool if parallel is None else parallel,
+            parallel=env.transport.uses_live_pool if parallel is None else parallel,
         )
-    finally:
-        transport.close()
+        finished_at_utc = ensure_utc(env.utc_clock())
 
     return CaptureRunSummary(
-        run_id=run_id,
+        run_id=env.run_id,
         capture_mode="auto" if auto else "job",
         started_at_utc=started_at_utc,
-        finished_at_utc=ensure_utc(effective_utc_clock()),
+        finished_at_utc=finished_at_utc,
         nearest_kickoff_utc=cadence_eval.nearest_kickoff_utc,
         kickoff_source=cadence_eval.kickoff_source,
         snapshot_interval_seconds=cadence_eval.snapshot_interval_seconds,
@@ -458,97 +456,63 @@ def run_backfill(
     parallel: bool | None = None,
 ) -> BackfillRunSummary:
     """Run incremental historical backfill across targeted Bronze market stream sources."""
-    if lake.read_only:
-        raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
-
-    effective_utc_clock = (lambda: ensure_utc(now_utc)) if now_utc is not None else utc_clock
-    started_at_utc = ensure_utc(effective_utc_clock())
-    run_id = f"bf_{started_at_utc:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
-
-    streams_catalog = load_streams_catalog(streams_catalog_path)
-    watchlist = load_watchlist_catalog(watchlist_path)
-    plugin_map = DEFAULT_SOURCE_PLUGINS if plugins is None else plugins
-    target_sources = _resolve_target_sources(streams_catalog, sources, plugin_map)
-
-    spool = StreamSpool(lake)
-    transport = HttpTransport(
-        streams_catalog,
-        state_store=spool,
+    with _open_stream_env(
+        lake,
+        run_prefix="bf",
+        sources=sources,
+        streams_catalog_path=streams_catalog_path,
+        watchlist_path=watchlist_path,
         open_url=open_url,
         clock=clock,
-        utc_clock=effective_utc_clock,
+        utc_clock=utc_clock,
         sleep_fn=sleep_fn,
-    )
-
-    try:
+        now_utc=now_utc,
+        plugins=plugins,
+    ) as (env, target_sources, started_at_utc):
 
         def _backfill_one(source_name: str) -> SourceBackfillOutcome:
-            if not streams_catalog.get_source(source_name).enabled:
-                return _backfill_outcome(
-                    source_name, "disabled", completeness_status="complete", detail="source_disabled_in_catalog"
+            def _exec(plugin: StreamSource, context: StreamRunContext) -> SourceBackfillOutcome:
+                res = plugin.run_backfill(context)
+                return SourceBackfillOutcome(
+                    source_name=source_name,
+                    backfill_status=res.cycle_status,
+                    completeness_status=res.completeness_status,
+                    request_count=res.request_count,
+                    ok_count=res.ok_count,
+                    error_count=res.error_count,
+                    total_wire_bytes=res.total_wire_bytes,
+                    written_backfill_rows=res.written_backfill_rows,
+                    item_count=res.item_count,
+                    detail=res.detail,
+                    cooldown_until_utc=res.cooldown_until_utc,
                 )
-            try:
-                with lake.acquire_lock(source_name):
-                    cooldown_until = spool.get_source_cooldown_until(source_name)
-                    if cooldown_until is not None and ensure_utc(effective_utc_clock()) < ensure_utc(cooldown_until):
-                        return _backfill_outcome(
-                            source_name,
-                            "cooldown",
-                            detail="source_in_403_cooldown",
-                            cooldown_until_utc=ensure_utc(cooldown_until),
-                        )
-                    context = StreamRunContext(
-                        lake=lake,
-                        streams_catalog=streams_catalog,
-                        watchlist=watchlist,
-                        spool=spool,
-                        transport=transport,
-                        utc_clock=effective_utc_clock,
-                        cycle_id=f"{run_id}_{source_name}",
-                    )
-                    try:
-                        res = get_source_plugin(source_name, plugin_map).run_backfill(context)
-                    except TransportError as error:
-                        status = "cooldown" if is_cooldown_error(error.error_kind) else "error"
-                        return _backfill_outcome(
-                            source_name,
-                            status,
-                            request_count=1,
-                            error_count=1,
-                            detail=str(error),
-                            cooldown_until_utc=error.cooldown_until_utc,
-                        )
-                    except (OSError, ValueError, RuntimeError, sqlite3.Error, json.JSONDecodeError) as error:
-                        return _backfill_outcome(source_name, "error", error_count=1, detail=str(error))
 
-                    return _backfill_outcome(
-                        source_name,
-                        res.cycle_status,
-                        completeness_status=res.completeness_status,
-                        request_count=res.request_count,
-                        ok_count=res.ok_count,
-                        error_count=res.error_count,
-                        total_wire_bytes=res.total_wire_bytes,
-                        written_backfill_rows=res.written_backfill_rows,
-                        item_count=res.item_count,
-                        detail=res.detail,
-                        cooldown_until_utc=res.cooldown_until_utc,
-                    )
-            except LakeLocked as lock_error:
-                return _backfill_outcome(source_name, "locked", detail=str(lock_error))
+            return _run_locked_source(
+                env,
+                source_name,
+                execute_fn=_exec,
+                fallback_fn=lambda st, comp, req, err, dtl, cd: SourceBackfillOutcome(
+                    source_name,
+                    st,
+                    completeness_status=comp,
+                    request_count=req,
+                    error_count=err,
+                    detail=dtl,
+                    cooldown_until_utc=cd,
+                ),
+            )
 
         outcomes = _dispatch_sources(
             target_sources,
             _backfill_one,
-            parallel=transport.uses_live_pool if parallel is None else parallel,
+            parallel=env.transport.uses_live_pool if parallel is None else parallel,
         )
-    finally:
-        transport.close()
+        finished_at_utc = ensure_utc(env.utc_clock())
 
     return BackfillRunSummary(
-        run_id=run_id,
+        run_id=env.run_id,
         started_at_utc=started_at_utc,
-        finished_at_utc=ensure_utc(effective_utc_clock()),
+        finished_at_utc=finished_at_utc,
         outcomes=outcomes,
     )
 

@@ -4,19 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import http.client
-import io
 import json
-import urllib.error
 import zlib
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
-from email.message import Message
+from datetime import timedelta
 from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from conftest import FakeClock, FakeHttpResponse, make_http_error
 from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import ValidationError
@@ -44,47 +42,6 @@ from nfl_lake.bronze.streams.transport import (
     parse_retry_after,
     truncate_utf8_snippet,
 )
-
-
-class FakeClock:
-    """Deterministic monotonic and UTC clock with sleep recording for transport tests."""
-
-    def __init__(self, start_mono: float = 100.0, start_utc: datetime | None = None) -> None:
-        self.mono = start_mono
-        self.utc = start_utc or datetime(2026, 12, 4, 15, 0, 0, tzinfo=UTC)
-        self.sleeps: list[float] = []
-
-    def monotonic(self) -> float:
-        return self.mono
-
-    def utc_now(self) -> datetime:
-        return self.utc
-
-    def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.advance(seconds)
-
-    def advance(self, seconds: float) -> None:
-        self.mono += seconds
-        self.utc = self.utc + timedelta(seconds=seconds)
-
-
-class FakeHttpResponse(io.BytesIO):
-    """In-memory HTTP response stream with status code and headers."""
-
-    def __init__(self, body: bytes, *, status: int = 200, headers: dict[str, str] | None = None) -> None:
-        super().__init__(body)
-        self.status = status
-        self.headers = dict(headers or {})
-
-
-def make_http_error(
-    url: str, status: int, body: bytes = b"", headers: dict[str, str] | None = None
-) -> urllib.error.HTTPError:
-    message = Message()
-    for key, value in (headers or {}).items():
-        message[key] = value
-    return urllib.error.HTTPError(url, status, f"HTTP {status}", message, io.BytesIO(body))
 
 
 def gzip_bytes(raw: bytes) -> bytes:
