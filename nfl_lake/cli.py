@@ -64,6 +64,10 @@ from .gold.projections.builder import (
     projections_was_built_by_this_code,
     verify_projection_tables,
 )
+from .gold.projections.comparison import (
+    compare_lake_vs_vendor_projections,
+    format_vendor_comparison_report,
+)
 from .platform.changes import format_table_change
 from .platform.migrate import MigrationSummary, migrate
 from .platform.query import (
@@ -73,6 +77,7 @@ from .platform.query import (
     profile_table,
     run_read_only_query,
 )
+from .platform.sql import open_utc_duckdb, sql_path
 from .platform.store import (
     CoreState,
     FeaturesState,
@@ -624,6 +629,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
         upstream_damage=features_damage,
         code_mismatch_subject="nfl_lake code or DraftKings rules",
     )
+    _warn_unplayed_projections_without_injuries(lake)
     _print_layer_status(
         lake,
         layer="silver/markets",
@@ -841,6 +847,32 @@ def _print_layer_status[T: _LayerState](
     return damage
 
 
+def _warn_unplayed_projections_without_injuries(lake: LakeStore) -> None:
+    proj_path = lake.gold_projections_dir / "player_game_projections.parquet"
+    feat_path = lake.gold_features_dir / "player_game_features.parquet"
+    if not proj_path.is_file() or not feat_path.is_file():
+        return
+    connection = open_utc_duckdb()
+    try:
+        row = connection.sql(
+            f"""
+            SELECT count(*), count_if(p.report_status IS NOT NULL)
+            FROM read_parquet('{sql_path(proj_path)}') p
+            JOIN read_parquet('{sql_path(feat_path)}') f USING (game_id, gsis_id)
+            WHERE NOT f.is_played
+            """
+        ).fetchall()[0]
+    except duckdb.Error:
+        return
+    finally:
+        connection.close()
+    unplayed_rows, with_status = int(row[0]), int(row[1])
+    if unplayed_rows > 0 and with_status == 0:
+        print(
+            f"  WARNING: gold/projections has {unplayed_rows} unplayed rows with 0 injury designations (report_status)"
+        )
+
+
 def _print_layer_tables(layer: str, table_label: str, table_names: Sequence[str], state: _LayerState) -> None:
     width = max(len(table_label), *(len(name) for name in table_names)) + 2
     print()
@@ -942,6 +974,22 @@ def _cmd_gold_build_market_signals(args: argparse.Namespace) -> None:
     _print_build_summary(
         build_market_signals_tables(_open_lake(), dry_run=args.dry_run), "gold/market_signals", "market signals table"
     )
+
+
+def _cmd_gold_compare_vendor(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
+    report = compare_lake_vs_vendor_projections(
+        _open_lake(),
+        vendor_path=args.vendor_path,
+        slates_path=args.slates_path,
+        main_slate_only=not args.all_slates,
+        use_final_pre_kickoff=args.final_pre_kickoff,
+    )
+    if args.json:
+        print(json.dumps(asdict(report), indent=2))
+    else:
+        print(format_vendor_comparison_report(report))
 
 
 def _cmd_markets_refresh(args: argparse.Namespace) -> None:
@@ -1567,6 +1615,23 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     ):
         add_command(gold_build_subs, name, handler, help_text, dry_run_help=dry_help)
+    compare_vendor = add_command(
+        gold_subs,
+        "compare-vendor",
+        _cmd_gold_compare_vendor,
+        "Compare Gold projections head-to-head against archived silver/dfs or external vendor projections.",
+    )
+    compare_vendor.add_argument("--vendor-path", type=Path, default=None, help="Optional vendor parquet/CSV path.")
+    compare_vendor.add_argument("--slates-path", type=Path, default=None, help="Optional slates parquet path.")
+    compare_vendor.add_argument(
+        "--all-slates", action="store_true", help="Include non-main Classic slates in comparison."
+    )
+    compare_vendor.add_argument(
+        "--final-pre-kickoff",
+        action="store_true",
+        help="Use final_pre_kickoff_projection instead of at_slate_lock_projection when present.",
+    )
+    compare_vendor.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     markets_subs = add_group(subparsers, "markets", "markets_command", "Run end-to-end NFL market refresh workflows.")
     markets_refresh = add_command(

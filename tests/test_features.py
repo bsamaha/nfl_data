@@ -1570,9 +1570,9 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
     def a_game(is_counted: Callable[[dict], bool]) -> float:
         return sum(sum(map(is_counted, game_plays)) for game_plays in counted) / len(counted)
 
-    def epa_per_dropback(games_plays: list[tuple[dict, ...]]) -> float:
+    def epa_per_dropback(games_plays: list[tuple[dict, ...]], *, prior_n: float = 0.0) -> float:
         dropbacks = [play for game_plays in games_plays for play in game_plays if play["qb_dropback"]]
-        return sum(play["qb_epa"] for play in dropbacks) / len(dropbacks)
+        return sum(play["qb_epa"] for play in dropbacks) / (len(dropbacks) + prior_n)
 
     plays = counted[-1]
     assert any(play["qb_epa"] != play["epa"] for play in plays if play["qb_dropback"])
@@ -1624,7 +1624,7 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
         (quarterback, "redzone_pass_attempts_l8"): opportunities(quarterback, "passer_player_id", 20),
         (quarterback, "inside_10_pass_attempts_l8"): opportunities(quarterback, "passer_player_id", 10),
         (quarterback, "redzone_carries_l8"): opportunities(quarterback, "rusher_player_id", 20),
-        (quarterback, "passing_epa_per_dropback_l8"): epa_per_dropback(counted),
+        (quarterback, "passing_epa_per_dropback_l8"): epa_per_dropback(counted, prior_n=30.0),
         (running_back, "redzone_carries_l8"): opportunities(running_back, "rusher_player_id", 20),
         (running_back, "goalline_carries_l8"): opportunities(running_back, "rusher_player_id", 5),
         (tight_end, "redzone_targets_l8"): opportunities(tight_end, "receiver_player_id", 20),
@@ -2242,3 +2242,72 @@ def test_feature_tables_pass_the_vocabulary_audit_with_no_baseline_entries(leagu
     assert report.unexpected == ()
     assert report.baseline == ()
     assert report.stale_baseline == ()
+
+
+def test_week_one_vacated_shares_reset_at_season_boundary_and_small_sample_ratios_shrink(league_build: LeagueBuild):
+    player_features = read_features(league_build.lake, "player_game_features")
+    week1 = player_features.filter((pl.col("week") == 1) & (pl.col("game_type") == "REG"))
+    assert week1.height > 0
+    for col in (
+        "team_vacated_target_share_l4",
+        "team_vacated_air_yards_share_l4",
+        "team_vacated_carry_share_l4",
+        "same_position_vacated_snap_share_l4",
+    ):
+        assert week1.select((pl.col(col) == 0.0).all()).item()
+
+    zero_target_rows = player_features.filter((pl.col("prior_offense_games_l8") > 0) & (pl.col("targets_l8") == 0.0))
+    if zero_target_rows.height > 0:
+        assert zero_target_rows["yards_per_target_l8"].null_count() == zero_target_rows.height
+
+    non_zero_wr = player_features.filter(
+        (pl.col("classic_position") == "WR")
+        & pl.col("targets_l8").is_not_null()
+        & (pl.col("targets_l8") > 0.0)
+        & pl.col("yards_per_target_l8").is_not_null()
+    )
+    assert non_zero_wr.height > 0
+    zero_carry_non_rb = player_features.filter((pl.col("prior_offense_games_l8") > 0) & (pl.col("carries_l8") == 0.0))
+    if zero_carry_non_rb.height > 0:
+        assert zero_carry_non_rb["yards_per_carry_l8"].null_count() == zero_carry_non_rb.height
+
+
+def test_line_as_of_utc_uses_dfs_game_line_pre_kickoff_timestamp_and_audit(league_build: LeagueBuild, tmp_path: Path):
+    lake = league_build.copy_to(tmp_path).lake
+    team_before = read_features(lake, "team_game_features")
+    assert "line_as_of_utc" in team_before.columns
+    with_line = team_before.filter(pl.col("favored_by").is_not_null())
+    assert with_line.height > 0
+    assert with_line.select((pl.col("line_as_of_utc") == pl.col("kickoff_utc")).all()).item()
+
+    sample_game = with_line.row(0, named=True)
+    pre_ko_ts = datetime(
+        sample_game["kickoff_utc"].year,
+        sample_game["kickoff_utc"].month,
+        sample_game["kickoff_utc"].day,
+        max(0, sample_game["kickoff_utc"].hour - 1),
+        0,
+        0,
+        tzinfo=UTC,
+    )
+    if pre_ko_ts >= sample_game["kickoff_utc"]:
+        pre_ko_ts = datetime(sample_game["kickoff_utc"].year - 1, 9, 1, 12, 0, 0, tzinfo=UTC)
+    dfs_dir = lake.root_dir / "silver" / "dfs"
+    dfs_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "game_id": [sample_game["game_id"]],
+            "captured_at_utc": [pre_ko_ts],
+            "line_kind": ["opening"],
+        }
+    ).write_parquet(dfs_dir / "dfs_game_line.parquet")
+
+    summary = build_feature_tables(lake)
+    assert summary.published
+    team_after = read_features(lake, "team_game_features")
+    matched = team_after.filter(pl.col("game_id") == sample_game["game_id"])
+    assert matched["line_as_of_utc"].unique().to_list() == [pre_ko_ts]
+
+    report = audit_lake_vocabulary(lake.root_dir, schemas=("gold",))
+    assert report.passed
+    assert report.unexpected == ()
