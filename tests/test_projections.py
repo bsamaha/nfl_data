@@ -23,6 +23,10 @@ from nfl_lake.gold.projections.builder import (
     run_walk_forward_projection_model,
     verify_projection_tables,
 )
+from nfl_lake.gold.projections.comparison import (
+    compare_lake_vs_vendor_projections,
+    format_vendor_comparison_report,
+)
 from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
 from nfl_lake.platform.store import LakeStore, compute_file_sha256, recover_interrupted_projections_publish
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
@@ -839,3 +843,69 @@ def test_upgraded_publish_gates_are_warn_only_and_flag_bucket_mis_calibration(
         warn_checks["projections_quantile_bucket_coverage_gate"].failure_count
         > checks["projections_quantile_bucket_coverage_gate"].failure_count
     )
+
+
+def test_vendor_head_to_head_comparison_report_and_cli(league_build: LeagueBuild, tmp_path: Path, run_cli):
+    lake = league_build.copy_to(tmp_path).lake
+    summary = build_projection_tables(lake)
+    assert summary.published
+
+    pp = pl.read_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
+    tp = pl.read_parquet(lake.gold_projections_dir / "team_game_projections.parquet")
+    pf = pl.read_parquet(lake.gold_features_dir / "player_game_features.parquet")
+    tf = pl.read_parquet(lake.gold_features_dir / "team_game_features.parquet")
+
+    played_p = pp.join(pf.filter(pl.col("is_played")).select(["game_id", "gsis_id"]), on=["game_id", "gsis_id"])
+    played_t = tp.join(tf.filter(pl.col("is_played")).select(["game_id", "team"]), on=["game_id", "team"])
+    slates = (
+        played_t.select(["season", "week"])
+        .unique()
+        .sort(["season", "week"])
+        .with_columns(
+            (
+                pl.lit("classic_") + pl.col("season").cast(pl.String) + pl.lit("_w") + pl.col("week").cast(pl.String)
+            ).alias("slate_id"),
+            pl.lit("classic").alias("format"),
+            pl.lit(True).alias("is_main"),
+        )
+    )
+    skill_vendor = played_p.join(slates.select(["season", "week", "slate_id"]), on=["season", "week"]).select(
+        [
+            pl.col("slate_id"),
+            pl.col("game_id"),
+            pl.col("gsis_id"),
+            pl.col("team"),
+            pl.col("classic_position").alias("position"),
+            (pl.col("projected_draftkings_offense_points") + 1.0).alias("at_slate_lock_projection"),
+        ]
+    )
+    dst_vendor = played_t.join(slates.select(["season", "week", "slate_id"]), on=["season", "week"]).select(
+        [
+            pl.col("slate_id"),
+            pl.col("game_id"),
+            pl.lit(None, dtype=pl.String).alias("gsis_id"),
+            pl.col("team"),
+            pl.lit("DST").alias("position"),
+            (pl.col("projected_draftkings_dst_points") + 1.0).alias("at_slate_lock_projection"),
+        ]
+    )
+    dfs_dir = lake.root_dir / "silver" / "dfs"
+    dfs_dir.mkdir(parents=True, exist_ok=True)
+    slates.write_parquet(dfs_dir / "dfs_slate.parquet")
+    pl.concat([skill_vendor, dst_vendor]).write_parquet(dfs_dir / "dfs_vendor_projection.parquet")
+
+    report = compare_lake_vs_vendor_projections(lake)
+    assert report.overall.matched_rows == played_p.height + played_t.height
+    assert {r.segment for r in report.by_position} == {"QB", "RB", "WR", "TE", "DST"}
+    assert len(report.by_week) == slates.height
+    formatted = format_vendor_comparison_report(report)
+    assert "ALL" in formatted
+
+    csv_path = tmp_path / "external_vendor.csv"
+    skill_vendor.write_csv(csv_path)
+    csv_report = compare_lake_vs_vendor_projections(lake, vendor_path=csv_path)
+    assert csv_report.overall.matched_rows == played_p.height
+
+    cli_res: CliResult = run_cli(lake.root_dir, "gold", "compare-vendor", "--json")
+    assert cli_res.exit_code == 0
+    assert "lake_mean_absolute_error" in cli_res.stdout

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sqlite3
@@ -61,6 +62,10 @@ from .gold.projections.builder import (
     projections_needs_rebuild,
     projections_was_built_by_this_code,
     verify_projection_tables,
+)
+from .gold.projections.comparison import (
+    compare_lake_vs_vendor_projections,
+    format_vendor_comparison_report,
 )
 from .platform.changes import format_table_change
 from .platform.migrate import MigrationSummary, migrate
@@ -860,6 +865,22 @@ def _cmd_gold_build_market_signals(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_gold_compare_vendor(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+
+    report = compare_lake_vs_vendor_projections(
+        _open_lake(),
+        vendor_path=args.vendor_path,
+        slates_path=args.slates_path,
+        main_slate_only=not args.all_slates,
+        use_final_pre_kickoff=args.final_pre_kickoff,
+    )
+    if args.json:
+        print(json.dumps(asdict(report), indent=2))
+    else:
+        print(format_vendor_comparison_report(report))
+
+
 def _cmd_markets_refresh(args: argparse.Namespace) -> None:
     lake = _open_lake()
     sources = args.sources or ["bovada"]
@@ -1475,6 +1496,23 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     ):
         add_command(gold_build_subs, name, handler, help_text, dry_run_help=dry_help)
+    compare_vendor = add_command(
+        gold_subs,
+        "compare-vendor",
+        _cmd_gold_compare_vendor,
+        "Compare Gold projections head-to-head against archived silver/dfs or external vendor projections.",
+    )
+    compare_vendor.add_argument("--vendor-path", type=Path, default=None, help="Optional vendor parquet/CSV path.")
+    compare_vendor.add_argument("--slates-path", type=Path, default=None, help="Optional slates parquet path.")
+    compare_vendor.add_argument(
+        "--all-slates", action="store_true", help="Include non-main Classic slates in comparison."
+    )
+    compare_vendor.add_argument(
+        "--final-pre-kickoff",
+        action="store_true",
+        help="Use final_pre_kickoff_projection instead of at_slate_lock_projection when present.",
+    )
+    compare_vendor.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     markets_subs = add_group(subparsers, "markets", "markets_command", "Run end-to-end NFL market refresh workflows.")
     markets_refresh = add_command(
