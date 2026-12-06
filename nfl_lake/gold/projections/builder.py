@@ -2167,6 +2167,232 @@ def build_projection_validation_checks(
                 ORDER BY segment
             """,
         ),
+        DataCheck(
+            name="projections_walk_forward_upgraded_gate",
+            severity="warn",
+            description=(
+                "Upgraded warn-only OOS gate using an availability-aware trailing-8 baseline across overall skill, "
+                "each classic_position, relevant players (>= 8 points), DST, and the latest played season separately, "
+                f"requiring lower MAE and p75/p90 Pinball loss and mean bias within +/-{_MAX_MEAN_CALIBRATION_BIAS:.2f}"
+            ),
+            query=f"""
+                WITH pos_priors AS (
+                    SELECT classic_position,
+                           avg(realized_draftkings_offense_points) AS prior_mean,
+                           quantile_cont(
+                               realized_draftkings_offense_points
+                               - coalesce(draftkings_offense_points_l8, 0.0)
+                               * coalesce(prior_candidate_played_offense_rate_l8, 0.5),
+                               0.75
+                           ) AS q75_shift,
+                           quantile_cont(
+                               realized_draftkings_offense_points
+                               - coalesce(draftkings_offense_points_l8, 0.0)
+                               * coalesce(prior_candidate_played_offense_rate_l8, 0.5),
+                               0.90
+                           ) AS q90_shift
+                    FROM read_parquet('{player_feat}')
+                    WHERE is_played AND on_active_roster AND coalesce(report_status, '') != 'Out'
+                      AND (
+                          season < {PROJECTION_MIN_SEASON}
+                          OR NOT EXISTS (
+                              SELECT 1 FROM read_parquet('{player_feat}')
+                              WHERE is_played AND season < {PROJECTION_MIN_SEASON}
+                          )
+                      )
+                    GROUP BY classic_position
+                ),
+                max_season_cte AS (
+                    SELECT max(p.season) AS max_played_season
+                    FROM read_parquet('{player_proj}') p
+                    JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id)
+                    WHERE f.is_played
+                ),
+                skill_eval AS (
+                    SELECT p.season,
+                           ms.max_played_season,
+                           p.classic_position,
+                           f.realized_draftkings_offense_points AS y,
+                           p.projected_draftkings_offense_points AS yhat,
+                           p.projected_draftkings_offense_points_p75 AS q75,
+                           p.projected_draftkings_offense_points_p90 AS q90,
+                           CASE
+                               WHEN NOT f.on_active_roster OR coalesce(f.report_status, '') = 'Out' THEN 0.0
+                               WHEN f.prior_offense_games_l8 > 0 AND f.draftkings_offense_points_l8 IS NOT NULL
+                                   THEN greatest(0.0, f.draftkings_offense_points_l8)
+                                        * coalesce(f.prior_candidate_played_offense_rate_l8, 0.5)
+                               ELSE coalesce(pp.prior_mean, 0.0)
+                                    * coalesce(f.prior_candidate_played_offense_rate_l8, 0.5)
+                           END AS bhat,
+                           coalesce(pp.q75_shift, 0.0) AS bq75_shift,
+                           coalesce(pp.q90_shift, 0.0) AS bq90_shift,
+                           (f.on_active_roster AND coalesce(f.report_status, '') != 'Out') AS is_eligible
+                    FROM read_parquet('{player_proj}') p
+                    JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id)
+                    LEFT JOIN pos_priors pp ON pp.classic_position = p.classic_position
+                    CROSS JOIN max_season_cte ms
+                    WHERE f.is_played AND p.season >= {PROJECTION_MIN_SEASON}
+                ),
+                skill_with_base_q AS (
+                    SELECT *,
+                           CASE WHEN is_eligible THEN greatest(0.0, bhat + bq75_shift) ELSE 0.0 END AS bq75,
+                           CASE WHEN is_eligible THEN greatest(0.0, bhat + bq90_shift) ELSE 0.0 END AS bq90,
+                           (yhat >= 8.0 OR bhat >= 8.0) AS is_relevant
+                    FROM skill_eval
+                ),
+                dst_prior AS (
+                    SELECT avg(realized_draftkings_dst_points) AS prior_mean,
+                           quantile_cont(
+                               realized_draftkings_dst_points
+                               - coalesce(def_draftkings_dst_points_per_game_l8, 0.0), 0.75
+                           ) AS q75_shift,
+                           quantile_cont(
+                               realized_draftkings_dst_points
+                               - coalesce(def_draftkings_dst_points_per_game_l8, 0.0), 0.90
+                           ) AS q90_shift
+                    FROM read_parquet('{team_feat}')
+                    WHERE is_played
+                      AND (
+                          season < {PROJECTION_MIN_SEASON}
+                          OR NOT EXISTS (
+                              SELECT 1 FROM read_parquet('{team_feat}')
+                              WHERE is_played AND season < {PROJECTION_MIN_SEASON}
+                          )
+                      )
+                ),
+                dst_eval AS (
+                    SELECT t.season,
+                           ms.max_played_season,
+                           f.realized_draftkings_dst_points AS y,
+                           t.projected_draftkings_dst_points AS yhat,
+                           t.projected_draftkings_dst_points_p75 AS q75,
+                           t.projected_draftkings_dst_points_p90 AS q90,
+                           coalesce(f.def_draftkings_dst_points_per_game_l8, dp.prior_mean, 0.0) AS bhat,
+                           coalesce(f.def_draftkings_dst_points_per_game_l8, dp.prior_mean, 0.0)
+                               + coalesce(dp.q75_shift, 0.0) AS bq75,
+                           coalesce(f.def_draftkings_dst_points_per_game_l8, dp.prior_mean, 0.0)
+                               + coalesce(dp.q90_shift, 0.0) AS bq90
+                    FROM read_parquet('{team_proj}') t
+                    JOIN read_parquet('{team_feat}') f USING (game_id, team)
+                    CROSS JOIN dst_prior dp
+                    CROSS JOIN max_season_cte ms
+                    WHERE f.is_played AND t.season >= {PROJECTION_MIN_SEASON}
+                ),
+                metrics AS (
+                    {
+                " UNION ALL ".join(
+                    f'''SELECT {seg} AS segment, count(*) AS rows_evaluated, {min_r} AS min_rows,
+                               avg(abs(y - yhat)) AS model_mae,
+                               avg(abs(y - bhat)) AS baseline_mae,
+                               avg(yhat - y) AS mean_bias,
+                               avg(CASE WHEN y >= q75 THEN 0.75 * (y - q75) ELSE -0.25 * (y - q75) END) AS model_pb75,
+                               avg(CASE WHEN y >= bq75 THEN 0.75 * (y - bq75) ELSE -0.25 * (y - bq75) END) AS baseline_pb75,
+                               avg(CASE WHEN y >= q90 THEN 0.90 * (y - q90) ELSE -0.10 * (y - q90) END) AS model_pb90,
+                               avg(CASE WHEN y >= bq90 THEN 0.90 * (y - bq90) ELSE -0.10 * (y - bq90) END) AS baseline_pb90
+                        FROM {src}{extra}'''
+                    for seg, min_r, src, extra in (
+                        ("'ALL_SKILL'", 200, "skill_with_base_q", ""),
+                        ("classic_position", 1000, "skill_with_base_q", " GROUP BY classic_position"),
+                        ("'RELEVANT_SKILL'", 200, "skill_with_base_q", " WHERE is_relevant"),
+                        ("'LATEST_SEASON_ALL'", 200, "skill_with_base_q", " WHERE season = max_played_season"),
+                        (
+                            "'LATEST_SEASON_RELEVANT'",
+                            100,
+                            "skill_with_base_q",
+                            " WHERE season = max_played_season AND is_relevant",
+                        ),
+                        ("'DST'", 100, "dst_eval", ""),
+                        ("'LATEST_SEASON_DST'", 30, "dst_eval", " WHERE season = max_played_season"),
+                    )
+                )
+            }
+                )
+                SELECT segment, rows_evaluated,
+                       round(model_mae, 4) AS model_mae,
+                       round(baseline_mae, 4) AS baseline_mae,
+                       round(mean_bias, 4) AS mean_bias,
+                       round(model_pb75, 4) AS model_pb75,
+                       round(baseline_pb75, 4) AS baseline_pb75,
+                       round(model_pb90, 4) AS model_pb90,
+                       round(baseline_pb90, 4) AS baseline_pb90
+                FROM metrics
+                WHERE rows_evaluated >= min_rows
+                  AND (
+                      model_mae >= baseline_mae
+                      OR abs(mean_bias) > {_MAX_MEAN_CALIBRATION_BIAS}
+                      OR model_pb75 >= baseline_pb75
+                      OR model_pb90 >= baseline_pb90
+                  )
+                ORDER BY segment
+            """,
+        ),
+        DataCheck(
+            name="projections_quantile_bucket_coverage_gate",
+            severity="warn",
+            description=(
+                "Warn-only quantile calibration check verifying empirical coverage across projection bins "
+                "on positive quantile estimates (100+ rows) stays within +/-0.06 of nominal levels"
+            ),
+            query=f"""
+                WITH base AS (
+                    SELECT p.projected_draftkings_offense_points AS yhat,
+                           f.realized_draftkings_offense_points AS y,
+                           p.projected_draftkings_offense_points_p10 AS q10,
+                           p.projected_draftkings_offense_points_p25 AS q25,
+                           p.projected_draftkings_offense_points_p50 AS q50,
+                           p.projected_draftkings_offense_points_p75 AS q75,
+                           p.projected_draftkings_offense_points_p90 AS q90,
+                           p.projected_draftkings_offense_points_p95 AS q95
+                    FROM read_parquet('{player_proj}') p
+                    JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id)
+                    WHERE f.is_played
+                      AND p.season >= {PROJECTION_MIN_SEASON}
+                      AND f.on_active_roster
+                      AND coalesce(f.report_status, '') != 'Out'
+                ),
+                unpiv AS (
+                    SELECT CASE
+                               WHEN yhat < 2 THEN '<2'
+                               WHEN yhat < 5 THEN '2-5'
+                               WHEN yhat < 10 THEN '5-10'
+                               WHEN yhat < 15 THEN '10-15'
+                               WHEN yhat < 20 THEN '15-20'
+                               ELSE '20+'
+                           END AS bucket,
+                           q_name,
+                           tau,
+                           q_val,
+                           y
+                    FROM base
+                    CROSS JOIN (
+                        VALUES ('p10', 0.10), ('p25', 0.25), ('p50', 0.50),
+                               ('p75', 0.75), ('p90', 0.90), ('p95', 0.95)
+                    ) AS levels(q_name, tau),
+                    LATERAL (
+                        SELECT CASE q_name
+                                   WHEN 'p10' THEN q10
+                                   WHEN 'p25' THEN q25
+                                   WHEN 'p50' THEN q50
+                                   WHEN 'p75' THEN q75
+                                   WHEN 'p90' THEN q90
+                                   ELSE q95
+                               END AS q_val
+                    )
+                    WHERE q_val > 0
+                )
+                SELECT bucket, q_name, count(*) AS rows_evaluated,
+                       round(avg(CASE WHEN y <= q_val THEN 1.0 ELSE 0.0 END), 4) AS empirical_coverage,
+                       round(tau, 2) AS target_coverage
+                FROM unpiv
+                WHERE bucket IN ('5-10', '10-15', '15-20', '20+')
+                   OR (bucket = '2-5' AND tau >= 0.50)
+                   OR (bucket = '<2' AND tau >= 0.75)
+                GROUP BY bucket, q_name, tau
+                HAVING count(*) >= 100
+                   AND abs(avg(CASE WHEN y <= q_val THEN 1.0 ELSE 0.0 END) - tau) > 0.06
+                ORDER BY bucket, tau
+            """,
+        ),
     ]
 
     if rebuilt_before_kickoff:

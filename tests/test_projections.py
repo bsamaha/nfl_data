@@ -803,3 +803,39 @@ def test_pregame_roster_inactives_and_activations_respect_main_lock(league_build
 
     summary = build_projection_tables(lake)
     assert summary.published
+
+
+def test_upgraded_publish_gates_are_warn_only_and_flag_bucket_mis_calibration(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake = league_build.copy_to(tmp_path).lake
+    summary = build_projection_tables(lake)
+    assert summary.published
+    quality = lake.load_projections_quality_report()
+    assert quality is not None
+    checks = {c.name: c for c in quality.checks}
+    assert checks["projections_walk_forward_upgraded_gate"].severity == "warn"
+    assert checks["projections_quantile_bucket_coverage_gate"].severity == "warn"
+
+    lake2 = league_build.copy_to(tmp_path / "degraded").lake
+
+    def degrade_runner(features_dir: Path, staged_dir: Path, projection_run_id: str, model_id: str) -> dict[str, int]:
+        counts = run_walk_forward_projection_model(features_dir, staged_dir, projection_run_id, model_id)
+        staged_pp = staged_dir / "player_game_projections.parquet"
+        pl.read_parquet(staged_pp).with_columns(
+            pl.when(pl.col("projected_draftkings_offense_points") >= 5.0)
+            .then(pl.col("projected_draftkings_offense_points_p25"))
+            .otherwise(pl.col("projected_draftkings_offense_points_p50"))
+            .alias("projected_draftkings_offense_points_p50")
+        ).write_parquet(staged_pp)
+        return counts
+
+    degraded = build_projection_tables(lake2, model_runner=degrade_runner)
+    assert degraded.published
+    degraded_quality = lake2.load_projections_quality_report()
+    assert degraded_quality is not None
+    warn_checks = {c.name: c for c in degraded_quality.checks if c.severity == "warn"}
+    assert (
+        warn_checks["projections_quantile_bucket_coverage_gate"].failure_count
+        > checks["projections_quantile_bucket_coverage_gate"].failure_count
+    )
