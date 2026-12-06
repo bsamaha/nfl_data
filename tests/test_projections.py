@@ -728,3 +728,78 @@ def test_position_aware_vegas_reconciliation_damps_qb_and_keeps_product_identity
         .max()
     ).item()
     assert max_identity_err < 1e-6
+
+
+def test_pregame_roster_inactives_and_activations_respect_main_lock(league_build: LeagueBuild, tmp_path: Path):
+    lake = league_build.copy_to(tmp_path).lake
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    max_season = int(pf["season"].max())
+    max_week = int(pf.filter(pl.col("season") == max_season)["week"].max())
+
+    eligible_last = pf.filter(
+        (pl.col("season") == max_season)
+        & (pl.col("week") == max_week)
+        & pl.col("on_active_roster")
+        & (pl.col("report_status").fill_null("") != "Out")
+    ).sort(["game_id", "gsis_id"])
+    assert len(eligible_last) >= 2
+    inactive_target = eligible_last.row(0, named=True)
+    not_known_target = eligible_last.row(1, named=True)
+
+    prior_rows = pf.filter(
+        (pl.col("season") >= PROJECTION_MIN_SEASON) & ((pl.col("season") < max_season) | (pl.col("week") < max_week))
+    )
+    roster_rows = prior_rows.select(
+        [
+            pl.col("game_id"),
+            pl.col("gsis_id"),
+            pl.when(pl.col("realized_played_offense_snap").fill_null(False))
+            .then(pl.lit("Active"))
+            .otherwise(pl.lit("Inactive"))
+            .alias("active_status"),
+            pl.col("is_listed_starter").fill_null(False).alias("is_starter"),
+            pl.col("kickoff_utc"),
+            pl.lit(True).alias("known_at_main_lock"),
+        ]
+    )
+    last_overrides = pl.DataFrame(
+        [
+            {
+                "game_id": inactive_target["game_id"],
+                "gsis_id": inactive_target["gsis_id"],
+                "active_status": "Inactive",
+                "is_starter": False,
+                "kickoff_utc": inactive_target["kickoff_utc"],
+                "known_at_main_lock": True,
+            },
+            {
+                "game_id": not_known_target["game_id"],
+                "gsis_id": not_known_target["gsis_id"],
+                "active_status": "Inactive",
+                "is_starter": False,
+                "kickoff_utc": not_known_target["kickoff_utc"],
+                "known_at_main_lock": False,
+            },
+        ],
+        schema=roster_rows.schema,
+    )
+    roster_path = lake.root_dir / "silver" / "dfs" / "dfs_pregame_roster.parquet"
+    roster_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.concat([roster_rows, last_overrides]).write_parquet(roster_path)
+
+    out_dir = tmp_path / "pg_out"
+    run_walk_forward_projection_model(lake.features_dir, out_dir, "run_pg", pregame_roster_path=roster_path)
+    pp = pl.read_parquet(out_dir / "player_game_projections.parquet")
+
+    row_inact = pp.filter(
+        (pl.col("game_id") == inactive_target["game_id"]) & (pl.col("gsis_id") == inactive_target["gsis_id"])
+    ).row(0, named=True)
+    row_unknown = pp.filter(
+        (pl.col("game_id") == not_known_target["game_id"]) & (pl.col("gsis_id") == not_known_target["gsis_id"])
+    ).row(0, named=True)
+    assert row_inact["projected_plays_offense_probability"] == 0.0
+    assert row_inact["projected_draftkings_offense_points"] == 0.0
+    assert row_unknown["projected_plays_offense_probability"] > 0.0
+
+    summary = build_projection_tables(lake)
+    assert summary.published

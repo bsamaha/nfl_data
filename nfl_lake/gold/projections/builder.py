@@ -500,6 +500,52 @@ def _fit_vegas_team_skill_line(implied_total: np.ndarray, realized_skill: np.nda
     return float(alpha), float(beta)
 
 
+def _resolve_pregame_roster_path(features_dir: Path) -> Path | None:
+    for parent in (features_dir.parents[1], *(features_dir.parents[2:3])):
+        candidate = parent / "silver" / "dfs" / "dfs_pregame_roster.parquet"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _load_pregame_roster_flags(
+    pregame_roster_path: Path | None,
+    game_ids: np.ndarray,
+    gsis_ids: np.ndarray,
+    max_kickoff_utc: datetime,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n = len(game_ids)
+    zeros = np.zeros(n, dtype=np.float64)
+    if pregame_roster_path is None or not pregame_roster_path.is_file():
+        return zeros, zeros.copy(), zeros.copy()
+    ros_df = (
+        pl.read_parquet(
+            pregame_roster_path,
+            columns=["game_id", "gsis_id", "active_status", "is_starter", "kickoff_utc", "known_at_main_lock"],
+        )
+        .filter(
+            pl.col("gsis_id").is_not_null()
+            & pl.col("known_at_main_lock").fill_null(False)
+            & (pl.col("kickoff_utc") <= max_kickoff_utc)
+        )
+        .group_by(["game_id", "gsis_id"])
+        .agg(
+            (pl.col("active_status") == "Active").any().alias("_pg_active"),
+            (pl.col("active_status") == "Inactive").any().alias("_pg_inactive"),
+            pl.col("is_starter").fill_null(False).any().alias("_pg_starter"),
+        )
+    )
+    if ros_df.is_empty():
+        return zeros, zeros.copy(), zeros.copy()
+    key_df = pl.DataFrame({"game_id": game_ids, "gsis_id": gsis_ids}).join(
+        ros_df, on=["game_id", "gsis_id"], how="left"
+    )
+    pg_active = key_df["_pg_active"].fill_null(False).to_numpy().astype(np.float64)
+    pg_inactive = key_df["_pg_inactive"].fill_null(False).to_numpy().astype(np.float64)
+    pg_starter = key_df["_pg_starter"].fill_null(False).to_numpy().astype(np.float64)
+    return pg_active, pg_inactive, pg_starter
+
+
 def _build_stage1_matrix(
     *,
     is_doubtful: np.ndarray,
@@ -515,6 +561,11 @@ def _build_stage1_matrix(
     is_r3: np.ndarray,
     is_starter: np.ndarray,
     is_proj_qb: np.ndarray,
+    is_qb_change: np.ndarray,
+    is_week1: np.ndarray,
+    is_early_weeks: np.ndarray,
+    is_late_reg: np.ndarray,
+    is_postseason: np.ndarray,
     higher_out: np.ndarray,
     missed: np.ndarray,
     prior_g8: np.ndarray,
@@ -530,7 +581,7 @@ def _build_stage1_matrix(
     vac_car: np.ndarray,
     draft_inv: np.ndarray,
     is_rookie: np.ndarray,
-    snapshot_features: np.ndarray,
+    regime_features: np.ndarray,
 ) -> np.ndarray:
     return np.column_stack(
         [
@@ -547,6 +598,11 @@ def _build_stage1_matrix(
             is_r3,
             is_starter,
             is_proj_qb,
+            is_qb_change,
+            is_week1,
+            is_early_weeks,
+            is_late_reg,
+            is_postseason,
             higher_out,
             missed,
             (missed == 0.0).astype(np.float64),
@@ -566,11 +622,20 @@ def _build_stage1_matrix(
             is_starter * is_quest,
             is_starter * is_doubtful,
             is_starter * is_dnp,
+            is_quest * is_dnp,
+            is_quest * is_lp,
+            is_starter * is_quest * is_dnp,
+            is_starter * is_quest * is_lp,
             is_proj_qb * is_doubtful,
             is_proj_qb * is_quest,
+            is_proj_qb * is_qb_change,
+            is_qb_change * no_prior,
+            is_starter * is_week1,
+            is_starter * is_late_reg,
+            is_proj_qb * is_late_reg,
             no_prior * is_starter,
             snap_ewma * (missed == 0.0),
-            snapshot_features,
+            regime_features,
         ]
     )
 
@@ -589,6 +654,10 @@ def _build_base_indicators(
     is_r3: np.ndarray,
     is_starter: np.ndarray,
     is_proj_qb: np.ndarray,
+    is_week1: np.ndarray,
+    is_early_weeks: np.ndarray,
+    is_late_reg: np.ndarray,
+    is_postseason: np.ndarray,
     higher_out: np.ndarray,
     missed: np.ndarray,
     prior_g8: np.ndarray,
@@ -604,6 +673,7 @@ def _build_base_indicators(
     is_qb_change: np.ndarray,
     has_ep_prior: np.ndarray,
     imp_filled: np.ndarray,
+    dk_ewma: np.ndarray,
     snap_ewma: np.ndarray,
     carry_sh: np.ndarray,
     tgt_sh: np.ndarray,
@@ -626,6 +696,10 @@ def _build_base_indicators(
             is_r3,
             is_starter,
             is_proj_qb,
+            is_week1,
+            is_early_weeks,
+            is_late_reg,
+            is_postseason,
             higher_out,
             missed,
             prior_g8 / 8.0,
@@ -640,6 +714,15 @@ def _build_base_indicators(
             is_outdoors,
             is_qb_change,
             has_ep_prior,
+            is_starter * is_quest,
+            is_quest * is_dnp,
+            is_quest * is_lp,
+            is_proj_qb * is_qb_change,
+            is_qb_change * no_prior,
+            is_starter * is_week1,
+            is_proj_qb * is_week1,
+            is_starter * is_late_reg,
+            is_proj_qb * is_late_reg,
             is_proj_qb * imp_filled,
             is_proj_qb * no_prior,
             is_starter * imp_filled,
@@ -664,6 +747,7 @@ def run_walk_forward_projection_model(
     *,
     live_as_of_utc: datetime | None = None,
     metrics_out: dict[str, float] | None = None,
+    pregame_roster_path: Path | None = None,
 ) -> dict[str, int]:
     """Run strictly point-in-time walk-forward projections from `features_dir` into `staged_projections_dir`."""
     staged_projections_dir.mkdir(parents=True, exist_ok=True)
@@ -679,6 +763,7 @@ def run_walk_forward_projection_model(
 
     p_season = pf_df["season"].to_numpy()
     p_week = pf_df["week"].to_numpy()
+    p_gtype = pf_df["game_type"].fill_null("REG").to_numpy()
     p_ko_sec = pf_df["kickoff_utc"].dt.epoch("s").to_numpy()
     p_played = pf_df["is_played"].fill_null(False).to_numpy()
     p_pos = pf_df["classic_position"].to_numpy()
@@ -687,12 +772,20 @@ def run_walk_forward_projection_model(
     p_prac = pf_df["practice_status"].fill_null("").to_numpy()
     p_roof = pf_df["roof_type"].fill_null("").to_numpy()
     p_has_final_inj = pf_df["injury_report_has_game_statuses"].fill_null(False).to_numpy()
-    p_eligible = p_active & (p_rep != "Out")
     p_snapped = pf_df["realized_played_offense_snap"].fill_null(False).to_numpy().astype(np.float64)
     p_y = _col_float(pf_df, "realized_draftkings_offense_points", 0.0)
     p_game = pf_df["game_id"].to_numpy()
+    p_gsis = pf_df["gsis_id"].to_numpy()
     p_team = pf_df["team"].to_numpy()
     p_imp = _col_float(pf_df, "team_implied_total")
+    resolved_roster_path = (
+        pregame_roster_path if pregame_roster_path is not None else _resolve_pregame_roster_path(features_dir)
+    )
+    max_ko_dt = pf_df["kickoff_utc"].max()
+    pg_active_lock, pg_inactive_lock, pg_starter_lock = _load_pregame_roster_flags(
+        resolved_roster_path, p_game, p_gsis, max_ko_dt
+    )
+    p_eligible = p_active & (p_rep != "Out") & (pg_inactive_lock < 0.5)
 
     is_doubtful = (p_rep == "Doubtful").astype(np.float64)
     is_quest = (p_rep == "Questionable").astype(np.float64)
@@ -725,9 +818,24 @@ def run_walk_forward_projection_model(
     vac_car = _col_float(pf_df, "team_vacated_carry_share_l4", 0.0)
     draft_inv = 1.0 / np.maximum(_col_float(pf_df, "draft_round", 8.0), 1.0)
     is_rookie = (_col_float(pf_df, "seasons_since_rookie", 3.0) == 0.0).astype(np.float64)
+    is_qb_change = _col_bool(pf_df, "is_projected_qb_change")
+    is_week1 = ((p_week == 1) & (p_gtype == "REG")).astype(np.float64)
+    is_early_weeks = ((p_week <= 3) & (p_gtype == "REG")).astype(np.float64)
+    is_late_reg = ((p_week >= 17) & (p_gtype == "REG")).astype(np.float64)
+    is_postseason = (p_gtype != "REG").astype(np.float64)
 
     snapshot_features = np.column_stack([is_snapshot, is_snapshot * is_proj_qb, is_snapshot * is_starter])
-    n_regime_cols = snapshot_features.shape[1]
+    pregame_regime_features = np.column_stack(
+        [
+            pg_active_lock * no_prior,
+            pg_active_lock * is_quest,
+            pg_starter_lock * is_quest,
+            pg_active_lock * is_doubtful,
+        ]
+    )
+    regime_features = np.column_stack([snapshot_features, pregame_regime_features])
+    n_regime_cols = regime_features.shape[1]
+    n_snapshot_cols = snapshot_features.shape[1]
 
     X_stage1 = _build_stage1_matrix(
         is_doubtful=is_doubtful,
@@ -743,6 +851,11 @@ def run_walk_forward_projection_model(
         is_r3=is_r3,
         is_starter=is_starter,
         is_proj_qb=is_proj_qb,
+        is_qb_change=is_qb_change,
+        is_week1=is_week1,
+        is_early_weeks=is_early_weeks,
+        is_late_reg=is_late_reg,
+        is_postseason=is_postseason,
         higher_out=higher_out,
         missed=missed,
         prior_g8=prior_g8,
@@ -758,7 +871,7 @@ def run_walk_forward_projection_model(
         vac_car=vac_car,
         draft_inv=draft_inv,
         is_rookie=is_rookie,
-        snapshot_features=snapshot_features,
+        regime_features=regime_features,
     )
     stage1_std_floor = np.concatenate(
         [np.zeros(X_stage1.shape[1] - n_regime_cols), np.full(n_regime_cols, _REGIME_STD_FLOOR)]
@@ -773,7 +886,6 @@ def run_walk_forward_projection_model(
     is_div = _col_bool(pf_df, "is_division_game")
     is_dome = (p_roof == "dome").astype(np.float64)
     is_outdoors = (p_roof == "outdoors").astype(np.float64)
-    is_qb_change = _col_bool(pf_df, "is_projected_qb_change")
     has_ep_prior = (_col_float(pf_df, "prior_games_with_expected_fantasy_points_l8", 0.0) > 0.0).astype(np.float64)
     base_indicators = _build_base_indicators(
         is_doubtful=is_doubtful,
@@ -788,6 +900,10 @@ def run_walk_forward_projection_model(
         is_r3=is_r3,
         is_starter=is_starter,
         is_proj_qb=is_proj_qb,
+        is_week1=is_week1,
+        is_early_weeks=is_early_weeks,
+        is_late_reg=is_late_reg,
+        is_postseason=is_postseason,
         higher_out=higher_out,
         missed=missed,
         prior_g8=prior_g8,
@@ -803,6 +919,7 @@ def run_walk_forward_projection_model(
         is_qb_change=is_qb_change,
         has_ep_prior=has_ep_prior,
         imp_filled=imp_filled,
+        dk_ewma=dk_ewma,
         snap_ewma=snap_ewma,
         carry_sh=carry_sh,
         tgt_sh=tgt_sh,
@@ -816,6 +933,7 @@ def run_walk_forward_projection_model(
     base_indicators_masked: np.ndarray | None = None
     if metrics_out is not None:
         zeros_p = np.zeros(n_p, dtype=np.float64)
+        regime_masked = np.column_stack([snapshot_features, np.zeros_like(pregame_regime_features)])
         X_stage1_masked = _build_stage1_matrix(
             is_doubtful=zeros_p,
             is_quest=zeros_p,
@@ -830,6 +948,11 @@ def run_walk_forward_projection_model(
             is_r3=is_r3,
             is_starter=is_starter,
             is_proj_qb=is_proj_qb,
+            is_qb_change=is_qb_change,
+            is_week1=is_week1,
+            is_early_weeks=is_early_weeks,
+            is_late_reg=is_late_reg,
+            is_postseason=is_postseason,
             higher_out=zeros_p,
             missed=missed,
             prior_g8=prior_g8,
@@ -845,7 +968,7 @@ def run_walk_forward_projection_model(
             vac_car=vac_car,
             draft_inv=draft_inv,
             is_rookie=is_rookie,
-            snapshot_features=snapshot_features,
+            regime_features=regime_masked,
         )
         base_indicators_masked = _build_base_indicators(
             is_doubtful=zeros_p,
@@ -860,6 +983,10 @@ def run_walk_forward_projection_model(
             is_r3=is_r3,
             is_starter=is_starter,
             is_proj_qb=is_proj_qb,
+            is_week1=is_week1,
+            is_early_weeks=is_early_weeks,
+            is_late_reg=is_late_reg,
+            is_postseason=is_postseason,
             higher_out=zeros_p,
             missed=missed,
             prior_g8=prior_g8,
@@ -875,6 +1002,7 @@ def run_walk_forward_projection_model(
             is_qb_change=is_qb_change,
             has_ep_prior=has_ep_prior,
             imp_filled=imp_filled,
+            dk_ewma=dk_ewma,
             snap_ewma=snap_ewma,
             carry_sh=carry_sh,
             tgt_sh=tgt_sh,
@@ -903,7 +1031,7 @@ def run_walk_forward_projection_model(
         pos_s2[pos] = (p_ko_sec[s2_idx], X2_tr_all, p_y[s2_idx], cum_v, cum_s)
         pos_all_X2[pos] = X2_full
         pos_s2_std_floor[pos] = np.concatenate(
-            [np.zeros(X2_full.shape[1] - n_regime_cols), np.full(n_regime_cols, _REGIME_STD_FLOOR)]
+            [np.zeros(X2_full.shape[1] - n_snapshot_cols), np.full(n_snapshot_cols, _REGIME_STD_FLOOR)]
         )
 
     t_season = tf_df["season"].to_numpy()
