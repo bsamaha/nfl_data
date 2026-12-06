@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sqlite3
@@ -10,6 +11,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -667,6 +669,116 @@ def _cmd_status(args: argparse.Namespace) -> None:
 
     streams_status = get_market_streams_status(lake, streams_catalog_path=args.streams_catalog)
     _print_market_streams_status(streams_status)
+    _print_scheduled_jobs_status(lake, streams_status.nearest_kickoff_utc)
+
+
+def _parse_utc_timestamp(raw_value: object) -> datetime | None:
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw_value.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _format_job_age(delta: timedelta) -> str:
+    total_seconds = int(delta.total_seconds())
+    if total_seconds < 0:
+        return "0s" if total_seconds >= -5 else "future"
+    if total_seconds < 60:
+        return f"{total_seconds}s"
+    if total_seconds < 3600:
+        return f"{total_seconds // 60}m"
+    if total_seconds < 86400:
+        hours, minutes = divmod(total_seconds // 60, 60)
+        return f"{hours}h{minutes:02d}m"
+    days, rem_hours = divmod(total_seconds // 3600, 24)
+    return f"{days}d{rem_hours}h"
+
+
+def _entry_last_success_utc(entry: dict[str, Any]) -> datetime | None:
+    last_success = _parse_utc_timestamp(entry.get("last_success_at_utc"))
+    if last_success is not None:
+        return last_success
+    if entry.get("succeeded") is True or entry.get("exit_code") == 0:
+        return _parse_utc_timestamp(entry.get("finished_at_utc"))
+    return None
+
+
+def _print_scheduled_jobs_status(
+    lake: LakeStore,
+    nearest_kickoff_utc: datetime | None,
+    *,
+    now_utc: datetime | None = None,
+) -> None:
+    status_path = lake.root_dir / "_logs" / "job_status.json"
+    print()
+    if not status_path.is_file():
+        print("scheduled jobs: none recorded")
+        return
+    try:
+        entries = json.loads(status_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as error:
+        print(f"scheduled jobs: unreadable {status_path} ({error})")
+        return
+    if not isinstance(entries, dict):
+        print(f"scheduled jobs: unreadable {status_path} (expected JSON object)")
+        return
+    if not entries:
+        print("scheduled jobs: none recorded")
+        return
+
+    now = now_utc.astimezone(UTC) if now_utc is not None else utc_now()
+    job_names = sorted(str(name) for name in entries)
+    job_width = max(len("scheduled_job"), *(len(name) for name in job_names)) + 2
+    print("scheduled jobs:")
+    print(f"{'scheduled_job':<{job_width}}{'last_run_utc':<22}{'exit':>6}  age")
+    for job_name in job_names:
+        raw_entry = entries[job_name]
+        if not isinstance(raw_entry, dict):
+            print(f"{job_name:<{job_width}}{'-':<22}{'-':>6}  invalid")
+            continue
+        last_run_raw = raw_entry.get("finished_at_utc") or raw_entry.get("started_at_utc")
+        last_run_dt = _parse_utc_timestamp(last_run_raw)
+        last_run_text = (
+            format_utc_iso(last_run_dt) if last_run_dt is not None else (str(last_run_raw) if last_run_raw else "-")
+        )
+        exit_code = raw_entry.get("exit_code")
+        exit_text = str(exit_code) if exit_code is not None else "-"
+        age_text = _format_job_age(now - last_run_dt) if last_run_dt is not None else "-"
+        print(f"{job_name:<{job_width}}{last_run_text:<22}{exit_text:>6}  {age_text}")
+
+    daily_name = "NFLData_DailyBackfillAndSync"
+    daily_entry = entries.get(daily_name)
+    daily_success = _entry_last_success_utc(daily_entry) if isinstance(daily_entry, dict) else None
+    if daily_success is None or (now - daily_success) > timedelta(hours=26):
+        age_detail = f" (last success {_format_job_age(now - daily_success)} ago)" if daily_success is not None else ""
+        print(f"  WARN {daily_name} heartbeat stale: no success within 26h{age_detail}")
+
+    in_game_window = (
+        nearest_kickoff_utc is not None
+        and (nearest_kickoff_utc - now) <= timedelta(minutes=90)
+        and (now - nearest_kickoff_utc) <= timedelta(hours=4)
+    )
+    if in_game_window:
+        capture_name = "NFLData_BronzeCapture"
+        capture_entry = entries.get(capture_name)
+        capture_success = _entry_last_success_utc(capture_entry) if isinstance(capture_entry, dict) else None
+        if capture_success is None or (now - capture_success) > timedelta(minutes=30):
+            age_detail = (
+                f" (last success {_format_job_age(now - capture_success)} ago)" if capture_success is not None else ""
+            )
+            print(f"  WARN {capture_name} heartbeat stale during active game window: no success within 30m{age_detail}")
+
+    for job_name in job_names:
+        raw_entry = entries[job_name]
+        if isinstance(raw_entry, dict):
+            exit_code = raw_entry.get("exit_code")
+            if exit_code not in (None, 0) and raw_entry.get("succeeded") is not True:
+                print(f"  WARN {job_name} last run exited with code {exit_code}")
 
 
 type _LayerState = (

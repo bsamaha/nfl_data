@@ -7,6 +7,8 @@ import os
 import re
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import polars as pl
 import pytest
@@ -444,3 +446,362 @@ def test_python_module_entrypoint_runs_cli(tmp_path, lake, upstream):
     )
     assert proc.returncode == 0, proc.stderr
     assert (lake.root_dir / "bronze" / "nflverse" / "clean" / "stats" / STATS_FILENAME).exists()
+
+
+def test_status_prints_scheduled_jobs_from_job_status_json(cli, upstream, lake):
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
+    assert command_succeeded(cli("bronze", "ingest"))
+
+    now = datetime.now(UTC)
+    capture_ts = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    daily_ts = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    logs_dir = lake.root_dir / "_logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "job_status.json").write_text(
+        json.dumps(
+            {
+                "NFLData_BronzeCapture": {
+                    "job_name": "NFLData_BronzeCapture",
+                    "started_at_utc": capture_ts,
+                    "finished_at_utc": capture_ts,
+                    "duration_seconds": 1.5,
+                    "exit_code": 0,
+                    "log_path": str(logs_dir / "NFLData_BronzeCapture" / "today.log"),
+                    "checkout_ref": "main@abc1234",
+                },
+                "NFLData_DailyBackfillAndSync": {
+                    "job_name": "NFLData_DailyBackfillAndSync",
+                    "started_at_utc": daily_ts,
+                    "finished_at_utc": daily_ts,
+                    "duration_seconds": 12.0,
+                    "exit_code": 0,
+                    "log_path": str(logs_dir / "NFLData_DailyBackfillAndSync" / "today.log"),
+                    "checkout_ref": "main@abc1234",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = cli("status")
+    assert command_succeeded(result), result.output
+    capture_row = next(line for line in result.stdout.splitlines() if line.startswith("NFLData_BronzeCapture"))
+    daily_row = next(line for line in result.stdout.splitlines() if line.startswith("NFLData_DailyBackfillAndSync"))
+    assert capture_row.split()[:3] == ["NFLData_BronzeCapture", capture_ts, "0"]
+    assert daily_row.split()[:3] == ["NFLData_DailyBackfillAndSync", daily_ts, "0"]
+    assert not any(
+        line.strip().startswith("WARN") and ("NFLData_BronzeCapture" in line or "NFLData_DailyBackfillAndSync" in line)
+        for line in result.stdout.splitlines()
+    )
+
+
+def test_status_warns_on_stale_job_heartbeats_and_nonzero_exit(make_cli, upstream, lake):
+    cli = make_cli(stats=STATS_DATASET_SPEC, schedules=GAMES_DATASET_SPEC)
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
+    upcoming_et = datetime.now(ZoneInfo("America/New_York")) + timedelta(minutes=30)
+    upstream.put(
+        "schedules",
+        "games.parquet",
+        pl.DataFrame(
+            {
+                "game_id": ["2026_14_BUF_MIA"],
+                "home_score": [None],
+                "gameday": [upcoming_et.strftime("%Y-%m-%d")],
+                "gametime": [upcoming_et.strftime("%H:%M")],
+            }
+        ).with_columns(pl.col("home_score").cast(pl.Int64)),
+    )
+    assert command_succeeded(cli("bronze", "ingest"))
+
+    now = datetime.now(UTC)
+    stale_capture_ts = (now - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_daily_ts = (now - timedelta(hours=28)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    compact_ts = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    logs_dir = lake.root_dir / "_logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "job_status.json").write_text(
+        json.dumps(
+            {
+                "NFLData_BronzeCapture": {
+                    "job_name": "NFLData_BronzeCapture",
+                    "started_at_utc": stale_capture_ts,
+                    "finished_at_utc": stale_capture_ts,
+                    "duration_seconds": 1.0,
+                    "exit_code": 0,
+                    "log_path": "capture.log",
+                    "checkout_ref": "main@abc1234",
+                },
+                "NFLData_BronzeCompact": {
+                    "job_name": "NFLData_BronzeCompact",
+                    "started_at_utc": compact_ts,
+                    "finished_at_utc": compact_ts,
+                    "duration_seconds": 2.0,
+                    "exit_code": 2,
+                    "log_path": "compact.log",
+                    "checkout_ref": "main@abc1234",
+                },
+                "NFLData_DailyBackfillAndSync": {
+                    "job_name": "NFLData_DailyBackfillAndSync",
+                    "started_at_utc": stale_daily_ts,
+                    "finished_at_utc": stale_daily_ts,
+                    "duration_seconds": 9.0,
+                    "exit_code": 0,
+                    "log_path": "daily.log",
+                    "checkout_ref": "main@abc1234",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = cli("status")
+    assert command_succeeded(result), result.output
+    warn_lines = [line for line in result.stdout.splitlines() if line.strip().startswith("WARN")]
+    assert any("NFLData_DailyBackfillAndSync" in line and "26h" in line for line in warn_lines)
+    assert any("NFLData_BronzeCapture" in line and "30m" in line for line in warn_lines)
+    assert any("NFLData_BronzeCompact" in line and "2" in line for line in warn_lines)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="scheduled job scripts target Windows PowerShell")
+def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
+    wrapper = REPO_ROOT / "scripts" / "run_scheduled_job.ps1"
+    heartbeat = REPO_ROOT / "scripts" / "check_job_heartbeat.ps1"
+    installer = REPO_ROOT / "scripts" / "install_tasks.ps1"
+    uninstaller = REPO_ROOT / "scripts" / "uninstall_tasks.ps1"
+
+    parse_cmd = "$errors = $null; " + "; ".join(
+        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$errors); "
+        "if ($errors.Count -gt 0) { exit 1 }"
+        for path in (wrapper, heartbeat, installer, uninstaller)
+    )
+    parse_proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", parse_cmd],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert parse_proc.returncode == 0, parse_proc.stderr
+
+    temp_lake = tmp_path / "lake"
+    temp_lake.mkdir()
+
+    ok_proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(wrapper),
+            "-JobName",
+            "NFLData_BronzeCapture",
+            "-RepoRoot",
+            str(REPO_ROOT),
+            "-LakeRoot",
+            str(temp_lake),
+            "-InlineScript",
+            'Write-Output ("LAKE=" + $env:NFL_LAKE_ROOT); [Console]::Error.WriteLine("STDERR_OK"); exit 0',
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    assert f"LAKE={temp_lake}" in ok_proc.stdout
+    assert "STDERR_OK" in ok_proc.stderr
+
+    status_path = temp_lake / "_logs" / "job_status.json"
+    assert status_path.is_file()
+    status_data = json.loads(status_path.read_text(encoding="utf-8-sig"))
+    capture_entry = status_data["NFLData_BronzeCapture"]
+    assert capture_entry["job_name"] == "NFLData_BronzeCapture"
+    assert capture_entry["exit_code"] == 0
+    assert capture_entry["duration_seconds"] >= 0
+    assert capture_entry["checkout_ref"]
+    assert (temp_lake / "_logs" / "NFLData_BronzeCapture" / f"{capture_entry['started_at_utc'][:10]}.log").is_file()
+    log_contents = (
+        temp_lake / "_logs" / "NFLData_BronzeCapture" / f"{capture_entry['started_at_utc'][:10]}.log"
+    ).read_text(encoding="utf-8")
+    assert "STDERR_OK" in log_contents
+
+    allowed_proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(wrapper),
+            "-JobName",
+            "NFLData_DailyBackfillAndSync",
+            "-RepoRoot",
+            str(REPO_ROOT),
+            "-LakeRoot",
+            str(temp_lake),
+            "-AllowedExitCodes",
+            "0,3",
+            "-InlineScript",
+            "exit 3",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert allowed_proc.returncode == 0, allowed_proc.stderr
+
+    fail_proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(wrapper),
+            "-JobName",
+            "NFLData_BronzeCapture",
+            "-RepoRoot",
+            str(REPO_ROOT),
+            "-LakeRoot",
+            str(temp_lake),
+            "-InlineScript",
+            "exit 2",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_proc.returncode == 2
+    assert "ALERT:" in fail_proc.stderr
+    status_after_fail = json.loads(status_path.read_text(encoding="utf-8-sig"))
+    assert status_after_fail["NFLData_BronzeCapture"]["exit_code"] == 2
+    assert status_after_fail["NFLData_BronzeCapture"]["last_success_at_utc"] == capture_entry["finished_at_utc"]
+
+    now = datetime.now(UTC)
+    fresh_capture = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh_daily = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_capture = (now - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_daily = (now - timedelta(hours=28)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    status_path.write_text(
+        json.dumps(
+            {
+                "NFLData_BronzeCapture": {"finished_at_utc": fresh_capture, "exit_code": 0},
+                "NFLData_DailyBackfillAndSync": {"finished_at_utc": fresh_daily, "exit_code": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    hb_ok = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(heartbeat),
+            "-RepoRoot",
+            str(REPO_ROOT),
+            "-LakeRoot",
+            str(temp_lake),
+            "-ActiveGameWindow",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hb_ok.returncode == 0, hb_ok.stderr
+
+    status_path.write_text(
+        json.dumps(
+            {
+                "NFLData_BronzeCapture": {"finished_at_utc": stale_capture, "exit_code": 0},
+                "NFLData_DailyBackfillAndSync": {"finished_at_utc": fresh_daily, "exit_code": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    hb_off = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(heartbeat),
+            "-RepoRoot",
+            str(REPO_ROOT),
+            "-LakeRoot",
+            str(temp_lake),
+            "-InactiveGameWindow",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hb_off.returncode == 0, hb_off.stderr
+
+    hb_stale_cap = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(heartbeat),
+            "-RepoRoot",
+            str(REPO_ROOT),
+            "-LakeRoot",
+            str(temp_lake),
+            "-ActiveGameWindow",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hb_stale_cap.returncode != 0
+    assert "ALERT:" in hb_stale_cap.stderr
+
+    status_path.write_text(
+        json.dumps(
+            {
+                "NFLData_BronzeCapture": {"finished_at_utc": fresh_capture, "exit_code": 0},
+                "NFLData_DailyBackfillAndSync": {"finished_at_utc": stale_daily, "exit_code": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    hb_stale_daily = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(heartbeat),
+            "-RepoRoot",
+            str(REPO_ROOT),
+            "-LakeRoot",
+            str(temp_lake),
+            "-InactiveGameWindow",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hb_stale_daily.returncode != 0
+    assert "ALERT:" in hb_stale_daily.stderr
