@@ -689,3 +689,42 @@ def test_published_quantiles_include_p10_p25_p95_and_monotonic(league_build: Lea
         assert pp.select((pl.col(a) <= pl.col(b) + 1e-9).all()).item()
     for a, b in itertools.pairwise(t_cols):
         assert tp.select((pl.col(a) <= pl.col(b) + 1e-9).all()).item()
+
+
+def test_position_aware_vegas_reconciliation_damps_qb_and_keeps_product_identity(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake = league_build.copy_to(tmp_path).lake
+    summary = build_projection_tables(lake)
+    assert summary.published
+    pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
+    tp = pl.read_parquet(lake.projections_dir / "team_game_projections.parquet")
+    joined = pp.join(
+        tp.select(["game_id", "team", "projected_team_reconciliation_factor"]).rename(
+            {"projected_team_reconciliation_factor": "team_factor"}
+        ),
+        on=["game_id", "team"],
+    )
+    qb_dev = (
+        joined.filter((pl.col("classic_position") == "QB") & ((pl.col("team_factor") - 1.0).abs() > 0.02))
+        .select(((pl.col("projected_team_reconciliation_factor") - 1.0).abs()).mean())
+        .item()
+    )
+    non_qb_dev = (
+        joined.filter((pl.col("classic_position") != "QB") & ((pl.col("team_factor") - 1.0).abs() > 0.02))
+        .select(((pl.col("projected_team_reconciliation_factor") - 1.0).abs()).mean())
+        .item()
+    )
+    assert qb_dev is not None and non_qb_dev is not None
+    assert qb_dev < non_qb_dev
+    max_identity_err = pp.select(
+        (
+            pl.col("projected_draftkings_offense_points")
+            - pl.col("projected_plays_offense_probability")
+            * pl.col("projected_draftkings_offense_points_if_plays")
+            * pl.col("projected_team_reconciliation_factor")
+        )
+        .abs()
+        .max()
+    ).item()
+    assert max_identity_err < 1e-6

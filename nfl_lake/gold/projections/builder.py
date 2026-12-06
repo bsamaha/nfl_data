@@ -64,6 +64,7 @@ PROJECTION_MIN_SEASON = 2018
 _SKILL_POSITIONS = ("QB", "RB", "WR", "TE")
 _FEATURES_TABLES_READ = ("team_game_features", "player_game_features")
 _RECONCILE_WEIGHT = 0.60
+_QB_RECONCILE_SCALE = 0.25
 _RECONCILE_MIN_FACTOR = 0.80
 _RECONCILE_MAX_FACTOR = 1.25
 _DST_HALF_LIFE_SEASONS = 4.0
@@ -1107,23 +1108,29 @@ def run_walk_forward_projection_model(
             raw_sum = float(raw_pts.sum())
             if not math.isnan(target_skill) and raw_sum > 1e-6:
                 reconciled_sum = (1.0 - _RECONCILE_WEIGHT) * raw_sum + _RECONCILE_WEIGHT * target_skill
-                factor = max(_RECONCILE_MIN_FACTOR, min(_RECONCILE_MAX_FACTOR, reconciled_sum / raw_sum))
+                base_factor = max(_RECONCILE_MIN_FACTOR, min(_RECONCILE_MAX_FACTOR, reconciled_sum / raw_sum))
             else:
-                factor = 1.0
-            team_rec_factor[ti_int] = factor
-            pred_rec_factor[p_rows] = factor
-            final_pts = raw_pts * factor
+                base_factor = 1.0
+            qb_factor = 1.0 + _QB_RECONCILE_SCALE * (base_factor - 1.0)
+            row_factors = np.where(p_pos[p_rows] == "QB", qb_factor, base_factor)
+            pred_rec_factor[p_rows] = row_factors
+            final_pts = raw_pts * row_factors
             pred_pts[p_rows] = final_pts
-            team_proj_skill[ti_int] = float(final_pts.sum())
+            final_sum = float(final_pts.sum())
+            team_proj_skill[ti_int] = final_sum
+            team_rec_factor[ti_int] = (
+                max(_RECONCILE_MIN_FACTOR, min(_RECONCILE_MAX_FACTOR, final_sum / raw_sum)) if raw_sum > 1e-6 else 1.0
+            )
             if pred_pts_masked is not None and pred_p_play_masked is not None and pred_cond_masked is not None:
                 raw_m = pred_p_play_masked[p_rows] * pred_cond_masked[p_rows]
                 raw_m_sum = float(raw_m.sum())
                 if not math.isnan(target_skill) and raw_m_sum > 1e-6:
                     rec_m_sum = (1.0 - _RECONCILE_WEIGHT) * raw_m_sum + _RECONCILE_WEIGHT * target_skill
-                    factor_m = max(_RECONCILE_MIN_FACTOR, min(_RECONCILE_MAX_FACTOR, rec_m_sum / raw_m_sum))
+                    base_m = max(_RECONCILE_MIN_FACTOR, min(_RECONCILE_MAX_FACTOR, rec_m_sum / raw_m_sum))
                 else:
-                    factor_m = 1.0
-                pred_pts_masked[p_rows] = raw_m * factor_m
+                    base_m = 1.0
+                qb_m = 1.0 + _QB_RECONCILE_SCALE * (base_m - 1.0)
+                pred_pts_masked[p_rows] = raw_m * np.where(p_pos[p_rows] == "QB", qb_m, base_m)
 
         n_skill_bins = len(_SKILL_QUANTILE_BIN_EDGES) + 1
         for pos, te_idx in week_pos_idx.items():
