@@ -4,6 +4,7 @@ injection, vocabulary compliance, CLI lifecycle, and frozen snapshots."""
 from __future__ import annotations
 
 import shutil
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -22,7 +23,7 @@ from nfl_lake.gold.projections.builder import (
     verify_projection_tables,
 )
 from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
-from nfl_lake.platform.store import compute_file_sha256, recover_interrupted_projections_publish
+from nfl_lake.platform.store import LakeStore, compute_file_sha256, recover_interrupted_projections_publish
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
 
 
@@ -573,3 +574,87 @@ def test_snapshot_regime_adapts_backup_qb_projections_without_lookahead(league_b
         backup_qbs.filter(pl.col("week") == season_weeks[-1])["projected_draftkings_offense_points"].mean()
     )
     assert snapshot_late_mean < weekly_mean
+
+
+def test_live_as_of_timestamp_injury_flag_masked_accuracy_and_missing_injury_warning(
+    league_build: LeagueBuild, tmp_path: Path, run_cli
+):
+    lake = league_build.copy_to(tmp_path).lake
+    summary = build_projection_tables(lake)
+    assert summary.published
+
+    quality = lake.load_projections_quality_report()
+    assert quality is not None
+    by_name = {check.name: check for check in quality.checks}
+    assert "projections_injury_masked_accuracy_summary" in by_name
+    assert by_name["projections_injury_masked_accuracy_summary"].failure_count == 0
+    assert by_name["projections_injury_masked_accuracy_summary"].severity == "warn"
+
+    pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
+    tp = pl.read_parquet(lake.projections_dir / "team_game_projections.parquet")
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    tf = pl.read_parquet(lake.features_dir / "team_game_features.parquet")
+    assert (
+        pp.join(pf.select(["game_id", "gsis_id", "injury_report_has_game_statuses"]), on=["game_id", "gsis_id"])
+        .select((pl.col("has_final_injury_report") == pl.col("injury_report_has_game_statuses")).all())
+        .item()
+    )
+    assert (
+        tp.join(tf.select(["game_id", "team", "injury_report_has_game_statuses"]), on=["game_id", "team"])
+        .select((pl.col("has_final_injury_report") == pl.col("injury_report_has_game_statuses")).all())
+        .item()
+    )
+
+    future_lake = LakeStore(tmp_path / "future_lake")
+    shutil.copytree(lake.root_dir, future_lake.root_dir)
+    shift = timedelta(days=3650)
+    _edit_features(
+        future_lake,
+        edit_team=lambda df: df.with_columns(
+            pl.when(~pl.col("is_played"))
+            .then(pl.col("kickoff_utc") + shift)
+            .otherwise(pl.col("kickoff_utc"))
+            .alias("kickoff_utc")
+        ),
+        edit_player=lambda df: df.with_columns(
+            pl.when(~pl.col("is_played"))
+            .then(pl.col("kickoff_utc") + shift)
+            .otherwise(pl.col("kickoff_utc"))
+            .alias("kickoff_utc"),
+            pl.when(~pl.col("is_played"))
+            .then(pl.lit(None, dtype=pl.String))
+            .otherwise(pl.col("report_status"))
+            .alias("report_status"),
+        ),
+    )
+    future_summary = build_projection_tables(future_lake)
+    assert future_summary.published
+
+    future_state = future_lake.load_projections_state()
+    assert future_state is not None
+    expected_live_as_of = datetime.fromisoformat(future_state.built_at)
+    f_pp = pl.read_parquet(future_lake.projections_dir / "player_game_projections.parquet")
+    f_pf = pl.read_parquet(future_lake.features_dir / "player_game_features.parquet")
+    unplayed_ts = (
+        f_pp.join(f_pf.filter(~pl.col("is_played")).select(["game_id", "gsis_id"]), on=["game_id", "gsis_id"])[
+            "projection_as_of_utc"
+        ]
+        .unique()
+        .to_list()
+    )
+    assert unplayed_ts == [expected_live_as_of]
+
+    future_quality = future_lake.load_projections_quality_report()
+    assert future_quality is not None
+    future_checks = {c.name: c for c in future_quality.checks}
+    assert future_checks["projections_unplayed_missing_injury_report"].failure_count > 0
+    assert future_checks["projections_unplayed_missing_injury_report"].severity == "warn"
+
+    status_res: CliResult = run_cli(future_lake.root_dir, "status", "--catalog", str(league_build.catalog_path))
+    assert status_res.exit_code == 0
+    assert "WARNING:" in status_res.stdout
+    assert "report_status" in status_res.stdout
+
+    rebuilt = build_projection_tables(future_lake)
+    assert rebuilt.changes is not None
+    assert all(change.unchanged for change in rebuilt.changes)

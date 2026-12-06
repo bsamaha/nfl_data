@@ -71,6 +71,7 @@ from .platform.query import (
     profile_table,
     run_read_only_query,
 )
+from .platform.sql import open_utc_duckdb, sql_path
 from .platform.store import (
     CoreState,
     FeaturesState,
@@ -622,6 +623,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
         upstream_damage=features_damage,
         code_mismatch_subject="nfl_lake code or DraftKings rules",
     )
+    _warn_unplayed_projections_without_injuries(lake)
     _print_layer_status(
         lake,
         layer="silver/markets",
@@ -727,6 +729,32 @@ def _print_layer_status[T: _LayerState](
             lake.manifest_dir / quality_report_filename,
         )
     return damage
+
+
+def _warn_unplayed_projections_without_injuries(lake: LakeStore) -> None:
+    proj_path = lake.gold_projections_dir / "player_game_projections.parquet"
+    feat_path = lake.gold_features_dir / "player_game_features.parquet"
+    if not proj_path.is_file() or not feat_path.is_file():
+        return
+    connection = open_utc_duckdb()
+    try:
+        row = connection.sql(
+            f"""
+            SELECT count(*), count_if(p.report_status IS NOT NULL)
+            FROM read_parquet('{sql_path(proj_path)}') p
+            JOIN read_parquet('{sql_path(feat_path)}') f USING (game_id, gsis_id)
+            WHERE NOT f.is_played
+            """
+        ).fetchall()[0]
+    except duckdb.Error:
+        return
+    finally:
+        connection.close()
+    unplayed_rows, with_status = int(row[0]), int(row[1])
+    if unplayed_rows > 0 and with_status == 0:
+        print(
+            f"  WARNING: gold/projections has {unplayed_rows} unplayed rows with 0 injury designations (report_status)"
+        )
 
 
 def _print_layer_tables(layer: str, table_label: str, table_names: Sequence[str], state: _LayerState) -> None:

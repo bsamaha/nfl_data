@@ -24,7 +24,7 @@ import shutil
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -46,7 +46,7 @@ from nfl_lake.platform.store import (
     recovery_restores_recorded_projections,
     utc_now,
 )
-from nfl_lake.silver.nfl.checks import DataCheck, parquet_column_types
+from nfl_lake.silver.nfl.checks import CheckOutcome, DataCheck, parquet_column_types
 from nfl_lake.silver.nfl.core import (
     BuildFailed,
     BuildSummary,
@@ -276,6 +276,7 @@ _TEAM_FEATURE_COLUMNS = tuple(
             "game_type",
             "kickoff_utc",
             "is_played",
+            "injury_report_has_game_statuses",
             "is_designated_home",
             "is_neutral_site",
             "is_division_game",
@@ -468,11 +469,170 @@ def _fit_vegas_team_skill_line(implied_total: np.ndarray, realized_skill: np.nda
     return float(alpha), float(beta)
 
 
+def _build_stage1_matrix(
+    *,
+    is_doubtful: np.ndarray,
+    is_quest: np.ndarray,
+    is_dnp: np.ndarray,
+    is_lp: np.ndarray,
+    is_resting: np.ndarray,
+    has_rep_status: np.ndarray,
+    has_chart: np.ndarray,
+    inv_rank: np.ndarray,
+    is_r1: np.ndarray,
+    is_r2: np.ndarray,
+    is_r3: np.ndarray,
+    is_starter: np.ndarray,
+    is_proj_qb: np.ndarray,
+    higher_out: np.ndarray,
+    missed: np.ndarray,
+    prior_g8: np.ndarray,
+    prior_g3: np.ndarray,
+    no_prior: np.ndarray,
+    play_rate: np.ndarray,
+    snap_ewma: np.ndarray,
+    snap_l1: np.ndarray,
+    snap_l8: np.ndarray,
+    dk_ewma: np.ndarray,
+    vac_snap: np.ndarray,
+    vac_tgt: np.ndarray,
+    vac_car: np.ndarray,
+    draft_inv: np.ndarray,
+    is_rookie: np.ndarray,
+    snapshot_features: np.ndarray,
+) -> np.ndarray:
+    return np.column_stack(
+        [
+            is_doubtful,
+            is_quest,
+            is_dnp,
+            is_lp,
+            is_resting,
+            has_rep_status,
+            has_chart,
+            inv_rank,
+            is_r1,
+            is_r2,
+            is_r3,
+            is_starter,
+            is_proj_qb,
+            higher_out,
+            missed,
+            (missed == 0.0).astype(np.float64),
+            prior_g8 / 8.0,
+            prior_g3 / 3.0,
+            no_prior,
+            play_rate,
+            snap_ewma,
+            snap_l1,
+            snap_l8,
+            dk_ewma,
+            vac_snap,
+            vac_tgt,
+            vac_car,
+            draft_inv,
+            is_rookie,
+            is_starter * is_quest,
+            is_starter * is_doubtful,
+            is_starter * is_dnp,
+            is_proj_qb * is_doubtful,
+            is_proj_qb * is_quest,
+            no_prior * is_starter,
+            snap_ewma * (missed == 0.0),
+            snapshot_features,
+        ]
+    )
+
+
+def _build_base_indicators(
+    *,
+    is_doubtful: np.ndarray,
+    is_quest: np.ndarray,
+    is_dnp: np.ndarray,
+    is_lp: np.ndarray,
+    is_resting: np.ndarray,
+    has_chart: np.ndarray,
+    inv_rank: np.ndarray,
+    is_r1: np.ndarray,
+    is_r2: np.ndarray,
+    is_r3: np.ndarray,
+    is_starter: np.ndarray,
+    is_proj_qb: np.ndarray,
+    higher_out: np.ndarray,
+    missed: np.ndarray,
+    prior_g8: np.ndarray,
+    no_prior: np.ndarray,
+    play_rate: np.ndarray,
+    draft_inv: np.ndarray,
+    is_rookie: np.ndarray,
+    is_home: np.ndarray,
+    is_neutral: np.ndarray,
+    is_div: np.ndarray,
+    is_dome: np.ndarray,
+    is_outdoors: np.ndarray,
+    is_qb_change: np.ndarray,
+    has_ep_prior: np.ndarray,
+    imp_filled: np.ndarray,
+    snap_ewma: np.ndarray,
+    carry_sh: np.ndarray,
+    tgt_sh: np.ndarray,
+    wopr_e: np.ndarray,
+    vac_snap: np.ndarray,
+    vac_tgt: np.ndarray,
+    vac_car: np.ndarray,
+) -> np.ndarray:
+    return np.column_stack(
+        [
+            is_doubtful,
+            is_quest,
+            is_dnp,
+            is_lp,
+            is_resting,
+            has_chart,
+            inv_rank,
+            is_r1,
+            is_r2,
+            is_r3,
+            is_starter,
+            is_proj_qb,
+            higher_out,
+            missed,
+            prior_g8 / 8.0,
+            no_prior,
+            play_rate,
+            draft_inv,
+            is_rookie,
+            is_home,
+            is_neutral,
+            is_div,
+            is_dome,
+            is_outdoors,
+            is_qb_change,
+            has_ep_prior,
+            is_proj_qb * imp_filled,
+            is_proj_qb * no_prior,
+            is_starter * imp_filled,
+            is_starter * no_prior,
+            snap_ewma * imp_filled,
+            carry_sh * imp_filled,
+            tgt_sh * imp_filled,
+            wopr_e * imp_filled,
+            is_starter * vac_snap,
+            is_starter * vac_tgt,
+            is_starter * vac_car,
+            higher_out * is_r2,
+        ]
+    )
+
+
 def run_walk_forward_projection_model(
     features_dir: Path,
     staged_projections_dir: Path,
     projection_run_id: str,
     model_id: str = MODEL_ID,
+    *,
+    live_as_of_utc: datetime | None = None,
+    metrics_out: dict[str, float] | None = None,
 ) -> dict[str, int]:
     """Run strictly point-in-time walk-forward projections from `features_dir` into `staged_projections_dir`."""
     staged_projections_dir.mkdir(parents=True, exist_ok=True)
@@ -495,6 +655,7 @@ def run_walk_forward_projection_model(
     p_rep = pf_df["report_status"].fill_null("").to_numpy()
     p_prac = pf_df["practice_status"].fill_null("").to_numpy()
     p_roof = pf_df["roof_type"].fill_null("").to_numpy()
+    p_has_final_inj = pf_df["injury_report_has_game_statuses"].fill_null(False).to_numpy()
     p_eligible = p_active & (p_rep != "Out")
     p_snapped = pf_df["realized_played_offense_snap"].fill_null(False).to_numpy().astype(np.float64)
     p_y = _col_float(pf_df, "realized_draftkings_offense_points", 0.0)
@@ -537,46 +698,36 @@ def run_walk_forward_projection_model(
     snapshot_features = np.column_stack([is_snapshot, is_snapshot * is_proj_qb, is_snapshot * is_starter])
     n_regime_cols = snapshot_features.shape[1]
 
-    X_stage1 = np.column_stack(
-        [
-            is_doubtful,
-            is_quest,
-            is_dnp,
-            is_lp,
-            is_resting,
-            has_rep_status,
-            has_chart,
-            inv_rank,
-            is_r1,
-            is_r2,
-            is_r3,
-            is_starter,
-            is_proj_qb,
-            higher_out,
-            missed,
-            (missed == 0.0).astype(np.float64),
-            prior_g8 / 8.0,
-            prior_g3 / 3.0,
-            no_prior,
-            play_rate,
-            snap_ewma,
-            snap_l1,
-            snap_l8,
-            dk_ewma,
-            vac_snap,
-            vac_tgt,
-            vac_car,
-            draft_inv,
-            is_rookie,
-            is_starter * is_quest,
-            is_starter * is_doubtful,
-            is_starter * is_dnp,
-            is_proj_qb * is_doubtful,
-            is_proj_qb * is_quest,
-            no_prior * is_starter,
-            snap_ewma * (missed == 0.0),
-            snapshot_features,
-        ]
+    X_stage1 = _build_stage1_matrix(
+        is_doubtful=is_doubtful,
+        is_quest=is_quest,
+        is_dnp=is_dnp,
+        is_lp=is_lp,
+        is_resting=is_resting,
+        has_rep_status=has_rep_status,
+        has_chart=has_chart,
+        inv_rank=inv_rank,
+        is_r1=is_r1,
+        is_r2=is_r2,
+        is_r3=is_r3,
+        is_starter=is_starter,
+        is_proj_qb=is_proj_qb,
+        higher_out=higher_out,
+        missed=missed,
+        prior_g8=prior_g8,
+        prior_g3=prior_g3,
+        no_prior=no_prior,
+        play_rate=play_rate,
+        snap_ewma=snap_ewma,
+        snap_l1=snap_l1,
+        snap_l8=snap_l8,
+        dk_ewma=dk_ewma,
+        vac_snap=vac_snap,
+        vac_tgt=vac_tgt,
+        vac_car=vac_car,
+        draft_inv=draft_inv,
+        is_rookie=is_rookie,
+        snapshot_features=snapshot_features,
     )
     stage1_std_floor = np.concatenate(
         [np.zeros(X_stage1.shape[1] - n_regime_cols), np.full(n_regime_cols, _REGIME_STD_FLOOR)]
@@ -586,56 +737,133 @@ def run_walk_forward_projection_model(
     carry_sh = _col_float(pf_df, "team_carry_share_ewma", 0.0)
     tgt_sh = _col_float(pf_df, "receiving_target_share_ewma", 0.0)
     wopr_e = _col_float(pf_df, "weighted_opportunity_rating_ewma", 0.0)
-    base_indicators = np.column_stack(
-        [
-            is_doubtful,
-            is_quest,
-            is_dnp,
-            is_lp,
-            is_resting,
-            has_chart,
-            inv_rank,
-            is_r1,
-            is_r2,
-            is_r3,
-            is_starter,
-            is_proj_qb,
-            higher_out,
-            missed,
-            prior_g8 / 8.0,
-            no_prior,
-            play_rate,
-            draft_inv,
-            is_rookie,
-            _col_bool(pf_df, "is_designated_home"),
-            _col_bool(pf_df, "is_neutral_site"),
-            _col_bool(pf_df, "is_division_game"),
-            (p_roof == "dome").astype(np.float64),
-            (p_roof == "outdoors").astype(np.float64),
-            _col_bool(pf_df, "is_projected_qb_change"),
-            (_col_float(pf_df, "prior_games_with_expected_fantasy_points_l8", 0.0) > 0.0).astype(np.float64),
-            is_proj_qb * imp_filled,
-            is_proj_qb * no_prior,
-            is_starter * imp_filled,
-            is_starter * no_prior,
-            snap_ewma * imp_filled,
-            carry_sh * imp_filled,
-            tgt_sh * imp_filled,
-            wopr_e * imp_filled,
-            is_starter * vac_snap,
-            is_starter * vac_tgt,
-            is_starter * vac_car,
-            higher_out * is_r2,
-        ]
+    is_home = _col_bool(pf_df, "is_designated_home")
+    is_neutral = _col_bool(pf_df, "is_neutral_site")
+    is_div = _col_bool(pf_df, "is_division_game")
+    is_dome = (p_roof == "dome").astype(np.float64)
+    is_outdoors = (p_roof == "outdoors").astype(np.float64)
+    is_qb_change = _col_bool(pf_df, "is_projected_qb_change")
+    has_ep_prior = (_col_float(pf_df, "prior_games_with_expected_fantasy_points_l8", 0.0) > 0.0).astype(np.float64)
+    base_indicators = _build_base_indicators(
+        is_doubtful=is_doubtful,
+        is_quest=is_quest,
+        is_dnp=is_dnp,
+        is_lp=is_lp,
+        is_resting=is_resting,
+        has_chart=has_chart,
+        inv_rank=inv_rank,
+        is_r1=is_r1,
+        is_r2=is_r2,
+        is_r3=is_r3,
+        is_starter=is_starter,
+        is_proj_qb=is_proj_qb,
+        higher_out=higher_out,
+        missed=missed,
+        prior_g8=prior_g8,
+        no_prior=no_prior,
+        play_rate=play_rate,
+        draft_inv=draft_inv,
+        is_rookie=is_rookie,
+        is_home=is_home,
+        is_neutral=is_neutral,
+        is_div=is_div,
+        is_dome=is_dome,
+        is_outdoors=is_outdoors,
+        is_qb_change=is_qb_change,
+        has_ep_prior=has_ep_prior,
+        imp_filled=imp_filled,
+        snap_ewma=snap_ewma,
+        carry_sh=carry_sh,
+        tgt_sh=tgt_sh,
+        wopr_e=wopr_e,
+        vac_snap=vac_snap,
+        vac_tgt=vac_tgt,
+        vac_car=vac_car,
     )
+
+    X_stage1_masked: np.ndarray | None = None
+    base_indicators_masked: np.ndarray | None = None
+    if metrics_out is not None:
+        zeros_p = np.zeros(n_p, dtype=np.float64)
+        X_stage1_masked = _build_stage1_matrix(
+            is_doubtful=zeros_p,
+            is_quest=zeros_p,
+            is_dnp=zeros_p,
+            is_lp=zeros_p,
+            is_resting=zeros_p,
+            has_rep_status=zeros_p,
+            has_chart=has_chart,
+            inv_rank=inv_rank,
+            is_r1=is_r1,
+            is_r2=is_r2,
+            is_r3=is_r3,
+            is_starter=is_starter,
+            is_proj_qb=is_proj_qb,
+            higher_out=zeros_p,
+            missed=missed,
+            prior_g8=prior_g8,
+            prior_g3=prior_g3,
+            no_prior=no_prior,
+            play_rate=play_rate,
+            snap_ewma=snap_ewma,
+            snap_l1=snap_l1,
+            snap_l8=snap_l8,
+            dk_ewma=dk_ewma,
+            vac_snap=vac_snap,
+            vac_tgt=vac_tgt,
+            vac_car=vac_car,
+            draft_inv=draft_inv,
+            is_rookie=is_rookie,
+            snapshot_features=snapshot_features,
+        )
+        base_indicators_masked = _build_base_indicators(
+            is_doubtful=zeros_p,
+            is_quest=zeros_p,
+            is_dnp=zeros_p,
+            is_lp=zeros_p,
+            is_resting=zeros_p,
+            has_chart=has_chart,
+            inv_rank=inv_rank,
+            is_r1=is_r1,
+            is_r2=is_r2,
+            is_r3=is_r3,
+            is_starter=is_starter,
+            is_proj_qb=is_proj_qb,
+            higher_out=zeros_p,
+            missed=missed,
+            prior_g8=prior_g8,
+            no_prior=no_prior,
+            play_rate=play_rate,
+            draft_inv=draft_inv,
+            is_rookie=is_rookie,
+            is_home=is_home,
+            is_neutral=is_neutral,
+            is_div=is_div,
+            is_dome=is_dome,
+            is_outdoors=is_outdoors,
+            is_qb_change=is_qb_change,
+            has_ep_prior=has_ep_prior,
+            imp_filled=imp_filled,
+            snap_ewma=snap_ewma,
+            carry_sh=carry_sh,
+            tgt_sh=tgt_sh,
+            wopr_e=wopr_e,
+            vac_snap=vac_snap,
+            vac_tgt=vac_tgt,
+            vac_car=vac_car,
+        )
 
     pos_s1: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     pos_s2: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     pos_all_X2: dict[str, np.ndarray] = {}
+    pos_all_X2_masked: dict[str, np.ndarray] = {}
     pos_s2_std_floor: dict[str, np.ndarray] = {}
     for pos in _SKILL_POSITIONS:
         cols = _STAGE2_COMMON_COLUMNS + _STAGE2_EXTRA_BY_POSITION[pos]
-        X2_full = np.column_stack([base_indicators, *(_col_float(pf_df, c) for c in cols), snapshot_features])
+        pos_cols = [_col_float(pf_df, c) for c in cols]
+        X2_full = np.column_stack([base_indicators, *pos_cols, snapshot_features])
+        if base_indicators_masked is not None:
+            pos_all_X2_masked[pos] = np.column_stack([base_indicators_masked, *pos_cols, snapshot_features])
         s1_idx = np.where(p_played & p_eligible & (p_pos == pos))[0]
         s2_idx = np.where(p_played & (p_snapped > 0.5) & (p_pos == pos))[0]
         X2_tr_all = X2_full[s2_idx]
@@ -656,6 +884,7 @@ def run_walk_forward_projection_model(
     t_game = tf_df["game_id"].to_numpy()
     t_team = tf_df["team"].to_numpy()
     t_roof = tf_df["roof_type"].fill_null("").to_numpy()
+    t_has_final_inj = tf_df["injury_report_has_game_statuses"].fill_null(False).to_numpy()
     dst_l8 = _col_float(tf_df, "def_draftkings_dst_points_per_game_l8")
 
     X_dst_all = np.column_stack(
@@ -702,6 +931,9 @@ def run_walk_forward_projection_model(
     pred_cond = np.zeros(n_p, dtype=np.float64)
     pred_rec_factor = np.ones(n_p, dtype=np.float64)
     pred_pts = np.zeros(n_p, dtype=np.float64)
+    pred_p_play_masked = np.zeros(n_p, dtype=np.float64) if metrics_out is not None else None
+    pred_cond_masked = np.zeros(n_p, dtype=np.float64) if metrics_out is not None else None
+    pred_pts_masked = np.zeros(n_p, dtype=np.float64) if metrics_out is not None else None
     pred_p50 = np.zeros(n_p, dtype=np.float64)
     pred_p75 = np.zeros(n_p, dtype=np.float64)
     pred_p90 = np.zeros(n_p, dtype=np.float64)
@@ -719,6 +951,8 @@ def run_walk_forward_projection_model(
     t_as_of_dt = [None] * n_t
 
     t_ko_list = tf_df["kickoff_utc"].to_list()
+    p_ko_list = pf_df["kickoff_utc"].to_list()
+    build_as_of = (live_as_of_utc or utc_now()).replace(microsecond=0)
     last_w1: dict[str, np.ndarray] = {}
 
     for season, week in sw_pairs:
@@ -727,7 +961,14 @@ def run_walk_forward_projection_model(
         min_ko_dt = min(t_ko_list[int(i)] for i in t_idx)
         week_as_of = min_ko_dt - timedelta(seconds=1)
         for i in t_idx:
-            t_as_of_dt[int(i)] = week_as_of
+            ii = int(i)
+            ko_dt = t_ko_list[ii]
+            if not t_played[ii] and ko_dt > build_as_of:
+                t_as_of_dt[ii] = build_as_of
+            elif not t_played[ii] and week_as_of >= ko_dt:
+                t_as_of_dt[ii] = ko_dt - timedelta(seconds=1)
+            else:
+                t_as_of_dt[ii] = week_as_of
 
         t_end = int(np.searchsorted(t_pl_ko, min_ko_sec, side="left"))
         vegas_line = _fit_vegas_team_skill_line(t_pl_imp[:t_end], t_pl_skill[:t_end])
@@ -742,7 +983,14 @@ def run_walk_forward_projection_model(
             te_idx = np.array(te_list, dtype=np.int64)
             week_pos_idx[pos] = te_idx
             for i in te_idx:
-                p_as_of_dt[int(i)] = week_as_of
+                ii = int(i)
+                ko_dt = p_ko_list[ii]
+                if not p_played[ii] and ko_dt > build_as_of:
+                    p_as_of_dt[ii] = build_as_of
+                elif not p_played[ii] and week_as_of >= ko_dt:
+                    p_as_of_dt[ii] = ko_dt - timedelta(seconds=1)
+                else:
+                    p_as_of_dt[ii] = week_as_of
             te_elig = p_eligible[te_idx]
 
             ko1, X1_all, y1_all = pos_s1[pos]
@@ -758,9 +1006,16 @@ def run_walk_forward_projection_model(
                 )
                 last_w1[pos] = w1
                 p_hat = np.where(te_elig, _sigmoid(_predict_linear(X_stage1[te_idx], w1, m1, s1)), 0.0)
+                if pred_p_play_masked is not None and X_stage1_masked is not None:
+                    p_hat_m = np.where(
+                        p_active[te_idx], _sigmoid(_predict_linear(X_stage1_masked[te_idx], w1, m1, s1)), 0.0
+                    )
+                    pred_p_play_masked[te_idx] = np.clip(p_hat_m, 0.0, 1.0)
             else:
                 fallback_rate = float(y1_all[:e1].mean()) if e1 > 0 else 0.70
                 p_hat = np.where(te_elig, np.clip(fallback_rate, 0.0, 1.0), 0.0)
+                if pred_p_play_masked is not None:
+                    pred_p_play_masked[te_idx] = np.where(p_active[te_idx], np.clip(fallback_rate, 0.0, 1.0), 0.0)
             pred_p_play[te_idx] = np.clip(p_hat, 0.0, 1.0)
 
             ko2, X2_tr_all, y2_all, cum_v, cum_s = pos_s2[pos]
@@ -775,12 +1030,24 @@ def run_walk_forward_projection_model(
                 w2, m2, s2 = _fit_ridge(X2_tr, y2_all[:e2], stage2_l2, std_floor=pos_s2_std_floor[pos])
                 mu_tr = np.maximum(0.0, _predict_linear(X2_tr, w2, m2, s2))
                 mu_te = np.where(te_elig, np.maximum(0.0, _predict_linear(X2_te, w2, m2, s2)), 0.0)
+                if pred_cond_masked is not None:
+                    X2_m_raw = pos_all_X2_masked[pos][te_idx]
+                    X2_m = np.where(np.isnan(X2_m_raw), col_means, X2_m_raw)
+                    pred_cond_masked[te_idx] = np.where(
+                        p_active[te_idx], np.maximum(0.0, _predict_linear(X2_m, w2, m2, s2)), 0.0
+                    )
                 pos_scale[pos] = _fit_scale_and_residuals(y2_all[:e2], mu_tr, min_sigma=0.75)
             else:
                 prior_mean = max(0.0, float(y2_all[:e2].mean())) if e2 > 0 else 6.0
                 mu_te = np.where(
                     te_elig, np.where(prior_g8[te_idx] > 0, np.maximum(0.0, dk_l8[te_idx]), prior_mean), 0.0
                 )
+                if pred_cond_masked is not None:
+                    pred_cond_masked[te_idx] = np.where(
+                        p_active[te_idx],
+                        np.where(prior_g8[te_idx] > 0, np.maximum(0.0, dk_l8[te_idx]), prior_mean),
+                        0.0,
+                    )
                 z_fallback = np.array([-1.0, -0.5, 0.0, 0.674, 1.282], dtype=np.float64)
                 pos_scale[pos] = (2.5, 0.35, z_fallback)
             pred_cond[te_idx] = mu_te
@@ -808,6 +1075,15 @@ def run_walk_forward_projection_model(
             final_pts = raw_pts * factor
             pred_pts[p_rows] = final_pts
             team_proj_skill[ti_int] = float(final_pts.sum())
+            if pred_pts_masked is not None and pred_p_play_masked is not None and pred_cond_masked is not None:
+                raw_m = pred_p_play_masked[p_rows] * pred_cond_masked[p_rows]
+                raw_m_sum = float(raw_m.sum())
+                if not math.isnan(target_skill) and raw_m_sum > 1e-6:
+                    rec_m_sum = (1.0 - _RECONCILE_WEIGHT) * raw_m_sum + _RECONCILE_WEIGHT * target_skill
+                    factor_m = max(_RECONCILE_MIN_FACTOR, min(_RECONCILE_MAX_FACTOR, rec_m_sum / raw_m_sum))
+                else:
+                    factor_m = 1.0
+                pred_pts_masked[p_rows] = raw_m * factor_m
 
         for pos, te_idx in week_pos_idx.items():
             c0, c1, z_sorted = pos_scale[pos]
@@ -871,6 +1147,7 @@ def run_walk_forward_projection_model(
                 )
             },
             "pool_entity_type": pl.Series(["DST"] * len(t_out_idx), dtype=pl.String),
+            "has_final_injury_report": pl.Series(t_has_final_inj[t_out_idx], dtype=pl.Boolean),
             **{
                 col: team_sub[col].cast(pl.Float64)
                 for col in ("team_implied_total", "opponent_implied_total", "favored_by", "total_line")
@@ -925,6 +1202,7 @@ def run_walk_forward_projection_model(
                     ("team_implied_total", pl.Float64),
                 )
             },
+            "has_final_injury_report": pl.Series(p_has_final_inj[p_out_idx], dtype=pl.Boolean),
             **{
                 col: pl.Series(_normalize_zero(arr[p_out_idx]), dtype=pl.Float64)
                 for col, arr in (
@@ -943,6 +1221,41 @@ def run_walk_forward_projection_model(
 
     team_out.write_parquet(staged_projections_dir / "team_game_projections.parquet")
     player_out.write_parquet(staged_projections_dir / "player_game_projections.parquet")
+    if metrics_out is not None and pred_pts_masked is not None:
+        eval_mask = p_played & (p_season >= PROJECTION_MIN_SEASON)
+        eval_n = int(eval_mask.sum())
+        metrics_out["all_n"] = float(eval_n)
+        if eval_n > 0:
+            metrics_out["all_unmasked_mae"] = float(np.abs(pred_pts[eval_mask] - p_y[eval_mask]).mean())
+            metrics_out["all_masked_mae"] = float(np.abs(pred_pts_masked[eval_mask] - p_y[eval_mask]).mean())
+            rel_mask = eval_mask & ((pred_pts >= 8.0) | (pred_pts_masked >= 8.0))
+            rel_n = int(rel_mask.sum())
+            metrics_out["rel_n"] = float(rel_n)
+            if rel_n > 0:
+                metrics_out["rel_unmasked_mae"] = float(np.abs(pred_pts[rel_mask] - p_y[rel_mask]).mean())
+                metrics_out["rel_masked_mae"] = float(np.abs(pred_pts_masked[rel_mask] - p_y[rel_mask]).mean())
+            else:
+                metrics_out["rel_unmasked_mae"] = 0.0
+                metrics_out["rel_masked_mae"] = 0.0
+            out_mask = eval_mask & p_active & (p_rep == "Out")
+            out_n = int(out_mask.sum())
+            metrics_out["out_n"] = float(out_n)
+            metrics_out["out_masked_mean_proj"] = float(pred_pts_masked[out_mask].mean()) if out_n > 0 else 0.0
+            n_eval_weeks = len({(int(p_season[i]), int(p_week[i])) for i in np.where(eval_mask)[0]})
+            metrics_out["out_weekly_mean_count"] = float(out_n / n_eval_weeks) if n_eval_weeks > 0 else 0.0
+        else:
+            metrics_out.update(
+                {
+                    "all_unmasked_mae": 0.0,
+                    "all_masked_mae": 0.0,
+                    "rel_n": 0.0,
+                    "rel_unmasked_mae": 0.0,
+                    "rel_masked_mae": 0.0,
+                    "out_n": 0.0,
+                    "out_masked_mean_proj": 0.0,
+                    "out_weekly_mean_count": 0.0,
+                }
+            )
     return {
         "team_game_projections": len(team_out),
         "player_game_projections": len(player_out),
@@ -1047,6 +1360,8 @@ def _rebuild_before_kickoffs(
     model_runner: ProjectionModelRunner,
     projection_run_id: str,
     model_id: str,
+    *,
+    live_as_of_utc: datetime | None = None,
 ) -> list[tuple[str, Path, int, int]]:
     tf = pl.read_parquet(features_dir / "team_game_features.parquet")
     played_targets = tf.filter(pl.col("is_played") & (pl.col("season") >= PROJECTION_MIN_SEASON))
@@ -1087,7 +1402,18 @@ def _rebuild_before_kickoffs(
             ]
             df_cut.with_columns(mask_exprs).write_parquet(cut_features_dir / filename)
 
-        model_runner(cut_features_dir, cut_projections_dir, f"{projection_run_id}_{cut_season}_{cut_week}", model_id)
+        if model_runner is run_walk_forward_projection_model:
+            run_walk_forward_projection_model(
+                cut_features_dir,
+                cut_projections_dir,
+                f"{projection_run_id}_{cut_season}_{cut_week}",
+                model_id,
+                live_as_of_utc=live_as_of_utc,
+            )
+        else:
+            model_runner(
+                cut_features_dir, cut_projections_dir, f"{projection_run_id}_{cut_season}_{cut_week}", model_id
+            )
         shutil.rmtree(cut_features_dir, ignore_errors=True)
         rebuilds.append((f"{cut_season} week {cut_week}", cut_projections_dir, cut_season, cut_week))
     return rebuilds
@@ -1206,6 +1532,7 @@ def build_projection_validation_checks(
             "model_id",
             "classic_position",
             "pool_entity_type",
+            "has_final_injury_report",
             "projection_as_of_utc",
             "kickoff_utc",
             "projected_plays_offense_probability",
@@ -1239,6 +1566,7 @@ def build_projection_validation_checks(
             "projection_run_id",
             "model_id",
             "pool_entity_type",
+            "has_final_injury_report",
             "projection_as_of_utc",
             "kickoff_utc",
             "projected_team_skill_draftkings_points",
@@ -1588,6 +1916,27 @@ def build_projection_validation_checks(
                 query=_before_kickoff_diff_sql(connection, projections_dir, rebuilt_before_kickoff),
             )
         )
+    checks.append(
+        DataCheck(
+            name="projections_unplayed_missing_injury_report",
+            severity="warn",
+            description=(
+                "Unplayed projection rows have at least one injury designation (report_status); when zero unplayed "
+                "rows carry an injury status, the injury feed has not been published yet"
+            ),
+            query=f"""
+                SELECT p.season, p.week, count(*) AS unplayed_rows,
+                       count_if(p.has_final_injury_report) AS rows_with_final_injury_report,
+                       count_if(p.report_status IS NOT NULL) AS rows_with_report_status
+                FROM read_parquet('{player_proj}') p
+                JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id)
+                WHERE NOT f.is_played
+                GROUP BY p.season, p.week
+                HAVING count(*) > 0 AND count_if(p.report_status IS NOT NULL) = 0
+                ORDER BY p.season, p.week
+            """,
+        )
+    )
     return checks
 
 
@@ -1642,7 +1991,7 @@ def build_projection_tables(
 ) -> BuildSummary:
     """Build DraftKings Classic projection tables into staging, run checks, and publish only if all errors pass."""
     build_started = time.monotonic()
-    started_at = utc_now()
+    started_at = utc_now().replace(microsecond=0)
     run_id = f"proj_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
     run_staging_dir = lake.staging_dir / run_id
     staged_projections_dir = run_staging_dir / "gold_projections"
@@ -1687,18 +2036,62 @@ def build_projection_tables(
                 published_state.model_id,
                 published_state.numpy_version,
             ) == (features_inputs, code_sha256, draftkings_sha256, model_id, np.__version__)
+            live_as_of_utc = (
+                datetime.fromisoformat(published_state.built_at)
+                if rebuilt_from_published_inputs and published_state is not None
+                else started_at
+            )
+            masked_metrics: dict[str, float] = {}
 
             try:
-                row_counts = model_runner(lake.gold_features_dir, staged_projections_dir, projection_run_id, model_id)
+                if model_runner is run_walk_forward_projection_model:
+                    row_counts = run_walk_forward_projection_model(
+                        lake.gold_features_dir,
+                        staged_projections_dir,
+                        projection_run_id,
+                        model_id,
+                        live_as_of_utc=live_as_of_utc,
+                        metrics_out=masked_metrics,
+                    )
+                else:
+                    row_counts = model_runner(
+                        lake.gold_features_dir, staged_projections_dir, projection_run_id, model_id
+                    )
                 rebuilt_before_kickoff = _rebuild_before_kickoffs(
                     lake.gold_features_dir,
                     run_staging_dir,
                     model_runner,
                     f"{projection_run_id}_cut",
                     model_id,
+                    live_as_of_utc=live_as_of_utc,
                 )
             except (KeyError, ValueError, OSError, pl.exceptions.PolarsError) as error:
                 raise ProjectionsBuildFailed([f"projection model failed: {error}"]) from error
+
+            prior_outcomes: list[CheckOutcome] = []
+            if masked_metrics:
+                masked_desc = (
+                    f"OOS 2018+ played accuracy with vs without injury statuses (n={int(masked_metrics['all_n'])}): "
+                    f"unmasked MAE={masked_metrics['all_unmasked_mae']:.4f}, "
+                    f"masked MAE={masked_metrics['all_masked_mae']:.4f}; "
+                    f"relevant >=8 (n={int(masked_metrics['rel_n'])}): "
+                    f"unmasked MAE={masked_metrics['rel_unmasked_mae']:.4f}, "
+                    f"masked MAE={masked_metrics['rel_masked_mae']:.4f}; "
+                    f"eventually-Out (n={int(masked_metrics['out_n'])}, "
+                    f"{masked_metrics['out_weekly_mean_count']:.1f}/wk): "
+                    f"mean masked projection={masked_metrics['out_masked_mean_proj']:.4f}"
+                )
+                logger.info("%s", masked_desc)
+                prior_outcomes.append(
+                    CheckOutcome(
+                        name="projections_injury_masked_accuracy_summary",
+                        severity="warn",
+                        description=masked_desc,
+                        failure_count=0,
+                        columns=[],
+                        sample_rows=[],
+                    )
+                )
 
             connection = open_utc_duckdb()
             try:
@@ -1729,7 +2122,7 @@ def build_projection_tables(
                 dry_run=dry_run,
                 build_state=lambda tables: ProjectionsState(
                     run_id=run_id,
-                    built_at=format_utc_iso(utc_now()),
+                    built_at=format_utc_iso(live_as_of_utc),
                     features_run_id=features_run_id,
                     features_inputs=features_inputs,
                     draftkings_sha256=draftkings_sha256,
@@ -1741,6 +2134,7 @@ def build_projection_tables(
                 ),
                 save_state=lake.save_projections_state,
                 save_quality_report=lake.save_projections_quality_report,
+                prior_outcomes=prior_outcomes,
                 float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
                 determinism_error_prefix=(
                     "the published projection tables were built from the same feature files with the same code, "
