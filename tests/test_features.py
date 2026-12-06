@@ -39,6 +39,7 @@ from nfl_lake.gold.features.builder import (
     FeaturesBuildFailed,
     build_feature_tables,
     features_needs_rebuild,
+    verify_feature_tables,
 )
 from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
 from nfl_lake.platform.store import LakeStore, compute_file_sha256, list_snapshots
@@ -2311,3 +2312,5 @@ def test_line_as_of_utc_uses_dfs_game_line_pre_kickoff_timestamp_and_audit(leagu
     report = audit_lake_vocabulary(lake.root_dir, schemas=("gold",))
     assert report.passed
     assert report.unexpected == ()
+    assert features_needs_rebuild(lake) is None
+    assert verify_feature_tables(lake) == (2, [])

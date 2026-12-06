@@ -394,16 +394,12 @@ def _register_core_views(connection: duckdb.DuckDBPyConnection, core_dir: Path) 
 
 
 def _hash_core_inputs(lake: LakeStore) -> dict[str, str]:
-    hashes = {
+    return {
         lake.relative_posix_path(file_path): compute_file_sha256(file_path)
         for spec in CORE_TABLE_SPECS
         if spec.name in _CORE_TABLES_READ
         for file_path in spec.list_files(lake.silver_nfl_dir)
     }
-    dfs_game_line_path = _resolve_dfs_game_line_path(lake.silver_nfl_dir)
-    if dfs_game_line_path is not None:
-        hashes[lake.relative_posix_path(dfs_game_line_path)] = compute_file_sha256(dfs_game_line_path)
-    return hashes
 
 
 def features_was_built_by_this_code(features_state: FeaturesState) -> bool:
@@ -2818,12 +2814,19 @@ def build_feature_tables(
             core_inputs = _hash_core_inputs(lake)
             draftkings_sha256 = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
             code_sha256 = hash_features_code()
+            dfs_game_line_path = _resolve_dfs_game_line_path(lake.silver_nfl_dir)
+            dfs_game_line_sha256 = compute_file_sha256(dfs_game_line_path) if dfs_game_line_path is not None else ""
+            dfs_cache_path = lake.root_dir / "_cache" / "gold_features" / "dfs_game_line.sha256"
+            cached_dfs_line_sha256 = (
+                dfs_cache_path.read_text(encoding="utf-8").strip() if dfs_cache_path.is_file() else ""
+            )
             rebuilt_from_published_inputs = published_state is not None and (
                 published_state.core_inputs,
                 published_state.code_sha256,
                 published_state.draftkings_sha256,
                 published_state.duckdb_version,
-            ) == (core_inputs, code_sha256, draftkings_sha256, duckdb.__version__)
+                cached_dfs_line_sha256,
+            ) == (core_inputs, code_sha256, draftkings_sha256, duckdb.__version__, dfs_game_line_sha256)
             connection = open_utc_duckdb()
             try:
                 row_counts = build_tables(
@@ -2838,7 +2841,7 @@ def build_feature_tables(
             except BaseException:
                 connection.close()
                 raise
-            return finalize_layer_build(
+            summary = finalize_layer_build(
                 connection,
                 lake,
                 run_id=run_id,
@@ -2874,6 +2877,10 @@ def build_feature_tables(
                     else None
                 ),
             )
+            if summary.published:
+                dfs_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                dfs_cache_path.write_text(dfs_game_line_sha256, encoding="utf-8")
+            return summary
         finally:
             shutil.rmtree(run_staging_dir, ignore_errors=True)
 
