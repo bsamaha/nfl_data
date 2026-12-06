@@ -170,6 +170,7 @@ def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore)
     silver_registered: set[str] = set()
     _register_model_layer_views(connection, "silver", lake.silver_nfl_dir, silver_registered)
     _register_model_layer_views(connection, "silver", lake.silver_markets_dir, silver_registered)
+    _register_model_layer_views(connection, "silver", lake.silver_dir / "dfs", silver_registered)
 
     gold_registered: set[str] = set()
     for gold_dir in (lake.gold_features_dir, lake.gold_projections_dir, lake.gold_market_signals_dir):

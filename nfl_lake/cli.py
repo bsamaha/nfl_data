@@ -85,6 +85,19 @@ from .platform.store import (
     list_changed_features_inputs,
     utc_now,
 )
+from .silver.dfs import (
+    SILVER_DFS_TABLE_NAMES,
+    DfsSilverBuildFailed,
+    DfsSilverBuildSummary,
+    DfsSilverState,
+    build_silver_dfs_tables,
+    find_silver_dfs_damage,
+    load_dfs_quality_report,
+    load_dfs_silver_state,
+    silver_dfs_needs_rebuild,
+    silver_dfs_was_built_by_this_code,
+    verify_silver_dfs_tables,
+)
 from .silver.markets import (
     SILVER_MARKET_TABLE_NAMES,
     SilverMarketsBuildFailed,
@@ -271,8 +284,13 @@ def _handle_cli_errors() -> Iterator[None]:
         _exit_with_errors(error.errors + [publish_outcome])
     except BuildFailed as error:
         _exit_with_errors(error.errors + [f"nothing was published; the {error.layer} layer is unchanged"])
-    except (SilverMarketsBuildFailed, MarketSignalsBuildFailed) as error:
-        layer = "silver/markets" if isinstance(error, SilverMarketsBuildFailed) else "gold/market_signals"
+    except (SilverMarketsBuildFailed, MarketSignalsBuildFailed, DfsSilverBuildFailed) as error:
+        if isinstance(error, DfsSilverBuildFailed):
+            layer = "silver/dfs"
+        elif isinstance(error, SilverMarketsBuildFailed):
+            layer = "silver/markets"
+        else:
+            layer = "gold/market_signals"
         _exit_with_errors([str(error), f"nothing was published; the {layer} layer is unchanged"])
     except (
         LakeLocked,
@@ -635,6 +653,20 @@ def _cmd_status(args: argparse.Namespace) -> None:
     )
     _print_layer_status(
         lake,
+        layer="silver/dfs",
+        table_label="silver/dfs table",
+        table_names=SILVER_DFS_TABLE_NAMES,
+        build_command="silver build dfs",
+        load_state=lambda: load_dfs_silver_state(lake),
+        find_damage=find_silver_dfs_damage,
+        was_built_by_this_code=silver_dfs_was_built_by_this_code,
+        load_quality_report=lambda: load_dfs_quality_report(lake),
+        quality_report_filename="dfs_quality_report.json",
+        upstream_layer="bronze/stat_api",
+        needs_rebuild=silver_dfs_needs_rebuild,
+    )
+    _print_layer_status(
+        lake,
         layer="gold/market_signals",
         table_label="market signals table",
         table_names=GOLD_MARKET_SIGNAL_TABLE_NAMES,
@@ -652,7 +684,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
     _print_market_streams_status(streams_status)
 
 
-def _print_layer_status[T: CoreState | FeaturesState | ProjectionsState | MarketsSilverState | MarketSignalsState](
+def _print_layer_status[
+    T: CoreState | FeaturesState | ProjectionsState | MarketsSilverState | MarketSignalsState | DfsSilverState
+](
     lake: LakeStore,
     *,
     layer: str,
@@ -711,7 +745,7 @@ def _print_layer_tables(
     layer: str,
     table_label: str,
     table_names: Sequence[str],
-    state: CoreState | FeaturesState | ProjectionsState | MarketsSilverState | MarketSignalsState,
+    state: CoreState | FeaturesState | ProjectionsState | MarketsSilverState | MarketSignalsState | DfsSilverState,
 ) -> None:
     width = max(len(table_label), *(len(name) for name in table_names)) + 2
     print()
@@ -750,7 +784,7 @@ def _print_layer_quality(
 
 
 def _print_build_summary(
-    summary: BuildSummary | SilverMarketsBuildSummary | MarketSignalsBuildSummary,
+    summary: BuildSummary | SilverMarketsBuildSummary | MarketSignalsBuildSummary | DfsSilverBuildSummary,
     layer: str,
     table_label: str,
 ) -> None:
@@ -791,6 +825,10 @@ def _cmd_silver_build_markets(args: argparse.Namespace) -> None:
     _print_build_summary(
         build_silver_markets_tables(_open_lake(), dry_run=args.dry_run), "silver/markets", "silver/markets table"
     )
+
+
+def _cmd_silver_build_dfs(args: argparse.Namespace) -> None:
+    _print_build_summary(build_silver_dfs_tables(_open_lake(), dry_run=args.dry_run), "silver/dfs", "silver/dfs table")
 
 
 def _cmd_gold_build_features(args: argparse.Namespace) -> None:
@@ -1017,6 +1055,7 @@ def _verify_derived_layers(
         lambda: verify_feature_tables(lake, deep=deep, snapshot=snapshot),
         lambda: verify_projection_tables(lake, deep=deep, snapshot=snapshot),
         lambda: verify_silver_markets_tables(lake, deep=deep, snapshot=snapshot),
+        lambda: verify_silver_dfs_tables(lake, deep=deep, snapshot=snapshot),
         lambda: verify_market_signals_tables(lake, deep=deep, snapshot=snapshot),
     )
     for index, verifier in enumerate(verifiers):
@@ -1386,6 +1425,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "Build normalized Silver Market tables into data/silver/markets/ from Bronze markets and Silver NFL.",
             "Build and check the market tables, show what would change against the published ones, and publish nothing.",
         ),
+        (
+            "dfs",
+            _cmd_silver_build_dfs,
+            "Build normalized Silver DFS tables into data/silver/dfs/ from Bronze STAT-API and Silver NFL.",
+            "Build and check the DFS tables, show what would change against the published ones, and publish nothing.",
+        ),
     ):
         add_command(silver_build_subs, name, handler, help_text, dry_run_help=dry_help)
 
@@ -1531,7 +1576,7 @@ def _build_parser() -> argparse.ArgumentParser:
     unlock_scope_group.add_argument(
         "--resource",
         help="Lock resource name to clear (e.g. nflverse, bovada, kalshi, polymarket, compact, silver_nfl, "
-        "silver_markets, gold_features, gold_projections, gold_market_signals, snapshot, migrate).",
+        "silver_markets, silver_dfs, gold_features, gold_projections, gold_market_signals, snapshot, migrate).",
     )
     unlock_scope_group.add_argument(
         "--all", action="store_true", help="Clear all lock files under _locks/ and any legacy .lake.lock."

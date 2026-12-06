@@ -27,6 +27,22 @@ contexts:
       - career_
       - depth_
       - points_allowed_
+  silver_dfs:
+    time_boundary: mixed_fact
+    strict_column_audit: false
+    pass_through_tables:
+      - dfs_slate
+      - dfs_salary
+      - dfs_realized_points
+      - dfs_contest
+      - dfs_contest_payout
+      - dfs_actual_ownership
+      - dfs_vendor_projection
+      - dfs_contest_projected_ownership_recomputed
+      - dfs_pregame_roster
+      - dfs_props_consensus
+      - dfs_game_line
+      - dfs_weather
   gold:
     time_boundary: pre_kickoff_and_outcome
     strict_column_audit: true
@@ -51,6 +67,18 @@ contexts:
 table_contexts:
   gold.team_game_projections: projections
   gold.player_game_projections: projections
+  silver.dfs_slate: silver_dfs
+  silver.dfs_salary: silver_dfs
+  silver.dfs_realized_points: silver_dfs
+  silver.dfs_contest: silver_dfs
+  silver.dfs_contest_payout: silver_dfs
+  silver.dfs_actual_ownership: silver_dfs
+  silver.dfs_vendor_projection: silver_dfs
+  silver.dfs_contest_projected_ownership_recomputed: silver_dfs
+  silver.dfs_pregame_roster: silver_dfs
+  silver.dfs_props_consensus: silver_dfs
+  silver.dfs_game_line: silver_dfs
+  silver.dfs_weather: silver_dfs
 
 canonical_keys:
   game_id:
@@ -197,7 +225,7 @@ prefixes:
   projected_:
     meaning: pre-kickoff model forecast, starter attribute, or projected field ownership
     time_boundary: pre_kickoff
-    allowed_schemas: [gold, projections, lineup_optimizer]
+    allowed_schemas: [gold, projections, lineup_optimizer, silver_dfs]
   is_projected_:
     meaning: pre-kickoff boolean forecast or projected starter flag
     time_boundary: pre_kickoff
@@ -205,11 +233,11 @@ prefixes:
   implied_:
     meaning: pre-kickoff betting-market or salary-implied expectation
     time_boundary: pre_kickoff
-    allowed_schemas: [silver, gold, projections, draftkings_contest, lineup_optimizer]
+    allowed_schemas: [silver, silver_dfs, gold, projections, draftkings_contest, lineup_optimizer]
   realized_:
     meaning: post-game or post-contest realized ground-truth outcome (null when unplayed or unsettled)
     time_boundary: post_game
-    allowed_schemas: [gold, draftkings_contest]
+    allowed_schemas: [gold, draftkings_contest, silver_dfs]
   simulated_:
     meaning: Monte Carlo simulated draw value or distribution statistic across pre-lock slate trials
     time_boundary: pre_slate_lock
@@ -566,6 +594,12 @@ python_audit:
     - platform.store
     - platform.vocabulary
     - silver.__init__
+    - silver.dfs.__init__
+    - silver.dfs.builder
+    - silver.dfs.checks
+    - silver.dfs.docs
+    - silver.dfs.lineups
+    - silver.dfs.state
     - silver.markets.__init__
     - silver.markets.builder
     - silver.markets.checks
