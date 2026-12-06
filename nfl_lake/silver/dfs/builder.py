@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import tempfile
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
@@ -31,6 +32,7 @@ from nfl_lake.platform.store import (
 )
 from nfl_lake.silver.dfs.checks import read_good_parquets_sql, run_silver_dfs_checks
 from nfl_lake.silver.dfs.lineups import count_lineup_csv_entries
+from nfl_lake.silver.dfs.rake_analysis import RAKE_SUMMARY_SCHEMA, compute_2026_fill_and_rake_summary
 from nfl_lake.silver.dfs.state import (
     SILVER_DFS_LOCK_RESOURCE,
     SILVER_DFS_TABLE_KEYS,
@@ -274,6 +276,7 @@ _SCHEMAS: dict[str, dict[str, pl.DataType]] = {
         "weather_condition": pl.String,
         "recorded_at_utc": pl.Datetime("us", "UTC"),
     },
+    "dfs_contest_rake_summary_2026": RAKE_SUMMARY_SCHEMA,
 }
 
 
@@ -1346,11 +1349,28 @@ def _build_all_tables(lake: LakeStore) -> dict[str, pl.DataFrame]:
                 }
             )
 
+        slate_frame = _frame_from_rows("dfs_slate", slate_rows)
+        contest_frame = _frame_from_rows("dfs_contest", contest_rows)
+        with tempfile.TemporaryDirectory(prefix="dfs_rake_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            slate_pq = tmp_path / "dfs_slate.parquet"
+            contest_pq = tmp_path / "dfs_contest.parquet"
+            slate_frame.write_parquet(slate_pq)
+            contest_frame.write_parquet(contest_pq)
+            con.execute("CREATE SCHEMA IF NOT EXISTS silver_dfs")
+            con.execute(
+                f"CREATE OR REPLACE VIEW silver_dfs.dfs_slate AS SELECT * FROM read_parquet('{sql_path(slate_pq)}')"
+            )
+            con.execute(
+                f"CREATE OR REPLACE VIEW silver_dfs.dfs_contest AS SELECT * FROM read_parquet('{sql_path(contest_pq)}')"
+            )
+            rake_summary_frame = compute_2026_fill_and_rake_summary(con)
+
         return {
-            "dfs_slate": _frame_from_rows("dfs_slate", slate_rows),
+            "dfs_slate": slate_frame,
             "dfs_salary": _frame_from_rows("dfs_salary", salary_rows),
             "dfs_realized_points": _frame_from_rows("dfs_realized_points", realized_rows),
-            "dfs_contest": _frame_from_rows("dfs_contest", contest_rows),
+            "dfs_contest": contest_frame,
             "dfs_contest_payout": _frame_from_rows("dfs_contest_payout", payout_rows),
             "dfs_actual_ownership": _frame_from_rows("dfs_actual_ownership", ownership_rows),
             "dfs_vendor_projection": _frame_from_rows("dfs_vendor_projection", vendor_proj_rows),
@@ -1361,6 +1381,7 @@ def _build_all_tables(lake: LakeStore) -> dict[str, pl.DataFrame]:
             "dfs_props_consensus": _frame_from_rows("dfs_props_consensus", props_rows),
             "dfs_game_line": _frame_from_rows("dfs_game_line", line_rows),
             "dfs_weather": _frame_from_rows("dfs_weather", weather_rows),
+            "dfs_contest_rake_summary_2026": rake_summary_frame,
         }
     finally:
         con.close()

@@ -42,6 +42,7 @@ SILVER_DFS_TABLE_NAMES: tuple[str, ...] = (
     "dfs_props_consensus",
     "dfs_game_line",
     "dfs_weather",
+    "dfs_contest_rake_summary_2026",
 )
 
 SILVER_DFS_TABLE_KEYS: dict[str, tuple[str, ...]] = {
@@ -57,6 +58,14 @@ SILVER_DFS_TABLE_KEYS: dict[str, tuple[str, ...]] = {
     "dfs_props_consensus": ("season", "game_id", "prop_id"),
     "dfs_game_line": ("season", "game_id", "line_id"),
     "dfs_weather": ("game_id", "weather_id"),
+    "dfs_contest_rake_summary_2026": (
+        "format",
+        "room_label",
+        "fee_bucket",
+        "seat_bucket",
+        "slate_type",
+        "start_window",
+    ),
 }
 
 _SILVER_NFL_INPUT_TABLES = ("game.parquet", "player.parquet")

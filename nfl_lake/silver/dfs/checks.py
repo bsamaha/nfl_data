@@ -11,6 +11,7 @@ import duckdb
 
 from nfl_lake.platform.sql import sql_path
 from nfl_lake.platform.store import LakeStore
+from nfl_lake.silver.dfs.rake_analysis import compute_2026_room_fee_rake_summary
 from nfl_lake.silver.dfs.state import SILVER_DFS_TABLE_KEYS, bronze_stat_api_dir
 from nfl_lake.silver.nfl.checks import CheckOutcome, CheckReport, DataCheck, run_checks
 
@@ -163,6 +164,22 @@ def build_silver_dfs_checks() -> tuple[DataCheck, ...]:
                 "  AND regexp_matches(lower(column_name), '^(realized_|actual_|fantasy_pts)')"
             ),
         ),
+        DataCheck(
+            name="dfs_contest_rake_summary_2026_valid_rates",
+            severity="error",
+            description="Every dfs_contest_rake_summary_2026 row has positive count and valid rates in [0, 1].",
+            query=(
+                "SELECT format, room_label, fee_bucket, seat_bucket, slate_type, start_window, "
+                "       contest_count, filled_rate, mean_fill_ratio, share_under_5pct_rake, share_true_overlay "
+                "FROM silver_dfs.dfs_contest_rake_summary_2026 "
+                "WHERE contest_count <= 0 "
+                "   OR filled_rate < 0.0 OR filled_rate > 1.0 "
+                "   OR mean_fill_ratio < 0.0 OR mean_fill_ratio > 1.0 "
+                "   OR share_under_5pct_rake < 0.0 OR share_under_5pct_rake > 1.0 "
+                "   OR share_true_overlay < 0.0 OR share_true_overlay > 1.0 "
+                "   OR mean_overlay_usd < 0.0"
+            ),
+        ),
     )
 
 
@@ -272,6 +289,18 @@ def _check_bronze_reconciliation(connection: duckdb.DuckDBPyConnection, lake: La
     )
 
 
+def _build_room_fee_summary_outcome(connection: duckdb.DuckDBPyConnection) -> CheckOutcome:
+    summary_df = compute_2026_room_fee_rake_summary(connection)
+    return CheckOutcome(
+        name="dfs_2026_room_fee_rake_summary",
+        severity="warn",
+        description="2026 guaranteed completed contest room x fee-bucket fill and effective-rake summary.",
+        failure_count=0,
+        columns=list(summary_df.columns),
+        sample_rows=[tuple(row) for row in summary_df.iter_rows()],
+    )
+
+
 def run_silver_dfs_checks(
     connection: duckdb.DuckDBPyConnection,
     lake: LakeStore | None = None,
@@ -285,4 +314,5 @@ def run_silver_dfs_checks(
         outcomes.append(_check_lineup_paths_exist(connection, lake))
         if include_bronze_reconciliation:
             outcomes.append(_check_bronze_reconciliation(connection, lake))
+    outcomes.append(_build_room_fee_summary_outcome(connection))
     return CheckReport(outcomes=outcomes)

@@ -77,6 +77,13 @@ COVERAGE_ROWS: tuple[tuple[str, str], ...] = (
             "`known_at_main_lock` is false whenever kickoff follows slate start time."
         ),
     ),
+    (
+        "2026 fill-and-rake summary (`dfs_contest_rake_summary_2026`)",
+        (
+            "Aggregates 2026 completed guaranteed non-H2H, non-satellite contests (`max_entries >= 10`) "
+            "across format, room, fee bucket, seat bucket, slate type, and UTC start window."
+        ),
+    ),
 )
 
 TABLE_DESCRIPTIONS: tuple[tuple[str, str, str], ...] = (
@@ -96,6 +103,11 @@ TABLE_DESCRIPTIONS: tuple[tuple[str, str, str], ...] = (
     ("dfs_props_consensus", "(season, game_id, prop_id)", "Consensus player props with opening/closing line_kind."),
     ("dfs_game_line", "(season, game_id, line_id)", "Game spreads, totals, and moneylines with line_kind."),
     ("dfs_weather", "(game_id, weather_id)", "Stadium weather readings with reading_kind."),
+    (
+        "dfs_contest_rake_summary_2026",
+        "(format, room_label, fee_bucket, seat_bucket, slate_type, start_window)",
+        "2026 guaranteed contest fill rates, effective rake quantiles, and true-overlay shares.",
+    ),
 )
 
 

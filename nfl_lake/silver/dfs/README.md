@@ -18,6 +18,7 @@ Zero network calls and zero API keys are used during build, verification, or lin
 | Weather (`nfl/game_weathers`) | Before 2026 the earliest reading is at kickoff, then every 30 minutes. Readings before kickoff exist for 2026 only. |
 | Props (`nfl/game_player_props`) | 2023-2026, 959,518 rows, a five-book consensus (not Bovada), with opening and closing flags. Touchdown markets are quoted on the yes side only. |
 | Game-day rosters (`nfl/game_team_rosters_pre`) | Active or inactive and starter flags per game, with no timestamp. `known_at_main_lock` is false whenever kickoff follows slate start time. |
+| 2026 fill-and-rake summary (`dfs_contest_rake_summary_2026`) | Aggregates 2026 completed guaranteed non-H2H, non-satellite contests (`max_entries >= 10`) across format, room, fee bucket, seat bucket, slate type, and UTC start window. |
 
 ## Published Tables
 
@@ -35,3 +36,4 @@ Zero network calls and zero API keys are used during build, verification, or lin
 | `dfs_props_consensus` | `(season, game_id, prop_id)` | Consensus player props with opening/closing line_kind. |
 | `dfs_game_line` | `(season, game_id, line_id)` | Game spreads, totals, and moneylines with line_kind. |
 | `dfs_weather` | `(game_id, weather_id)` | Stadium weather readings with reading_kind. |
+| `dfs_contest_rake_summary_2026` | `(format, room_label, fee_bucket, seat_bucket, slate_type, start_window)` | 2026 guaranteed contest fill rates, effective rake quantiles, and true-overlay shares. |

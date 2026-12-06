@@ -43,6 +43,7 @@ contexts:
       - dfs_props_consensus
       - dfs_game_line
       - dfs_weather
+      - dfs_contest_rake_summary_2026
   gold:
     time_boundary: pre_kickoff_and_outcome
     strict_column_audit: true
@@ -79,6 +80,7 @@ table_contexts:
   silver.dfs_props_consensus: silver_dfs
   silver.dfs_game_line: silver_dfs
   silver.dfs_weather: silver_dfs
+  silver.dfs_contest_rake_summary_2026: silver_dfs
 
 canonical_keys:
   game_id:
@@ -599,6 +601,7 @@ python_audit:
     - silver.dfs.checks
     - silver.dfs.docs
     - silver.dfs.lineups
+    - silver.dfs.rake_analysis
     - silver.dfs.state
     - silver.markets.__init__
     - silver.markets.builder
