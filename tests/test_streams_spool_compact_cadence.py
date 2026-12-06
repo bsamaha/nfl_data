@@ -24,9 +24,10 @@ from nfl_lake.bronze.streams.cadence import (
     is_backfill_due,
 )
 from nfl_lake.bronze.streams.compact import compact_market_spool
-from nfl_lake.bronze.streams.config import CadenceConfig
+from nfl_lake.bronze.streams.config import CadenceConfig, load_streams_catalog, load_watchlist_catalog
+from nfl_lake.bronze.streams.sources.base import StreamRunContext, record_cycle_and_watermark
 from nfl_lake.bronze.streams.spool import StreamSpool
-from nfl_lake.bronze.streams.transport import DlqWriteRecord
+from nfl_lake.bronze.streams.transport import DlqWriteRecord, HttpTransport
 from nfl_lake.platform.query import connect_lake, format_table_profile, profile_table, run_read_only_query
 from nfl_lake.platform.store import LakeStore
 
@@ -470,6 +471,76 @@ def test_cadence_kickoff_source_priority_and_windows(lake: LakeStore) -> None:
     )
     assert is_backfill_due(spool, "bovada", config, now_utc=now) is False
     assert is_backfill_due(spool, "bovada", config, now_utc=now + timedelta(seconds=43200)) is True
+
+
+def test_two_hour_and_prekick_cadence_measure_nominal_intervals_on_ten_minute_ticks(lake: LakeStore) -> None:
+    config = CadenceConfig()
+    spool = StreamSpool(lake)
+    start = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
+    lake.silver_nfl_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "home_score": pl.Series([None], dtype=pl.Int64),
+            "kickoff_utc": pl.Series([start + timedelta(days=3)], dtype=pl.Datetime("us", "UTC")),
+        }
+    ).write_parquet(lake.silver_nfl_dir / "game.parquet")
+
+    streams_cat = load_streams_catalog()
+    ctx = StreamRunContext(
+        lake=lake,
+        streams_catalog=streams_cat,
+        watchlist=load_watchlist_catalog(),
+        spool=spool,
+        transport=HttpTransport(streams_cat, state_store=spool),
+        utc_clock=lambda: start,
+        cycle_id="cyc_cadence_1",
+    )
+    record_cycle_and_watermark(
+        ctx,
+        source_name="polymarket",
+        job_name="snapshot",
+        cycle_id="cyc_cadence_1",
+        started_at_utc=start,
+        finished_at_utc=start + timedelta(seconds=90),
+        cycle_status="ok",
+        request_count=1,
+        ok_count=1,
+        not_modified_count=0,
+        error_count=0,
+        total_wire_bytes=100,
+        completeness_status="complete",
+    )
+    wm = spool.get_job_watermark("polymarket", "snapshot")
+    assert wm is not None and wm.last_run_at_utc == start and wm.last_success_at_utc == start + timedelta(seconds=90)
+
+    run_times: list[datetime] = []
+    for tick_idx in range(144):
+        tick_utc = start + timedelta(minutes=10 * tick_idx)
+        eval_res = evaluate_due_jobs(lake, spool, config, now_utc=tick_utc, sources=("bovada",))
+        if eval_res.is_due("bovada", "snapshot"):
+            run_times.append(tick_utc)
+            spool.upsert_job_watermark(
+                source_name="bovada",
+                job_name="snapshot",
+                last_run_at_utc=tick_utc,
+                last_success_at_utc=tick_utc + timedelta(seconds=90),
+                last_completeness_status="complete",
+            )
+    gaps_minutes = [(run_times[i] - run_times[i - 1]).total_seconds() / 60.0 for i in range(1, len(run_times))]
+    assert len(run_times) == 12
+    assert all(110.0 <= gap <= 130.0 for gap in gaps_minutes)
+
+    prekick_now = start + timedelta(days=3) - timedelta(minutes=30)
+    spool.upsert_job_watermark(
+        source_name="kalshi",
+        job_name="snapshot",
+        last_run_at_utc=prekick_now - timedelta(seconds=545),
+        last_success_at_utc=prekick_now - timedelta(seconds=455),
+        last_completeness_status="complete",
+    )
+    prekick_eval = evaluate_due_jobs(lake, spool, config, now_utc=prekick_now, sources=("kalshi",))
+    assert prekick_eval.snapshot_interval_seconds == 600
+    assert prekick_eval.is_due("kalshi", "snapshot") is True
 
 
 @given(

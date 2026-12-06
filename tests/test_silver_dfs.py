@@ -50,8 +50,8 @@ BASELINE_LAYER_HASHES = {
     "silver_nfl": "72fe108e322cf7f047f51e38195b914580eb2c4b2efe24b655ead40732f4ec5d",
     "features": "4a927cd3aac754b2edc5e6bdb5573c568db6ccc0f7367a80e3a250fc4ffdb99a",
     "projections": "bbbb90d454359ab1a5498babb7cab7506d206e330cb64fea72f3329a0bcd65c7",
-    "silver_markets": "4ce11767c2d0e9831c573d2b71853a4bd70495746ab377388561aa9439a7cc36",
-    "gold_market_signals": "be8834390602a51c982fb1b11c7e911eb50bc92cf2970483fdc5347555c7431e",
+    "silver_markets": "4b8e6f43d000abc959dc47de55d41fbf7bc1260deb38335c95bcc279a751327b",
+    "gold_market_signals": "9ddc2eb6de3c607c8d55af68d9f8d39a3b4f1dfb6d87d904a233f1ac842e027a",
 }
 
 ZERO_COL_STUB_PARQUET_BYTES = b"PAR1\x15\x00\x15\x00\x15\x00,\x15\x00\x15\x00\x15\x00\x15\x00\x00\x00\x15\x04\x19\x00\x00\x00\x16\x00\x1c\x00\x00\x00\x00\x00\x15\x02\x00\x00\x00\x19\x00\x00\x00\x00\x00\x00PAR1"

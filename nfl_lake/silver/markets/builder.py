@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from compression import zstd
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import polars as pl
@@ -18,6 +19,7 @@ from nfl_lake.platform.store import (
     compute_file_sha256,
     hash_silver_markets_code,
     recover_interrupted_markets_silver_publish,
+    write_json_atomic,
 )
 from nfl_lake.silver.markets import checks, parsers
 from nfl_lake.silver.markets.entities import EntityResolver
@@ -69,7 +71,7 @@ _PLAYER_PROP_STAT_COL = {
     "receiving_yards": "receiving_yards",
     "receptions": "receptions",
 }
-_TD_PROP_STATS = frozenset({"anytime_td", "two_plus_tds", "three_plus_tds"})
+_TD_PROP_STATS = frozenset({"anytime_td", "two_plus_tds", "three_plus_tds", "four_plus_tds"})
 _TD_STAT_COLS = ("rushing_tds", "receiving_tds", "special_teams_tds")
 _SETTLEMENT_QUOTE_KEYS = tuple(_TABLE_SCHEMAS["market_settlement"])[:12]
 
@@ -218,41 +220,39 @@ def _grade_bovada_settlements(lake: LakeStore, quote_rows: Iterable[dict[str, An
     return graded
 
 
-def _parse_all_bronze_markets(lake: LakeStore, resolver: EntityResolver) -> dict[str, pl.DataFrame]:
-    obs_dir, blobs_dir = lake.markets_dir / "observations", lake.markets_dir / "blobs"
-    if not (
-        obs_dir.is_dir()
-        and any(obs_dir.rglob("*.parquet"))
-        and blobs_dir.is_dir()
-        and any(blobs_dir.rglob("*.parquet"))
-    ):
-        return {name: pl.DataFrame(schema=schema) for name, schema in _TABLE_SCHEMAS.items()}
+def _poly_token_index_path(lake: LakeStore) -> Path:
+    return lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.json"
 
-    blob_cache: dict[tuple[str, str], object] = {}
-    con = open_utc_duckdb()
-    try:
-        obs_glob, blobs_glob = sql_path(obs_dir / "**" / "*.parquet"), sql_path(blobs_dir / "**" / "*.parquet")
-        pq_opts = "hive_partitioning=true, union_by_name=true, hive_types_autocast=false"
-        for src, sha, raw_zst in con.execute(
-            f"SELECT source_name, payload_sha256, payload_zstd FROM read_parquet('{blobs_glob}', {pq_opts}) "
-            "QUALIFY row_number() OVER (PARTITION BY source_name, payload_sha256 ORDER BY first_seen_utc ASC) = 1"
-        ).fetchall():
-            if src and sha and raw_zst is not None:
-                try:
-                    blob_cache[(str(src), str(sha))] = json.loads(zstd.decompress(bytes(raw_zst)))
-                except ValueError, OSError:
-                    continue
-        observations = con.execute(
-            f"SELECT source_name, endpoint_name, request_url, request_key, captured_at_utc, payload_sha256 "
-            f"FROM read_parquet('{obs_glob}', {pq_opts}) "
-            "WHERE http_status = 200 AND not_modified = false AND payload_sha256 IS NOT NULL "
-            "ORDER BY captured_at_utc ASC, source_name ASC, endpoint_name ASC, request_key ASC"
-        ).fetchall()
-    finally:
-        con.close()
 
+def _serialize_token_index(token_index: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    serialized: dict[str, dict[str, Any]] = {}
+    for token_id, meta in token_index.items():
+        entry = dict(meta)
+        if isinstance(kickoff := entry.get("kickoff_utc"), datetime):
+            entry["kickoff_utc"] = checks.ensure_utc(kickoff).isoformat()
+        serialized[str(token_id)] = entry
+    return serialized
+
+
+def _deserialize_token_index(raw_tokens: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    deserialized: dict[str, dict[str, Any]] = {}
+    for token_id, meta in raw_tokens.items():
+        if not isinstance(meta, Mapping):
+            raise TypeError("corrupt token index entry")
+        entry = dict(meta)
+        if entry.get("kickoff_utc") is not None:
+            entry["kickoff_utc"] = checks.ensure_utc(entry["kickoff_utc"])
+        deserialized[str(token_id)] = entry
+    return deserialized
+
+
+def _parse_observation_batch(
+    observations: Iterable[tuple[Any, ...]],
+    blob_cache: Mapping[tuple[str, str], object],
+    resolver: EntityResolver,
+    poly_token_index: dict[str, dict[str, Any]],
+) -> dict[str, dict[tuple[Any, ...], dict[str, Any]]]:
     rows_by_table: dict[str, dict[tuple[Any, ...], dict[str, Any]]] = {name: {} for name in SILVER_MARKET_TABLE_NAMES}
-    poly_token_index: dict[str, dict[str, Any]] = {}
     deferred_poly_books: list[tuple[datetime, object]] = []
 
     def _put(table: str, rows: Iterable[dict[str, Any]]) -> None:
@@ -307,16 +307,242 @@ def _parse_all_bronze_markets(lake: LakeStore, resolver: EntityResolver) -> dict
             "market_orderbook",
             parsers.parse_polymarket_books(payload, captured_at_utc=ts, token_index=poly_token_index),
         )
-    _put("market_settlement", _grade_bovada_settlements(lake, rows_by_table["market_quote"].values()))
+    return rows_by_table
 
-    return {
-        name: (
-            pl.DataFrame(list(rows.values()), schema=_TABLE_SCHEMAS[name]).sort(list(_TABLE_KEYS[name]))
-            if rows
-            else pl.DataFrame(schema=_TABLE_SCHEMAS[name])
-        )
-        for name, rows in rows_by_table.items()
+
+def _rows_to_sorted_frame(name: str, rows: Iterable[dict[str, Any]]) -> pl.DataFrame:
+    row_list = list(rows)
+    if not row_list:
+        return pl.DataFrame(schema=_TABLE_SCHEMAS[name])
+    return pl.DataFrame(row_list, schema=_TABLE_SCHEMAS[name]).sort(list(_TABLE_KEYS[name]))
+
+
+def _parse_all_bronze_markets(
+    lake: LakeStore, resolver: EntityResolver
+) -> tuple[dict[str, pl.DataFrame], dict[str, dict[str, Any]]]:
+    obs_dir, blobs_dir = lake.markets_dir / "observations", lake.markets_dir / "blobs"
+    if not (
+        obs_dir.is_dir()
+        and any(obs_dir.rglob("*.parquet"))
+        and blobs_dir.is_dir()
+        and any(blobs_dir.rglob("*.parquet"))
+    ):
+        return {name: pl.DataFrame(schema=schema) for name, schema in _TABLE_SCHEMAS.items()}, {}
+
+    blob_cache: dict[tuple[str, str], object] = {}
+    con = open_utc_duckdb()
+    try:
+        obs_glob, blobs_glob = sql_path(obs_dir / "**" / "*.parquet"), sql_path(blobs_dir / "**" / "*.parquet")
+        pq_opts = "hive_partitioning=true, union_by_name=true, hive_types_autocast=false"
+        for src, sha, raw_zst in con.execute(
+            f"SELECT source_name, payload_sha256, payload_zstd FROM read_parquet('{blobs_glob}', {pq_opts}) "
+            "QUALIFY row_number() OVER (PARTITION BY source_name, payload_sha256 ORDER BY first_seen_utc ASC) = 1"
+        ).fetchall():
+            if src and sha and raw_zst is not None:
+                try:
+                    blob_cache[(str(src), str(sha))] = json.loads(zstd.decompress(bytes(raw_zst)))
+                except ValueError, OSError:
+                    continue
+        observations = con.execute(
+            f"SELECT source_name, endpoint_name, request_url, request_key, captured_at_utc, payload_sha256 "
+            f"FROM read_parquet('{obs_glob}', {pq_opts}) "
+            "WHERE http_status = 200 AND not_modified = false AND payload_sha256 IS NOT NULL "
+            "ORDER BY captured_at_utc ASC, source_name ASC, endpoint_name ASC, request_key ASC"
+        ).fetchall()
+    finally:
+        con.close()
+
+    poly_token_index: dict[str, dict[str, Any]] = {}
+    rows_by_table = _parse_observation_batch(observations, blob_cache, resolver, poly_token_index)
+    for row in _grade_bovada_settlements(lake, rows_by_table["market_quote"].values()):
+        key = tuple(row[k] for k in _TABLE_KEYS["market_settlement"])
+        rows_by_table["market_settlement"][key] = row
+
+    frames = {name: _rows_to_sorted_frame(name, rows.values()) for name, rows in rows_by_table.items()}
+    return frames, poly_token_index
+
+
+def _try_load_incremental_baseline(
+    lake: LakeStore,
+    bronze_inputs: Mapping[str, str],
+    silver_nfl_inputs: Mapping[str, str],
+) -> tuple[dict[str, pl.DataFrame], dict[str, dict[str, Any]], list[str]] | None:
+    try:
+        prior_state = lake.load_markets_silver_state()
+    except ValueError:
+        return None
+    if prior_state is None or find_silver_markets_damage(lake, after_recovery=True) is not None:
+        return None
+    if prior_state.code_sha256 != hash_silver_markets_code() or prior_state.silver_nfl_inputs != silver_nfl_inputs:
+        return None
+
+    prior_obs = {
+        k: v for k, v in prior_state.bronze_market_inputs.items() if k.startswith("bronze/markets/observations/")
     }
+    current_obs = {k: v for k, v in bronze_inputs.items() if k.startswith("bronze/markets/observations/")}
+    if not prior_obs or not (prior_obs.keys() <= current_obs.keys()):
+        return None
+    if any(current_obs[k] != sha for k, sha in prior_obs.items()):
+        return None
+    new_obs_paths = sorted(k for k in current_obs if k not in prior_obs)
+
+    sidecar_path = _poly_token_index_path(lake)
+    if not sidecar_path.is_file():
+        return None
+    try:
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if not isinstance(sidecar, Mapping) or sidecar.get("run_id") != prior_state.run_id:
+            return None
+        raw_tokens = sidecar.get("tokens")
+        if not isinstance(raw_tokens, Mapping):
+            return None
+        poly_token_index = _deserialize_token_index(raw_tokens)
+    except OSError, ValueError, TypeError:
+        return None
+
+    existing_frames: dict[str, pl.DataFrame] = {}
+    for name in SILVER_MARKET_TABLE_NAMES:
+        record = prior_state.tables.get(name)
+        if record is None or not record.files:
+            return None
+        for rel_path, expected_sha in record.files.items():
+            target = lake.root_dir / rel_path
+            if not target.is_file() or compute_file_sha256(target) != expected_sha:
+                return None
+        try:
+            df = pl.read_parquet(lake.silver_markets_dir / f"{name}.parquet")
+        except OSError, pl.exceptions.PolarsError:
+            return None
+        if df.schema != _TABLE_SCHEMAS[name] or df.height != record.rows:
+            return None
+        existing_frames[name] = df
+
+    return existing_frames, poly_token_index, new_obs_paths
+
+
+def _read_delta_observations_and_blobs(
+    lake: LakeStore, new_obs_paths: Sequence[str]
+) -> tuple[list[tuple[Any, ...]], dict[tuple[str, str], object]]:
+    if not new_obs_paths:
+        return [], {}
+    blobs_dir = lake.markets_dir / "blobs"
+    if not (blobs_dir.is_dir() and any(blobs_dir.rglob("*.parquet"))):
+        return [], {}
+
+    pq_opts = "hive_partitioning=true, union_by_name=true, hive_types_autocast=false"
+    obs_list_sql = ", ".join(f"'{sql_path(lake.root_dir / rel)}'" for rel in new_obs_paths)
+    blobs_glob = sql_path(blobs_dir / "**" / "*.parquet")
+    blob_cache: dict[tuple[str, str], object] = {}
+
+    con = open_utc_duckdb()
+    try:
+        observations = con.execute(
+            f"SELECT source_name, endpoint_name, request_url, request_key, captured_at_utc, payload_sha256 "
+            f"FROM read_parquet([{obs_list_sql}], {pq_opts}) "
+            "WHERE http_status = 200 AND not_modified = false AND payload_sha256 IS NOT NULL "
+            "ORDER BY captured_at_utc ASC, source_name ASC, endpoint_name ASC, request_key ASC"
+        ).fetchall()
+        needed_shas = sorted({str(row[5]) for row in observations if row[5]})
+        if needed_shas:
+            con.execute("CREATE TEMP TABLE needed_shas (payload_sha256 VARCHAR)")
+            con.executemany("INSERT INTO needed_shas VALUES (?)", [(sha,) for sha in needed_shas])
+            for src, sha, raw_zst in con.execute(
+                f"SELECT b.source_name, b.payload_sha256, b.payload_zstd "
+                f"FROM read_parquet('{blobs_glob}', {pq_opts}) b "
+                "INNER JOIN needed_shas n ON b.payload_sha256 = n.payload_sha256 "
+                "QUALIFY row_number() OVER (PARTITION BY b.source_name, b.payload_sha256 ORDER BY b.first_seen_utc ASC) = 1"
+            ).fetchall():
+                if src and sha and raw_zst is not None:
+                    try:
+                        blob_cache[(str(src), str(sha))] = json.loads(zstd.decompress(bytes(raw_zst)))
+                    except ValueError, OSError:
+                        continue
+    finally:
+        con.close()
+
+    return observations, blob_cache
+
+
+def _merge_incremental_frames(
+    lake: LakeStore,
+    existing_frames: Mapping[str, pl.DataFrame],
+    delta_rows: Mapping[str, Mapping[tuple[Any, ...], dict[str, Any]]],
+) -> dict[str, pl.DataFrame]:
+    merged: dict[str, pl.DataFrame] = {}
+
+    if delta_rows["market_event"]:
+        delta_ev = pl.DataFrame(list(delta_rows["market_event"].values()), schema=_TABLE_SCHEMAS["market_event"])
+        combined_ev = pl.concat([existing_frames["market_event"], delta_ev], how="vertical").with_row_index("_ord")
+        first_ts = combined_ev.group_by(["source_name", "source_event_id"]).agg(
+            pl.col("first_captured_at_utc").min().alias("first_captured_at_utc")
+        )
+        latest_ev = (
+            combined_ev.sort(["latest_captured_at_utc", "_ord"])
+            .unique(subset=["source_name", "source_event_id"], keep="last")
+            .drop(["_ord", "first_captured_at_utc"])
+        )
+        merged["market_event"] = (
+            latest_ev.join(first_ts, on=["source_name", "source_event_id"], how="left")
+            .select(list(_TABLE_SCHEMAS["market_event"]))
+            .sort(list(_TABLE_KEYS["market_event"]))
+        )
+    else:
+        merged["market_event"] = existing_frames["market_event"]
+
+    for name in ("market_quote", "market_orderbook"):
+        if delta_rows[name]:
+            delta_df = pl.DataFrame(list(delta_rows[name].values()), schema=_TABLE_SCHEMAS[name])
+            keys = list(_TABLE_KEYS[name])
+            merged[name] = (
+                pl.concat([existing_frames[name], delta_df], how="vertical").unique(subset=keys, keep="last").sort(keys)
+            )
+        else:
+            merged[name] = existing_frames[name]
+
+    affected_game_ids = sorted(
+        {
+            str(q["game_id"])
+            for q in delta_rows["market_quote"].values()
+            if q["source_name"] == "bovada"
+            and q["game_period"] == "game"
+            and q["is_pre_kickoff"] is not False
+            and q["game_id"] is not None
+        }
+    )
+    existing_settle = existing_frames["market_settlement"]
+    new_settle_parts: list[pl.DataFrame] = []
+    if affected_game_ids:
+        existing_settle = existing_settle.filter(
+            ~(
+                (pl.col("source_name") == "bovada")
+                & (pl.col("settlement_source") == "silver_nfl_boxscore")
+                & pl.col("game_id").is_in(affected_game_ids)
+            )
+        )
+        affected_quotes = merged["market_quote"].filter(
+            (pl.col("source_name") == "bovada")
+            & (pl.col("game_period") == "game")
+            & (pl.col("is_pre_kickoff").is_null() | pl.col("is_pre_kickoff"))
+            & pl.col("game_id").is_in(affected_game_ids)
+        )
+        if regraded := _grade_bovada_settlements(lake, affected_quotes.iter_rows(named=True)):
+            new_settle_parts.append(pl.DataFrame(regraded, schema=_TABLE_SCHEMAS["market_settlement"]))
+    if delta_rows["market_settlement"]:
+        new_settle_parts.append(
+            pl.DataFrame(list(delta_rows["market_settlement"].values()), schema=_TABLE_SCHEMAS["market_settlement"])
+        )
+
+    if new_settle_parts:
+        settle_keys = list(_TABLE_KEYS["market_settlement"])
+        merged["market_settlement"] = (
+            pl.concat([existing_settle, *new_settle_parts], how="vertical")
+            .unique(subset=settle_keys, keep="last")
+            .sort(settle_keys)
+        )
+    else:
+        merged["market_settlement"] = existing_settle
+
+    return merged
 
 
 def build_silver_markets_tables(lake: LakeStore, *, dry_run: bool = False) -> SilverMarketsBuildSummary:
@@ -324,15 +550,44 @@ def build_silver_markets_tables(lake: LakeStore, *, dry_run: bool = False) -> Si
 
     def _build() -> tuple[dict[str, pl.DataFrame], Any]:
         bronze_inputs, silver_nfl_inputs = _collect_bronze_market_inputs(lake), _collect_silver_nfl_inputs(lake)
-        frames = _parse_all_bronze_markets(lake, EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir))
-        return frames, lambda run_id, built_at, tables: MarketsSilverState(
-            run_id=run_id,
-            built_at=built_at,
-            bronze_market_inputs=bronze_inputs,
-            silver_nfl_inputs=silver_nfl_inputs,
-            tables=tables,
-            code_sha256=hash_silver_markets_code(),
-        )
+        if (baseline := _try_load_incremental_baseline(lake, bronze_inputs, silver_nfl_inputs)) is not None:
+            existing_frames, poly_token_index, new_obs_paths = baseline
+            observations, blob_cache = _read_delta_observations_and_blobs(lake, new_obs_paths)
+            if observations and blob_cache:
+                resolver = EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+                delta_rows = _parse_observation_batch(observations, blob_cache, resolver, poly_token_index)
+                frames = _merge_incremental_frames(lake, existing_frames, delta_rows)
+            else:
+                frames = dict(existing_frames)
+            build_mode = "incremental"
+            parsed_obs_count = len(new_obs_paths)
+        else:
+            frames, poly_token_index = _parse_all_bronze_markets(
+                lake, EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+            )
+            build_mode = "full"
+            parsed_obs_count = sum(1 for k in bronze_inputs if k.startswith("bronze/markets/observations/"))
+
+        def _make_state(run_id: str, built_at: str, tables: dict[str, Any]) -> MarketsSilverState:
+            write_json_atomic(
+                _poly_token_index_path(lake),
+                {
+                    "run_id": run_id,
+                    "build_mode": build_mode,
+                    "parsed_observation_files": parsed_obs_count,
+                    "tokens": _serialize_token_index(poly_token_index),
+                },
+            )
+            return MarketsSilverState(
+                run_id=run_id,
+                built_at=built_at,
+                bronze_market_inputs=bronze_inputs,
+                silver_nfl_inputs=silver_nfl_inputs,
+                tables=tables,
+                code_sha256=hash_silver_markets_code(),
+            )
+
+        return frames, _make_state
 
     return checks.publish_market_layer(lake, _LAYER_SPEC, _build, dry_run=dry_run)
 

@@ -68,12 +68,18 @@ _KALSHI_RULES_TEXT = (
 _KALSHI_SERIES_RULES = tuple(
     (tok, mtype, stat or None) for item in _KALSHI_RULES_TEXT.split() for tok, mtype, stat in (item.split(":"),)
 )
+_KALSHI_TD_STATS = {1: "anytime_td", 2: "two_plus_tds", 3: "three_plus_tds", 4: "four_plus_tds"}
+_KALSHI_TD_COUNT_RE = re.compile(r"\b(\d+)\+\s")
 _POLY_CORE_TYPES = {"moneyline": "moneyline", "spreads": "spread", "totals": "total"}
 _POLY_PROPS_TEXT = (
     "passing_yards:passing_yards passing_touchdowns:passing_tds rushing_yards:rushing_yards "
-    "receiving_yards:receiving_yards receptions:receptions anytime_touchdown:anytime_td first_touchdown:first_td"
+    "receiving_yards:receiving_yards receptions:receptions "
+    "anytime_touchdown:anytime_td anytime_touchdowns:anytime_td "
+    "first_touchdown:first_td first_touchdowns:first_td "
+    "two_plus_touchdowns:two_plus_tds three_plus_touchdowns:three_plus_tds"
 )
 _POLY_PROP_STATS = dict(item.split(":") for item in _POLY_PROPS_TEXT.split())
+_POLY_TD_LINES = {"anytime_td": 0.5, "first_td": 0.5, "two_plus_tds": 1.5, "three_plus_tds": 2.5}
 _SETTLEMENT_KEYS_TEXT = (
     "source_name source_event_id source_market_id selection_key game_id season week team gsis_id "
     "market_type prop_stat line_value"
@@ -532,11 +538,17 @@ def _classify_kalshi_series(series_code: str, title: str) -> tuple[str, str | No
         return "moneyline", None, period, is_alt
     if base in {"KXNFLREC", "KXNFLRECEPTIONS"}:
         return "player_prop", "receptions", period, is_alt
+    if "FIRSTTDTEAM" in base:
+        return "team_prop", "first_td", period, is_alt
+    if "TEAMFIRSTTD" in base:
+        return "player_prop", "team_first_td", period, is_alt
     for token, mtype, stat in _KALSHI_SERIES_RULES:
         if token in base:
             return mtype, stat, period, is_alt or (mtype == "total" and "PRECISE" in base)
     if "ANYTD" in base or base == "KXNFLTD":
-        return "player_prop", ("two_plus_tds" if "2+" in title else "anytime_td"), period, is_alt
+        td_count = int(td_match.group(1)) if (td_match := _KALSHI_TD_COUNT_RE.search(title)) else 1
+        td_stat = _KALSHI_TD_STATS.get(td_count, f"{td_count}_plus_tds")
+        return "player_prop", td_stat, period, is_alt or td_count >= 2
     return "future", None, period, is_alt
 
 
@@ -574,10 +586,16 @@ def parse_kalshi_markets(
             team_code = normalize_team_code(tail)
             side = _team_side(team_code, game, default="yes")
         elif market_type in {"spread", "total", "team_prop"}:
-            if num_match := _OVER_NUMBER_RE.search(title):
-                line_value, side = float(num_match.group(1)), "over"
             if tail and (prefix_team := _LEADING_TEAM_RE.match(tail)):
                 team_code = normalize_team_code(prefix_team.group(1))
+            if team_code is None and market_type == "spread" and " wins " in title.lower():
+                team_code = normalize_team_code(title.split(" wins ", 1)[0])
+            if num_match := _OVER_NUMBER_RE.search(title):
+                raw_line = float(num_match.group(1))
+                if market_type == "spread":
+                    line_value, side = -raw_line, _team_side(team_code, game)
+                else:
+                    line_value, side = raw_line, "over"
         elif market_type == "player_prop":
             if p_match := _KALSHI_PLAYER_TITLE_RE.match(title):
                 player_name, line_value, side = p_match.group(1).strip(), float(p_match.group(2)) - 0.5, "over"
@@ -672,13 +690,21 @@ def parse_polymarket_events(
             )
             line_value = _safe_float(market.get("line"))
             player_name, team_code, gsis_id, match_state = None, None, None, "not_applicable"
+            is_alt = False
             for td_re, td_stat in _POLY_TD_RES:
                 if td_match := td_re.match(question):
-                    market_type, prop_stat, line_value = "player_prop", td_stat, 0.5
+                    market_type, prop_stat, line_value = "player_prop", td_stat, _POLY_TD_LINES[td_stat]
                     player_name = group_item or td_match.group(1).strip()
                     break
             else:
-                if market_type == "player_prop" and (ou_match := _POLY_PROP_OU_RE.match(question)):
+                if market_type == "player_prop" and prop_stat in _POLY_TD_LINES:
+                    line_value = _POLY_TD_LINES[prop_stat] if line_value is None else line_value
+                    is_alt = prop_stat in {"two_plus_tds", "three_plus_tds"}
+                    if ":" in question:
+                        player_name = question.split(":", 1)[0].strip()
+                    elif group_item:
+                        player_name = group_item.split(":", 1)[0].strip()
+                elif market_type == "player_prop" and (ou_match := _POLY_PROP_OU_RE.match(question)):
                     player_name = ou_match.group(1).strip()
                     line_value = _safe_float(ou_match.group(3)) if line_value is None else line_value
             if market_type == "player_prop" and player_name:
@@ -688,13 +714,22 @@ def parse_polymarket_events(
             volume_usd = _safe_float(market.get("volumeNum"))
             if volume_usd is None:
                 volume_usd = _safe_float(market.get("volume"))
+            last_trade = _safe_float(market.get("lastTradePrice"), unit=True)
+            has_trade_or_vol = (volume_usd is not None and volume_usd > 0.0) or (
+                last_trade is not None and last_trade > 0.0
+            )
+            empty_book = (
+                (best_bid is None or best_bid <= 0.0) and (best_ask is None or best_ask >= 1.0) and not has_trade_or_vol
+            )
             base_token = {**ctx.base, "source_market_id": source_market_id}
             for token_idx, token_id in enumerate(tokens):
                 token_index[token_id] = {**base_token, "token_side": "yes" if token_idx == 0 else "no"}
 
-            spec = (market_type, prop_stat, game_period, False)
+            spec = (market_type, prop_stat, game_period, is_alt)
             for idx, outcome_text in enumerate(outcomes):
-                prob, out_lower, sel_team = prices[idx] if idx < len(prices) else None, outcome_text.lower(), team_code
+                raw_prob = prices[idx] if idx < len(prices) else None
+                prob = None if empty_book else raw_prob
+                out_lower, sel_team = outcome_text.lower(), team_code
                 if out_lower in {"yes", "no", "over", "under"}:
                     side = out_lower
                 elif parsed_team := normalize_team_code(outcome_text):
@@ -716,9 +751,9 @@ def parse_polymarket_events(
                 exch = (prob, row_bid, row_ask, row_spread, volume_usd, None)
                 quote = ctx.quote_row(source_market_id, f"{idx}:{side}", spec, side, row_line, entity, exchange=exch)
                 quote_rows.append(quote)
-                if bool(market.get("closed", False)) and prob in {0.0, 1.0} and idx == 0:
+                if bool(market.get("closed", False)) and raw_prob in {0.0, 1.0} and idx == 0:
                     closed_at = _parse_utc(market.get("closedTime") or event.get("endDate")) or captured_at_utc
-                    settlement_rows.append(_settlement_from_quote(quote, prob, closed_at))
+                    settlement_rows.append(_settlement_from_quote(quote, raw_prob, closed_at))
     return event_rows, quote_rows, settlement_rows, token_index
 
 

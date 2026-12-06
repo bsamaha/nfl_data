@@ -493,7 +493,7 @@ def record_cycle_and_watermark(
         context.spool.upsert_job_watermark(
             source_name=source_name,
             job_name=job_name,
-            last_run_at_utc=finished_at_utc,
+            last_run_at_utc=started_at_utc,
             last_success_at_utc=success_at,
             last_completeness_status=completeness_status,
         )
