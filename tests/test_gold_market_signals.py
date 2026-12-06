@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
 import pytest
+import yaml
 from conftest import spool_observation
 
 from nfl_lake.bronze.streams.compact import compact_market_spool
+from nfl_lake.bronze.streams.config import load_streams_catalog
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.cli import main as cli_main
 from nfl_lake.gold import market_signals
@@ -200,3 +202,104 @@ def test_cli_silver_gold_markets_and_snapshot_roundtrip(tmp_path: Path, monkeypa
     assert not lake.verify_snapshot("snap_m2").errors
     with connect_lake(lake.root_dir, snapshot="snap_m2") as con:
         assert con.execute("SELECT COUNT(*) FROM gold.market_slate_signals").fetchall()[0][0] >= 3
+
+
+def test_gold_spread_underdog_matches_kalshi_opponent_complement(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake, include_kc_la=False)
+    spool = StreamSpool(lake)
+    t_pre = datetime(2026, 12, 6, 17, 0, tzinfo=UTC)
+
+    bov_payload = [
+        {
+            "events": [
+                bovada_event(
+                    "bov_buf_ne",
+                    "Buffalo Bills @ New England Patriots",
+                    BUF_NE_KICKOFF,
+                    "Buffalo Bills",
+                    "New England Patriots",
+                    [
+                        (
+                            "Game Lines",
+                            bovada_market(
+                                "m_sp",
+                                "Point Spread",
+                                [
+                                    ("o_sa", "Buffalo Bills", "-110", "A", "-8.5"),
+                                    ("o_sh", "New England Patriots", "-110", "H", "8.5"),
+                                ],
+                            ),
+                        )
+                    ],
+                )
+            ]
+        }
+    ]
+    kal_payload = {
+        "markets": [
+            kalshi_market(
+                "KXNFLSPREAD-26DEC06BUFNE-BUF9",
+                "Buffalo wins by over 8.5 points?",
+                "0.51",
+                "0.53",
+                volume_fp="10000.0",
+            ),
+            kalshi_market(
+                "KXNFLSPREAD-26DEC06BUFNE-NE3",
+                "New England wins by over 2.5 points?",
+                "0.18",
+                "0.22",
+                volume_fp="2000.0",
+            ),
+        ]
+    }
+    spool_observation(spool, "c_bov", "bovada", "coupon", bov_payload, t_pre)
+    spool_observation(spool, "c_kal", "kalshi", "markets", kal_payload, t_pre, items=2)
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_pre + timedelta(minutes=10))
+
+    assert build_silver_markets_tables(lake).published
+    assert market_signals.build_market_signals_tables(lake).published
+
+    signals = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    spreads = {
+        r["entity_key"]: r
+        for r in signals.filter((pl.col("entity_scope") == "team") & (pl.col("prop_stat") == "spread")).to_dicts()
+    }
+    assert spreads["BUF"]["bovada_latest_line_value"] == -8.5
+    assert spreads["BUF"]["kalshi_latest_probability"] == pytest.approx(0.52, abs=1e-6)
+    assert spreads["NE"]["bovada_latest_line_value"] == 8.5
+    assert spreads["NE"]["kalshi_latest_probability"] == pytest.approx(0.48, abs=1e-6)
+    assert spreads["NE"]["kalshi_latest_bid_ask_spread"] == pytest.approx(0.02, abs=1e-6)
+    assert spreads["NE"]["contributing_source_count"] == 2
+
+
+def test_cli_markets_refresh_exits_nonzero_when_source_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake, include_kc_la=False)
+    monkeypatch.setenv("NFL_LAKE_ROOT", str(lake.root_dir))
+
+    with lake.acquire_lock("bovada"):
+        with pytest.raises(SystemExit) as locked_exc:
+            cli_main(["markets", "refresh", "--sources", "bovada"])
+        assert locked_exc.value.code != 0
+
+    streams_data = load_streams_catalog().model_dump(mode="json")
+    streams_data["sources"]["bovada"]["enabled"] = False
+    disabled_catalog = tmp_path / "streams_disabled.yml"
+    disabled_catalog.write_text(yaml.safe_dump(streams_data), encoding="utf-8")
+    with pytest.raises(SystemExit) as disabled_exc:
+        cli_main(["markets", "refresh", "--sources", "bovada", "--streams-catalog", str(disabled_catalog)])
+    assert disabled_exc.value.code != 0
+
+    spool = StreamSpool(lake)
+    spool.set_source_cooldown(
+        "bovada",
+        "coupon",
+        datetime(2099, 1, 1, 0, 0, tzinfo=UTC),
+        "403",
+        datetime(2026, 12, 6, 12, 0, tzinfo=UTC),
+    )
+    with pytest.raises(SystemExit) as cooldown_exc:
+        cli_main(["markets", "refresh", "--sources", "bovada"])
+    assert cooldown_exc.value.code != 0

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -274,6 +275,8 @@ def test_source_parsers_handle_quirks(tmp_path: Path) -> None:
     assert (len(k_ev), len(k_q), len(k_s)) == (3, 3, 1)
     assert k_s[0]["game_id"] == "2026_13_KC_LA" and k_s[0]["settlement_value"] == 1.0
     assert [r["game_period"] for r in k_q if r["source_market_id"].startswith("KXNFL2QSPREAD")] == ["second_quarter"]
+    sp_2q = next(r for r in k_q if r["source_market_id"].startswith("KXNFL2QSPREAD"))
+    assert sp_2q["line_value"] == -3.5 and sp_2q["selection_side"] == "away" and sp_2q["team"] == "BUF"
 
     ob = parsers.parse_kalshi_orderbook(
         {"orderbook_fp": {"yes_dollars": [["0.79", "100"]], "no_dollars": [["0.19", "200"]]}},
@@ -370,3 +373,270 @@ def test_build_silver_markets_end_to_end_and_code_hash_isolation(tmp_path: Path)
     assert len(store.hash_silver_markets_code()) == 64 and len(store.hash_gold_market_signals_code()) == 64
     assert all("bronze/streams" not in p.as_posix() for p in store.SILVER_MARKETS_CODE_PATHS())
     assert all("bronze/streams" not in p.as_posix() for p in store.GOLD_MARKET_SIGNALS_CODE_PATHS())
+
+
+def test_kalshi_n_plus_tds_team_first_td_signed_spread_and_polymarket_td_empty_books(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake)
+    resolver = entities.EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+    ts = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)
+
+    kal_specs = [
+        ("KXNFLTD-26DEC06BUFNE-BUFJA17-1", "Josh Allen: 1+ touchdowns", "0.45", "0.49", {}),
+        ("KXNFLTD-26DEC06BUFNE-BUFJA17-2", "Josh Allen: 2+ touchdowns", "0.14", "0.17", {}),
+        ("KXNFLTD-26DEC06BUFNE-BUFJA17-3", "Josh Allen: 3+ touchdowns", "0.03", "0.05", {}),
+        ("KXNFLTD-26DEC06BUFNE-BUFJA17-4", "Josh Allen: 4+ touchdowns", "0.01", "0.02", {}),
+        ("KXNFLFIRSTTDTEAM-26DEC06BUFNE-BUF", "Buffalo scores first TD", "0.58", "0.62", {}),
+        ("KXNFLFIRSTTD-26DEC06BUFNE-BUFJA17", "Josh Allen: 1st Touchdown", "0.11", "0.14", {}),
+        ("KXNFLSPREAD-26DEC06BUFNE-BUF9", "Buffalo wins by over 8.5 points?", "0.49", "0.52", {}),
+    ]
+    _, k_q, _ = parsers.parse_kalshi_markets(
+        {"markets": [kalshi_market(t, ti, b, a, **ex) for t, ti, b, a, ex in kal_specs]},
+        captured_at_utc=ts,
+        resolver=resolver,
+    )
+    by_id = {r["source_market_id"]: r for r in k_q}
+    assert (
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-1"]["prop_stat"],
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-1"]["is_alternate"],
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-1"]["line_value"],
+    ) == ("anytime_td", False, 0.5)
+    assert (
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-2"]["prop_stat"],
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-2"]["is_alternate"],
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-2"]["line_value"],
+    ) == ("two_plus_tds", True, 1.5)
+    assert (
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-3"]["prop_stat"],
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-3"]["is_alternate"],
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-3"]["line_value"],
+    ) == ("three_plus_tds", True, 2.5)
+    assert (
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-4"]["prop_stat"],
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-4"]["is_alternate"],
+        by_id["KXNFLTD-26DEC06BUFNE-BUFJA17-4"]["line_value"],
+    ) == ("four_plus_tds", True, 3.5)
+
+    team_ftd = by_id["KXNFLFIRSTTDTEAM-26DEC06BUFNE-BUF"]
+    assert team_ftd["market_type"] == "team_prop" and team_ftd["prop_stat"] == "first_td" and team_ftd["team"] == "BUF"
+    player_ftd = by_id["KXNFLFIRSTTD-26DEC06BUFNE-BUFJA17"]
+    assert player_ftd["market_type"] == "player_prop" and player_ftd["prop_stat"] == "first_td"
+
+    k_spread = by_id["KXNFLSPREAD-26DEC06BUFNE-BUF9"]
+    assert k_spread["market_type"] == "spread" and k_spread["line_value"] == -8.5
+    assert k_spread["selection_side"] == "away" and k_spread["team"] == "BUF"
+
+    poly_markets = [
+        {
+            "conditionId": "c_atd",
+            "question": "Josh Allen: Anytime Touchdown",
+            "groupItemTitle": "Josh Allen: Anytime Touchdown",
+            "sportsMarketType": "anytime_touchdowns",
+            "outcomes": '["Yes", "No"]',
+            "outcomePrices": '["0.46", "0.54"]',
+            "clobTokenIds": '["t_atd_y", "t_atd_n"]',
+            "bestBid": 0.45,
+            "bestAsk": 0.47,
+            "volumeNum": 1200.0,
+            "closed": False,
+        },
+        {
+            "conditionId": "c_ftd",
+            "question": "Will Josh Allen score the first touchdown?",
+            "groupItemTitle": "Josh Allen",
+            "sportsMarketType": "first_touchdowns",
+            "outcomes": '["Yes", "No"]',
+            "outcomePrices": '["0.12", "0.88"]',
+            "clobTokenIds": '["t_ftd_y", "t_ftd_n"]',
+            "bestBid": None,
+            "bestAsk": 0.24,
+            "volumeNum": None,
+            "closed": False,
+        },
+        {
+            "conditionId": "c_2td",
+            "question": "Josh Allen: 2+ Touchdowns",
+            "groupItemTitle": "Josh Allen: 2+ Touchdowns",
+            "sportsMarketType": "two_plus_touchdowns",
+            "outcomes": '["Yes", "No"]',
+            "outcomePrices": '["0.15", "0.85"]',
+            "clobTokenIds": '["t_2td_y", "t_2td_n"]',
+            "bestBid": 0.14,
+            "bestAsk": 0.16,
+            "volumeNum": 300.0,
+            "closed": False,
+        },
+        {
+            "conditionId": "c_3td_empty",
+            "question": "C.J. Williams: 3+ Touchdowns",
+            "groupItemTitle": "C.J. Williams: 3+ Touchdowns",
+            "sportsMarketType": "three_plus_touchdowns",
+            "outcomes": '["Yes", "No"]',
+            "outcomePrices": '["0.5", "0.5"]',
+            "clobTokenIds": '["t_3td_y", "t_3td_n"]',
+            "bestBid": None,
+            "bestAsk": 1.0,
+            "volumeNum": None,
+            "closed": False,
+        },
+        {
+            "conditionId": "c_empty_zero_bid",
+            "question": "Chig Okonkwo: Anytime Touchdown",
+            "groupItemTitle": "Chig Okonkwo: Anytime Touchdown",
+            "sportsMarketType": "anytime_touchdowns",
+            "outcomes": '["Yes", "No"]',
+            "outcomePrices": '["0.5", "0.5"]',
+            "clobTokenIds": '["t_e_y", "t_e_n"]',
+            "bestBid": 0.0,
+            "bestAsk": 1.0,
+            "volumeNum": 0.0,
+            "lastTradePrice": 0.0,
+            "closed": False,
+        },
+    ]
+    _, p_q, _, _ = parsers.parse_polymarket_events(
+        [
+            {
+                "id": "poly_ev_td",
+                "slug": "nfl-buf-ne-2026-12-06",
+                "title": "Bills vs Patriots",
+                "startTime": "2026-12-06T18:00:00Z",
+                "markets": poly_markets,
+            }
+        ],
+        captured_at_utc=ts,
+        resolver=resolver,
+    )
+    p_yes = {r["source_market_id"]: r for r in p_q if r["selection_side"] == "yes"}
+    assert p_yes["c_atd"]["prop_stat"] == "anytime_td" and p_yes["c_atd"]["gsis_id"] == "00-0034857"
+    assert p_yes["c_atd"]["implied_probability"] == 0.46 and not p_yes["c_atd"]["is_alternate"]
+    assert p_yes["c_ftd"]["prop_stat"] == "first_td" and p_yes["c_ftd"]["implied_probability"] == 0.12
+    assert p_yes["c_2td"]["prop_stat"] == "two_plus_tds" and p_yes["c_2td"]["is_alternate"]
+    assert p_yes["c_2td"]["line_value"] == 1.5
+    assert p_yes["c_3td_empty"]["prop_stat"] == "three_plus_tds" and p_yes["c_3td_empty"]["is_alternate"]
+    assert p_yes["c_3td_empty"]["line_value"] == 2.5
+    for cid in ("c_3td_empty", "c_empty_zero_bid"):
+        for row in [r for r in p_q if r["source_market_id"] == cid]:
+            assert row["implied_probability"] is None
+            assert row["vig_free_probability"] is None
+            assert row["decimal_odds"] is None
+
+
+def test_incremental_silver_markets_matches_full_rebuild_and_auto_fallbacks(tmp_path: Path) -> None:
+    inc_lake = store.LakeStore(tmp_path / "inc")
+    full_lake = store.LakeStore(tmp_path / "full")
+    seed_silver_nfl(inc_lake)
+    seed_silver_nfl(full_lake)
+
+    t1 = datetime(2026, 12, 3, 20, 15, tzinfo=UTC)
+    t2 = datetime(2026, 12, 3, 21, 15, tzinfo=UTC)
+    poly_ev = polymarket_event(
+        "0xsp1",
+        "Spread: Bills (-8.5)",
+        "spreads",
+        '["0.52", "0.48"]',
+        '["tok_yes", "tok_no"]',
+        0.51,
+        0.53,
+        5000.0,
+        line=-8.5,
+    )
+    kal_mkts_1 = {
+        "markets": [
+            kalshi_market("KXNFLGAME-26DEC06BUFNE-BUF", "Buffalo at New England Winner", "0.78", "0.80"),
+        ]
+    }
+    kal_mkts_2 = {
+        "markets": [
+            kalshi_market("KXNFLGAME-26DEC06BUFNE-BUF", "Buffalo at New England Winner", "0.80", "0.82"),
+        ]
+    }
+    poly_books_2 = [
+        {"asset_id": "tok_yes", "bids": [{"price": "0.52", "size": "100"}], "asks": [{"price": "0.54", "size": "90"}]}
+    ]
+    bov_2 = [
+        {
+            "events": [
+                bovada_event(
+                    "bov_kc_la",
+                    "Kansas City Chiefs @ Los Angeles Rams",
+                    _KC_LA_KICKOFF,
+                    "Kansas City Chiefs",
+                    "Los Angeles Rams",
+                    [
+                        (
+                            "Passing Yards",
+                            bovada_ou(
+                                "m_mahomes", "Total Passing Yards - Patrick Mahomes (KC)", "280.5", "-120", "+100"
+                            ),
+                        )
+                    ],
+                )
+            ]
+        }
+    ]
+
+    def _seed_hour1(lake: store.LakeStore) -> None:
+        sp = StreamSpool(lake)
+        spool_observation(sp, "c1", "bovada", "coupon", _sample_bovada_payload(), t1)
+        spool_observation(sp, "c2", "kalshi", "markets", kal_mkts_1, t1)
+        spool_observation(sp, "c3", "polymarket", "events", poly_ev, t1)
+        compact_market_spool(lake, include_open_hour=True, now_utc=t1 + timedelta(minutes=30))
+
+    def _seed_hour2(lake: store.LakeStore) -> None:
+        sp = StreamSpool(lake)
+        spool_observation(sp, "c4", "bovada", "coupon", bov_2, t2)
+        spool_observation(sp, "c5", "kalshi", "markets", kal_mkts_2, t2)
+        spool_observation(sp, "c6", "polymarket", "books", poly_books_2, t2, "depth")
+        compact_market_spool(lake, include_open_hour=True, now_utc=t2 + timedelta(minutes=30))
+
+    _seed_hour1(inc_lake)
+    assert markets.build_silver_markets_tables(inc_lake).published
+    sidecar = inc_lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.json"
+    assert sidecar.is_file()
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["build_mode"] == "full"
+
+    _seed_hour2(inc_lake)
+    assert markets.build_silver_markets_tables(inc_lake).published
+    inc_meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert inc_meta["build_mode"] == "incremental"
+    assert inc_meta["parsed_observation_files"] == 3
+
+    _seed_hour1(full_lake)
+    _seed_hour2(full_lake)
+    assert markets.build_silver_markets_tables(full_lake).published
+
+    for tbl in markets.SILVER_MARKET_TABLE_NAMES:
+        inc_df = pl.read_parquet(inc_lake.silver_markets_dir / f"{tbl}.parquet")
+        full_df = pl.read_parquet(full_lake.silver_markets_dir / f"{tbl}.parquet")
+        assert inc_df.equals(full_df), tbl
+
+    inc_lake.save_ingest_manifest({})
+    core_tables = {
+        n: store.CoreTableRecord(
+            rows=1,
+            files={f"silver/nfl/{n}.parquet": store.compute_file_sha256(inc_lake.silver_nfl_dir / f"{n}.parquet")},
+        )
+        for n in ("game", "player", "player_week_availability", "player_game")
+    }
+    inc_lake.save_core_state(
+        store.CoreState(
+            run_id="core_inc_test",
+            built_at="2026-12-03T12:00:00Z",
+            clean_inputs={},
+            tables=core_tables,
+            code_sha256=store.hash_silver_nfl_code(),
+        )
+    )
+    assert inc_lake.create_snapshot(name="snap_inc").snapshot_id == "snap_inc"
+    assert not inc_lake.verify_snapshot("snap_inc").errors
+
+    sidecar.unlink()
+    assert markets.build_silver_markets_tables(inc_lake).published
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["build_mode"] == "full"
+
+    state = inc_lake.load_markets_silver_state()
+    assert state is not None
+    inc_lake.save_markets_silver_state(state.model_copy(update={"code_sha256": "0" * 64}))
+    assert markets.build_silver_markets_tables(inc_lake).published
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["build_mode"] == "full"

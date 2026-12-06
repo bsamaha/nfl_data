@@ -850,6 +850,14 @@ def _cmd_markets_refresh(args: argparse.Namespace) -> None:
         _exit_on_stream_errors(
             capture_summary.has_errors, capture_summary.outcomes, "capture_status", "markets refresh capture"
         )
+        skipped = [
+            f"markets refresh capture {outcome.source_name}: skipped ({outcome.capture_status}: "
+            f"{outcome.detail or outcome.capture_status})"
+            for outcome in capture_summary.outcomes
+            if outcome.capture_status in {"cooldown", "locked", "disabled", "not_due"}
+        ]
+        if skipped:
+            _exit_with_errors(skipped)
         compact_summary = run_compact(lake, include_open_hour=True)
         hours = ",".join(compact_summary.compacted_hours) or "-"
         print(

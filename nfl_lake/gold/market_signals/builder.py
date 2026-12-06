@@ -22,7 +22,9 @@ GOLD_MARKET_SIGNAL_TABLE_NAMES: tuple[str, ...] = ("market_slate_signals",)
 _TABLE_KEYS = {"market_slate_signals": ("game_id", "entity_scope", "entity_key", "prop_stat")}
 _SILVER_MARKETS_INPUT_TABLES = ("market_event.parquet", "market_quote.parquet", "market_orderbook.parquet")
 _MAX_LIQUID_EXCHANGE_SPREAD = 0.08
-_BINARY_PROP_STATS = frozenset({"anytime_td", "two_plus_tds", "three_plus_tds", "first_td"})
+_BINARY_PROP_STATS = frozenset(
+    {"anytime_td", "two_plus_tds", "three_plus_tds", "four_plus_tds", "first_td", "team_first_td"}
+)
 
 _SIGNALS_SCHEMA = checks.parse_polars_schema(
     "game_id:s season:i week:i kickoff_utc:t entity_scope:s entity_key:s team:s gsis_id:s player_name:s prop_stat:s "
@@ -110,7 +112,10 @@ def _pick_exchange_quote(
     src_rows = [
         r
         for r in rows
-        if r["source_name"] == source and not r["is_alternate"] and r.get("selection_side") in allowed_sides
+        if r["source_name"] == source
+        and not r["is_alternate"]
+        and r.get("selection_side") in allowed_sides
+        and _effective_prob(r) is not None
     ]
     if not src_rows:
         return None, None, None
@@ -160,6 +165,11 @@ def _build_signals_frame(lake: LakeStore) -> pl.DataFrame:
         ):
             buckets[key].append(row)
 
+    spread_rows_by_game: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(dict)
+    for (gid, scope, ek, prop_name), bucket_rows in buckets.items():
+        if scope == "team" and prop_name == "spread":
+            spread_rows_by_game[gid][ek] = bucket_rows
+
     output_rows: list[dict[str, Any]] = []
     for key in sorted(buckets):
         rows = buckets[key]
@@ -197,11 +207,21 @@ def _build_signals_frame(lake: LakeStore) -> pl.DataFrame:
         top_alt = max(alts, key=lambda r: float(r["line_value"]), default=None)
 
         match_line = prop not in {"moneyline", *_BINARY_PROP_STATS}
-        poly_sides = {"home", "away"} if prop in {"moneyline", "spread"} else {"over", "yes"}
-        kal_p, kal_sp, kal_v = _pick_exchange_quote(
-            rows, "kalshi", {"over", "yes", "home", "away"}, lat_line, match_line
-        )
-        poly_p, poly_sp, poly_v = _pick_exchange_quote(rows, "polymarket", poly_sides, lat_line, match_line)
+        exchange_sides = {"home", "away"} if prop in {"moneyline", "spread"} else {"over", "yes"}
+        kal_p, kal_sp, kal_v = _pick_exchange_quote(rows, "kalshi", exchange_sides, lat_line, match_line)
+        if prop == "spread" and kal_p is None and lat_line is not None and lat_line > 0.0:
+            opp_candidates = [
+                opp_rows
+                for opp_team, opp_rows in spread_rows_by_game.get(game_id, {}).items()
+                if opp_team != entity_key
+            ]
+            if len(opp_candidates) == 1:
+                opp_p, opp_sp, opp_v = _pick_exchange_quote(
+                    opp_candidates[0], "kalshi", {"home", "away"}, -lat_line, True
+                )
+                if opp_p is not None:
+                    kal_p, kal_sp, kal_v = 1.0 - opp_p, opp_sp, opp_v
+        poly_p, poly_sp, poly_v = _pick_exchange_quote(rows, "polymarket", exchange_sides, lat_line, match_line)
         if all(v is None for v in (lat_prob, lat_line, kal_p, poly_p)):
             continue
 

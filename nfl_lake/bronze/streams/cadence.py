@@ -15,8 +15,17 @@ from nfl_lake.platform.store import LakeStore, utc_now
 
 DEFAULT_MARKET_SOURCES: tuple[str, ...] = ("bovada", "kalshi", "polymarket")
 CAPTURE_JOB_NAMES: tuple[str, ...] = ("catalog", "snapshot", "depth")
+DEFAULT_CADENCE_TOLERANCE_SECONDS = 300
 _EASTERN_TZ = ZoneInfo("America/New_York")
 _LIVE_GAME_LOOKBACK_HOURS = 4
+
+
+def _effective_due_threshold(interval_seconds: int, tolerance_seconds: int | None) -> int:
+    if tolerance_seconds is None:
+        effective_tolerance = min(DEFAULT_CADENCE_TOLERANCE_SECONDS, max(60, interval_seconds // 10))
+    else:
+        effective_tolerance = max(0, tolerance_seconds)
+    return max(1, interval_seconds - min(effective_tolerance, max(0, interval_seconds - 1)))
 
 
 @dataclass(frozen=True)
@@ -138,6 +147,7 @@ def evaluate_due_jobs(
     now_utc: datetime | None = None,
     *,
     sources: Sequence[str] = DEFAULT_MARKET_SOURCES,
+    tolerance_seconds: int | None = None,
 ) -> CadenceEvaluation:
     """Evaluate which of `(catalog, snapshot, depth)` are due per source under kickoff-aware cadence."""
     config = cadence_config or CadenceConfig()
@@ -151,9 +161,10 @@ def evaluate_due_jobs(
         due_for_source: list[str] = []
         for job_name in CAPTURE_JOB_NAMES:
             interval_seconds = config.catalog_interval_seconds if job_name == "catalog" else snapshot_interval
+            threshold_seconds = _effective_due_threshold(interval_seconds, tolerance_seconds)
             watermark = spool.get_job_watermark(source_name, job_name)
             last_run = watermark.last_run_at_utc if watermark is not None else None
-            due = last_run is None or (current_utc - last_run).total_seconds() >= interval_seconds
+            due = last_run is None or (current_utc - last_run).total_seconds() >= threshold_seconds
             if due:
                 due_for_source.append(job_name)
             jobs.append(
@@ -182,6 +193,8 @@ def is_backfill_due(
     source_name: str,
     cadence_config: CadenceConfig | None = None,
     now_utc: datetime | None = None,
+    *,
+    tolerance_seconds: int | None = None,
 ) -> bool:
     """Return True when `backfill` for `source_name` has never run or exceeded `backfill_interval_seconds`."""
     config = cadence_config or CadenceConfig()
@@ -189,4 +202,5 @@ def is_backfill_due(
     watermark = spool.get_job_watermark(source_name, "backfill")
     if watermark is None:
         return True
-    return (current_utc - watermark.last_run_at_utc).total_seconds() >= config.backfill_interval_seconds
+    threshold_seconds = _effective_due_threshold(config.backfill_interval_seconds, tolerance_seconds)
+    return (current_utc - watermark.last_run_at_utc).total_seconds() >= threshold_seconds
