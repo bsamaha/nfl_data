@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from compression import zstd
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,7 @@ import pytest
 
 from nfl_lake import cli
 from nfl_lake.platform.query import connect_lake, run_read_only_query
+from nfl_lake.platform.sql import open_utc_duckdb, sql_path
 from nfl_lake.platform.store import (
     LakeStore,
     hash_features_code,
@@ -30,8 +32,18 @@ from nfl_lake.silver.dfs import (
     find_silver_dfs_damage,
     read_contest_lineups,
     render_silver_dfs_readme,
+    run_silver_dfs_checks,
     silver_dfs_needs_rebuild,
     verify_silver_dfs_tables,
+)
+from nfl_lake.silver.dfs.lineups import count_lineup_csv_entries
+from nfl_lake.silver.dfs.state import (
+    load_dfs_silver_state,
+    recover_interrupted_silver_dfs_publish,
+    save_dfs_silver_state,
+    silver_dfs_backup_dir,
+    silver_dfs_dir,
+    silver_dfs_was_built_by_this_code,
 )
 
 BASELINE_LAYER_HASHES = {
@@ -44,669 +56,270 @@ BASELINE_LAYER_HASHES = {
 
 ZERO_COL_STUB_PARQUET_BYTES = b"PAR1\x15\x00\x15\x00\x15\x00,\x15\x00\x15\x00\x15\x00\x15\x00\x00\x00\x15\x04\x19\x00\x00\x00\x16\x00\x1c\x00\x00\x00\x00\x00\x15\x02\x00\x00\x00\x19\x00\x00\x00\x00\x00\x00PAR1"
 
+_BRONZE_SUBDIRS = (
+    "dfs/slate_games_dk dfs/slate_players_dk dfs/player_stats_dk dfs/contests_dk dfs/contest_payouts_dk "
+    "dfs/contest_ownership_dk dfs/contest_lineups_dk/season=2026 dfs/projections_dk_2026 "
+    "dfs/projected_ownership_dk_2026 nfl/games nfl/game_lines nfl/game_weathers nfl/game_player_props "
+    "nfl/game_team_rosters_pre"
+)
+_QUANTILES = {f"p{q:02d}": float(q) for q in (5, 10, 15, 25, 50, 75, 85, 90, 95)}
+_HDR_PRE = "operator,operator_slate_id,slate_id,slate_name,contest_id,contest_name,slate_date,game_type,entry_fee,prize_pool,rank,username,points,payout"
+_CLASSIC_HDR = f"{_HDR_PRE},QB,RB1,RB2,WR1,WR2,WR3,TE,FLEX,DST,entry_id"
+_SHOWDOWN_HDR = f"{_HDR_PRE},CPT,FLEX1,FLEX2,FLEX3,FLEX4,FLEX5,entry_id"
+_COLS = {
+    "sp": "id slate_id slate_game_id player_id team_id export_id external_id display_name position eligible_positions salary avg_points injury_status injury_details",
+    "cf": "id external_id slate_id name entry_fee prize_pool entry_count max_entries max_entries_per_user paid_places first_prize guaranteed qualifier start_time contest_state status complete_file file_sampled",
+    "own": "contest_id slate_player_id operator_player_id player_id name team position slot salary lineups lineups_used entry_count actual_ownership total_ownership slate_id season",
+    "prop": "id season_id game_id player_id operator_id category market_key outcome_type line over_odds under_odds yes_odds book_count is_opening captured_at",
+    "line": "id season_id game_id source operator_id is_opening spread total moneyline_home moneyline_away implied_home_score implied_away_score captured_at",
+    "wthr": "id game_id minutes_from_start temperature wind_speed wind_gust precipitation precipitation_probability is_dome roof_status weather_condition recorded_at",
+}
 
-def _write_zstd_json(path: Path, payload: object) -> None:
+
+def _write_pq(path: Path, rows: list[tuple], cols: str, overrides: dict[str, pl.DataType] | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(zstd.compress(json.dumps(payload).encode("utf-8")))
+    pl.DataFrame(rows, schema=cols.split(), schema_overrides=overrides, orient="row").write_parquet(path)
 
 
-def _write_zstd_text(path: Path, text: str) -> None:
+def _write_zstd(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(zstd.compress(text.encode("utf-8")))
+    raw = payload.encode("utf-8") if isinstance(payload, str) else json.dumps(payload).encode("utf-8")
+    path.write_bytes(zstd.compress(raw))
+
+
+def _hist(ts: str, cur: tuple[float, ...], prev: tuple[float, ...]) -> dict[str, object]:
+    keys = ("projection", "floor", "ceiling", "projected_ownership")
+    return {
+        "timestamp": ts,
+        "current_value": dict(zip(keys, cur, strict=True)),
+        "previous_value": dict(zip(keys, prev, strict=True)),
+    }
+
+
+def _proj_row(
+    i: int, pos: str, team: str, gid: int, sg: int, stats: tuple, last_ts: str, history: list[dict[str, object]]
+) -> dict[str, object]:
+    sal, pts, floor, ceil, own, sd = stats
+    return {
+        "id": 7000 + i,
+        "slate_player_id": 7000 + i,
+        "player_id": 100 + i,
+        "gsis": f"00-00300{i:02d}",
+        "name": f"Player {i}",
+        "position": pos,
+        "team": team,
+        "game_id": gid,
+        "slate_game_id": sg,
+        "salary": sal,
+        "fantasy_pts": pts,
+        "baseline_fantasy_pts": pts,
+        "floor": floor,
+        "ceiling": ceil,
+        "projected_ownership": own,
+        "std_dev": sd,
+        "quantiles": _QUANTILES,
+        "last_update_time": last_ts,
+        "update_history": history,
+    }
+
+
+def _cell(name: str, pid: int, sal: int, fpts: float, own: int = 10) -> str:
+    return f'"{name} (id: {pid}, salary: {sal}, fpts: {fpts:.1f}, own: {own}%)"'
 
 
 def _seed_silver_nfl(lake: LakeStore) -> None:
-    lake.silver_nfl_dir.mkdir(parents=True, exist_ok=True)
     games = [
         ("2026_01_BUF_NE", 2026, 1, "BUF", "NE", 24, 17, datetime(2026, 9, 13, 17, 0, tzinfo=UTC)),
         ("2026_01_KC_LV", 2026, 1, "KC", "LV", 31, 20, datetime(2026, 9, 13, 20, 25, tzinfo=UTC)),
     ]
-    pl.DataFrame(
+    g_ov = {"season": pl.Int32, "week": pl.Int32, "away_score": pl.Int32, "home_score": pl.Int32}
+    _write_pq(
+        lake.silver_nfl_dir / "game.parquet",
         games,
-        schema={
-            "game_id": pl.String,
-            "season": pl.Int32,
-            "week": pl.Int32,
-            "away_team": pl.String,
-            "home_team": pl.String,
-            "away_score": pl.Int32,
-            "home_score": pl.Int32,
-            "kickoff_utc": pl.Datetime("us", "UTC"),
-        },
-        orient="row",
-    ).write_parquet(lake.silver_nfl_dir / "game.parquet")
-
-    players = [
-        (f"00-00300{idx:02d}", f"Player {idx}", f"Player {idx}", f"Player {idx}", team)
-        for idx, team in enumerate(["BUF", "BUF", "BUF", "NE", "NE", "NE", "KC", "KC", "KC", "LV", "LV", "LV"], start=1)
-    ]
-    pl.DataFrame(
-        players,
-        schema=["gsis_id", "full_name", "display_name", "football_name", "latest_team"],
-        orient="row",
-    ).write_parquet(lake.silver_nfl_dir / "player.parquet")
+        "game_id season week away_team home_team away_score home_score kickoff_utc",
+        g_ov,
+    )
+    teams = ["BUF"] * 3 + ["NE"] * 3 + ["KC"] * 3 + ["LV"] * 3
+    players = [(f"00-00300{i:02d}", f"Player {i}", f"Player {i}", f"Player {i}", t) for i, t in enumerate(teams, 1)]
+    _write_pq(
+        lake.silver_nfl_dir / "player.parquet", players, "gsis_id full_name display_name football_name latest_team"
+    )
 
 
 def _seed_bronze_stat_api(lake: LakeStore) -> None:
-    stat_dir = lake.bronze_dir / "stat_api"
-    for rel in (
-        "dfs/slate_games_dk",
-        "dfs/slate_players_dk",
-        "dfs/player_stats_dk",
-        "dfs/contests_dk",
-        "dfs/contest_payouts_dk",
-        "dfs/contest_ownership_dk",
-        "dfs/contest_lineups_dk/season=2026",
-        "dfs/projections_dk_2026",
-        "dfs/projected_ownership_dk_2026",
-        "nfl/games",
-        "nfl/game_lines",
-        "nfl/game_weathers",
-        "nfl/game_player_props",
-        "nfl/game_team_rosters_pre",
-    ):
-        (stat_dir / rel).mkdir(parents=True, exist_ok=True)
-
-    pl.DataFrame(
-        [
-            (1, "ARI", "Arizona Cardinals"),
-            (4, "BUF", "Buffalo Bills"),
-            (16, "KC", "Kansas City Chiefs"),
-            (17, "LV", "Las Vegas Raiders"),
-            (22, "NE", "New England Patriots"),
-        ],
-        schema={"id": pl.Int64, "abbreviation": pl.String, "full_name": pl.String},
-        orient="row",
-    ).write_parquet(stat_dir / "nfl" / "teams.parquet")
-
-    nfl_players = [
-        (100 + idx, f"00-00300{idx:02d}", f"Player {idx}", team_id)
-        for idx, team_id in enumerate([4, 4, 4, 22, 22, 22, 16, 16, 16, 17, 17, 17], start=1)
+    stat = lake.bronze_dir / "stat_api"
+    for rel in _BRONZE_SUBDIRS.split():
+        (stat / rel).mkdir(parents=True, exist_ok=True)
+    t_early, t_late = "2026-09-13T17:00:00+00:00", "2026-09-13T20:25:00+00:00"
+    teams = [(1, "ARI", "Arizona Cardinals"), (4, "BUF", "Buffalo Bills"), (16, "KC", "Kansas City Chiefs")]
+    teams += [(17, "LV", "Las Vegas Raiders"), (22, "NE", "New England Patriots")]
+    _write_pq(stat / "nfl/teams.parquet", teams, "id abbreviation full_name")
+    t_ids = [4, 4, 4, 22, 22, 22, 16, 16, 16, 17, 17, 17]
+    nfl_p = [(100 + i, f"00-00300{i:02d}", f"Player {i}", tid) for i, tid in enumerate(t_ids, 1)]
+    _write_pq(stat / "nfl/players.parquet", nfl_p, "id gsis_id full_name team_id")
+    lk_cols = "operator_id operator_player_id player_id player_name position"
+    _write_pq(stat / "nfl/operator_player_lookups_dk.parquet", [(1, "1101", 101, "Player 1", "QB")], lk_cols)
+    g_rows = [
+        (5001, 2026, 1, "BUF", "NE", t_early, "regular_season"),
+        (5002, 2026, 1, "KC", "OAK", t_late, "regular_season"),
     ]
-    pl.DataFrame(
-        nfl_players,
-        schema={"id": pl.Int64, "gsis_id": pl.String, "full_name": pl.String, "team_id": pl.Int64},
-        orient="row",
-    ).write_parquet(stat_dir / "nfl" / "players.parquet")
+    _write_pq(
+        stat / "nfl/games/season=2026.parquet", g_rows, "id season_id week away_team home_team game_time season_type"
+    )
+    (stat / "nfl/games/season=2019.parquet").write_bytes(ZERO_COL_STUB_PARQUET_BYTES)
 
-    pl.DataFrame(
-        [(1, "1101", 101, "Player 1", "QB")],
-        schema={
-            "operator_id": pl.Int64,
-            "operator_player_id": pl.String,
-            "player_id": pl.Int64,
-            "player_name": pl.String,
-            "position": pl.String,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "nfl" / "operator_player_lookups_dk.parquet")
-
-    pl.DataFrame(
-        [
-            (5001, 2026, 1, "BUF", "NE", "2026-09-13T17:00:00+00:00", "regular_season"),
-            (5002, 2026, 1, "KC", "OAK", "2026-09-13T20:25:00+00:00", "regular_season"),
-        ],
-        schema={
-            "id": pl.Int64,
-            "season_id": pl.Int64,
-            "week": pl.Int64,
-            "away_team": pl.String,
-            "home_team": pl.String,
-            "game_time": pl.String,
-            "season_type": pl.String,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "nfl" / "games" / "season=2026.parquet")
-    (stat_dir / "nfl" / "games" / "season=2019.parquet").write_bytes(ZERO_COL_STUB_PARQUET_BYTES)
-
-    pl.DataFrame(
-        [
-            (9001, 151307, "classic", "Sun Main", "2026-09-13", "2026-09-13T17:00:00+00:00", 2, True),
-            (9002, 151308, "showdown", "Afternoon Showdown", "2026-09-13", "2026-09-13T20:25:00+00:00", 1, False),
-        ],
-        schema={
-            "id": pl.Int64,
-            "external_id": pl.Int64,
-            "game_type": pl.String,
-            "name": pl.String,
-            "date": pl.String,
-            "start_time": pl.String,
-            "game_count": pl.Int64,
-            "main": pl.Boolean,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "dfs" / "slates_dk.parquet")
-
-    pl.DataFrame(
-        [
-            (6001, 9001, 5001),
-            (6002, 9001, 5002),
-            (6003, 9002, 5002),
-        ],
-        schema={"id": pl.Int64, "slate_id": pl.Int64, "game_id": pl.Int64},
-        orient="row",
-    ).write_parquet(stat_dir / "dfs" / "slate_games_dk" / "season=2026.parquet")
-
-    positions = ["QB", "RB", "WR", "QB", "RB", "WR", "QB", "RB", "WR", "QB", "RB", "TE"]
-    slate_players = []
-    for idx in range(1, 13):
-        sg_id = 6001 if idx <= 6 else 6002
-        team_id = [4, 4, 4, 22, 22, 22, 16, 16, 16, 17, 17, 17][idx - 1]
-        slate_players.append(
-            (
-                7000 + idx,
-                9001,
-                sg_id,
-                100 + idx,
-                team_id,
-                str(8000 + idx),
-                str(1100 + idx),
-                f"Player {idx}",
-                positions[idx - 1],
-                positions[idx - 1],
-                5000 + idx * 100,
-                12.5,
-                None,
-                None,
-            )
-        )
-    slate_players.append((7099, 9001, 6001, 999, 4, "8099", "1999", "Bills", "DST", "DST", 3200, 7.0, None, None))
-    slate_players.append((7101, 9002, 6003, 107, 16, "8101", "1107", "Player 7", "CPT", "CPT", 15000, 22.5, None, None))
-    slate_players.append((7102, 9002, 6003, 107, 16, "8102", "1107", "Player 7", "QB", "QB", 10000, 15.0, None, None))
-    pl.DataFrame(
-        slate_players,
-        schema={
-            "id": pl.Int64,
-            "slate_id": pl.Int64,
-            "slate_game_id": pl.Int64,
-            "player_id": pl.Int64,
-            "team_id": pl.Int64,
-            "export_id": pl.String,
-            "external_id": pl.String,
-            "display_name": pl.String,
-            "position": pl.String,
-            "eligible_positions": pl.String,
-            "salary": pl.Int64,
-            "avg_points": pl.Float64,
-            "injury_status": pl.String,
-            "injury_details": pl.String,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "dfs" / "slate_players_dk" / "season=2026.parquet")
-
-    player_stats = [(7000 + idx, 9001, 100 + idx, positions[idx - 1], 10.0 + idx, "2026-09-13") for idx in range(1, 13)]
-    player_stats.append((7102, 9002, 107, "QB", 19.5, "2026-09-13"))
-    pl.DataFrame(
-        player_stats,
-        schema={
-            "id": pl.Int64,
-            "slate_id": pl.Int64,
-            "player_id": pl.Int64,
-            "position": pl.String,
-            "fantasy_pts": pl.Float64,
-            "slate_date": pl.String,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "dfs" / "player_stats_dk" / "season=2026.parquet")
-
-    contests = [
-        (
-            20001,
-            30001,
-            9001,
-            "NFL $20 Double Up",
-            2000,
-            40000,
-            2,
-            23,
-            1,
-            10,
-            4000,
-            True,
-            False,
-            "2026-09-13T17:00:00+00:00",
-            "Completed",
-            "Completed",
-            True,
-            False,
-        ),
-        (
-            20002,
-            30002,
-            9002,
-            "NFL Showdown KC vs LV",
-            500,
-            1000,
-            2,
-            20,
-            1,
-            1,
-            1000,
-            True,
-            False,
-            "2026-09-13T20:25:00+00:00",
-            "Completed",
-            "Completed",
-            True,
-            False,
-        ),
-        (
-            20003,
-            30003,
-            9001,
-            "NFL $5 3-Max",
-            500,
-            50000,
-            100,
-            110,
-            3,
-            20,
-            10000,
-            True,
-            False,
-            "2026-09-13T17:00:00+00:00",
-            "Completed",
-            "Completed",
-            False,
-            False,
-        ),
+    sl_rows = [
+        (9001, 151307, "classic", "Sun Main", "2026-09-13", t_early, 2, True),
+        (9002, 151308, "showdown", "Afternoon Showdown", "2026-09-13", t_late, 1, False),
     ]
-    pl.DataFrame(
-        contests,
-        schema={
-            "id": pl.Int64,
-            "external_id": pl.Int64,
-            "slate_id": pl.Int64,
-            "name": pl.String,
-            "entry_fee": pl.Int64,
-            "prize_pool": pl.Int64,
-            "entry_count": pl.Int64,
-            "max_entries": pl.Int64,
-            "max_entries_per_user": pl.Int64,
-            "paid_places": pl.Int64,
-            "first_prize": pl.Int64,
-            "guaranteed": pl.Boolean,
-            "qualifier": pl.Boolean,
-            "start_time": pl.String,
-            "contest_state": pl.String,
-            "status": pl.String,
-            "complete_file": pl.Boolean,
-            "file_sampled": pl.Boolean,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "dfs" / "contests_dk" / "season=2026.parquet")
+    _write_pq(stat / "dfs/slates_dk.parquet", sl_rows, "id external_id game_type name date start_time game_count main")
+    sg_rows = [(6001, 9001, 5001), (6002, 9001, 5002), (6003, 9002, 5002)]
+    _write_pq(stat / "dfs/slate_games_dk/season=2026.parquet", sg_rows, "id slate_id game_id")
 
-    pl.DataFrame(
-        [
-            (20001, 9001, 2026, 1, 10, 4000, "cash", 10, None),
-            (20003, 9001, 2026, 1, 1, 10000, "cash", 1, None),
-            (20003, 9001, 2026, 1, 1, 2500, "ticket", 1, "Satellite Ticket"),
-        ],
-        schema={
-            "contest_id": pl.Int64,
-            "slate_id": pl.Int64,
-            "season": pl.Int64,
-            "min_position": pl.Int64,
-            "max_position": pl.Int64,
-            "amount": pl.Int64,
-            "payout_kind": pl.String,
-            "quantity": pl.Int64,
-            "description": pl.String,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "dfs" / "contest_payouts_dk" / "season=2026.parquet")
-
-    pl.DataFrame(
-        [
-            (20001, 7001, "8001", 101, "Player 1", "BUF", "QB", None, 5100, 1, 2, 2, 0.5, 0.5, 9001, 2026),
-            (20002, 7101, "8101", 107, "Player 7", "KC", "CPT", "CPT", 15000, 2, 2, 2, 1.0, 1.0, 9002, 2026),
-            (20002, 7102, "8102", 107, "Player 7", "KC", "QB", "FLEX", 10000, 1, 2, 2, 0.5, 1.0, 9002, 2026),
-        ],
-        schema={
-            "contest_id": pl.Int64,
-            "slate_player_id": pl.Int64,
-            "operator_player_id": pl.String,
-            "player_id": pl.Int64,
-            "name": pl.String,
-            "team": pl.String,
-            "position": pl.String,
-            "slot": pl.String,
-            "salary": pl.Int64,
-            "lineups": pl.Int64,
-            "lineups_used": pl.Int64,
-            "entry_count": pl.Int64,
-            "actual_ownership": pl.Float64,
-            "total_ownership": pl.Float64,
-            "slate_id": pl.Int64,
-            "season": pl.Int64,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "dfs" / "contest_ownership_dk" / "season=2026.parquet")
-
-    classic_csv = (
-        "operator,operator_slate_id,slate_id,slate_name,contest_id,contest_name,slate_date,game_type,entry_fee,prize_pool,rank,username,points,payout,QB,RB1,RB2,WR1,WR2,WR3,TE,FLEX,DST,entry_id\n"
-        'DraftKings,151307,9001,Sun Main,20001,NFL $20 Double Up,2026-09-13,classic,20.00,400.00,1,alice,140.5,40.00,"Player 1 (id: 8001, salary: 5100, fpts: 22.0, own: 50%)","Player 2 (id: 8002, salary: 5200, fpts: 15.0, own: 10%)","Player 5 (id: 8005, salary: 5500, fpts: 12.0, own: 10%)","Player 3 (id: 8003, salary: 5300, fpts: 18.0, own: 10%)","Player 6 (id: 8006, salary: 5600, fpts: 14.0, own: 10%)","Player 9 (id: 8009, salary: 5900, fpts: 20.0, own: 10%)","Player 12 (id: 8012, salary: 6200, fpts: 15.5, own: 10%)","Player 8 (id: 8008, salary: 5800, fpts: 14.0, own: 10%)","Bills (id: 8099, salary: 3200, fpts: 10.0, own: 10%)",1\n'
-        'DraftKings,151307,9001,Sun Main,20001,NFL $20 Double Up,2026-09-13,classic,20.00,400.00,2,bob,120.0,0.00,"Player 4 (id: 8004, salary: 5400, fpts: 10.0, own: 10%)","Player 2 (id: 8002, salary: 5200, fpts: 15.0, own: 10%)","Player 5 (id: 8005, salary: 5500, fpts: 12.0, own: 10%)","Player 3 (id: 8003, salary: 5300, fpts: 18.0, own: 10%)","Player 6 (id: 8006, salary: 5600, fpts: 14.0, own: 10%)","Player 9 (id: 8009, salary: 5900, fpts: 20.0, own: 10%)","Player 12 (id: 8012, salary: 6200, fpts: 15.5, own: 10%)","Player 11 (id: 8011, salary: 6100, fpts: 5.5, own: 10%)","Bills (id: 8099, salary: 3200, fpts: 10.0, own: 10%)",2'
+    pos = ["QB", "RB", "WR", "QB", "RB", "WR", "QB", "RB", "WR", "QB", "RB", "TE"]
+    sp_rows = [
+        (7000 + i, 9001, 6001 if i <= 6 else 6002, 100 + i, t_ids[i - 1], str(8000 + i), str(1100 + i))
+        + (f"Player {i}", pos[i - 1], pos[i - 1], 5000 + i * 100, 12.5, None, None)
+        for i in range(1, 13)
+    ]
+    sp_rows += [
+        (7099, 9001, 6001, 999, 4, "8099", "1999", "Bills", "DST", "DST", 3200, 7.0, None, None),
+        (7101, 9002, 6003, 107, 16, "8101", "1107", "Player 7", "CPT", "CPT", 15000, 22.5, None, None),
+        (7102, 9002, 6003, 107, 16, "8102", "1107", "Player 7", "QB", "QB", 10000, 15.0, None, None),
+    ]
+    sp_ov = {"injury_status": pl.String, "injury_details": pl.String}
+    _write_pq(stat / "dfs/slate_players_dk/season=2026.parquet", sp_rows, _COLS["sp"], sp_ov)
+    ps_rows = [(7000 + i, 9001, 100 + i, pos[i - 1], 10.0 + i, "2026-09-13") for i in range(1, 13)]
+    ps_rows.append((7102, 9002, 107, "QB", 19.5, "2026-09-13"))
+    _write_pq(
+        stat / "dfs/player_stats_dk/season=2026.parquet",
+        ps_rows,
+        "id slate_id player_id position fantasy_pts slate_date",
     )
-    _write_zstd_text(stat_dir / "dfs" / "contest_lineups_dk" / "season=2026" / "contest_20001.csv.zst", classic_csv)
+    cf_rows = [
+        (20001, 30001, 9001, "NFL $20 Double Up", 2000, 40000, 2, 23, 1, 10, 4000)
+        + (True, False, t_early, "Completed", "Completed", True, False),
+        (20002, 30002, 9002, "NFL Showdown KC vs LV", 500, 1000, 2, 20, 1, 1, 1000)
+        + (True, False, t_late, "Completed", "Completed", True, False),
+        (20003, 30003, 9001, "NFL $5 3-Max", 500, 50000, 100, 110, 3, 20, 10000)
+        + (True, False, t_early, "Completed", "Completed", False, False),
+    ]
+    _write_pq(stat / "dfs/contests_dk/season=2026.parquet", cf_rows, _COLS["cf"])
+    pay_rows = [
+        (20001, 9001, 2026, 1, 10, 4000, "cash", 10, None),
+        (20003, 9001, 2026, 1, 1, 10000, "cash", 1, None),
+        (20003, 9001, 2026, 1, 1, 2500, "ticket", 1, "Satellite Ticket"),
+    ]
+    pay_cols = "contest_id slate_id season min_position max_position amount payout_kind quantity description"
+    _write_pq(stat / "dfs/contest_payouts_dk/season=2026.parquet", pay_rows, pay_cols, {"description": pl.String})
+    own_rows = [
+        (20001, 7001, "8001", 101, "Player 1", "BUF", "QB", None) + (5100, 1, 2, 2, 0.5, 0.5, 9001, 2026),
+        (20002, 7101, "8101", 107, "Player 7", "KC", "CPT", "CPT") + (15000, 2, 2, 2, 1.0, 1.0, 9002, 2026),
+        (20002, 7102, "8102", 107, "Player 7", "KC", "QB", "FLEX") + (10000, 1, 2, 2, 0.5, 1.0, 9002, 2026),
+    ]
+    _write_pq(stat / "dfs/contest_ownership_dk/season=2026.parquet", own_rows, _COLS["own"], {"slot": pl.String})
 
-    showdown_csv = (
-        "operator,operator_slate_id,slate_id,slate_name,contest_id,contest_name,slate_date,game_type,entry_fee,prize_pool,rank,username,points,payout,CPT,FLEX1,FLEX2,FLEX3,FLEX4,FLEX5,entry_id\n"
-        'DraftKings,151308,9002,Afternoon Showdown,20002,NFL Showdown KC vs LV,2026-09-13,showdown,5.00,10.00,1,charlie,99.5,10.00,"Player 7 (id: 8101, salary: 15000, fpts: 30.0, own: 100%)","Player 8 (id: 8008, salary: 5800, fpts: 15.0, own: 50%)","Player 9 (id: 8009, salary: 5900, fpts: 15.0, own: 50%)","Player 10 (id: 8010, salary: 6000, fpts: 15.0, own: 50%)","Player 11 (id: 8011, salary: 6100, fpts: 12.5, own: 50%)","Player 12 (id: 8012, salary: 6200, fpts: 12.0, own: 50%)",10\n'
-        'DraftKings,151308,9002,Afternoon Showdown,20002,NFL Showdown KC vs LV,2026-09-13,showdown,5.00,10.00,2,dana,80.0,0.00,"Player 7 (id: 8101, salary: 15000, fpts: 30.0, own: 100%)","Player 8 (id: 8008, salary: 5800, fpts: 15.0, own: 50%)","Player 9 (id: 8009, salary: 5900, fpts: 15.0, own: 50%)","Player 10 (id: 8010, salary: 6000, fpts: 15.0, own: 50%)","Player 11 (id: 8011, salary: 6100, fpts: 5.0, own: 50%)","Player 12 (id: 8012, salary: 6200, fpts: 0.0, own: 50%)",11'
-    )
-    _write_zstd_text(stat_dir / "dfs" / "contest_lineups_dk" / "season=2026" / "contest_20002.csv.zst", showdown_csv)
+    c_mid_items = [(2, 15.0), (5, 12.0), (3, 18.0), (6, 14.0), (9, 20.0), (12, 15.5)]
+    c_mid = ",".join(_cell(f"Player {i}", 8000 + i, 5000 + i * 100, pts) for i, pts in c_mid_items)
+    dst = _cell("Bills", 8099, 3200, 10.0)
+    c_pre = "DraftKings,151307,9001,Sun Main,20001,NFL $20 Double Up,2026-09-13,classic,20.00,400.00"
+    c1 = f"{c_pre},1,alice,140.5,40.00,{_cell('Player 1', 8001, 5100, 22.0, 50)},{c_mid},{_cell('Player 8', 8008, 5800, 14.0)},{dst},1"
+    c2 = f"{c_pre},2,bob,120.0,0.00,{_cell('Player 4', 8004, 5400, 10.0)},{c_mid},{_cell('Player 11', 8011, 6100, 5.5)},{dst},2"
+    _write_zstd(stat / "dfs/contest_lineups_dk/season=2026/contest_20001.csv.zst", f"{_CLASSIC_HDR}\n{c1}\n{c2}")
 
-    _write_zstd_json(
-        stat_dir / "dfs" / "projected_ownership_dk_2026" / "slate_9001.json.zst",
-        {
-            "model": "coupled_field@2026-11-05",
-            "as_of": "2026-12-03T21:00:00Z",
-            "slate": {
-                "id": 9001,
-                "start_time": "2026-09-13T17:00:00Z",
-                "games": [
-                    {"game_id": 5001, "kickoff": "2026-09-13T17:00:00Z"},
-                    {"game_id": 5002, "kickoff": "2026-09-13T20:25:00Z"},
-                ],
-            },
-            "players": [
-                {
-                    "player_id": 101,
-                    "name": "Player 1",
-                    "team": "BUF",
-                    "position": "QB",
-                    "peak_total_pct": 25.0,
-                    "by_group": [{"key": "cash:3-100", "total_pct": 40.0, "captain_pct": None, "flex_pct": 40.0}],
-                }
-            ],
-        },
+    s_pre = "DraftKings,151308,9002,Afternoon Showdown,20002,NFL Showdown KC vs LV,2026-09-13,showdown,5.00,10.00"
+    s_head = ",".join(
+        [_cell("Player 7", 8101, 15000, 30.0, 100)]
+        + [_cell(f"Player {i}", 8000 + i, 5000 + i * 100, 15.0, 50) for i in (8, 9, 10)]
     )
+    s1 = f"{s_pre},1,charlie,99.5,10.00,{s_head},{_cell('Player 11', 8011, 6100, 12.5, 50)},{_cell('Player 12', 8012, 6200, 12.0, 50)},10"
+    s2 = f"{s_pre},2,dana,80.0,0.00,{s_head},{_cell('Player 11', 8011, 6100, 5.0, 50)},{_cell('Player 12', 8012, 6200, 0.0, 50)},11"
+    _write_zstd(stat / "dfs/contest_lineups_dk/season=2026/contest_20002.csv.zst", f"{_SHOWDOWN_HDR}\n{s1}\n{s2}")
 
-    quantiles = {f"p{q:02d}": float(q) for q in (5, 10, 15, 25, 50, 75, 85, 90, 95)}
-    _write_zstd_json(
-        stat_dir / "dfs" / "projections_dk_2026" / "slate_9001.json.zst",
-        {
-            "projection_status": "available",
-            "slate": {"id": 9001, "external_id": "151307", "date": "2026-09-13"},
-            "player_stats": [
-                {
-                    "id": 7001,
-                    "slate_player_id": 7001,
-                    "player_id": 101,
-                    "gsis": "00-0030001",
-                    "name": "Player 1",
-                    "position": "QB",
-                    "team": "BUF",
-                    "game_id": 5001,
-                    "slate_game_id": 6001,
-                    "salary": 5100,
-                    "fantasy_pts": 20.5,
-                    "baseline_fantasy_pts": 20.5,
-                    "floor": 12.0,
-                    "ceiling": 30.0,
-                    "projected_ownership": 0.18,
-                    "std_dev": 6.0,
-                    "quantiles": quantiles,
-                    "last_update_time": "2026-09-13T16:50:00Z",
-                    "update_history": [
-                        {
-                            "timestamp": "2026-09-13T16:30:00Z",
-                            "current_value": {
-                                "projection": 20.1,
-                                "floor": 11.5,
-                                "ceiling": 29.0,
-                                "projected_ownership": 0.17,
-                            },
-                            "previous_value": {
-                                "projection": 19.5,
-                                "floor": 11.0,
-                                "ceiling": 28.0,
-                                "projected_ownership": 0.16,
-                            },
-                        }
-                    ],
-                },
-                {
-                    "id": 7007,
-                    "slate_player_id": 7007,
-                    "player_id": 107,
-                    "gsis": "00-0030007",
-                    "name": "Player 7",
-                    "position": "QB",
-                    "team": "KC",
-                    "game_id": 5002,
-                    "slate_game_id": 6002,
-                    "salary": 5700,
-                    "fantasy_pts": 24.0,
-                    "baseline_fantasy_pts": 24.0,
-                    "floor": 14.0,
-                    "ceiling": 35.0,
-                    "projected_ownership": 0.22,
-                    "std_dev": 7.0,
-                    "quantiles": quantiles,
-                    "last_update_time": "2026-09-13T20:10:00Z",
-                    "update_history": [
-                        {
-                            "timestamp": "2026-09-13T16:45:00Z",
-                            "current_value": {
-                                "projection": 21.0,
-                                "floor": 12.5,
-                                "ceiling": 31.0,
-                                "projected_ownership": 0.19,
-                            },
-                            "previous_value": {
-                                "projection": 20.0,
-                                "floor": 12.0,
-                                "ceiling": 30.0,
-                                "projected_ownership": 0.18,
-                            },
-                        },
-                        {
-                            "timestamp": "2026-09-13T20:10:00Z",
-                            "current_value": {
-                                "projection": 24.0,
-                                "floor": 14.0,
-                                "ceiling": 35.0,
-                                "projected_ownership": 0.22,
-                            },
-                            "previous_value": {
-                                "projection": 21.0,
-                                "floor": 12.5,
-                                "ceiling": 31.0,
-                                "projected_ownership": 0.19,
-                            },
-                        },
-                    ],
-                },
-                {
-                    "id": 7008,
-                    "slate_player_id": 7008,
-                    "player_id": 108,
-                    "gsis": "00-0030008",
-                    "name": "Player 8",
-                    "position": "RB",
-                    "team": "KC",
-                    "game_id": 5002,
-                    "slate_game_id": 6002,
-                    "salary": 5800,
-                    "fantasy_pts": 16.5,
-                    "baseline_fantasy_pts": 16.5,
-                    "floor": 9.0,
-                    "ceiling": 26.0,
-                    "projected_ownership": 0.15,
-                    "std_dev": 5.0,
-                    "quantiles": quantiles,
-                    "last_update_time": "2026-09-13T19:30:00Z",
-                    "update_history": [
-                        {
-                            "timestamp": "2026-09-13T19:30:00Z",
-                            "current_value": {
-                                "projection": 16.5,
-                                "floor": 9.0,
-                                "ceiling": 26.0,
-                                "projected_ownership": 0.15,
-                            },
-                            "previous_value": {
-                                "projection": 14.0,
-                                "floor": 8.0,
-                                "ceiling": 23.0,
-                                "projected_ownership": 0.12,
-                            },
-                        }
-                    ],
-                },
-                {
-                    "id": 7009,
-                    "slate_player_id": 7009,
-                    "player_id": 109,
-                    "gsis": "00-0030009",
-                    "name": "Player 9",
-                    "position": "WR",
-                    "team": "KC",
-                    "game_id": 5002,
-                    "slate_game_id": 6002,
-                    "salary": 5900,
-                    "fantasy_pts": 13.5,
-                    "baseline_fantasy_pts": 13.5,
-                    "floor": 6.0,
-                    "ceiling": 22.0,
-                    "projected_ownership": 0.11,
-                    "std_dev": 4.5,
-                    "quantiles": quantiles,
-                    "last_update_time": "2026-09-13T19:45:00Z",
-                    "update_history": [],
-                },
-            ],
-        },
+    own_games = [
+        {"game_id": 5001, "kickoff": "2026-09-13T17:00:00Z"},
+        {"game_id": 5002, "kickoff": "2026-09-13T20:25:00Z"},
+    ]
+    own_p = {
+        "player_id": 101,
+        "name": "Player 1",
+        "team": "BUF",
+        "position": "QB",
+        "peak_total_pct": 25.0,
+        "by_group": [{"key": "cash:3-100", "total_pct": 40.0, "captain_pct": None, "flex_pct": 40.0}],
+    }
+    own_payload = {
+        "model": "coupled_field@2026-11-05",
+        "as_of": "2026-12-03T21:00:00Z",
+        "slate": {"id": 9001, "start_time": "2026-09-13T17:00:00Z", "games": own_games},
+        "players": [own_p],
+    }
+    _write_zstd(stat / "dfs/projected_ownership_dk_2026/slate_9001.json.zst", own_payload)
+    h7001 = [_hist("2026-09-13T16:30:00Z", (20.1, 11.5, 29.0, 0.17), (19.5, 11.0, 28.0, 0.16))]
+    h7007 = [
+        _hist("2026-09-13T16:45:00Z", (21.0, 12.5, 31.0, 0.19), (20.0, 12.0, 30.0, 0.18)),
+        _hist("2026-09-13T20:10:00Z", (24.0, 14.0, 35.0, 0.22), (21.0, 12.5, 31.0, 0.19)),
+    ]
+    h7008 = [_hist("2026-09-13T19:30:00Z", (16.5, 9.0, 26.0, 0.15), (14.0, 8.0, 23.0, 0.12))]
+    p_stats = [
+        _proj_row(1, "QB", "BUF", 5001, 6001, (5100, 20.5, 12.0, 30.0, 0.18, 6.0), "2026-09-13T16:50:00Z", h7001),
+        _proj_row(7, "QB", "KC", 5002, 6002, (5700, 24.0, 14.0, 35.0, 0.22, 7.0), "2026-09-13T20:10:00Z", h7007),
+        _proj_row(8, "RB", "KC", 5002, 6002, (5800, 16.5, 9.0, 26.0, 0.15, 5.0), "2026-09-13T19:30:00Z", h7008),
+        _proj_row(9, "WR", "KC", 5002, 6002, (5900, 13.5, 6.0, 22.0, 0.11, 4.5), "2026-09-13T19:45:00Z", []),
+    ]
+    p_sl = {"id": 9001, "external_id": "151307", "date": "2026-09-13"}
+    _write_zstd(
+        stat / "dfs/projections_dk_2026/slate_9001.json.zst",
+        {"projection_status": "available", "slate": p_sl, "player_stats": p_stats},
     )
-    _write_zstd_json(
-        stat_dir / "dfs" / "projections_dk_2026" / "slate_9002.json.zst",
+    _write_zstd(
+        stat / "dfs/projections_dk_2026/slate_9002.json.zst",
         {"projection_status": "unavailable", "slate": {"id": 9002}, "player_stats": []},
     )
 
-    pl.DataFrame(
-        [
-            (5001, 101, 4, "Active", None, True, "QB", 1),
-            (5002, 107, 16, "Active", None, True, "QB", 1),
-        ],
-        schema={
-            "game_id": pl.Int64,
-            "player_id": pl.Int64,
-            "team_id": pl.Int64,
-            "status": pl.String,
-            "injury_status": pl.String,
-            "starter": pl.Boolean,
-            "depth_position": pl.String,
-            "depth_order": pl.Int64,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "nfl" / "game_team_rosters_pre" / "season=2026.parquet")
+    ros_rows = [(5001, 101, 4, "Active", None, True, "QB", 1), (5002, 107, 16, "Active", None, True, "QB", 1)]
+    ros_cols = "game_id player_id team_id status injury_status starter depth_position depth_order"
+    _write_pq(stat / "nfl/game_team_rosters_pre/season=2026.parquet", ros_rows, ros_cols, {"injury_status": pl.String})
+    p1_t = (255.5, -110, -110, None, 5, True, "2026-09-10T12:00:00Z")
+    p2_t = (None, None, None, 130, 5, False, "2026-09-13T19:00:00Z")
+    pr1 = (1, 2026, 5001, 101, 6, "passing_yds", "player_pass_yds", "over_under", *p1_t)
+    pr2 = (2, 2026, 5002, 107, 6, "anytime_td", "player_anytime_td", "yes_no", *p2_t)
+    pr_ov = {"line": pl.Float64, "over_odds": pl.Int64, "under_odds": pl.Int64, "yes_odds": pl.Int64}
+    _write_pq(stat / "nfl/game_player_props/season=2026.parquet", [pr1, pr2], _COLS["prop"], pr_ov)
+    (stat / "nfl/game_player_props/season=2022.parquet").write_bytes(ZERO_COL_STUB_PARQUET_BYTES)
+    ln_rows = [
+        (10, 2026, 5001, "opening", 6, True, -3.5, 45.5, -180, 155, 21.0, 24.5, "2026-09-10T12:00:00Z"),
+        (11, 2026, 5001, "pregame", 6, False, -3.0, 46.0, -165, 145, 21.5, 24.5, "2026-09-13T16:30:00Z"),
+        (12, 2026, 5002, "closing", 6, False, -6.5, 49.5, -280, 230, 28.0, 21.5, "2026-09-13T20:25:00Z"),
+    ]
+    _write_pq(stat / "nfl/game_lines/season=2026.parquet", ln_rows, _COLS["line"])
+    w_rows = [
+        (20, 5001, -60, 68, 8.5, 12.0, 0.0, 0.1, False, "Open", "CLEAR", "2026-09-13T16:00:00Z"),
+        (21, 5002, 0, 74, 0.0, 0.0, 0.0, 0.0, True, "Dome", "INDOOR", "2026-09-13T20:25:00Z"),
+        (22, 5002, 30, 74, 0.0, 0.0, 0.0, 0.0, True, "Dome", "INDOOR", "2026-09-13T20:55:00Z"),
+    ]
+    _write_pq(stat / "nfl/game_weathers/season=2026.parquet", w_rows, _COLS["wthr"])
 
-    pl.DataFrame(
-        [
-            (
-                1,
-                2026,
-                5001,
-                101,
-                6,
-                "passing_yds",
-                "player_pass_yds",
-                "over_under",
-                255.5,
-                -110,
-                -110,
-                None,
-                5,
-                True,
-                "2026-09-10T12:00:00Z",
-            ),
-            (
-                2,
-                2026,
-                5002,
-                107,
-                6,
-                "anytime_td",
-                "player_anytime_td",
-                "yes_no",
-                None,
-                None,
-                None,
-                130,
-                5,
-                False,
-                "2026-09-13T19:00:00Z",
-            ),
-        ],
-        schema={
-            "id": pl.Int64,
-            "season_id": pl.Int64,
-            "game_id": pl.Int64,
-            "player_id": pl.Int64,
-            "operator_id": pl.Int64,
-            "category": pl.String,
-            "market_key": pl.String,
-            "outcome_type": pl.String,
-            "line": pl.Float64,
-            "over_odds": pl.Int64,
-            "under_odds": pl.Int64,
-            "yes_odds": pl.Int64,
-            "book_count": pl.Int64,
-            "is_opening": pl.Boolean,
-            "captured_at": pl.String,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "nfl" / "game_player_props" / "season=2026.parquet")
-    (stat_dir / "nfl" / "game_player_props" / "season=2022.parquet").write_bytes(ZERO_COL_STUB_PARQUET_BYTES)
 
-    pl.DataFrame(
-        [
-            (10, 2026, 5001, "opening", 6, True, -3.5, 45.5, -180, 155, 21.0, 24.5, "2026-09-10T12:00:00Z"),
-            (11, 2026, 5001, "pregame", 6, False, -3.0, 46.0, -165, 145, 21.5, 24.5, "2026-09-13T16:30:00Z"),
-            (12, 2026, 5002, "closing", 6, False, -6.5, 49.5, -280, 230, 28.0, 21.5, "2026-09-13T20:25:00Z"),
-        ],
-        schema={
-            "id": pl.Int64,
-            "season_id": pl.Int64,
-            "game_id": pl.Int64,
-            "source": pl.String,
-            "operator_id": pl.Int64,
-            "is_opening": pl.Boolean,
-            "spread": pl.Float64,
-            "total": pl.Float64,
-            "moneyline_home": pl.Int64,
-            "moneyline_away": pl.Int64,
-            "implied_home_score": pl.Float64,
-            "implied_away_score": pl.Float64,
-            "captured_at": pl.String,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "nfl" / "game_lines" / "season=2026.parquet")
+def _seed_and_build(tmp_path: Path, name: str = "lake") -> LakeStore:
+    lake = LakeStore(tmp_path / name)
+    _seed_silver_nfl(lake)
+    _seed_bronze_stat_api(lake)
+    assert build_silver_dfs_tables(lake).published
+    return lake
 
-    pl.DataFrame(
-        [
-            (20, 5001, -60, 68, 8.5, 12.0, 0.0, 0.1, False, "Open", "CLEAR", "2026-09-13T16:00:00Z"),
-            (21, 5002, 0, 74, 0.0, 0.0, 0.0, 0.0, True, "Dome", "INDOOR", "2026-09-13T20:25:00Z"),
-            (22, 5002, 30, 74, 0.0, 0.0, 0.0, 0.0, True, "Dome", "INDOOR", "2026-09-13T20:55:00Z"),
-        ],
-        schema={
-            "id": pl.Int64,
-            "game_id": pl.Int64,
-            "minutes_from_start": pl.Int64,
-            "temperature": pl.Int64,
-            "wind_speed": pl.Float64,
-            "wind_gust": pl.Float64,
-            "precipitation": pl.Float64,
-            "precipitation_probability": pl.Float64,
-            "is_dome": pl.Boolean,
-            "roof_status": pl.String,
-            "weather_condition": pl.String,
-            "recorded_at": pl.String,
-        },
-        orient="row",
-    ).write_parquet(stat_dir / "nfl" / "game_weathers" / "season=2026.parquet")
+
+def _run_published_checks(lake: LakeStore) -> tuple[set[str], set[str]]:
+    con, folder = open_utc_duckdb(), silver_dfs_dir(lake)
+    try:
+        con.execute("CREATE SCHEMA IF NOT EXISTS silver_dfs")
+        for tbl in SILVER_DFS_TABLE_NAMES:
+            pq = sql_path(folder / f"{tbl}.parquet")
+            con.execute(f"CREATE OR REPLACE VIEW silver_dfs.{tbl} AS SELECT * FROM read_parquet('{pq}')")
+        rep = run_silver_dfs_checks(con, lake, include_bronze_reconciliation=False)
+        return {o.name for o in rep.errors}, {o.name for o in rep.warnings}
+    finally:
+        con.close()
 
 
 def test_baseline_layer_code_hashes_unchanged() -> None:
@@ -727,85 +340,61 @@ def test_build_verify_lineups_and_lock_rebuild(tmp_path: Path) -> None:
     assert verify_silver_dfs_tables(lake, snapshot=True) == (0, [])
 
     dry_summary = build_silver_dfs_tables(lake, dry_run=True)
-    assert dry_summary.dry_run and not dry_summary.published
-    assert not (lake.silver_dir / "dfs").exists()
+    assert dry_summary.dry_run and not dry_summary.published and not silver_dfs_dir(lake).exists()
 
     summary = build_silver_dfs_tables(lake)
-    assert summary.published
-    assert summary.check_report.passed
+    assert summary.published and summary.check_report.passed
     assert set(summary.table_rows) == set(SILVER_DFS_TABLE_NAMES)
-    assert summary.table_rows["dfs_contest"] == 3
-    assert summary.table_rows["dfs_contest_payout"] == 3
-    assert summary.table_rows["dfs_props_consensus"] == 2
-    assert summary.table_rows["dfs_game_line"] == 3
-    assert summary.table_rows["dfs_weather"] == 3
+    exp = {"dfs_contest": 3, "dfs_contest_payout": 3, "dfs_props_consensus": 2, "dfs_game_line": 3, "dfs_weather": 3}
+    assert {k: summary.table_rows[k] for k in exp} == exp
 
     checked, errors = verify_silver_dfs_tables(lake, deep=True)
-    assert checked == len(SILVER_DFS_TABLE_NAMES)
-    assert errors == []
-    assert find_silver_dfs_damage(lake) is None
-    assert silver_dfs_needs_rebuild(lake) is None
+    assert checked == len(SILVER_DFS_TABLE_NAMES) and errors == []
+    assert find_silver_dfs_damage(lake) is None and silver_dfs_needs_rebuild(lake) is None
 
-    dfs_dir = lake.silver_dir / "dfs"
+    dfs_dir = silver_dfs_dir(lake)
     salary_cols = set(pl.read_parquet_schema(dfs_dir / "dfs_salary.parquet"))
-    assert "realized_draftkings_points" not in salary_cols
-    assert "fantasy_pts" not in salary_cols
-    showdown_cap = (
-        pl.read_parquet(dfs_dir / "dfs_salary.parquet")
-        .filter((pl.col("slate_id") == "9002") & (pl.col("position") == "QB"))
-        .select("captain_salary")
-        .item()
-    )
-    assert showdown_cap == 15000
+    assert "realized_draftkings_points" not in salary_cols and "fantasy_pts" not in salary_cols
+    sal_df = pl.read_parquet(dfs_dir / "dfs_salary.parquet")
+    cap_sal = sal_df.filter((pl.col("slate_id") == "9002") & (pl.col("position") == "QB")).select("captain_salary")
+    assert cap_sal.item() == 15000
 
     vp = pl.read_parquet(dfs_dir / "dfs_vendor_projection.parquet").sort("slate_player_id")
     by_pid = {row["slate_player_id"]: row for row in vp.iter_rows(named=True)}
-    assert by_pid["7001"]["at_slate_lock_projection"] == 20.5
-    assert not by_pid["7001"]["at_slate_lock_fallback_used"]
-    assert by_pid["7007"]["at_slate_lock_projection"] == 21.0
-    assert by_pid["7007"]["final_pre_kickoff_projection"] == 24.0
+    assert by_pid["7001"]["at_slate_lock_projection"] == 20.5 and not by_pid["7001"]["at_slate_lock_fallback_used"]
+    assert by_pid["7007"]["at_slate_lock_projection"] == 21.0 and by_pid["7007"]["final_pre_kickoff_projection"] == 24.0
     assert not by_pid["7007"]["at_slate_lock_fallback_used"]
-    assert by_pid["7008"]["at_slate_lock_projection"] == 14.0
-    assert by_pid["7008"]["at_slate_lock_fallback_used"]
+    assert by_pid["7008"]["at_slate_lock_projection"] == 14.0 and by_pid["7008"]["at_slate_lock_fallback_used"]
     assert by_pid["7009"]["at_slate_lock_projection"] is None
 
     recomp = pl.read_parquet(dfs_dir / "dfs_contest_projected_ownership_recomputed.parquet")
-    assert recomp.height == 2
-    assert recomp.select(pl.col("computed_after_slate").all()).item()
+    assert recomp.height == 2 and recomp.select(pl.col("computed_after_slate").all()).item()
 
     roster = pl.read_parquet(dfs_dir / "dfs_pregame_roster.parquet")
-    known_flags = {(row["slate_id"], row["game_id"]): row["known_at_main_lock"] for row in roster.iter_rows(named=True)}
-    assert known_flags[("9001", "2026_01_BUF_NE")] is True
-    assert known_flags[("9001", "2026_01_KC_LV")] is False
-    assert known_flags[("9002", "2026_01_KC_LV")] is True
+    known = {(r["slate_id"], r["game_id"]): r["known_at_main_lock"] for r in roster.iter_rows(named=True)}
+    assert known[("9001", "2026_01_BUF_NE")] is True
+    assert known[("9001", "2026_01_KC_LV")] is False
+    assert known[("9002", "2026_01_KC_LV")] is True
 
     classic_lu = read_contest_lineups(lake.root_dir, 20001)
-    assert classic_lu.contest_format == "classic"
-    assert classic_lu.entry_count == 2
-    assert len(classic_lu.slots) == 9
-    assert classic_lu.player_ids.shape == (2, 9)
-    assert classic_lu.salaries.shape == (2, 9)
-    assert np.allclose(classic_lu.lineup_points, [140.5, 120.0])
-    assert np.allclose(classic_lu.payouts, [40.0, 0.0])
-    assert classic_lu.usernames is None
-    assert classic_lu.user_hashes[0] == hashlib.sha256(b"alice").hexdigest()
+    assert classic_lu.contest_format == "classic" and classic_lu.entry_count == 2 and len(classic_lu.slots) == 9
+    assert classic_lu.player_ids.shape == (2, 9) and classic_lu.salaries.shape == (2, 9)
+    assert np.allclose(classic_lu.lineup_points, [140.5, 120.0]) and np.allclose(classic_lu.payouts, [40.0, 0.0])
+    assert classic_lu.usernames is None and classic_lu.user_hashes[0] == hashlib.sha256(b"alice").hexdigest()
 
-    showdown_lu = read_contest_lineups(lake.root_dir, "20002", include_usernames=True)
-    assert showdown_lu.contest_format == "showdown"
-    assert len(showdown_lu.slots) == 6
-    assert showdown_lu.player_ids.shape == (2, 6)
-    assert showdown_lu.usernames == ("charlie", "dana")
+    sd_lu = read_contest_lineups(lake.root_dir, "20002", include_usernames=True)
+    assert sd_lu.contest_format == "showdown" and len(sd_lu.slots) == 6
+    assert sd_lu.player_ids.shape == (2, 6) and sd_lu.usernames == ("charlie", "dana")
 
     with connect_lake(lake.root_dir) as conn:
-        result = run_read_only_query(conn, "SELECT contest_id, room_label FROM silver.dfs_contest ORDER BY contest_id")
-        assert result.rows == (("20001", "cash"), ("20002", "single_entry"), ("20003", "three_max"))
+        res = run_read_only_query(conn, "SELECT contest_id, room_label FROM silver.dfs_contest ORDER BY contest_id")
+        assert res.rows == (("20001", "cash"), ("20002", "single_entry"), ("20003", "three_max"))
 
     assert audit_lake_vocabulary(lake.root_dir, schemas=("silver",), check_stale_baseline=False).passed
     assert audit_python_models().passed
 
     (dfs_dir / "dfs_contest.parquet").write_bytes(b"corrupt")
-    _, deep_errors = verify_silver_dfs_tables(lake, deep=True)
-    assert deep_errors
+    assert verify_silver_dfs_tables(lake, deep=True)[1]
 
 
 def test_cli_silver_build_dfs_and_verify_failure(
@@ -817,21 +406,151 @@ def test_cli_silver_build_dfs_and_verify_failure(
     monkeypatch.setenv("NFL_LAKE_ROOT", str(lake.root_dir))
 
     cli.main(["silver", "build", "dfs"])
-    out = capsys.readouterr().out
-    assert "dfs_" in out
+    assert "dfs_" in capsys.readouterr().out
 
     cli.main(["status"])
-    status_out = capsys.readouterr().out
-    assert "silver/dfs" in status_out
+    assert "silver/dfs" in capsys.readouterr().out
 
-    bad_lineup_path = (
-        lake.bronze_dir / "stat_api" / "dfs" / "contest_lineups_dk" / "season=2026" / "contest_20001.csv.zst"
-    )
-    _write_zstd_text(
-        bad_lineup_path,
-        "operator,operator_slate_id,slate_id,slate_name,contest_id,contest_name,slate_date,game_type,entry_fee,prize_pool,rank,username,points,payout,QB,RB1,RB2,WR1,WR2,WR3,TE,FLEX,DST,entry_id\n",
-    )
+    bad_lu = lake.bronze_dir / "stat_api/dfs/contest_lineups_dk/season=2026/contest_20001.csv.zst"
+    _write_zstd(bad_lu, f"{_CLASSIC_HDR}\n")
     with pytest.raises(DfsSilverBuildFailed):
         build_silver_dfs_tables(lake)
 
     assert "1,631" in render_silver_dfs_readme()
+
+
+def test_check_mutations_salary_lock_and_prelock_guards(tmp_path: Path) -> None:
+    lake = _seed_and_build(tmp_path)
+    dfs_dir = silver_dfs_dir(lake)
+    sal_p, vp_p = dfs_dir / "dfs_salary.parquet", dfs_dir / "dfs_vendor_projection.parquet"
+    sal_orig, vp_orig = sal_p.read_bytes(), vp_p.read_bytes()
+
+    bad_gsis = pl.when(pl.col("slate_player_id").is_in(["7001", "7002"])).then(None).otherwise(pl.col("gsis_id"))
+    pl.read_parquet(sal_p).with_columns(bad_gsis.alias("gsis_id")).write_parquet(sal_p)
+    errs, warns = _run_published_checks(lake)
+    assert "dfs_salary_gsis_resolution_floor" in errs and "dfs_salary_unresolved_players_warn" in warns
+    sal_p.write_bytes(sal_orig)
+
+    pl.read_parquet(sal_p).with_columns(pl.lit(10.0).alias("realized_draftkings_points")).write_parquet(sal_p)
+    assert "dfs_prelock_tables_no_outcome_columns" in _run_published_checks(lake)[0]
+    sal_p.write_bytes(sal_orig)
+
+    pl.read_parquet(vp_p).with_columns(pl.lit(10.0).alias("fantasy_pts")).write_parquet(vp_p)
+    assert "dfs_prelock_tables_no_outcome_columns" in _run_published_checks(lake)[0]
+    vp_p.write_bytes(vp_orig)
+
+    late_ts = (
+        pl.when(pl.col("slate_player_id") == "7001")
+        .then(pl.col("slate_start_time_utc") + timedelta(minutes=10))
+        .otherwise(pl.col("at_slate_lock_source_timestamp_utc"))
+    )
+    pl.read_parquet(vp_p).with_columns(late_ts.alias("at_slate_lock_source_timestamp_utc")).write_parquet(vp_p)
+    assert "dfs_vendor_projection_lock_timestamp" in _run_published_checks(lake)[0]
+    assert verify_silver_dfs_tables(lake)[1]
+    vp_p.write_bytes(vp_orig)
+
+    no_late = (
+        pl.when(pl.col("kickoff_utc") > pl.col("slate_start_time_utc"))
+        .then(pl.col("final_pre_kickoff_projection"))
+        .otherwise(pl.col("at_slate_lock_projection"))
+    )
+    pl.read_parquet(vp_p).with_columns(no_late.alias("at_slate_lock_projection")).write_parquet(vp_p)
+    assert "dfs_vendor_projection_lock_diff_sanity" in _run_published_checks(lake)[0]
+    vp_p.write_bytes(vp_orig)
+
+    start_diff = (
+        pl.when(pl.col("slate_player_id") == "7001")
+        .then(pl.col("final_pre_kickoff_projection") - 1.0)
+        .otherwise(pl.col("at_slate_lock_projection"))
+    )
+    pl.read_parquet(vp_p).with_columns(start_diff.alias("at_slate_lock_projection")).write_parquet(vp_p)
+    assert "dfs_vendor_projection_lock_diff_sanity" in _run_published_checks(lake)[0]
+    vp_p.write_bytes(vp_orig)
+
+    lake_bad = LakeStore(tmp_path / "bad_gsis")
+    _seed_silver_nfl(lake_bad)
+    _seed_bronze_stat_api(lake_bad)
+    sp_p = lake_bad.silver_nfl_dir / "player.parquet"
+    pl.read_parquet(sp_p).filter(~pl.col("gsis_id").is_in(["00-0030005", "00-0030006"])).write_parquet(sp_p)
+    bp = lake_bad.bronze_dir / "stat_api/nfl/players.parquet"
+    pl.read_parquet(bp).filter(~pl.col("id").is_in([105, 106])).write_parquet(bp)
+    with pytest.raises(DfsSilverBuildFailed):
+        build_silver_dfs_tables(lake_bad)
+
+
+def test_state_recovery_damage_and_rebuild_paths(tmp_path: Path) -> None:
+    empty = LakeStore(tmp_path / "empty")
+    assert find_silver_dfs_damage(empty) is None and silver_dfs_needs_rebuild(empty) is None
+
+    lake = LakeStore(tmp_path / "lake")
+    _seed_silver_nfl(lake)
+    _seed_bronze_stat_api(lake)
+    assert silver_dfs_needs_rebuild(lake) is not None
+
+    dfs_dir, bak_dir = silver_dfs_dir(lake), silver_dfs_backup_dir(lake)
+    dfs_dir.mkdir(parents=True, exist_ok=True)
+    (dfs_dir / "orphan.parquet").write_bytes(b"x")
+    assert find_silver_dfs_damage(lake) is not None and verify_silver_dfs_tables(lake)[1]
+    shutil.rmtree(dfs_dir)
+
+    assert build_silver_dfs_tables(lake).published
+    state = load_dfs_silver_state(lake)
+    assert state is not None and silver_dfs_was_built_by_this_code(state)
+
+    stale = state.model_copy(update={"code_sha256": "0" * 64})
+    save_dfs_silver_state(lake, stale)
+    assert not silver_dfs_was_built_by_this_code(stale) and silver_dfs_needs_rebuild(lake) is not None
+    save_dfs_silver_state(lake, state)
+
+    teams_p = lake.bronze_dir / "stat_api/nfl/teams.parquet"
+    teams_orig = teams_p.read_bytes()
+    teams_p.write_bytes(teams_orig + b" ")
+    assert silver_dfs_needs_rebuild(lake) is not None
+    teams_p.write_bytes(teams_orig)
+
+    game_p = lake.silver_nfl_dir / "game.parquet"
+    game_orig = game_p.read_bytes()
+    game_p.write_bytes(game_orig + b" ")
+    assert silver_dfs_needs_rebuild(lake) is not None
+    game_p.write_bytes(game_orig)
+
+    w_p = dfs_dir / "dfs_weather.parquet"
+    w_orig = w_p.read_bytes()
+    w_p.unlink()
+    assert find_silver_dfs_damage(lake) is not None
+    w_p.write_bytes(w_orig)
+
+    shutil.move(dfs_dir, bak_dir)
+    assert find_silver_dfs_damage(lake) is not None
+    assert recover_interrupted_silver_dfs_publish(lake) is not None
+    assert not bak_dir.exists() and verify_silver_dfs_tables(lake)[1] == []
+
+    shutil.copytree(dfs_dir, bak_dir)
+    assert find_silver_dfs_damage(lake) is not None and find_silver_dfs_damage(lake, after_recovery=True) is None
+    assert recover_interrupted_silver_dfs_publish(lake) is not None and not bak_dir.exists()
+
+    shutil.copytree(dfs_dir, bak_dir)
+    w_p.unlink()
+    assert recover_interrupted_silver_dfs_publish(lake) is not None
+    assert not bak_dir.exists() and w_p.is_file() and verify_silver_dfs_tables(lake)[1] == []
+
+
+def test_read_contest_lineups_errors_and_edge_csvs(tmp_path: Path) -> None:
+    lake = _seed_and_build(tmp_path)
+    with pytest.raises(KeyError):
+        read_contest_lineups(lake.root_dir, "999999")
+    with pytest.raises(FileNotFoundError):
+        read_contest_lineups(lake.root_dir, "20003")
+
+    lu_p = lake.bronze_dir / "stat_api/dfs/contest_lineups_dk/season=2026/contest_20001.csv.zst"
+    orig_text = zstd.decompress(lu_p.read_bytes()).decode("utf-8")
+    _write_zstd(lu_p, orig_text.replace("\n", "\n\n") + "\n\n")
+    assert count_lineup_csv_entries(lu_p) == 2 and read_contest_lineups(lake.root_dir, 20001).entry_count == 2
+
+    _write_zstd(lu_p, f"{_CLASSIC_HDR}\n")
+    empty_lu = read_contest_lineups(lake.root_dir, 20001)
+    assert count_lineup_csv_entries(lu_p) == 0 and empty_lu.entry_count == 0 and empty_lu.player_ids.shape == (0, 9)
+
+    _write_zstd(lu_p, "bad_a,bad_b\n1,2\n")
+    with pytest.raises(ValueError):
+        read_contest_lineups(lake.root_dir, 20001)
