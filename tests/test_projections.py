@@ -3,6 +3,7 @@ injection, vocabulary compliance, CLI lifecycle, and frozen snapshots."""
 
 from __future__ import annotations
 
+import itertools
 import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -131,9 +132,12 @@ def test_build_projections_dry_run_publish_determinism_and_vocabulary(league_bui
         "projected_plays_offense_probability",
         "projected_draftkings_offense_points_if_plays",
         "projected_draftkings_offense_points",
+        "projected_draftkings_offense_points_p10",
+        "projected_draftkings_offense_points_p25",
         "projected_draftkings_offense_points_p50",
         "projected_draftkings_offense_points_p75",
         "projected_draftkings_offense_points_p90",
+        "projected_draftkings_offense_points_p95",
         "projected_draftkings_offense_points_standard_deviation",
     ):
         assert out_or_inactive.is_empty() or out_or_inactive[col].abs().max() == 0.0
@@ -211,9 +215,12 @@ def test_worse_than_baseline_model_fails_walk_forward_gate_and_publishes_nothing
                 for col in (
                     "projected_draftkings_offense_points_if_plays",
                     "projected_draftkings_offense_points",
+                    "projected_draftkings_offense_points_p10",
+                    "projected_draftkings_offense_points_p25",
                     "projected_draftkings_offense_points_p50",
                     "projected_draftkings_offense_points_p75",
                     "projected_draftkings_offense_points_p90",
+                    "projected_draftkings_offense_points_p95",
                 )
             ],
         )
@@ -230,9 +237,12 @@ def test_worse_than_baseline_model_fails_walk_forward_gate_and_publishes_nothing
                     pl.lit(-5.0).alias(col)
                     for col in (
                         "projected_draftkings_dst_points",
+                        "projected_draftkings_dst_points_p10",
+                        "projected_draftkings_dst_points_p25",
                         "projected_draftkings_dst_points_p50",
                         "projected_draftkings_dst_points_p75",
                         "projected_draftkings_dst_points_p90",
+                        "projected_draftkings_dst_points_p95",
                     )
                 ],
             )
@@ -337,9 +347,12 @@ def test_global_future_feature_leakage_on_all_played_lake_fails_known_before_kic
                 (pl.col(col) + 0.01 * global_imp_mean).alias(col)
                 for col in (
                     "projected_draftkings_dst_points",
+                    "projected_draftkings_dst_points_p10",
+                    "projected_draftkings_dst_points_p25",
                     "projected_draftkings_dst_points_p50",
                     "projected_draftkings_dst_points_p75",
                     "projected_draftkings_dst_points_p90",
+                    "projected_draftkings_dst_points_p95",
                 )
             ]
         ).write_parquet(tp_path)
@@ -658,3 +671,21 @@ def test_live_as_of_timestamp_injury_flag_masked_accuracy_and_missing_injury_war
     rebuilt = build_projection_tables(future_lake)
     assert rebuilt.changes is not None
     assert all(change.unchanged for change in rebuilt.changes)
+
+
+def test_published_quantiles_include_p10_p25_p95_and_monotonic(league_build: LeagueBuild, tmp_path: Path):
+    lake = league_build.copy_to(tmp_path).lake
+    summary = build_projection_tables(lake)
+    assert summary.published
+    pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
+    tp = pl.read_parquet(lake.projections_dir / "team_game_projections.parquet")
+    p_cols = [f"projected_draftkings_offense_points_p{q}" for q in (10, 25, 50, 75, 90, 95)]
+    t_cols = [f"projected_draftkings_dst_points_p{q}" for q in (10, 25, 50, 75, 90, 95)]
+    for col in p_cols:
+        assert col in pp.columns
+    for col in t_cols:
+        assert col in tp.columns
+    for a, b in itertools.pairwise(p_cols):
+        assert pp.select((pl.col(a) <= pl.col(b) + 1e-9).all()).item()
+    for a, b in itertools.pairwise(t_cols):
+        assert tp.select((pl.col(a) <= pl.col(b) + 1e-9).all()).item()

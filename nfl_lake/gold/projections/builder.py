@@ -79,6 +79,9 @@ _CONSERVATION_MEAN_MAX = 1.10
 _CONSERVATION_MAX_OUTSIDE_SHARE = 0.05
 _MAX_MEAN_CALIBRATION_BIAS = 0.75
 _SQRT_HALF_PI = math.sqrt(math.pi / 2.0)
+_SKILL_QUANTILE_BIN_EDGES = np.array([2.0, 5.0, 10.0, 15.0, 20.0], dtype=np.float64)
+_DST_QUANTILE_BIN_EDGES = np.array([5.5, 7.0, 8.5], dtype=np.float64)
+_MIN_QUANTILE_BIN_RESIDUALS = 60
 
 _STAGE2_COMMON_COLUMNS = (
     "draftkings_offense_points_ewma",
@@ -429,7 +432,9 @@ def _predict_linear(X: np.ndarray, w: np.ndarray, mean: np.ndarray, std: np.ndar
     return w[0] + ((X - mean) / std) @ w[1:]
 
 
-def _fit_scale_and_residuals(y: np.ndarray, yhat: np.ndarray, *, min_sigma: float) -> tuple[float, float, np.ndarray]:
+def _fit_scale_and_residuals(
+    y: np.ndarray, yhat: np.ndarray, *, min_sigma: float
+) -> tuple[float, float, np.ndarray, np.ndarray]:
     abs_res = np.abs(y - yhat)
     mu_pos = np.maximum(yhat, 0.0)
     x00 = float(len(mu_pos)) + 1.0
@@ -445,8 +450,33 @@ def _fit_scale_and_residuals(y: np.ndarray, yhat: np.ndarray, *, min_sigma: floa
         c0 = max((x11 * b0 - x01 * b1) / det, 0.5) * _SQRT_HALF_PI
         c1 = max((x00 * b1 - x01 * b0) / det, 0.0) * _SQRT_HALF_PI
     sigma = np.maximum(c0 + c1 * mu_pos, min_sigma)
-    z = np.sort((y - yhat) / sigma)
-    return c0, c1, z
+    z = (y - yhat) / sigma
+    return c0, c1, mu_pos, z
+
+
+def _select_bin_residual_pool(
+    bin_idx: int,
+    oos_bins: np.ndarray,
+    oos_z: np.ndarray,
+    fallback_bins: np.ndarray,
+    fallback_z: np.ndarray,
+    *,
+    n_bins: int,
+    min_count: int = _MIN_QUANTILE_BIN_RESIDUALS,
+) -> np.ndarray:
+    if len(oos_z) > 0:
+        for radius in range(n_bins):
+            pool = oos_z[np.abs(oos_bins - bin_idx) <= radius]
+            if len(pool) >= min_count:
+                return np.sort(pool)
+    if len(fallback_z) > 0:
+        for radius in range(n_bins):
+            pool = fallback_z[np.abs(fallback_bins - bin_idx) <= radius]
+            if len(pool) >= min_count or radius == n_bins - 1:
+                if len(oos_z) > 0:
+                    return np.sort(np.concatenate([pool, oos_z]))
+                return np.sort(pool)
+    return np.sort(oos_z) if len(oos_z) > 0 else np.sort(fallback_z)
 
 
 def _fit_vegas_team_skill_line(implied_total: np.ndarray, realized_skill: np.ndarray) -> tuple[float, float] | None:
@@ -934,9 +964,12 @@ def run_walk_forward_projection_model(
     pred_p_play_masked = np.zeros(n_p, dtype=np.float64) if metrics_out is not None else None
     pred_cond_masked = np.zeros(n_p, dtype=np.float64) if metrics_out is not None else None
     pred_pts_masked = np.zeros(n_p, dtype=np.float64) if metrics_out is not None else None
+    pred_p10 = np.zeros(n_p, dtype=np.float64)
+    pred_p25 = np.zeros(n_p, dtype=np.float64)
     pred_p50 = np.zeros(n_p, dtype=np.float64)
     pred_p75 = np.zeros(n_p, dtype=np.float64)
     pred_p90 = np.zeros(n_p, dtype=np.float64)
+    pred_p95 = np.zeros(n_p, dtype=np.float64)
     pred_sd = np.zeros(n_p, dtype=np.float64)
     p_as_of_dt = [None] * n_p
 
@@ -944,9 +977,12 @@ def run_walk_forward_projection_model(
     team_proj_skill = np.zeros(n_t, dtype=np.float64)
     team_rec_factor = np.ones(n_t, dtype=np.float64)
     pred_dst = np.zeros(n_t, dtype=np.float64)
+    pred_dst_p10 = np.zeros(n_t, dtype=np.float64)
+    pred_dst_p25 = np.zeros(n_t, dtype=np.float64)
     pred_dst_p50 = np.zeros(n_t, dtype=np.float64)
     pred_dst_p75 = np.zeros(n_t, dtype=np.float64)
     pred_dst_p90 = np.zeros(n_t, dtype=np.float64)
+    pred_dst_p95 = np.zeros(n_t, dtype=np.float64)
     pred_dst_sd = np.zeros(n_t, dtype=np.float64)
     t_as_of_dt = [None] * n_t
 
@@ -954,6 +990,10 @@ def run_walk_forward_projection_model(
     p_ko_list = pf_df["kickoff_utc"].to_list()
     build_as_of = (live_as_of_utc or utc_now()).replace(microsecond=0)
     last_w1: dict[str, np.ndarray] = {}
+    oos_pos_mr: dict[str, list[np.ndarray]] = {pos: [] for pos in _SKILL_POSITIONS}
+    oos_pos_z: dict[str, list[np.ndarray]] = {pos: [] for pos in _SKILL_POSITIONS}
+    oos_dst_hat: list[np.ndarray] = []
+    oos_dst_z: list[np.ndarray] = []
 
     for season, week in sw_pairs:
         t_idx = np.array(t_week_rows[(season, week)], dtype=np.int64)
@@ -973,7 +1013,7 @@ def run_walk_forward_projection_model(
         t_end = int(np.searchsorted(t_pl_ko, min_ko_sec, side="left"))
         vegas_line = _fit_vegas_team_skill_line(t_pl_imp[:t_end], t_pl_skill[:t_end])
 
-        pos_scale: dict[str, tuple[float, float, np.ndarray]] = {}
+        pos_scale: dict[str, tuple[float, float, np.ndarray, np.ndarray]] = {}
         week_pos_idx: dict[str, np.ndarray] = {}
 
         for pos in _SKILL_POSITIONS:
@@ -1048,8 +1088,8 @@ def run_walk_forward_projection_model(
                         np.where(prior_g8[te_idx] > 0, np.maximum(0.0, dk_l8[te_idx]), prior_mean),
                         0.0,
                     )
-                z_fallback = np.array([-1.0, -0.5, 0.0, 0.674, 1.282], dtype=np.float64)
-                pos_scale[pos] = (2.5, 0.35, z_fallback)
+                z_fallback = np.array([-1.282, -1.0, -0.5, 0.0, 0.674, 1.282, 1.645], dtype=np.float64)
+                pos_scale[pos] = (2.5, 0.35, np.zeros(len(z_fallback), dtype=np.float64), z_fallback)
             pred_cond[te_idx] = mu_te
 
         for ti in t_idx:
@@ -1085,21 +1125,56 @@ def run_walk_forward_projection_model(
                     factor_m = 1.0
                 pred_pts_masked[p_rows] = raw_m * factor_m
 
+        n_skill_bins = len(_SKILL_QUANTILE_BIN_EDGES) + 1
         for pos, te_idx in week_pos_idx.items():
-            c0, c1, z_sorted = pos_scale[pos]
+            c0, c1, fb_mu, fb_z = pos_scale[pos]
+            fb_bins = np.digitize(fb_mu, _SKILL_QUANTILE_BIN_EDGES)
+            oos_mr_arr = np.concatenate(oos_pos_mr[pos]) if oos_pos_mr[pos] else np.empty(0, dtype=np.float64)
+            oos_z_arr = np.concatenate(oos_pos_z[pos]) if oos_pos_z[pos] else np.empty(0, dtype=np.float64)
+            oos_bins = np.digitize(oos_mr_arr, _SKILL_QUANTILE_BIN_EDGES)
+
             ph = pred_p_play[te_idx]
             mr = pred_cond[te_idx] * pred_rec_factor[te_idx]
             sg = np.maximum(c0 + c1 * mr, 0.75)
             pred_sd[te_idx] = np.where(ph > 0.0, np.sqrt(ph * sg * sg + ph * (1.0 - ph) * mr * mr), 0.0)
-            for tau, out_arr in ((0.50, pred_p50), (0.75, pred_p75), (0.90, pred_p90)):
+            te_bins = np.digitize(mr, _SKILL_QUANTILE_BIN_EDGES)
+            bin_pools = {
+                int(b): _select_bin_residual_pool(int(b), oos_bins, oos_z_arr, fb_bins, fb_z, n_bins=n_skill_bins)
+                for b in np.unique(te_bins)
+            }
+            for tau, out_arr in (
+                (0.10, pred_p10),
+                (0.25, pred_p25),
+                (0.50, pred_p50),
+                (0.75, pred_p75),
+                (0.90, pred_p90),
+                (0.95, pred_p95),
+            ):
                 q_vals = np.zeros_like(ph)
                 active_q = ph > (1.0 - tau) + 1e-9
                 if np.any(active_q):
                     tc = np.clip(1.0 - (1.0 - tau) / ph[active_q], 1e-4, 1.0 - 1e-4)
-                    q_vals[active_q] = np.maximum(0.0, mr[active_q] + sg[active_q] * np.quantile(z_sorted, tc))
+                    active_bins = te_bins[active_q]
+                    q_active = np.zeros(int(active_q.sum()), dtype=np.float64)
+                    mr_active = mr[active_q]
+                    sg_active = sg[active_q]
+                    for b in np.unique(active_bins):
+                        bm = active_bins == b
+                        q_active[bm] = np.maximum(
+                            0.0, mr_active[bm] + sg_active[bm] * np.quantile(bin_pools[int(b)], tc[bm])
+                        )
+                    q_vals[active_q] = q_active
                 out_arr[te_idx] = q_vals
+            pred_p25[te_idx] = np.maximum(pred_p25[te_idx], pred_p10[te_idx])
+            pred_p50[te_idx] = np.maximum(pred_p50[te_idx], pred_p25[te_idx])
             pred_p75[te_idx] = np.maximum(pred_p75[te_idx], pred_p50[te_idx])
             pred_p90[te_idx] = np.maximum(pred_p90[te_idx], pred_p75[te_idx])
+            pred_p95[te_idx] = np.maximum(pred_p95[te_idx], pred_p90[te_idx])
+
+            played_snapped = p_played[te_idx] & (p_snapped[te_idx] > 0.5)
+            if np.any(played_snapped):
+                oos_pos_mr[pos].append(mr[played_snapped])
+                oos_pos_z[pos].append((p_y[te_idx][played_snapped] - mr[played_snapped]) / sg[played_snapped])
 
         if t_end >= _MIN_TRAIN_ROWS:
             d_means = _mean_from_cum(t_pl_cum_v, t_pl_cum_s, t_end)
@@ -1112,18 +1187,50 @@ def run_walk_forward_projection_model(
             wd, md, sd = _fit_ridge(Xd_tr, t_pl_y[:t_end], dst_l2, weights=t_w)
             dst_tr_hat = _predict_linear(Xd_tr, wd, md, sd)
             dst_te_hat = _predict_linear(Xd_te, wd, md, sd)
-            dc0, dc1, dz = _fit_scale_and_residuals(t_pl_y[:t_end], dst_tr_hat, min_sigma=1.0)
+            dc0, dc1, dfb_mu, dfb_z = _fit_scale_and_residuals(t_pl_y[:t_end], dst_tr_hat, min_sigma=1.0)
         else:
             dst_prior = float(t_pl_y[:t_end].mean()) if t_end > 0 else 6.5
             dst_te_hat = np.where(np.isnan(dst_l8[t_idx]), dst_prior, dst_l8[t_idx])
-            dc0, dc1, dz = 4.5, 0.0, np.array([-1.0, -0.5, 0.0, 0.674, 1.282], dtype=np.float64)
+            dfb_z = np.array([-1.282, -1.0, -0.5, 0.0, 0.674, 1.282, 1.645], dtype=np.float64)
+            dc0, dc1, dfb_mu = 4.5, 0.0, np.full(len(dfb_z), 6.5, dtype=np.float64)
 
         dsigma = np.maximum(dc0 + dc1 * np.maximum(dst_te_hat, 0.0), 1.0)
         pred_dst[t_idx] = dst_te_hat
         pred_dst_sd[t_idx] = dsigma
-        pred_dst_p50[t_idx] = dst_te_hat + dsigma * float(np.quantile(dz, 0.50))
-        pred_dst_p75[t_idx] = np.maximum(pred_dst_p50[t_idx], dst_te_hat + dsigma * float(np.quantile(dz, 0.75)))
-        pred_dst_p90[t_idx] = np.maximum(pred_dst_p75[t_idx], dst_te_hat + dsigma * float(np.quantile(dz, 0.90)))
+
+        n_dst_bins = len(_DST_QUANTILE_BIN_EDGES) + 1
+        dfb_bins = np.digitize(dfb_mu, _DST_QUANTILE_BIN_EDGES)
+        oos_dhat_arr = np.concatenate(oos_dst_hat) if oos_dst_hat else np.empty(0, dtype=np.float64)
+        oos_dz_arr = np.concatenate(oos_dst_z) if oos_dst_z else np.empty(0, dtype=np.float64)
+        oos_dbins = np.digitize(oos_dhat_arr, _DST_QUANTILE_BIN_EDGES)
+        dst_bins = np.digitize(dst_te_hat, _DST_QUANTILE_BIN_EDGES)
+        dst_pools = {
+            int(b): _select_bin_residual_pool(int(b), oos_dbins, oos_dz_arr, dfb_bins, dfb_z, n_bins=n_dst_bins)
+            for b in np.unique(dst_bins)
+        }
+        for tau, out_arr in (
+            (0.10, pred_dst_p10),
+            (0.25, pred_dst_p25),
+            (0.50, pred_dst_p50),
+            (0.75, pred_dst_p75),
+            (0.90, pred_dst_p90),
+            (0.95, pred_dst_p95),
+        ):
+            q_dst = np.empty(len(t_idx), dtype=np.float64)
+            for b, pool in dst_pools.items():
+                bm = dst_bins == b
+                q_dst[bm] = dst_te_hat[bm] + dsigma[bm] * float(np.quantile(pool, tau))
+            out_arr[t_idx] = q_dst
+        pred_dst_p25[t_idx] = np.maximum(pred_dst_p25[t_idx], pred_dst_p10[t_idx])
+        pred_dst_p50[t_idx] = np.maximum(pred_dst_p50[t_idx], pred_dst_p25[t_idx])
+        pred_dst_p75[t_idx] = np.maximum(pred_dst_p75[t_idx], pred_dst_p50[t_idx])
+        pred_dst_p90[t_idx] = np.maximum(pred_dst_p90[t_idx], pred_dst_p75[t_idx])
+        pred_dst_p95[t_idx] = np.maximum(pred_dst_p95[t_idx], pred_dst_p90[t_idx])
+
+        dst_played = t_played[t_idx]
+        if np.any(dst_played):
+            oos_dst_hat.append(dst_te_hat[dst_played])
+            oos_dst_z.append((t_y[t_idx][dst_played] - dst_te_hat[dst_played]) / dsigma[dst_played])
 
     t_out_idx = np.where(target_t_mask)[0]
     p_out_idx = np.where(target_p_mask)[0]
@@ -1161,9 +1268,12 @@ def run_walk_forward_projection_model(
                     ("projected_team_skill_draftkings_points", team_proj_skill),
                     ("projected_team_reconciliation_factor", team_rec_factor),
                     ("projected_draftkings_dst_points", pred_dst),
+                    ("projected_draftkings_dst_points_p10", pred_dst_p10),
+                    ("projected_draftkings_dst_points_p25", pred_dst_p25),
                     ("projected_draftkings_dst_points_p50", pred_dst_p50),
                     ("projected_draftkings_dst_points_p75", pred_dst_p75),
                     ("projected_draftkings_dst_points_p90", pred_dst_p90),
+                    ("projected_draftkings_dst_points_p95", pred_dst_p95),
                     ("projected_draftkings_dst_points_standard_deviation", pred_dst_sd),
                 )
             },
@@ -1210,9 +1320,12 @@ def run_walk_forward_projection_model(
                     ("projected_draftkings_offense_points_if_plays", pred_cond),
                     ("projected_team_reconciliation_factor", pred_rec_factor),
                     ("projected_draftkings_offense_points", pred_pts),
+                    ("projected_draftkings_offense_points_p10", pred_p10),
+                    ("projected_draftkings_offense_points_p25", pred_p25),
                     ("projected_draftkings_offense_points_p50", pred_p50),
                     ("projected_draftkings_offense_points_p75", pred_p75),
                     ("projected_draftkings_offense_points_p90", pred_p90),
+                    ("projected_draftkings_offense_points_p95", pred_p95),
                     ("projected_draftkings_offense_points_standard_deviation", pred_sd),
                 )
             },
@@ -1510,16 +1623,19 @@ def build_projection_validation_checks(
     def _range_preds(
         non_null: Sequence[str],
         non_neg: Sequence[str],
-        quantiles: tuple[str, str, str],
+        quantiles: tuple[str, str, str, str, str, str],
         extra: Sequence[str] = (),
     ) -> str:
-        q50, q75, q90 = quantiles
+        q10, q25, q50, q75, q90, q95 = quantiles
         preds = [
             *(f"{c} IS NULL" for c in non_null),
             "projection_as_of_utc >= kickoff_utc",
             *(f"{c} < 0.0" for c in non_neg),
+            f"{q25} < {q10} - 1e-9",
+            f"{q50} < {q25} - 1e-9",
             f"{q75} < {q50} - 1e-9",
             f"{q90} < {q75} - 1e-9",
+            f"{q95} < {q90} - 1e-9",
             f"projected_team_reconciliation_factor < {_RECONCILE_MIN_FACTOR} - 1e-9",
             f"projected_team_reconciliation_factor > {_RECONCILE_MAX_FACTOR} + 1e-9",
             *extra,
@@ -1538,9 +1654,12 @@ def build_projection_validation_checks(
             "projected_plays_offense_probability",
             "projected_draftkings_offense_points_if_plays",
             "projected_draftkings_offense_points",
+            "projected_draftkings_offense_points_p10",
+            "projected_draftkings_offense_points_p25",
             "projected_draftkings_offense_points_p50",
             "projected_draftkings_offense_points_p75",
             "projected_draftkings_offense_points_p90",
+            "projected_draftkings_offense_points_p95",
             "projected_draftkings_offense_points_standard_deviation",
             "projected_team_reconciliation_factor",
         ),
@@ -1548,13 +1667,18 @@ def build_projection_validation_checks(
             "projected_plays_offense_probability",
             "projected_draftkings_offense_points_if_plays",
             "projected_draftkings_offense_points",
+            "projected_draftkings_offense_points_p10",
+            "projected_draftkings_offense_points_p25",
             "projected_draftkings_offense_points_p50",
             "projected_draftkings_offense_points_standard_deviation",
         ),
         quantiles=(
+            "projected_draftkings_offense_points_p10",
+            "projected_draftkings_offense_points_p25",
             "projected_draftkings_offense_points_p50",
             "projected_draftkings_offense_points_p75",
             "projected_draftkings_offense_points_p90",
+            "projected_draftkings_offense_points_p95",
         ),
         extra=(
             "projected_plays_offense_probability > 1.0",
@@ -1571,9 +1695,12 @@ def build_projection_validation_checks(
             "kickoff_utc",
             "projected_team_skill_draftkings_points",
             "projected_draftkings_dst_points",
+            "projected_draftkings_dst_points_p10",
+            "projected_draftkings_dst_points_p25",
             "projected_draftkings_dst_points_p50",
             "projected_draftkings_dst_points_p75",
             "projected_draftkings_dst_points_p90",
+            "projected_draftkings_dst_points_p95",
             "projected_draftkings_dst_points_standard_deviation",
             "projected_team_reconciliation_factor",
         ),
@@ -1582,9 +1709,12 @@ def build_projection_validation_checks(
             "projected_draftkings_dst_points_standard_deviation",
         ),
         quantiles=(
+            "projected_draftkings_dst_points_p10",
+            "projected_draftkings_dst_points_p25",
             "projected_draftkings_dst_points_p50",
             "projected_draftkings_dst_points_p75",
             "projected_draftkings_dst_points_p90",
+            "projected_draftkings_dst_points_p95",
         ),
     )
 
@@ -1615,9 +1745,12 @@ def build_projection_validation_checks(
                       p.projected_plays_offense_probability IS DISTINCT FROM 0.0
                       OR p.projected_draftkings_offense_points_if_plays IS DISTINCT FROM 0.0
                       OR p.projected_draftkings_offense_points IS DISTINCT FROM 0.0
+                      OR p.projected_draftkings_offense_points_p10 IS DISTINCT FROM 0.0
+                      OR p.projected_draftkings_offense_points_p25 IS DISTINCT FROM 0.0
                       OR p.projected_draftkings_offense_points_p50 IS DISTINCT FROM 0.0
                       OR p.projected_draftkings_offense_points_p75 IS DISTINCT FROM 0.0
                       OR p.projected_draftkings_offense_points_p90 IS DISTINCT FROM 0.0
+                      OR p.projected_draftkings_offense_points_p95 IS DISTINCT FROM 0.0
                       OR p.projected_draftkings_offense_points_standard_deviation IS DISTINCT FROM 0.0
                   )
                 UNION ALL
@@ -1634,8 +1767,8 @@ def build_projection_validation_checks(
             severity="error",
             description=(
                 "Every projection float is finite, projection_as_of_utc < kickoff_utc, probabilities lie in [0, 1], "
-                "quantiles are monotonic (p50 <= p75 <= p90), standard deviations are >= 0, reconciliation factors lie "
-                "in [0.80, 1.25], and team skill sums match summed player projections within 1e-6"
+                "quantiles are monotonic (p10 <= p25 <= p50 <= p75 <= p90 <= p95), standard deviations are >= 0, "
+                "reconciliation factors lie in [0.80, 1.25], and team skill sums match summed player projections within 1e-6"
             ),
             query=f"""
                 SELECT table_name, column_name AS issue, CAST(bad_rows AS VARCHAR) AS detail
