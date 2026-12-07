@@ -610,6 +610,7 @@ def test_create_snapshot_refuses_active_locks_and_backups_without_mutating_backu
             shutil.rmtree(backup_dir)
 
 
+@pytest.mark.slow
 def test_builds_compaction_and_snapshot_preserve_sibling_staging_directories(
     full_medallion_lake: FullMedallionLake, tmp_path: Path
 ) -> None:

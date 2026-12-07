@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import itertools
 import shutil
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import polars as pl
 import pytest
-from conftest import CliResult, LeagueBuild
+from conftest import CliResult, LeagueBuild, checksums_of_files_under
 
 from nfl_lake.gold.projections.builder import (
     MODEL_ID,
@@ -30,6 +31,25 @@ from nfl_lake.gold.projections.comparison import (
 from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
 from nfl_lake.platform.store import LakeStore, compute_file_sha256, recover_interrupted_projections_publish
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
+
+
+@pytest.fixture(scope="module")
+def baseline_projections_lake(
+    league_build: LeagueBuild, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[LakeStore]:
+    root = tmp_path_factory.mktemp("baseline_projections")
+    lake = league_build.copy_to(root).lake
+    summary = build_projection_tables(lake)
+    assert summary.published and summary.report.passed
+    published = checksums_of_files_under(lake.root_dir)
+    yield lake
+    assert checksums_of_files_under(lake.root_dir) == published, "a test mutated baseline_projections_lake"
+
+
+def _copy_lake(source: LakeStore, dest_dir: Path) -> LakeStore:
+    dest_root = dest_dir / "lake"
+    shutil.copytree(source.root_dir, dest_root)
+    return LakeStore(dest_root)
 
 
 def _failed_check_names(error: ProjectionsBuildFailed) -> set[str]:
@@ -366,10 +386,9 @@ def test_global_future_feature_leakage_on_all_played_lake_fails_known_before_kic
 
 
 def test_projections_needs_rebuild_after_features_recovery_and_when_features_missing(
-    league_build: LeagueBuild, tmp_path: Path
+    baseline_projections_lake: LakeStore, tmp_path: Path
 ):
-    lake = league_build.copy_to(tmp_path).lake
-    build_projection_tables(lake)
+    lake = _copy_lake(baseline_projections_lake, tmp_path)
     _edit_features(
         lake, edit_team=lambda df: df.with_columns((pl.col("team_implied_total") + 0.0001).alias("team_implied_total"))
     )
@@ -434,6 +453,7 @@ def test_small_warmup_with_negative_mean_points_clamps_prior_nonnegative(league_
     assert float(pp["projected_draftkings_offense_points"].min()) >= 0.0
 
 
+@pytest.mark.slow
 def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
     league_build: LeagueBuild, tmp_path: Path, run_cli
 ):
@@ -594,11 +614,9 @@ def test_snapshot_regime_adapts_backup_qb_projections_without_lookahead(league_b
 
 
 def test_live_as_of_timestamp_injury_flag_masked_accuracy_and_missing_injury_warning(
-    league_build: LeagueBuild, tmp_path: Path, run_cli
+    league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path, run_cli
 ):
-    lake = league_build.copy_to(tmp_path).lake
-    summary = build_projection_tables(lake)
-    assert summary.published
+    lake = baseline_projections_lake
 
     quality = lake.load_projections_quality_report()
     assert quality is not None
@@ -677,10 +695,8 @@ def test_live_as_of_timestamp_injury_flag_masked_accuracy_and_missing_injury_war
     assert all(change.unchanged for change in rebuilt.changes)
 
 
-def test_published_quantiles_include_p10_p25_p95_and_monotonic(league_build: LeagueBuild, tmp_path: Path):
-    lake = league_build.copy_to(tmp_path).lake
-    summary = build_projection_tables(lake)
-    assert summary.published
+def test_published_quantiles_include_p10_p25_p95_and_monotonic(baseline_projections_lake: LakeStore):
+    lake = baseline_projections_lake
     pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
     tp = pl.read_parquet(lake.projections_dir / "team_game_projections.parquet")
     p_cols = [f"projected_draftkings_offense_points_p{q}" for q in (10, 25, 50, 75, 90, 95)]
@@ -696,11 +712,9 @@ def test_published_quantiles_include_p10_p25_p95_and_monotonic(league_build: Lea
 
 
 def test_position_aware_vegas_reconciliation_damps_qb_and_keeps_product_identity(
-    league_build: LeagueBuild, tmp_path: Path
+    baseline_projections_lake: LakeStore,
 ):
-    lake = league_build.copy_to(tmp_path).lake
-    summary = build_projection_tables(lake)
-    assert summary.published
+    lake = baseline_projections_lake
     pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
     tp = pl.read_parquet(lake.projections_dir / "team_game_projections.parquet")
     joined = pp.join(
@@ -810,12 +824,9 @@ def test_pregame_roster_inactives_and_activations_respect_main_lock(league_build
 
 
 def test_upgraded_publish_gates_are_warn_only_and_flag_bucket_mis_calibration(
-    league_build: LeagueBuild, tmp_path: Path
+    league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path
 ):
-    lake = league_build.copy_to(tmp_path).lake
-    summary = build_projection_tables(lake)
-    assert summary.published
-    quality = lake.load_projections_quality_report()
+    quality = baseline_projections_lake.load_projections_quality_report()
     assert quality is not None
     checks = {c.name: c for c in quality.checks}
     assert checks["projections_walk_forward_upgraded_gate"].severity == "warn"
@@ -845,10 +856,8 @@ def test_upgraded_publish_gates_are_warn_only_and_flag_bucket_mis_calibration(
     )
 
 
-def test_vendor_head_to_head_comparison_report_and_cli(league_build: LeagueBuild, tmp_path: Path, run_cli):
-    lake = league_build.copy_to(tmp_path).lake
-    summary = build_projection_tables(lake)
-    assert summary.published
+def test_vendor_head_to_head_comparison_report_and_cli(baseline_projections_lake: LakeStore, tmp_path: Path, run_cli):
+    lake = _copy_lake(baseline_projections_lake, tmp_path)
 
     pp = pl.read_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
     tp = pl.read_parquet(lake.gold_projections_dir / "team_game_projections.parquet")

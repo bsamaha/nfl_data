@@ -24,11 +24,14 @@ from nfl_lake.bronze.batch.contract import ContractError, apply_clean_contract, 
 from nfl_lake.cli import parse_season_filter
 from nfl_lake.platform.store import (
     hash_features_code,
+    hash_gold_market_signals_code,
     hash_projections_code,
+    hash_silver_markets_code,
     hash_silver_nfl_code,
     validate_snapshot_id,
 )
 from nfl_lake.platform.vocabulary import VocabularyContract, analyze_schema_tokens, audit_schemas
+from nfl_lake.silver.dfs.state import hash_silver_dfs_code
 from nfl_lake.silver.nfl.checks import DataCheck, run_checks
 
 KEY_COLUMNS = ["player_id", "game_id"]
@@ -294,12 +297,12 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
     package_copy = tmp_path / "nfl_lake"
     shutil.copytree(package_dir, package_copy, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(package_dir.parent / "catalog", tmp_path / "catalog")
-    silver_platform_files = {
+    shared_platform_files = {
         "nfl_lake/platform/sql.py",
         "nfl_lake/platform/store.py",
         "nfl_lake/platform/changes.py",
-        "nfl_lake/platform/draftkings.py",
     }
+    silver_platform_files = shared_platform_files | {"nfl_lake/platform/draftkings.py"}
     for edited_file in sorted([*package_copy.rglob("*.py"), *(tmp_path / "catalog").glob("*.yml")]):
         original = edited_file.read_bytes()
         edited_file.write_bytes(original + b"\n# edited\n")
@@ -308,9 +311,17 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
         is_features_py = is_silver_py or rel.startswith("nfl_lake/gold/features/")
         is_projections_py = is_features_py or rel.startswith("nfl_lake/gold/projections/")
         changes_silver = is_silver_py or rel == "catalog/draftkings.yml"
+        is_silver_markets_py = rel.startswith("nfl_lake/silver/markets/") or rel in shared_platform_files
+        is_gold_market_signals_py = is_silver_markets_py or rel.startswith("nfl_lake/gold/market_signals/")
+        is_silver_dfs_py = rel.startswith("nfl_lake/silver/dfs/") or rel in shared_platform_files
         assert (hash_silver_nfl_code(package_copy) != hash_silver_nfl_code()) == changes_silver, rel
         assert (hash_features_code(package_copy) != hash_features_code()) == is_features_py, rel
         assert (hash_projections_code(package_copy) != hash_projections_code()) == is_projections_py, rel
+        assert (hash_silver_markets_code(package_copy) != hash_silver_markets_code()) == is_silver_markets_py, rel
+        assert (
+            hash_gold_market_signals_code(package_copy) != hash_gold_market_signals_code()
+        ) == is_gold_market_signals_py, rel
+        assert (hash_silver_dfs_code(package_copy) != hash_silver_dfs_code()) == is_silver_dfs_py, rel
         edited_file.write_bytes(original)
 
     extra_stream = package_copy / "bronze" / "streams" / "extra_stream_probe.py"
@@ -318,7 +329,20 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
     assert hash_silver_nfl_code(package_copy) == hash_silver_nfl_code()
     assert hash_features_code(package_copy) == hash_features_code()
     assert hash_projections_code(package_copy) == hash_projections_code()
+    assert hash_silver_markets_code(package_copy) == hash_silver_markets_code()
+    assert hash_gold_market_signals_code(package_copy) == hash_gold_market_signals_code()
+    assert hash_silver_dfs_code(package_copy) == hash_silver_dfs_code()
     extra_stream.unlink()
+
+    extra_dfs = package_copy / "silver" / "dfs" / "extra_dfs_probe.py"
+    extra_dfs.write_text("VALUE = 1\n", encoding="utf-8")
+    assert hash_silver_dfs_code(package_copy) != hash_silver_dfs_code()
+    assert hash_silver_nfl_code(package_copy) == hash_silver_nfl_code()
+    assert hash_features_code(package_copy) == hash_features_code()
+    assert hash_projections_code(package_copy) == hash_projections_code()
+    assert hash_silver_markets_code(package_copy) == hash_silver_markets_code()
+    assert hash_gold_market_signals_code(package_copy) == hash_gold_market_signals_code()
+    extra_dfs.unlink()
 
     modules_importing_features = {
         module.relative_to(package_dir).as_posix()
