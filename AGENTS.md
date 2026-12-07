@@ -5,13 +5,13 @@ An NFL-only Bronze / Silver / Gold Medallion data lake (`nflverse`, `ffopportuni
 ## Before you change anything
 
 - Two agents work on this repo. Run `git status -sb` first. If the tree holds changes you did not make, or the branch is not the one you expect, stop and tell the user. Do not switch branches, stash, or reset in a checkout that holds another agent's work.
-- Each agent works only in its own folder:
-  - Gemini works in the worktree `nfl_data-gemini`, next to the main checkout.
-  - Claude sessions work in worktrees under `.claude/worktrees/`.
-  - The main checkout `nfl_data` stays on `master` for merges only (the commit hook blocks direct commits on `master`).
-  - A worktree needs its own `uv sync`. Its `data/` is empty, so set `NFL_LAKE_ROOT` to the main checkout's `data` folder to read the real lake.
-- All folders share one git history; your folder's files do not change when `master` does. Start each task on `gemini/<task>` or `claude/<task>` from the latest `master`, and run `git merge master` before continuing if `master` moved. Merge `master` before running `nfl_lake` against the real lake so state-file formats match.
-- No PRs: once a worktree branch passes formatting, lint, full `pytest`, vocabulary checks, and real-lake checks (when data or build code changed), merge directly into `master` in the main checkout without waiting for approval and delete the merged branch. Coordinate any `silver/nfl` or `gold/{features,projections}` path changes with `dfs_engine`. Pushing to a remote still needs the user's go-ahead.
+- Agents work in ephemeral on-demand worktrees under `.claude/worktrees/<task>`:
+  - Create a worktree branched off the latest `master` (`gemini/<task>` or `claude/<task>`), never committing directly in `nfl_data` or `nfl_data-prod`.
+  - The main checkout `nfl_data` stays on `master` for merges only (the commit hook blocks direct commits on `master`), and `nfl_data-prod` stays pinned for Windows Task Scheduler jobs (`scripts/install_tasks.ps1`).
+  - A worktree needs its own `uv sync`. Its `data/` is empty, so set `NFL_LAKE_ROOT` to the main checkout's `data` folder when reading the real lake.
+  - **Never** run bare `git worktree prune` inside sandboxed environments where `nfl_data-prod` is outside workspace ACL (git cannot read `nfl_data-prod` and treats it as `prunable`, deleting its worktree registration).
+- All worktrees share one git history; your folder's files do not change when `master` does. Start each task on `gemini/<task>` or `claude/<task>` from the latest `master`, and run `git merge master` before continuing if `master` moved. Merge `master` before running `nfl_lake` against the real lake so state-file formats match.
+- No PRs: once a worktree branch passes formatting, lint, full `pytest`, vocabulary checks, and real-lake checks (when data or build code changed), merge directly into `master` in the main checkout without waiting for approval, delete the merged branch, and remove the ephemeral worktree (`git worktree remove`). Coordinate any `silver/nfl` or `gold/{features,projections}` path changes with `dfs_engine`. Pushing to a remote still needs the user's go-ahead.
 - Commit your own work before stopping or handing off, with a `Checked:` line naming what you ran and a `Co-Authored-By:` trailer naming the agent and model. Commit another agent's uncommitted work unchanged in a separate commit first if needed.
 
 ## Medallion layout & architecture
