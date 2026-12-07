@@ -28,7 +28,7 @@ from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.cli import main
 from nfl_lake.gold.features.builder import build_feature_tables
 from nfl_lake.platform.store import LakeStore, compute_file_sha256
-from nfl_lake.silver.nfl.core import BuildSummary, build_core_tables
+from nfl_lake.silver.nfl.core import BuildSummary, build_silver_nfl_tables
 
 settings.register_profile("nfl_lake", deadline=None)
 settings.load_profile("nfl_lake")
@@ -149,7 +149,7 @@ def league_build(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LeagueBui
     catalog_path.write_text(yaml.safe_dump(catalog_spec, sort_keys=False), encoding="utf-8")
     lake = LakeStore(root / "lake")
     run_update(load_catalog(catalog_path), LocalFolderSource(upstream_dir), lake)
-    build = LeagueBuild(lake, upstream_dir, catalog_path, build_core_tables(lake), build_feature_tables(lake))
+    build = LeagueBuild(lake, upstream_dir, catalog_path, build_silver_nfl_tables(lake), build_feature_tables(lake))
     published = checksums_of_files_under(root)
     yield build
     assert checksums_of_files_under(root) == published, "a test wrote to the league every test shares"

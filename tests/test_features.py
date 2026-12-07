@@ -45,7 +45,7 @@ from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_q
 from nfl_lake.platform.store import LakeStore, compute_file_sha256, list_snapshots
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
 from nfl_lake.silver.nfl.checks import CheckOutcome
-from nfl_lake.silver.nfl.core import BuildSummary, build_core_tables
+from nfl_lake.silver.nfl.core import BuildSummary, build_silver_nfl_tables
 
 
 def _lit_cols(mapping: dict[str, object], *, dtype: pl.DataType | None = None) -> list[pl.Expr]:
@@ -685,7 +685,7 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
         ),
     )
 
-    assert build_core_tables(lake).published
+    assert build_silver_nfl_tables(lake).published
 
 
 @pytest.fixture(scope="module")
@@ -932,7 +932,7 @@ def _run_broken_team_build(league_build: LeagueBuild, tmp_path: Path, mutate) ->
 
 
 def _rebuild_multiweek(multiweek_lake: LakeStore) -> tuple[pl.DataFrame, pl.DataFrame]:
-    assert build_core_tables(multiweek_lake).published
+    assert build_silver_nfl_tables(multiweek_lake).published
     assert build_feature_tables(multiweek_lake).published
     return read_features(multiweek_lake, "team_game_features"), read_features(multiweek_lake, "player_game_features")
 
@@ -1841,7 +1841,7 @@ def ingested_builds(tmp_path_factory: pytest.TempPathFactory, multiweek_build: L
 
     before_features = IngestedLake(LakeStore(root / "before_features"), root / "upstream", catalog_path)
     run_update(load_catalog(catalog_path), LocalFolderSource(before_features.upstream_dir), before_features.lake)
-    assert build_core_tables(before_features.lake).published
+    assert build_silver_nfl_tables(before_features.lake).published
     with_features = IngestedLake(LakeStore(root / "with_features"), before_features.upstream_dir, catalog_path)
     shutil.copytree(before_features.lake.root_dir, with_features.lake.root_dir)
     assert build_feature_tables(with_features.lake).published

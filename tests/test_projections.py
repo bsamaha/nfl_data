@@ -1001,3 +1001,48 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
         (pl.col("game_id") == second_target["game_id"]) & (pl.col("gsis_id") == second_target["gsis_id"])
     ).row(0, named=True)
     assert row_second["projected_draftkings_offense_points"] == 0.0
+
+
+def test_nonfinite_float_in_team_or_player_projections_fails_check(league_build: LeagueBuild, tmp_path: Path):
+    for table_file, column, bad_value, expected_table in (
+        ("team_game_projections.parquet", "projected_draftkings_dst_points", float("nan"), "team_game_projections"),
+        (
+            "player_game_projections.parquet",
+            "projected_draftkings_offense_points",
+            float("inf"),
+            "player_game_projections",
+        ),
+    ):
+        case_lake = league_build.copy_to(tmp_path / expected_table).lake
+
+        def runner(
+            features_dir: Path,
+            staged_dir: Path,
+            projection_run_id: str,
+            model_id: str,
+            *,
+            _table_file: str = table_file,
+            _column: str = column,
+            _bad_value: float = bad_value,
+        ) -> dict[str, int]:
+            counts = run_walk_forward_projection_model(features_dir, staged_dir, projection_run_id, model_id)
+            target_path = staged_dir / _table_file
+            pl.read_parquet(target_path).with_row_index("row_idx").with_columns(
+                pl.when(pl.col("row_idx") == 0)
+                .then(pl.lit(_bad_value, dtype=pl.Float64))
+                .otherwise(pl.col(_column))
+                .alias(_column)
+            ).drop("row_idx").write_parquet(target_path)
+            return counts
+
+        with pytest.raises(ProjectionsBuildFailed) as exc_info:
+            build_projection_tables(case_lake, model_runner=runner)
+        assert not case_lake.projections_dir.exists()
+        assert exc_info.value.report is not None
+        range_outcomes = [
+            outcome
+            for outcome in exc_info.value.report.errors
+            if outcome.name == "projections_no_nonfinite_floats_and_valid_ranges"
+        ]
+        assert len(range_outcomes) == 1
+        assert (expected_table, column, "1") in range_outcomes[0].sample_rows

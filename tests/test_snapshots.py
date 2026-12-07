@@ -27,7 +27,7 @@ from nfl_lake.platform.store import (
     validate_snapshot_id,
     verify_snapshot,
 )
-from nfl_lake.silver.nfl.core import build_core_tables
+from nfl_lake.silver.nfl.core import build_silver_nfl_tables
 
 
 def mutate_upstream_mirror(upstream_dir: Path) -> None:
@@ -69,7 +69,7 @@ def mirror_build(tmp_path_factory: pytest.TempPathFactory) -> IngestedLake:
     build = IngestedLake(LakeStore(root / "lake"), root / "upstream", root / "datasets.yml")
     build_upstream_mirror(build.upstream_dir, build.catalog_path)
     run_update(load_catalog(build.catalog_path), LocalFolderSource(build.upstream_dir), build.lake)
-    assert build_core_tables(build.lake).published
+    assert build_silver_nfl_tables(build.lake).published
     return build
 
 

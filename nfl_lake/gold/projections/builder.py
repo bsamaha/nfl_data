@@ -1350,11 +1350,21 @@ def _hash_features_inputs(lake: LakeStore) -> dict[str, str]:
 
 def _nonfinite_float_sql(table_name: str, parquet_path: str, column_types: dict[str, str]) -> str:
     float_cols = [col for col, dtype in column_types.items() if dtype in ("FLOAT", "DOUBLE")]
-    checks = [
-        f"SELECT '{table_name}' AS table_name, '{col}' AS column_name, count_if(NOT isfinite({quote_name(col)})) AS bad_rows FROM read_parquet('{parquet_path}')"
-        for col in float_cols
-    ]
-    return " UNION ALL ".join(checks)
+    if not float_cols:
+        return (
+            f"SELECT '{table_name}' AS table_name, CAST(NULL AS VARCHAR) AS column_name, "
+            "CAST(0 AS BIGINT) AS bad_rows WHERE false"
+        )
+    col_literals = ", ".join(f"'{col}'" for col in float_cols)
+    count_exprs = ", ".join(f"count_if(NOT isfinite({quote_name(col)}))" for col in float_cols)
+    return f"""
+        SELECT '{table_name}' AS table_name,
+               unnest([{col_literals}]) AS column_name,
+               unnest(bad_counts) AS bad_rows
+        FROM (
+            SELECT [{count_exprs}] AS bad_counts
+            FROM read_parquet('{parquet_path}')
+        )"""
 
 
 def _chosen_cut_weeks(tf: pl.DataFrame) -> list[tuple[int, int]]:

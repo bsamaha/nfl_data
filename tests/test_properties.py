@@ -23,7 +23,6 @@ import nfl_lake
 from nfl_lake.bronze.batch.contract import ContractError, apply_clean_contract, count_key_violations
 from nfl_lake.cli import parse_season_filter
 from nfl_lake.platform.store import (
-    hash_core_code,
     hash_features_code,
     hash_projections_code,
     hash_silver_nfl_code,
@@ -309,7 +308,6 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
         is_features_py = is_silver_py or rel.startswith("nfl_lake/gold/features/")
         is_projections_py = is_features_py or rel.startswith("nfl_lake/gold/projections/")
         changes_silver = is_silver_py or rel == "catalog/draftkings.yml"
-        assert hash_core_code(package_copy) == hash_silver_nfl_code(package_copy)
         assert (hash_silver_nfl_code(package_copy) != hash_silver_nfl_code()) == changes_silver, rel
         assert (hash_features_code(package_copy) != hash_features_code()) == is_features_py, rel
         assert (hash_projections_code(package_copy) != hash_projections_code()) == is_projections_py, rel

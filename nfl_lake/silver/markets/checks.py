@@ -372,14 +372,26 @@ def find_market_layer_damage(
         return f"{backup_dir.name}/ left by an interrupted publish"
     output_dir, state = spec.output_dir(lake), spec.load_state_fn(lake)
     if state is None:
-        if output_dir.exists() and any(output_dir.glob("*.parquet")):
+        if output_dir.exists() and any(output_dir.rglob("*.parquet")):
             return f"{spec.layer_name}/ has parquet files without {spec.state_file}"
         return None
+    expected_files = {lake.relative_posix_path(output_dir / f"{name}.parquet") for name in spec.table_names}
+    recorded_files: set[str] = set()
     for name in spec.table_names:
-        if name not in state.tables:
+        if (record := state.tables.get(name)) is None or not record.files:
             return f"{spec.state_file} is missing {name}"
         if not (output_dir / f"{name}.parquet").is_file():
             return f"{spec.layer_name}/{name}.parquet is missing"
+        for rel in record.files:
+            if not (lake.root_dir / rel).is_file():
+                return f"{rel} is missing"
+        recorded_files.update(record.files)
+    if recorded_files != expected_files:
+        return f"{spec.state_file} files do not match expected {spec.layer_name} tables"
+    if output_dir.exists():
+        for pq in sorted(output_dir.rglob("*.parquet")):
+            if (rel := lake.relative_posix_path(pq)) not in expected_files:
+                return f"untracked file {rel}"
     return None
 
 
@@ -409,19 +421,21 @@ def market_layer_needs_rebuild(
 def verify_market_layer_tables(
     lake: LakeStore, spec: MarketLayerSpec[Any], *, deep: bool = False, snapshot: bool = False
 ) -> tuple[int, list[str]]:
-    """Verify published market layer Parquet files and DuckDB checks against state."""
+    """Verify published market layer Parquet files, row counts, and DuckDB checks against state."""
     output_dir, state = spec.output_dir(lake), spec.load_state_fn(lake)
     if state is None:
-        if not snapshot and output_dir.exists() and any(output_dir.glob("*.parquet")):
+        if not snapshot and output_dir.exists() and any(output_dir.rglob("*.parquet")):
             return 0, [f"{spec.layer_name}/ has parquet files without {spec.state_file}"]
         return 0, []
 
     errors: list[str] = []
     checked_count = 0
+    recorded_files: set[str] = set()
     for name in spec.table_names:
-        if (record := state.tables.get(name)) is None:
-            errors.append(f"{spec.layer_name}: missing state record for {name}")
+        if (record := state.tables.get(name)) is None or not record.files:
+            errors.append(f"{spec.layer_name}: missing or empty state record for {name}")
             continue
+        recorded_files.update(record.files)
         for rel_path, expected_sha in record.files.items():
             if not (target := lake.root_dir / rel_path).is_file():
                 errors.append(f"{spec.layer_name}: missing file {rel_path}")
@@ -429,13 +443,32 @@ def verify_market_layer_tables(
             checked_count += 1
             if deep and compute_file_sha256(target) != expected_sha:
                 errors.append(f"{spec.layer_name}: sha256 mismatch for {rel_path}")
+    if output_dir.exists():
+        for pq in sorted(output_dir.rglob("*.parquet")):
+            if (rel := lake.relative_posix_path(pq)) not in recorded_files:
+                errors.append(f"{rel}: untracked file on disk; run {spec.build_command} to clean up")
 
     if not errors:
         con = open_utc_duckdb()
         try:
-            _register_layer_views(con, spec, output_dir)
-            report = run_checks(con, spec.checks_fn())
-            errors.extend(f"{spec.layer_name} check {e.name} failed ({e.failure_count} rows)" for e in report.errors)
+            for name in spec.table_names:
+                recorded_rows = state.tables[name].rows
+                pq = sql_path(output_dir / f"{name}.parquet")
+                try:
+                    actual_rows = int(con.execute(f"SELECT count(*) FROM read_parquet('{pq}')").fetchall()[0][0])
+                except duckdb.Error as error:
+                    errors.append(f"{spec.layer_name}/{name}: cannot be read ({error}); run {spec.build_command}")
+                    continue
+                if actual_rows != recorded_rows:
+                    errors.append(
+                        f"{spec.layer_name}/{name}: has {actual_rows} rows, recorded {recorded_rows}; run {spec.build_command}"
+                    )
+            if not errors:
+                _register_layer_views(con, spec, output_dir)
+                report = run_checks(con, spec.checks_fn())
+                errors.extend(
+                    f"{spec.layer_name} check {e.name} failed ({e.failure_count} rows)" for e in report.errors
+                )
         finally:
             con.close()
     return checked_count, errors

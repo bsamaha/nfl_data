@@ -8,12 +8,12 @@ from conftest import GAME_1, GAME_2, populate_valid_clean_lake
 
 from nfl_lake.platform.store import LakeStore
 from nfl_lake.silver.nfl.checks import CheckOutcome, build_core_validation_checks, run_checks
-from nfl_lake.silver.nfl.core import CORE_TABLE_KEYS, build_core_tables
+from nfl_lake.silver.nfl.core import CORE_TABLE_KEYS, build_silver_nfl_tables
 
 
 def _build_baseline_lake(lake: LakeStore) -> None:
     populate_valid_clean_lake(lake, include_passing_epa=True)
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
 
 def _run_core_checks(lake: LakeStore) -> dict[str, CheckOutcome]:

@@ -36,7 +36,7 @@ from nfl_lake.platform.changes import TableChange, format_table_change
 from nfl_lake.platform.store import (
     LakeLocked,
     LakeStore,
-    hash_core_code,
+    hash_silver_nfl_code,
     recover_interrupted_core_publish,
 )
 from nfl_lake.silver.nfl.checks import build_core_validation_checks, run_checks
@@ -47,10 +47,10 @@ from nfl_lake.silver.nfl.core import (
     BuildSummary,
     CoreBuildDeferred,
     CoreBuildFailed,
-    build_core_tables,
-    core_needs_rebuild,
+    build_silver_nfl_tables,
     core_was_built_by_this_code,
-    verify_core_tables,
+    silver_nfl_needs_rebuild,
+    verify_silver_nfl_tables,
 )
 
 
@@ -64,7 +64,7 @@ class BaselineBuild:
 def baseline_build(tmp_path_factory: pytest.TempPathFactory) -> BaselineBuild:
     lake = LakeStore(tmp_path_factory.mktemp("baseline") / "lake")
     populate_valid_clean_lake(lake)
-    return BaselineBuild(lake.root_dir, build_core_tables(lake))
+    return BaselineBuild(lake.root_dir, build_silver_nfl_tables(lake))
 
 
 @pytest.fixture
@@ -332,7 +332,7 @@ def test_build_core_publishes_every_table_and_normalizes_sources(lake: LakeStore
         (22, "BUF", "QB", 1, GAME_2),
         (22, "LA", "QB", 1, GAME_2),
     ]
-    assert verify_core_tables(lake, deep=True) == (9, [])
+    assert verify_silver_nfl_tables(lake, deep=True) == (9, [])
 
 
 def test_dry_run_reports_what_a_build_would_change_and_publishes_nothing(lake: LakeStore, run_cli):
@@ -340,12 +340,12 @@ def test_dry_run_reports_what_a_build_would_change_and_publishes_nothing(lake: L
     assert run_cli(lake.root_dir, "silver", "build", "nfl", "--dry-run").exit_code == 0
     assert not lake.core_dir.exists() and lake.load_core_state() is None and not list(lake.staging_dir.iterdir())
 
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     published = _hash_core_files(lake)
     rewrite_clean(lake, "schedules", "games.parquet", pl.lit("Renamed Stadium").alias("stadium"))
     _add_unplayed_game(lake, "2025_23_LAR_BUF")
 
-    summary = build_core_tables(lake, dry_run=True)
+    summary = build_silver_nfl_tables(lake, dry_run=True)
     assert summary.changes is not None
     changes = {c.table_name: c for c in summary.changes}
     game_change = changes.pop("game")
@@ -364,13 +364,13 @@ def test_dry_run_reports_a_column_that_one_season_of_play_gains(lake: LakeStore)
         "play_by_play_2024.parquet",
         pl.read_parquet(lake.clean_file_path("pbp", "play_by_play_2025.parquet")).clear(),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     rewrite_clean(lake, "pbp", "play_by_play_2024.parquet", pl.lit(1).alias("new_upstream_column"))
 
-    summary = build_core_tables(lake, dry_run=True)
+    summary = build_silver_nfl_tables(lake, dry_run=True)
     assert summary.changes is not None
     assert next(c for c in summary.changes if c.table_name == "play").added_columns == ["new_upstream_column"]
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     report = lake.load_quality_report()
     assert report is not None and "play" in report.table_profiles
 
@@ -380,7 +380,7 @@ def test_dry_run_column_type_float_epsilon_and_unreadable_table(lake: LakeStore)
     games_path = lake.clean_file_path("schedules", "games.parquet")
     original_games = games_path.read_bytes()
     rewrite_clean(lake, "schedules", "games.parquet", pl.col("spread_line").cast(pl.Float32))
-    summary = build_core_tables(lake, dry_run=True)
+    summary = build_silver_nfl_tables(lake, dry_run=True)
     assert summary.changes is not None
     game_change = next(c for c in summary.changes if c.table_name == "game")
     assert game_change.retyped_columns and game_change.changed_rows == 0
@@ -392,7 +392,7 @@ def test_dry_run_column_type_float_epsilon_and_unreadable_table(lake: LakeStore)
         pl.col("spread_line") * (1 + 1e-15),
         pl.when(pl.col("game_id") == GAME_1).then(None).otherwise(pl.col("total_line") + 0.5).alias("total_line"),
     )
-    summary = build_core_tables(lake, dry_run=True)
+    summary = build_silver_nfl_tables(lake, dry_run=True)
     assert summary.changes is not None
     game_change = next(c for c in summary.changes if c.table_name == "game")
     assert game_change.changed_rows == 2
@@ -401,7 +401,7 @@ def test_dry_run_column_type_float_epsilon_and_unreadable_table(lake: LakeStore)
     games_path.write_bytes(original_games)
     (lake.core_dir / "player.parquet").write_bytes(b"not a parquet file")
     rewrite_clean(lake, "schedules", "games.parquet", pl.lit("Renamed Stadium").alias("stadium"))
-    summary = build_core_tables(lake, dry_run=True)
+    summary = build_silver_nfl_tables(lake, dry_run=True)
     assert summary.changes is not None
     changes = {c.table_name: c for c in summary.changes}
     assert changes["player"].not_compared and changes["game"].changed_columns == {"stadium": 2}
@@ -420,7 +420,7 @@ def test_a_share_upstream_could_not_compute_is_empty_in_player_game(lake: LakeSt
         .otherwise(0.25)
         .alias("target_share"),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
     shares = dict(zip(pg["gsis_id"], pg["target_share"], strict=True))
     assert (shares["00-LVQB"], shares["00-LVRB"], shares["00-LVWR"]) == (None, None, 0.25)
@@ -456,7 +456,7 @@ def test_player_game_carries_expected_fantasy_points_where_ffverse_has_the_playe
             }
         ),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
     ep = dict(zip(pg["gsis_id"], pg["expected_total_fantasy_points"], strict=True))
     er = dict(zip(pg["gsis_id"], pg["expected_receptions"], strict=True))
@@ -498,7 +498,7 @@ def test_text_trimming_weather_backfill_abroad_stadium_and_injury_spelling(lake:
         .otherwise(pl.lit("Right Shoulder"))
         .alias("report_primary_injury"),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     games = pl.read_parquet(lake.core_dir / "game.parquet").sort("game_id")
     assert games.filter(pl.col("game_id").is_in([GAME_1, GAME_2]))["surface"].to_list() == ["grass", None]
@@ -529,7 +529,7 @@ def test_personnel_counts_and_run_play_gating(lake: LakeStore):
         offense_personnel="1 C, 2 G, 1 QB, 1 RB, 2 T, 1 TE, 3 WR",
         defense_personnel="2 DE, 2 DT, 1 MLB, 1 OLB, 3 CB, 1 FS, 1 SS",
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     plays = pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet")
     personnel = plays.filter(pl.col("offense_personnel").is_not_null()).sort("play_id")
@@ -554,7 +554,7 @@ def test_a_pfr_id_given_to_a_namesake_reaches_the_player_on_that_weeks_roster(la
         pl.lit("00-KCOL1").alias("gsis_id"), pl.lit("KCOl01").alias("pfr_id"), pl.lit("OL").alias("position")
     )
     _append_clean_rows(lake, "weekly_rosters", "roster_weekly_2025.parquet", lineman_on_roster)
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
     assert pg.filter(pl.col("gsis_id") == "00-KCOL1")["offense_snaps"].to_list() == [60]
     assert pg.filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
@@ -563,7 +563,7 @@ def test_a_pfr_id_given_to_a_namesake_reaches_the_player_on_that_weeks_roster(la
 def test_a_pfr_id_that_only_a_retired_namesake_holds_puts_no_snaps_on_him(lake: LakeStore):
     populate_valid_clean_lake(lake)
     _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2002)
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     assert pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
 
 
@@ -571,7 +571,7 @@ def test_snaps_refused_for_a_namesake_reach_the_player_of_that_name_with_a_stat_
     populate_valid_clean_lake(lake)
     _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2002)
     _give_the_lineman_an_empty_stat_line_and_his_name_in_snap_counts(lake, 2025, GAME_1)
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
     assert pg.filter(pl.col("gsis_id") == "00-KCOL1").select("has_stat_line", "offense_snaps").rows() == [(True, 60)]
     assert pg.filter(pl.col("gsis_id") == "00-NAMESAKE").is_empty()
@@ -583,7 +583,7 @@ def test_snaps_under_a_namesakes_pfr_id_before_2016_reach_the_player_of_that_nam
     _play_the_game_again_a_week_later(lake, "2015_01_KC_OAK", "2015_02_KC_OAK")
     _give_a_linemans_pfr_id_to_a_namesake(lake, career_year=2015)
     _give_the_lineman_an_empty_stat_line_and_his_name_in_snap_counts(lake, 2015, "2015_01_KC_OAK")
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
     assert pg.filter(pl.col("gsis_id") == "00-KCOL1").sort("game_id").select(
         "game_id", "has_stat_line", "offense_snaps"
@@ -606,7 +606,7 @@ def test_a_later_game_leaves_the_player_game_rows_of_an_earlier_game_unchanged(l
         .otherwise(pl.col("pfr_id"))
         .alias("pfr_id"),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     first_game_rows = (
         pl.read_parquet(lake.core_dir / "player_game.parquet")
         .filter(pl.col("game_id") == "2015_01_KC_OAK")
@@ -615,7 +615,7 @@ def test_a_later_game_leaves_the_player_game_rows_of_an_earlier_game_unchanged(l
 
     _play_the_game_again_a_week_later(lake, "2015_01_KC_OAK", "2015_02_KC_OAK")
     _give_the_lineman_an_empty_stat_line_and_his_name_in_snap_counts(lake, 2015, "2015_02_KC_OAK")
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
     assert pg.filter(pl.col("game_id") == "2015_01_KC_OAK").sort("gsis_id").equals(first_game_rows)
@@ -653,7 +653,7 @@ def test_a_later_game_leaves_the_pfr_id_matches_of_an_earlier_game_unchanged(lak
         for pid, name in (("00-NAMESAKE", "KC OL 1"), ("00-KCOL2", "KC OL 2"))
     ]
     pl.concat([stats, *first_stat_lines]).write_parquet(stats_path)
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
     assert pg.filter(
@@ -685,7 +685,7 @@ def test_injury_report_times_through_2020_are_read_as_pacific_clock_time(lake: L
             ),
         ),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     status_2020 = pl.read_parquet(lake.core_dir / "player_week_availability.parquet").filter(pl.col("season") == 2020)
     assert status_2020.sort("week")["injury_report_modified_utc"].to_list() == [
         datetime(2020, 9, 11, 19, 0, tzinfo=UTC),
@@ -776,7 +776,7 @@ def test_build_core_blocks_single_rule_failures_without_publishing(
     populate_valid_clean_lake(lake)
     setup_fn(lake)
     with pytest.raises(CoreBuildFailed) as exc_info:
-        build_core_tables(lake)
+        build_silver_nfl_tables(lake)
     assert exc_info.value.report is not None
     actual = {outcome.name for outcome in exc_info.value.report.errors}
     assert actual == expected_errors if exact else expected_errors <= actual
@@ -796,7 +796,7 @@ def test_build_core_blocks_publish_when_a_check_fails(lake: LakeStore):
         .alias("passing_yards"),
     )
     with pytest.raises(CoreBuildFailed) as exc_info:
-        build_core_tables(lake)
+        build_silver_nfl_tables(lake)
     assert exc_info.value.report is not None
     assert "core_player_sums_equal_team" in {o.name for o in exc_info.value.report.errors}
     assert _hash_core_files(lake) == published and not list(lake.staging_dir.iterdir())
@@ -819,7 +819,7 @@ def test_pinned_anchor_game_without_its_pinned_player_row_blocks_the_build(lake:
     ):
         _add_unplayed_game(lake, game_id)
     with pytest.raises(CoreBuildFailed) as exc_info:
-        build_core_tables(lake)
+        build_silver_nfl_tables(lake)
     assert exc_info.value.report is not None
     errors_by_name = {o.name: o for o in exc_info.value.report.errors}
     assert set(errors_by_name) == {"core_anchor_games_exact", "dk_anchor_scores_exact"}
@@ -840,7 +840,7 @@ def test_core_file_open_in_another_program_fails_the_build_and_leaves_core_as_it
     published = _hash_core_files(lake)
     rewrite_clean(lake, "schedules", "games.parquet", pl.lit("Renamed Stadium").alias("stadium"))
     with open(lake.core_dir / "player.parquet", "rb"), pytest.raises(CoreBuildFailed):
-        build_core_tables(lake)
+        build_silver_nfl_tables(lake)
     assert _hash_core_files(lake) == published
 
 
@@ -868,38 +868,38 @@ def _change_a_value_no_check_reads(lake: LakeStore) -> None:
 @pytest.mark.usefixtures("built_lake")
 def test_verify_core_reports_a_damaged_core_file(lake: LakeStore, damage, default_verify_notices):
     damage(lake)
-    assert bool(verify_core_tables(lake)[1]) is default_verify_notices
-    assert verify_core_tables(lake, deep=True)[1]
+    assert bool(verify_silver_nfl_tables(lake)[1]) is default_verify_notices
+    assert verify_silver_nfl_tables(lake, deep=True)[1]
 
 
 @pytest.mark.usefixtures("built_lake")
 def test_verify_core_detects_untracked_play_stale_clean_missing_state_and_stray_file(lake: LakeStore):
     untracked_path = lake.core_dir / "play" / "play_1998.parquet"
     pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet").clear().write_parquet(untracked_path)
-    assert verify_core_tables(lake, deep=False)[1]
+    assert verify_silver_nfl_tables(lake, deep=False)[1]
     untracked_path.unlink()
 
     stray_path = lake.core_dir / "stray.parquet"
     pl.read_parquet(lake.core_dir / "game.parquet").head(1).write_parquet(stray_path)
-    assert verify_core_tables(lake, deep=False)[1]
+    assert verify_silver_nfl_tables(lake, deep=False)[1]
     stray_path.unlink()
 
     rewrite_clean(lake, "schedules", "games.parquet", pl.lit("Renamed Stadium").alias("stadium"))
-    assert verify_core_tables(lake)[1]
-    build_core_tables(lake)
-    assert verify_core_tables(lake) == (9, [])
+    assert verify_silver_nfl_tables(lake)[1]
+    build_silver_nfl_tables(lake)
+    assert verify_silver_nfl_tables(lake) == (9, [])
 
     (lake.manifest_dir / "core_state.json").unlink()
-    assert verify_core_tables(lake)[1]
+    assert verify_silver_nfl_tables(lake)[1]
 
 
 def test_build_core_requires_clean_inputs_and_respects_lock(lake: LakeStore):
     with pytest.raises(CoreBuildFailed):
-        build_core_tables(lake)
+        build_silver_nfl_tables(lake)
     lake.lock_path("silver_nfl").parent.mkdir(parents=True, exist_ok=True)
     lake.lock_path("silver_nfl").write_text("{}")
     with pytest.raises(LakeLocked):
-        build_core_tables(lake)
+        build_silver_nfl_tables(lake)
 
 
 def test_cli_build_core_exits_0_when_healthy_and_1_when_blocked(lake: LakeStore, run_cli):
@@ -913,7 +913,7 @@ def test_cli_build_core_exits_0_when_healthy_and_1_when_blocked(lake: LakeStore,
 @pytest.mark.usefixtures("built_lake")
 def test_a_core_built_by_other_code_is_told_apart(lake: LakeStore):
     assert core_was_built_by_this_code(lake.load_core_state())
-    assert lake.load_core_state().code_sha256 == hash_core_code()
+    assert lake.load_core_state().code_sha256 == hash_silver_nfl_code()
     lake.save_core_state(lake.load_core_state().model_copy(update={"code_sha256": "0" * 64}))
     assert not core_was_built_by_this_code(lake.load_core_state())
 
@@ -952,7 +952,7 @@ def test_stale_starting_qb_and_wrong_rest_are_fixed_in_game(lake: LakeStore):
         pl.lit(3, dtype=games.schema["away_rest"]).alias("away_rest"),
     )
     pl.concat([games, week_2]).write_parquet(sched_path)
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     built_games = pl.read_parquet(lake.core_dir / "game.parquet")
     g1 = built_games.filter(pl.col("game_id") == GAME_1)
@@ -998,7 +998,7 @@ def test_cross_side_pfr_collision_refused_and_roster_name_rescues_snap(lake: Lak
         .otherwise(pl.col("player"))
         .alias("player"),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
     assert pg.filter(pl.col("gsis_id") == "00-DEFCB").is_empty()
@@ -1037,7 +1037,7 @@ def test_wind_outliers_broad_weather_text_and_missing_home_surface_are_fixed(lak
         .otherwise(pl.lit("Cloudy Temp: 43° F, Wind: From SSE 71 mph"))
         .alias("weather"),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     built_games = pl.read_parquet(lake.core_dir / "game.parquet")
     assert built_games.filter(pl.col("game_id") == GAME_1)["wind"].item() == 21
@@ -1077,7 +1077,7 @@ def test_snap_pct_above_one_clamped_and_zero_snap_rows_dropped(lake: LakeStore):
     pl.concat([snaps, zero_row]).with_columns(
         pl.when(pl.col("pfr_player_id") == "LvQb00").then(pl.lit(1.01)).otherwise(pl.col("st_pct")).alias("st_pct")
     ).write_parquet(snaps_path)
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet")
     assert pg.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVQB"))["st_pct"].item() == 1.0
@@ -1096,7 +1096,7 @@ def test_interrupted_core_publish_recovery_paths(lake: LakeStore):
     assert _hash_core_files(lake) == recorded_files and not lake.core_backup_dir.exists()
 
     os.replace(lake.core_dir, lake.core_backup_dir)
-    build_core_tables(lake, dry_run=True)
+    build_silver_nfl_tables(lake, dry_run=True)
     assert not lake.core_dir.exists() and lake.core_backup_dir.exists()
     recover_interrupted_core_publish(lake)
     assert _hash_core_files(lake) == recorded_files and not lake.core_backup_dir.exists()
@@ -1181,7 +1181,7 @@ def test_fumble_recovery_td_split_and_points_allowed_excluding_offense(lake: Lak
     )
     pl.concat([existing_pbp, extra_plays], how="vertical_relaxed").write_parquet(pbp_path)
     write_ftn_charting_of_every_play(lake)
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     pg = pl.read_parquet(lake.core_dir / "player_game.parquet").filter(pl.col("game_id") == GAME_1)
     kc_wr = pg.filter(pl.col("gsis_id") == "00-KCWR").row(0, named=True)
@@ -1255,7 +1255,7 @@ def test_build_core_publishes_a_touchdown_returned_after_the_kicking_teams_fumbl
     )
     pl.concat([plays, blocked]).write_parquet(pbp_path)
     write_ftn_charting_of_every_play(lake)
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     kc_team = (
         pl.read_parquet(lake.core_dir / "team_game.parquet")
@@ -1339,7 +1339,7 @@ def test_game_depth_chart_takes_the_last_whole_snapshot_before_kickoff(lake: Lak
         .drop("depth_position_new")
     )
     _append_clean_rows(lake, "depth_charts_week", "depth_charts_2025.parquet", kc_k_pk, how="vertical_relaxed")
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     snap_core = pl.read_parquet(lake.core_dir / "depth_chart_snapshot.parquet")
     assert "dt" not in snap_core.columns
@@ -1396,7 +1396,7 @@ def test_two_quarterbacks_listed_first_on_a_chart_are_judged_the_same_in_any_row
         both_first.sort([*place, "gsis_id"], descending=[*[False] * len(place), higher_id_first]).write_parquet(
             chart_path
         )
-        assert verify_core_tables(lake)[1] == [], higher_id_first
+        assert verify_silver_nfl_tables(lake)[1] == [], higher_id_first
 
 
 def test_play_gates_was_pressure_and_ftn_read_thrown_and_cleans_injury_labels(lake: LakeStore):
@@ -1417,7 +1417,7 @@ def test_play_gates_was_pressure_and_ftn_read_thrown_and_cleans_injury_labels(la
         pl.Series("practice_primary_injury", ["Not injury related - resting p", "Knee"]),
         pl.Series("practice_secondary_injury", ["right Shoulder", None]),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     plays = pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet").filter(pl.col("game_id") == GAME_1)
     run_play = plays.filter(pl.col("play_id") == 2).row(0, named=True)
@@ -1452,11 +1452,11 @@ def test_recent_missing_game_defers_core_build_and_leaves_published_core_untouch
     _append_clean_rows(lake, "schedules", "games.parquet", recent_missing, how="vertical_relaxed")
 
     with pytest.raises(CoreBuildDeferred):
-        build_core_tables(lake, as_of_date=date(2026, 2, 10))
+        build_silver_nfl_tables(lake, as_of_date=date(2026, 2, 10))
     assert _hash_core_files(lake) == published_hashes
 
     with pytest.raises(CoreBuildFailed):
-        build_core_tables(lake, as_of_date=date(2026, 2, 15))
+        build_silver_nfl_tables(lake, as_of_date=date(2026, 2, 15))
     assert _hash_core_files(lake) == published_hashes
 
 
@@ -1467,20 +1467,20 @@ def test_build_core_fails_on_a_game_ftn_lacks_after_60_days_and_verify_judges_as
     ftn_path = lake.clean_file_path("ftn_charting", "ftn_charting_2025.parquet")
     pl.read_parquet(ftn_path).filter(pl.col("nflverse_game_id") != GAME_2).write_parquet(ftn_path)
 
-    assert build_core_tables(lake, as_of_date=date(2026, 4, 9)).published
+    assert build_silver_nfl_tables(lake, as_of_date=date(2026, 4, 9)).published
     lake.save_core_state(
         lake.load_core_state().model_copy(
             update={"run_id": "core_20260409T235930Z_0000", "built_at": "2026-04-10T00:01:10Z"}
         )
     )
-    assert verify_core_tables(lake) == (9, [])
+    assert verify_silver_nfl_tables(lake) == (9, [])
     lake.save_core_state(lake.load_core_state().model_copy(update={"run_id": "core_20260410T000010Z_0000"}))
-    checked_files, errors = verify_core_tables(lake)
+    checked_files, errors = verify_silver_nfl_tables(lake)
     assert checked_files == 9 and [e.partition(" ")[0] for e in errors] == ["clean_ftn_covers_played_games"]
 
     published_hashes = _hash_core_files(lake)
     with pytest.raises(CoreBuildFailed) as failure:
-        build_core_tables(lake, as_of_date=date(2026, 4, 10))
+        build_silver_nfl_tables(lake, as_of_date=date(2026, 4, 10))
     assert {o.name for o in failure.value.report.errors} == {"clean_ftn_covers_played_games"}
     assert _hash_core_files(lake) == published_hashes
 
@@ -1504,12 +1504,12 @@ def test_sync_rebuilds_a_damaged_core_and_says_when_a_build_is_only_deferred(lak
     )
 
     assert run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir).exit_code == 0
-    assert core_needs_rebuild(lake) is None and verify_core_tables(lake) == (9, [])
+    assert silver_nfl_needs_rebuild(lake) is None and verify_silver_nfl_tables(lake) == (9, [])
 
     (lake.core_dir / "game.parquet").unlink()
-    assert core_needs_rebuild(lake) is not None
+    assert silver_nfl_needs_rebuild(lake) is not None
     assert run_cli(lake.root_dir, "sync", "--catalog", str(catalog_path), source_dir=upstream_dir).exit_code == 0
-    assert core_needs_rebuild(lake) is None and verify_core_tables(lake) == (9, [])
+    assert silver_nfl_needs_rebuild(lake) is None and verify_silver_nfl_tables(lake) == (9, [])
 
     today_eastern = datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date().isoformat()
     recent_missing = sched_frame.tail(1).with_columns(
@@ -1542,22 +1542,22 @@ def test_stray_parquet_in_clean_pbp_and_missing_profiled_column_block_core_build
     pbp_copy = lake.clean_file_path("pbp", "play_by_play_copy.parquet")
     shutil.copyfile(pbp_path, pbp_copy)
     with pytest.raises(CoreBuildFailed):
-        build_core_tables(lake)
+        build_silver_nfl_tables(lake)
     pbp_copy.unlink()
 
     pl.read_parquet(pbp_path).drop("epa").write_parquet(pbp_path)
     for dry_run in (True, False):
         with pytest.raises(CoreBuildFailed):
-            build_core_tables(lake, dry_run=dry_run)
+            build_silver_nfl_tables(lake, dry_run=dry_run)
     assert not lake.core_dir.exists()
 
 
 def test_a_published_build_records_its_quality_report_and_a_dry_run_records_none(lake: LakeStore, run_cli):
     populate_valid_clean_lake(lake)
-    build_core_tables(lake, dry_run=True)
+    build_silver_nfl_tables(lake, dry_run=True)
     assert lake.load_quality_report() is None
 
-    first_summary = build_core_tables(lake)
+    first_summary = build_silver_nfl_tables(lake)
     report = lake.load_quality_report()
     assert report is not None and report.run_id == first_summary.run_id
     assert {c.name for c in report.checks} == {o.name for o in first_summary.report.outcomes}
@@ -1579,7 +1579,7 @@ def test_a_published_build_records_its_quality_report_and_a_dry_run_records_none
     assert report.table_profiles["game"].null_rates["kickoff_utc"] == 0.0 and report.table_changes is None
 
     rewrite_clean(lake, "schedules", "games.parquet", pl.lit("Renamed Stadium").alias("stadium"))
-    second_summary = build_core_tables(lake)
+    second_summary = build_silver_nfl_tables(lake)
     second_report = lake.load_quality_report()
     assert (
         second_report is not None
@@ -1704,7 +1704,7 @@ def test_sync_publishes_core_after_partial_update_failure_and_logs_recovery_note
     assert any("_silver_nfl_backup" in line for line in sync.stderr.splitlines())
     assert not lake.core_backup_dir.exists() and run_record["run_id"] in sync.stdout and str(exited.pid) in sync.stdout
     assert pl.read_parquet(lake.core_dir / "game.parquet")["stadium"].unique().to_list() == ["Updated Stadium"]
-    assert verify_core_tables(lake) == (9, [])
+    assert verify_silver_nfl_tables(lake) == (9, [])
 
 
 def _clone_games_cross(
@@ -1991,7 +1991,7 @@ def test_quality_report_separates_all_era_since_2016_and_latest_season_null_rate
         pl.concat([base_pfr, extra_pfr]).write_parquet(pfr_path)
         write_clean(lake, f"pfr_week_{pfr_kind}", f"advstats_week_{pfr_kind}_2026.parquet", _to_2026(base_pfr))
 
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     report = lake.load_quality_report()
     assert report is not None
 
@@ -2021,7 +2021,7 @@ def test_quality_report_separates_all_era_since_2016_and_latest_season_null_rate
 def test_quality_report_handles_pre_2016_lake_without_recent_rows(lake: LakeStore):
     populate_valid_clean_lake(lake)
     _move_the_valid_clean_lake_to(lake, 2015)
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     report = lake.load_quality_report()
     assert report is not None
 
@@ -2075,7 +2075,7 @@ def test_core_participation_lists_eleven_per_side_warns(lake: LakeStore):
     )
     pl.concat([part, extra_part]).write_parquet(part_path)
 
-    summary = build_core_tables(lake)
+    summary = build_silver_nfl_tables(lake)
     assert summary.published is True
     assert {w.name: w for w in summary.report.warnings}["core_participation_lists_eleven_per_side"].failure_count == 1
     report = lake.load_quality_report()
@@ -2114,7 +2114,7 @@ def test_a_game_listed_as_one_whose_box_scores_do_not_add_up_warns_once_they_do_
         )
         pl.concat([frame, listed]).write_parquet(clean_path)
 
-    summary = build_core_tables(lake)
+    summary = build_silver_nfl_tables(lake)
     assert summary.published is True
     assert {o.name: o for o in summary.report.warnings}[
         "core_box_scores_of_known_games_still_do_not_add_up"
@@ -2214,7 +2214,7 @@ def test_the_quarterback_who_dropped_back_first_started_and_qb_names_come_from_p
         .otherwise(pl.col("away_qb_name"))
         .alias("away_qb_name"),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     g1 = pl.read_parquet(lake.core_dir / "game.parquet").filter(pl.col("game_id") == GAME_1).row(0, named=True)
     assert (g1["home_qb_id"], g1["home_qb_name"], g1["away_qb_id"], g1["away_qb_name"]) == (
@@ -2278,7 +2278,7 @@ def test_team_def_sacks_and_cut_roster_exclusion_and_play_personnel_int32(lake: 
         pl.lit("1 RB, 1 TE, 3 WR").alias("offense_personnel"),
         pl.lit("4 DL, 2 LB, 5 DB").alias("defense_personnel"),
     )
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
 
     assert (
         pl.read_parquet(lake.core_dir / "team_game.parquet")
@@ -2299,7 +2299,7 @@ def test_team_def_sacks_and_cut_roster_exclusion_and_play_personnel_int32(lake: 
     assert {col: plays_with_part.schema[col] for col in count_cols} == dict.fromkeys(count_cols, pl.Int32)
 
     lake.clean_file_path("pbp_participation", "pbp_participation_2025.parquet").unlink()
-    build_core_tables(lake)
+    build_silver_nfl_tables(lake)
     plays_without_part = pl.read_parquet(lake.core_dir / "play" / "play_2025.parquet")
     assert {col: plays_without_part.schema[col] for col in count_cols} == dict.fromkeys(count_cols, pl.Int32)
 

@@ -24,7 +24,7 @@ from nfl_lake.platform.vocabulary import (
     load_vocabulary,
     main,
 )
-from nfl_lake.silver.nfl.core import build_core_tables
+from nfl_lake.silver.nfl.core import build_silver_nfl_tables
 
 
 def _minimal_contract(*, baseline: dict[str, list[str]] | None = None) -> VocabularyContract:
@@ -565,7 +565,7 @@ def test_token_discovery_surfaces_short_rare_pairs_and_excludes_pass_through():
 def test_cli_and_lake_audit_on_core_tables(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     lake = LakeStore(tmp_path / "lake")
     populate_valid_clean_lake(lake, cast_int32=True, include_player_status=True)
-    assert build_core_tables(lake).report.passed
+    assert build_silver_nfl_tables(lake).report.passed
 
     report = audit_lake_vocabulary(lake.root_dir, schemas=("silver",))
     assert report.passed and report.tables_audited == 9 and report.unexpected == () and report.stale_baseline == ()

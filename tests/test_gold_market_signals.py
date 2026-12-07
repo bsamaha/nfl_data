@@ -303,3 +303,37 @@ def test_cli_markets_refresh_exits_nonzero_when_source_skipped(tmp_path: Path, m
     with pytest.raises(SystemExit) as cooldown_exc:
         cli_main(["markets", "refresh", "--sources", "bovada"])
     assert cooldown_exc.value.code != 0
+
+
+def test_market_signals_detects_untracked_parquet_and_row_count_tampering(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    _seed_two_timestamp_lake(lake)
+    assert build_silver_markets_tables(lake, dry_run=False).published
+    assert market_signals.build_market_signals_tables(lake, dry_run=False).published
+    assert market_signals.find_market_signals_damage(lake) is None
+    assert market_signals.market_signals_needs_rebuild(lake) is None
+    assert market_signals.verify_market_signals_tables(lake, deep=False) == (
+        len(market_signals.GOLD_MARKET_SIGNAL_TABLE_NAMES),
+        [],
+    )
+
+    for rel_extra in (Path("extra.parquet"), Path("sub") / "extra.parquet"):
+        extra = lake.gold_market_signals_dir / rel_extra
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"probe": [1]}).write_parquet(extra)
+        assert market_signals.find_market_signals_damage(lake) is not None
+        assert market_signals.market_signals_needs_rebuild(lake) is not None
+        checked, errors = market_signals.verify_market_signals_tables(lake, deep=False)
+        assert checked == len(market_signals.GOLD_MARKET_SIGNAL_TABLE_NAMES)
+        assert len(errors) == 1
+        extra.unlink()
+        if extra.parent != lake.gold_market_signals_dir:
+            extra.parent.rmdir()
+
+    sig_path = lake.gold_market_signals_dir / "market_slate_signals.parquet"
+    sig_df = pl.read_parquet(sig_path)
+    assert sig_df.height >= 2
+    sig_df.head(sig_df.height - 1).write_parquet(sig_path)
+    checked, errors = market_signals.verify_market_signals_tables(lake, deep=False)
+    assert checked == len(market_signals.GOLD_MARKET_SIGNAL_TABLE_NAMES)
+    assert len(errors) == 1

@@ -1851,9 +1851,6 @@ def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_dat
             shutil.rmtree(run_staging_dir, ignore_errors=True)
 
 
-build_core_tables = build_silver_nfl_tables
-
-
 def layer_needs_rebuild(
     *,
     damage: str | None,
@@ -1894,9 +1891,6 @@ def silver_nfl_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -
         was_built_by_this_code=lambda: silver_nfl_was_built_by_this_code(core_state),
         code_mismatch_reason="silver/nfl was built by other silver/nfl code or DraftKings rules",
     )
-
-
-core_needs_rebuild = silver_nfl_needs_rebuild
 
 
 def find_layer_damage(
@@ -2163,6 +2157,3 @@ def verify_silver_nfl_tables(
         preflight_errors=preflight_errors,
         build_checks=build_checks,
     )
-
-
-verify_core_tables = verify_silver_nfl_tables

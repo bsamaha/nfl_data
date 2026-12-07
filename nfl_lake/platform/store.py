@@ -171,9 +171,6 @@ def hash_silver_nfl_code(package_dir: Path = _PACKAGE_DIR) -> str:
     return _hash_relative_files(package_dir, SILVER_NFL_CODE_PATHS(package_dir))
 
 
-hash_core_code = hash_silver_nfl_code
-
-
 def hash_features_code(package_dir: Path = _PACKAGE_DIR) -> str:
     """SHA-256 over the modules executed by `gold build features`."""
     return _hash_relative_files(package_dir, GOLD_FEATURES_CODE_PATHS(package_dir))

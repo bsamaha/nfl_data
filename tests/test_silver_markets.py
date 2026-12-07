@@ -775,3 +775,49 @@ def test_kalshi_spread_wins_split_is_case_insensitive(tmp_path: Path) -> None:
         by_id["KXNFLSPREAD-26DEC06BUFNE-7"]["selection_side"],
         by_id["KXNFLSPREAD-26DEC06BUFNE-7"]["line_value"],
     ) == ("NE", "home", -6.5)
+
+
+def test_silver_markets_detects_untracked_parquet_and_row_count_tampering(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake)
+    spool = StreamSpool(lake)
+    t_pre = datetime(2026, 12, 3, 20, 0, tzinfo=UTC)
+    spool_observation(spool, "c1", "bovada", "coupon", _sample_bovada_payload(), t_pre, items=2)
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_pre + timedelta(minutes=30))
+    assert markets.build_silver_markets_tables(lake, dry_run=False).published
+
+    for rel_extra in (Path("extra.parquet"), Path("sub") / "extra.parquet"):
+        extra = lake.silver_markets_dir / rel_extra
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"probe": [1]}).write_parquet(extra)
+        assert markets.find_silver_markets_damage(lake) is not None
+        assert markets.silver_markets_needs_rebuild(lake) is not None
+        checked, errors = markets.verify_silver_markets_tables(lake, deep=False)
+        assert checked == len(markets.SILVER_MARKET_TABLE_NAMES)
+        assert len(errors) == 1
+        extra.unlink()
+        if extra.parent != lake.silver_markets_dir:
+            extra.parent.rmdir()
+
+    assert markets.find_silver_markets_damage(lake) is None
+    assert markets.verify_silver_markets_tables(lake, deep=False) == (len(markets.SILVER_MARKET_TABLE_NAMES), [])
+
+    ev_path = lake.silver_markets_dir / "market_event.parquet"
+    ev_df = pl.read_parquet(ev_path)
+    assert ev_df.height >= 2
+    ev_df.head(ev_df.height - 1).write_parquet(ev_path)
+    checked, errors = markets.verify_silver_markets_tables(lake, deep=False)
+    assert checked == len(markets.SILVER_MARKET_TABLE_NAMES)
+    assert len(errors) == 1
+
+    (lake.manifest_dir / "markets_silver_state.json").unlink()
+    nested = lake.silver_markets_dir / "nested" / "orphan.parquet"
+    nested.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"probe": [1]}).write_parquet(nested)
+    for tbl in markets.SILVER_MARKET_TABLE_NAMES:
+        (lake.silver_markets_dir / f"{tbl}.parquet").unlink()
+    assert markets.find_silver_markets_damage(lake) is not None
+    assert markets.silver_markets_needs_rebuild(lake) is not None
+    checked_no_state, errors_no_state = markets.verify_silver_markets_tables(lake, deep=False)
+    assert checked_no_state == 0 and len(errors_no_state) == 1
+    assert markets.verify_silver_markets_tables(lake, deep=False, snapshot=True) == (0, [])
