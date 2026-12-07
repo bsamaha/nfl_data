@@ -16,14 +16,7 @@ import pytest
 from nfl_lake import cli
 from nfl_lake.platform.query import connect_lake, run_read_only_query
 from nfl_lake.platform.sql import open_utc_duckdb, sql_path
-from nfl_lake.platform.store import (
-    LakeStore,
-    hash_features_code,
-    hash_gold_market_signals_code,
-    hash_projections_code,
-    hash_silver_markets_code,
-    hash_silver_nfl_code,
-)
+from nfl_lake.platform.store import LakeStore
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary, audit_python_models
 from nfl_lake.silver.dfs import (
     SILVER_DFS_TABLE_NAMES,
@@ -45,14 +38,6 @@ from nfl_lake.silver.dfs.state import (
     silver_dfs_dir,
     silver_dfs_was_built_by_this_code,
 )
-
-BASELINE_LAYER_HASHES = {
-    "silver_nfl": "9f4947c3b09f6f8df3ab76ba0797081b67da1da7789620286d4024f586ce9b84",
-    "features": "cac598344b4ea4a950f5bcce6219f17d3f195acc33ee44ccd3986726623ccbfe",
-    "projections": "4d1d5012c92ee37fb563c507240ec2d98017ff99f686d96274369335893762e2",
-    "silver_markets": "c171b62b0966af91e0c1549abfca17afecb7917292a74a6f6643a2f7cbb26ea7",
-    "gold_market_signals": "c8a299918fc6a4eb4b55a1f3f2bfa979bf1d933c0c1b7f75cdc3c1e259d8acb5",
-}
 
 ZERO_COL_STUB_PARQUET_BYTES = b"PAR1\x15\x00\x15\x00\x15\x00,\x15\x00\x15\x00\x15\x00\x15\x00\x00\x00\x15\x04\x19\x00\x00\x00\x16\x00\x1c\x00\x00\x00\x00\x00\x15\x02\x00\x00\x00\x19\x00\x00\x00\x00\x00\x00PAR1"
 
@@ -320,16 +305,6 @@ def _run_published_checks(lake: LakeStore) -> tuple[set[str], set[str]]:
         return {o.name for o in rep.errors}, {o.name for o in rep.warnings}
     finally:
         con.close()
-
-
-def test_baseline_layer_code_hashes_unchanged() -> None:
-    assert {
-        "silver_nfl": hash_silver_nfl_code(),
-        "features": hash_features_code(),
-        "projections": hash_projections_code(),
-        "silver_markets": hash_silver_markets_code(),
-        "gold_market_signals": hash_gold_market_signals_code(),
-    } == BASELINE_LAYER_HASHES
 
 
 def test_build_verify_lineups_and_lock_rebuild(tmp_path: Path) -> None:

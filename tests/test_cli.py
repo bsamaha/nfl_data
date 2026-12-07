@@ -291,7 +291,12 @@ with LakeStore(Path(sys.argv[1])).acquire_lock():
 
 
 def kill_a_process_holding_the_lock(lake: LakeStore) -> int:
-    subprocess.run([sys.executable, "-c", DIE_HOLDING_THE_LOCK, str(lake.root_dir)], cwd=REPO_ROOT, check=False)
+    subprocess.run(
+        [sys.executable, "-c", DIE_HOLDING_THE_LOCK, str(lake.root_dir)],
+        cwd=REPO_ROOT,
+        check=False,
+        timeout=30,
+    )
     return json.loads(lake.lock_path().read_text())["pid"]
 
 
@@ -443,6 +448,7 @@ def test_python_module_entrypoint_runs_cli(tmp_path, lake, upstream):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
     assert (lake.root_dir / "bronze" / "nflverse" / "clean" / "stats" / STATS_FILENAME).exists()
@@ -562,6 +568,7 @@ def test_status_warns_on_stale_job_heartbeats_and_nonzero_exit(make_cli, upstrea
     assert any("NFLData_BronzeCompact" in line and "2" in line for line in warn_lines)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(os.name != "nt", reason="scheduled job scripts target Windows PowerShell")
 def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     common = REPO_ROOT / "scripts" / "_job_common.ps1"
@@ -581,6 +588,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert parse_proc.returncode == 0, parse_proc.stderr
 
@@ -609,6 +617,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert ok_proc.returncode == 0, ok_proc.stderr
     assert f"LAKE={temp_lake}" in ok_proc.stdout
@@ -652,6 +661,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert allowed_proc.returncode == 0, allowed_proc.stderr
 
@@ -677,6 +687,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert fail_proc.returncode == 2
     assert "ALERT:" in fail_proc.stderr
@@ -718,6 +729,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert hb_ok.returncode == 0, hb_ok.stderr
 
@@ -749,6 +761,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert hb_off.returncode == 0, hb_off.stderr
 
@@ -771,6 +784,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert hb_stale_cap.returncode != 0
     assert "ALERT:" in hb_stale_cap.stderr
@@ -803,6 +817,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert hb_stale_daily.returncode != 0
     assert "ALERT:" in hb_stale_daily.stderr

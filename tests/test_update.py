@@ -54,7 +54,7 @@ def _id_frame(total: int, *leading: str | None) -> pl.DataFrame:
 
 def _write_stale_lock(lake: LakeStore) -> int:
     exited = subprocess.Popen([sys.executable, "-c", "pass"])
-    exited.wait()
+    exited.wait(timeout=30)
     lake.lock_path().parent.mkdir(parents=True, exist_ok=True)
     lake.lock_path().write_text(
         json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})

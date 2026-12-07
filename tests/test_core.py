@@ -1689,7 +1689,7 @@ def test_sync_publishes_core_after_partial_update_failure_and_logs_recovery_note
     catalog_path.write_text(yaml.safe_dump({"default_repo": "example/repo", "datasets": datasets}), encoding="utf-8")
 
     exited = subprocess.Popen([sys.executable, "-c", "pass"])
-    exited.wait()
+    exited.wait(timeout=30)
     lake.lock_path("nflverse").parent.mkdir(parents=True, exist_ok=True)
     lake.lock_path("nflverse").write_text(
         json.dumps({"pid": exited.pid, "started": "2026-01-01T00:00:00Z", "host": socket.gethostname()})

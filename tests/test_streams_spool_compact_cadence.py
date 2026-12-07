@@ -631,6 +631,7 @@ def concurrent_spool_worker(root_dir_str: str, worker_index: int, barrier: Any, 
         error_queue.put((worker_index, repr(exc)))
 
 
+@pytest.mark.slow
 def test_concurrent_multiprocess_spool_initialization_and_blob_dedupe(tmp_path: Path) -> None:
     fresh_root = tmp_path / "concurrent_lake"
     ctx = multiprocessing.get_context("spawn")
@@ -644,11 +645,17 @@ def test_concurrent_multiprocess_spool_initialization_and_blob_dedupe(tmp_path: 
         )
         for idx in range(worker_count)
     ]
-    for proc in processes:
-        proc.start()
-    for proc in processes:
-        proc.join(timeout=30.0)
-        assert proc.exitcode == 0
+    try:
+        for proc in processes:
+            proc.start()
+        for proc in processes:
+            proc.join(timeout=30.0)
+            assert proc.exitcode == 0
+    finally:
+        for proc in processes:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5.0)
 
     errors: list[tuple[int, str]] = []
     while not error_queue.empty():
