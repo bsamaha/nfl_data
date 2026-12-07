@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from compression import zstd
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -640,3 +641,137 @@ def test_incremental_silver_markets_matches_full_rebuild_and_auto_fallbacks(tmp_
     inc_lake.save_markets_silver_state(state.model_copy(update={"code_sha256": "0" * 64}))
     assert markets.build_silver_markets_tables(inc_lake).published
     assert json.loads(sidecar.read_text(encoding="utf-8"))["build_mode"] == "full"
+
+
+def test_modified_bronze_blob_forces_full_rebuild_instead_of_stale_incremental(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake)
+    t1 = datetime(2026, 12, 3, 20, 15, tzinfo=UTC)
+    spool = StreamSpool(lake)
+    spool_observation(
+        spool,
+        "c1",
+        "kalshi",
+        "markets",
+        {"markets": [kalshi_market("KXNFLGAME-26DEC06BUFNE-BUF", "Buffalo at New England Winner", "0.60", "0.62")]},
+        t1,
+    )
+    compact_market_spool(lake, include_open_hour=True, now_utc=t1 + timedelta(minutes=30))
+
+    assert markets.build_silver_markets_tables(lake).published
+    sidecar = lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.json"
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["build_mode"] == "full"
+    q_before = pl.read_parquet(lake.silver_markets_dir / "market_quote.parquet")
+    assert q_before.get_column("bid_price").to_list() == [0.60]
+
+    blob_files = sorted((lake.markets_dir / "blobs").rglob("*.parquet"))
+    assert len(blob_files) == 1
+    updated_payload = json.dumps(
+        {"markets": [kalshi_market("KXNFLGAME-26DEC06BUFNE-BUF", "Buffalo at New England Winner", "0.72", "0.74")]}
+    ).encode("utf-8")
+    blob_df = pl.read_parquet(blob_files[0]).with_columns(pl.lit(zstd.compress(updated_payload)).alias("payload_zstd"))
+    blob_df.write_parquet(blob_files[0])
+
+    assert markets.silver_markets_needs_rebuild(lake) is not None
+    assert markets.build_silver_markets_tables(lake).published
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["build_mode"] == "full"
+    q_after = pl.read_parquet(lake.silver_markets_dir / "market_quote.parquet")
+    assert q_after.get_column("bid_price").to_list() == [0.72]
+
+
+def test_older_backfilled_settlement_does_not_overwrite_newer_settlement(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake)
+    t_capture_1 = datetime(2026, 12, 4, 6, 15, tzinfo=UTC)
+    t_capture_2 = datetime(2026, 12, 4, 7, 15, tzinfo=UTC)
+    t_settle_new = datetime(2026, 12, 4, 6, 0, tzinfo=UTC)
+    t_settle_old = datetime(2026, 12, 4, 4, 0, tzinfo=UTC)
+
+    sp1 = StreamSpool(lake)
+    spool_observation(
+        sp1,
+        "c_new",
+        "kalshi",
+        "markets",
+        {
+            "markets": [
+                kalshi_market(
+                    "KXNFLGAME-26DEC03KCLAR-KC",
+                    "Kansas City at Los Angeles R Winner",
+                    "0.99",
+                    "1.00",
+                    status="settled",
+                    result="yes",
+                    updated_time=t_settle_new.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+            ]
+        },
+        t_capture_1,
+    )
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_capture_1 + timedelta(minutes=30))
+    assert markets.build_silver_markets_tables(lake).published
+
+    sp2 = StreamSpool(lake)
+    spool_observation(
+        sp2,
+        "c_old_backfill",
+        "kalshi",
+        "markets",
+        {
+            "markets": [
+                kalshi_market(
+                    "KXNFLGAME-26DEC03KCLAR-KC",
+                    "Kansas City at Los Angeles R Winner",
+                    "0.00",
+                    "0.01",
+                    status="settled",
+                    result="no",
+                    updated_time=t_settle_old.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+            ]
+        },
+        t_capture_2,
+    )
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_capture_2 + timedelta(minutes=30))
+    assert markets.build_silver_markets_tables(lake).published
+
+    sidecar = lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.json"
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["build_mode"] == "incremental"
+    inc_settle = pl.read_parquet(lake.silver_markets_dir / "market_settlement.parquet")
+    assert inc_settle.height == 1
+    assert inc_settle.item(0, "settlement_value") == 1.0
+    assert inc_settle.item(0, "settled_at_utc") == t_settle_new
+
+    sidecar.unlink()
+    assert markets.build_silver_markets_tables(lake).published
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["build_mode"] == "full"
+    full_settle = pl.read_parquet(lake.silver_markets_dir / "market_settlement.parquet")
+    assert full_settle.equals(inc_settle)
+
+
+def test_kalshi_spread_wins_split_is_case_insensitive(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake)
+    resolver = entities.EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+    ts = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)
+    _, quotes, _ = parsers.parse_kalshi_markets(
+        {
+            "markets": [
+                kalshi_market("KXNFLSPREAD-26DEC06BUFNE-4", "Buffalo Wins by over 3.5", "0.48", "0.52"),
+                kalshi_market("KXNFLSPREAD-26DEC06BUFNE-7", "New England WINS by over 6.5", "0.30", "0.34"),
+            ]
+        },
+        captured_at_utc=ts,
+        resolver=resolver,
+    )
+    by_id = {row["source_market_id"]: row for row in quotes}
+    assert (
+        by_id["KXNFLSPREAD-26DEC06BUFNE-4"]["team"],
+        by_id["KXNFLSPREAD-26DEC06BUFNE-4"]["selection_side"],
+        by_id["KXNFLSPREAD-26DEC06BUFNE-4"]["line_value"],
+    ) == ("BUF", "away", -3.5)
+    assert (
+        by_id["KXNFLSPREAD-26DEC06BUFNE-7"]["team"],
+        by_id["KXNFLSPREAD-26DEC06BUFNE-7"]["selection_side"],
+        by_id["KXNFLSPREAD-26DEC06BUFNE-7"]["line_value"],
+    ) == ("NE", "home", -6.5)

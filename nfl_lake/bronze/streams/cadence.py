@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -21,11 +22,20 @@ _LIVE_GAME_LOOKBACK_HOURS = 4
 
 
 def _effective_due_threshold(interval_seconds: int, tolerance_seconds: int | None) -> int:
-    if tolerance_seconds is None:
-        effective_tolerance = min(DEFAULT_CADENCE_TOLERANCE_SECONDS, max(60, interval_seconds // 10))
-    else:
-        effective_tolerance = max(0, tolerance_seconds)
-    return max(1, interval_seconds - min(effective_tolerance, max(0, interval_seconds - 1)))
+    effective = (
+        min(DEFAULT_CADENCE_TOLERANCE_SECONDS, max(60, interval_seconds // 10))
+        if tolerance_seconds is None
+        else max(0, tolerance_seconds)
+    )
+    return max(1, interval_seconds - min(effective, max(0, interval_seconds - 1)))
+
+
+def _is_elapsed_due(
+    last_run: datetime | None, now_utc: datetime, interval_seconds: int, tolerance_seconds: int | None
+) -> bool:
+    return last_run is None or (now_utc - last_run).total_seconds() >= _effective_due_threshold(
+        interval_seconds, tolerance_seconds
+    )
 
 
 @dataclass(frozen=True)
@@ -55,84 +65,69 @@ class CadenceEvaluation:
 
 
 def _coerce_kickoff_utc(value: object) -> datetime | None:
-    if value is None:
-        return None
     if isinstance(value, datetime):
         return ensure_utc(value)
-    if isinstance(value, str) and value.strip():
-        return ensure_utc(datetime.fromisoformat(value.strip()))
+    if isinstance(value, str) and (text := value.strip()):
+        return ensure_utc(datetime.fromisoformat(text))
     return None
 
 
 def _parse_eastern_schedule_kickoff(gameday: object, gametime: object) -> datetime | None:
     if gameday is None or gametime is None:
         return None
-    day_text = str(gameday).strip()
-    time_text = str(gametime).strip()
+    day_text, time_text = str(gameday).strip(), str(gametime).strip()
     if not day_text or not time_text:
         return None
+    stamp = f"{day_text} {time_text}"
     for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
         try:
-            naive = datetime.strptime(f"{day_text} {time_text}", fmt)
-            return naive.replace(tzinfo=_EASTERN_TZ).astimezone(UTC)
+            return datetime.strptime(stamp, fmt).replace(tzinfo=_EASTERN_TZ).astimezone(UTC)
         except ValueError:
             continue
     return None
 
 
-def find_nearest_upcoming_kickoff(
-    lake: LakeStore,
-    *,
-    now_utc: datetime | None = None,
-) -> tuple[datetime | None, str]:
+def _find_min_kickoff(path: Path, cols: list[str], cond: pl.Expr, parse_fn, cutoff: datetime) -> datetime | None:
+    if not path.is_file():
+        return None
+    rows = pl.read_parquet(path, columns=cols).filter(cond)
+    kickoffs = [dt for row in rows.iter_rows() if (dt := parse_fn(*row)) is not None and dt >= cutoff]
+    return min(kickoffs) if kickoffs else None
+
+
+def find_nearest_upcoming_kickoff(lake: LakeStore, *, now_utc: datetime | None = None) -> tuple[datetime | None, str]:
     """Return `(nearest_kickoff_utc, source_label)` for unplayed games within or ahead of the 4h live window."""
-    current_utc = ensure_utc(now_utc or utc_now())
-    live_cutoff = current_utc - timedelta(hours=_LIVE_GAME_LOOKBACK_HOURS)
-
-    silver_game_path = lake.silver_nfl_dir / "game.parquet"
-    if silver_game_path.is_file():
-        frame = pl.read_parquet(silver_game_path, columns=["home_score", "kickoff_utc"])
-        upcoming = frame.filter(pl.col("home_score").is_null() & pl.col("kickoff_utc").is_not_null())
-        kickoffs = [
-            dt
-            for raw in upcoming.get_column("kickoff_utc").to_list()
-            if (dt := _coerce_kickoff_utc(raw)) is not None and dt >= live_cutoff
-        ]
-        if kickoffs:
-            return min(kickoffs), "silver_game"
-
-    schedules_path = lake.clean_dir / "schedules" / "games.parquet"
-    if schedules_path.is_file():
-        frame = pl.read_parquet(schedules_path, columns=["home_score", "gameday", "gametime"])
-        upcoming = frame.filter(
-            pl.col("home_score").is_null() & pl.col("gameday").is_not_null() & pl.col("gametime").is_not_null()
+    cutoff = ensure_utc(now_utc or utc_now()) - timedelta(hours=_LIVE_GAME_LOOKBACK_HOURS)
+    if (
+        dt := _find_min_kickoff(
+            lake.silver_nfl_dir / "game.parquet",
+            ["home_score", "kickoff_utc"],
+            pl.col("home_score").is_null() & pl.col("kickoff_utc").is_not_null(),
+            lambda _s, k: _coerce_kickoff_utc(k),
+            cutoff,
         )
-        kickoffs = [
-            dt
-            for gameday, gametime in zip(
-                upcoming.get_column("gameday").to_list(),
-                upcoming.get_column("gametime").to_list(),
-                strict=True,
-            )
-            if (dt := _parse_eastern_schedule_kickoff(gameday, gametime)) is not None and dt >= live_cutoff
-        ]
-        if kickoffs:
-            return min(kickoffs), "clean_schedule"
-
+    ) is not None:
+        return dt, "silver_game"
+    if (
+        dt := _find_min_kickoff(
+            lake.clean_dir / "schedules" / "games.parquet",
+            ["home_score", "gameday", "gametime"],
+            pl.col("home_score").is_null() & pl.col("gameday").is_not_null() & pl.col("gametime").is_not_null(),
+            lambda _s, d, t: _parse_eastern_schedule_kickoff(d, t),
+            cutoff,
+        )
+    ) is not None:
+        return dt, "clean_schedule"
     return None, "fallback"
 
 
 def compute_snapshot_interval_seconds(
-    nearest_kickoff_utc: datetime | None,
-    cadence_config: CadenceConfig,
-    *,
-    now_utc: datetime,
+    nearest_kickoff_utc: datetime | None, cadence_config: CadenceConfig, *, now_utc: datetime
 ) -> int:
     """Compute the snapshot/depth polling interval in seconds from the nearest upcoming kickoff."""
     if nearest_kickoff_utc is None:
         return cadence_config.fallback_interval_seconds
-    current_utc = ensure_utc(now_utc)
-    delta_seconds = (ensure_utc(nearest_kickoff_utc) - current_utc).total_seconds()
+    delta_seconds = (ensure_utc(nearest_kickoff_utc) - ensure_utc(now_utc)).total_seconds()
     if delta_seconds <= cadence_config.prekick_window_minutes * 60:
         return cadence_config.snapshot_prekick_interval_seconds
     if delta_seconds <= cadence_config.gameday_window_hours * 3600:
@@ -160,22 +155,13 @@ def evaluate_due_jobs(
     for source_name in sources:
         due_for_source: list[str] = []
         for job_name in CAPTURE_JOB_NAMES:
-            interval_seconds = config.catalog_interval_seconds if job_name == "catalog" else snapshot_interval
-            threshold_seconds = _effective_due_threshold(interval_seconds, tolerance_seconds)
+            interval = config.catalog_interval_seconds if job_name == "catalog" else snapshot_interval
             watermark = spool.get_job_watermark(source_name, job_name)
             last_run = watermark.last_run_at_utc if watermark is not None else None
-            due = last_run is None or (current_utc - last_run).total_seconds() >= threshold_seconds
+            due = _is_elapsed_due(last_run, current_utc, interval, tolerance_seconds)
             if due:
                 due_for_source.append(job_name)
-            jobs.append(
-                DueJob(
-                    source_name=source_name,
-                    job_name=job_name,
-                    interval_seconds=interval_seconds,
-                    last_run_at_utc=last_run,
-                    due=due,
-                )
-            )
+            jobs.append(DueJob(source_name, job_name, interval, last_run, due))
         due_jobs_by_source[source_name] = tuple(due_for_source)
 
     return CadenceEvaluation(
@@ -198,9 +184,10 @@ def is_backfill_due(
 ) -> bool:
     """Return True when `backfill` for `source_name` has never run or exceeded `backfill_interval_seconds`."""
     config = cadence_config or CadenceConfig()
-    current_utc = ensure_utc(now_utc or utc_now())
     watermark = spool.get_job_watermark(source_name, "backfill")
-    if watermark is None:
-        return True
-    threshold_seconds = _effective_due_threshold(config.backfill_interval_seconds, tolerance_seconds)
-    return (current_utc - watermark.last_run_at_utc).total_seconds() >= threshold_seconds
+    return _is_elapsed_due(
+        watermark.last_run_at_utc if watermark is not None else None,
+        ensure_utc(now_utc or utc_now()),
+        config.backfill_interval_seconds,
+        tolerance_seconds,
+    )

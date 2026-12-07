@@ -48,10 +48,10 @@ from nfl_lake.silver.dfs.state import (
 
 BASELINE_LAYER_HASHES = {
     "silver_nfl": "72fe108e322cf7f047f51e38195b914580eb2c4b2efe24b655ead40732f4ec5d",
-    "features": "6e2123d1f516692319f4f8ca2310eb1874bf150cb62b329a3a38c532a46519a7",
-    "projections": "ae861099dc696612192698e7bb07b45dc89b810f4f133873486b8ea32feb1528",
-    "silver_markets": "4b8e6f43d000abc959dc47de55d41fbf7bc1260deb38335c95bcc279a751327b",
-    "gold_market_signals": "9ddc2eb6de3c607c8d55af68d9f8d39a3b4f1dfb6d87d904a233f1ac842e027a",
+    "features": "36d82ee63f6d6d66fe280254693b822f347a18101f1be826e4a7c5a9db5f4610",
+    "projections": "0be5b093bffef3d57d8d9ec114621e36bda17b6d0b2fb7b761fcc72ac6927743",
+    "silver_markets": "370c64c7be9bc31c229feb8736a3e9dbab3aa1455b5325ddd04806009a5766b9",
+    "gold_market_signals": "6173798d89608d6eb12d8e6944da914f310ef3e6b23dcfc5f0771286ce88dbbc",
 }
 
 ZERO_COL_STUB_PARQUET_BYTES = b"PAR1\x15\x00\x15\x00\x15\x00,\x15\x00\x15\x00\x15\x00\x15\x00\x00\x00\x15\x04\x19\x00\x00\x00\x16\x00\x1c\x00\x00\x00\x00\x00\x15\x02\x00\x00\x00\x19\x00\x00\x00\x00\x00\x00PAR1"

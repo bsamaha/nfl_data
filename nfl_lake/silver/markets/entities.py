@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -51,11 +52,13 @@ _MULTI_SPACE_RE = re.compile(r"\s+")
 _TEAM_PAREN_RE = re.compile(r"\(([A-Za-z]{2,3})\)\s*$")
 
 
+@lru_cache(maxsize=4096)
 def normalize_team_code(raw: str | None) -> str | None:
     """Resolve an upstream team name, nickname, or abbreviation to a canonical 32-franchise code."""
     return _TEAM_ALIASES.get(_MULTI_SPACE_RE.sub(" ", raw.strip().lower())) if raw else None
 
 
+@lru_cache(maxsize=4096)
 def split_concatenated_teams(raw_pair: str) -> tuple[str, str] | None:
     """Split a Kalshi concatenated matchup token (e.g., `BUFNE`, `KCLAR`, `TENJAC`) into `(away, home)`."""
     upper = raw_pair.strip().upper()
@@ -69,6 +72,7 @@ def split_concatenated_teams(raw_pair: str) -> tuple[str, str] | None:
     return None
 
 
+@lru_cache(maxsize=16384)
 def normalize_player_name(raw: str | None) -> str:
     """Normalize a player display name for resilient matching across books and rosters."""
     if not raw:
@@ -78,6 +82,7 @@ def normalize_player_name(raw: str | None) -> str:
     return _MULTI_SPACE_RE.sub(" ", _SUFFIX_RE.sub(" ", _NON_ALNUM_SPACE_RE.sub(" ", text))).strip()
 
 
+@lru_cache(maxsize=16384)
 def extract_player_and_team(raw: str) -> tuple[str, str | None]:
     """Extract `(player_name, canonical_team_code)` from strings like `'Joe Burrow (CIN)'`."""
     cleaned = raw.strip()
@@ -98,11 +103,19 @@ class GameMatch:
     kickoff_utc: datetime | None
 
 
-def _ensure_utc(value: object) -> datetime | None:
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return None
+@lru_cache(maxsize=16384)
+def _ensure_utc_str(text: str) -> datetime | None:
     try:
-        return _checks_ensure_utc(value.strip() if isinstance(value, str) else value)
+        return _checks_ensure_utc(text)
+    except ValueError:
+        return None
+
+
+def _ensure_utc(value: object) -> datetime | None:
+    if isinstance(value, str):
+        return _ensure_utc_str(text) if (text := value.strip()) else None
+    try:
+        return None if value is None else _checks_ensure_utc(value)
     except ValueError:
         return None
 
@@ -130,6 +143,10 @@ class EntityResolver:
             self._games_by_pair[frozenset({game.away_team, game.home_team})].append(game)
         self._avail_team_week, self._avail_team_season = availability_by_team_week, availability_by_team_season
         self._player_by_name_team, self._player_by_unique_name = player_by_name_team, player_by_unique_name
+        self._game_cache: dict[tuple[str | None, str | None, datetime | None, float], GameMatch | None] = {}
+        self._player_cache: dict[
+            tuple[str | None, str | None, GameMatch | None], tuple[str | None, str | None, str]
+        ] = {}
 
     @classmethod
     def from_silver_nfl_dir(cls, silver_nfl_dir: Path) -> EntityResolver:
@@ -193,41 +210,57 @@ class EntityResolver:
         tolerance_hours: float = 48.0,
     ) -> GameMatch | None:
         """Resolve canonical `GameMatch` by team pair and kickoff proximity."""
+        key = (away_team, home_team, kickoff_hint_utc, tolerance_hours)
+        if key in self._game_cache:
+            return self._game_cache[key]
+        result: GameMatch | None = None
         c_away, c_home = normalize_team_code(away_team), normalize_team_code(home_team)
-        if not c_away or not c_home or c_away == c_home:
-            return None
-        if not (candidates := self._games_by_pair.get(frozenset({c_away, c_home}))):
-            return None
-        if kickoff_hint_utc is None:
-            return max(candidates, key=lambda g: (g.season, g.week))
-        hint_utc = _ensure_utc(kickoff_hint_utc)
-        assert hint_utc is not None
-        max_delta = timedelta(hours=tolerance_hours)
-        scored = [
-            (delta.total_seconds(), 0 if (g.away_team == c_away and g.home_team == c_home) else 1, g)
-            for g in candidates
-            if g.kickoff_utc is not None and (delta := abs(g.kickoff_utc - hint_utc)) <= max_delta
-        ]
-        return min(scored, key=lambda item: (item[0], item[1]))[2] if scored else None
+        if c_away and c_home and c_away != c_home and (cands := self._games_by_pair.get(frozenset({c_away, c_home}))):
+            if kickoff_hint_utc is None:
+                result = max(cands, key=lambda g: (g.season, g.week))
+            else:
+                hint_utc, max_delta = _ensure_utc(kickoff_hint_utc), timedelta(hours=tolerance_hours)
+                assert hint_utc is not None
+                scored = [
+                    (delta.total_seconds(), 0 if (g.away_team == c_away and g.home_team == c_home) else 1, g)
+                    for g in cands
+                    if g.kickoff_utc is not None and (delta := abs(g.kickoff_utc - hint_utc)) <= max_delta
+                ]
+                result = min(scored, key=lambda item: (item[0], item[1]))[2] if scored else None
+        if len(self._game_cache) < 65536:
+            self._game_cache[key] = result
+        return result
+
+    def _lookup_player(
+        self, player_name: str | None, team: str | None, game: GameMatch | None
+    ) -> tuple[str | None, str | None, str]:
+        norm, c_team = normalize_player_name(player_name), normalize_team_code(team)
+        if not norm:
+            return None, c_team, "unresolved"
+        teams = (c_team,) if c_team else ((game.away_team, game.home_team) if game else ())
+        tables = (
+            (
+                (self._avail_team_week, (game.season, game.week), "matched_team_week"),
+                (self._avail_team_season, (game.season,), "matched_game_roster"),
+            )
+            if game is not None
+            else ()
+        ) + ((self._player_by_name_team, (), "matched_player_catalog"),)
+        for table, sfx, state in tables:
+            for cand in teams:
+                if gid := table.get((norm, cand, *sfx)):
+                    return gid, cand, state
+        if gid := self._player_by_unique_name.get(norm):
+            return gid, c_team, "matched_player_catalog"
+        return None, c_team, "unresolved"
 
     def resolve_player(
         self, player_name: str | None, *, team: str | None = None, game: GameMatch | None = None
     ) -> tuple[str | None, str | None, str]:
         """Resolve `(gsis_id, canonical_team, entity_match_state)` for a player prop."""
-        norm, c_team = normalize_player_name(player_name), normalize_team_code(team)
-        if not norm:
-            return None, c_team, "unresolved"
-        teams = (c_team,) if c_team else ((game.away_team, game.home_team) if game else ())
-        if game is not None:
-            for candidate in teams:
-                if hit := self._avail_team_week.get((norm, candidate, game.season, game.week)):
-                    return hit, candidate, "matched_team_week"
-            for candidate in teams:
-                if hit := self._avail_team_season.get((norm, candidate, game.season)):
-                    return hit, candidate, "matched_game_roster"
-        for candidate in teams:
-            if hit := self._player_by_name_team.get((norm, candidate)):
-                return hit, candidate, "matched_player_catalog"
-        if hit := self._player_by_unique_name.get(norm):
-            return hit, c_team, "matched_player_catalog"
-        return None, c_team, "unresolved"
+        key = (player_name, team, game)
+        if (hit := self._player_cache.get(key)) is None:
+            hit = self._lookup_player(player_name, team, game)
+            if len(self._player_cache) < 65536:
+                self._player_cache[key] = hit
+        return hit

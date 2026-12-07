@@ -6,8 +6,9 @@ import json
 import math
 import re
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any
 
 from nfl_lake.silver.markets.entities import (
@@ -21,7 +22,7 @@ from nfl_lake.silver.markets.entities import (
 
 _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 _MONTH_MAP = {month: idx for idx, month in enumerate(_MONTHS, start=1)}
-_BOVADA_TD_LINES = {"anytime_td": 0.5, "first_td": 0.5, "two_plus_tds": 1.5, "three_plus_tds": 2.5}
+_TD_LINES = {"anytime_td": 0.5, "first_td": 0.5, "two_plus_tds": 1.5, "three_plus_tds": 2.5}
 _BOVADA_EXACT_MARKETS: dict[str, tuple[str, str | None, bool | None]] = {
     "moneyline": ("moneyline", None, None),
     "point spread": ("spread", None, None),
@@ -79,7 +80,6 @@ _POLY_PROPS_TEXT = (
     "two_plus_touchdowns:two_plus_tds three_plus_touchdowns:three_plus_tds"
 )
 _POLY_PROP_STATS = dict(item.split(":") for item in _POLY_PROPS_TEXT.split())
-_POLY_TD_LINES = {"anytime_td": 0.5, "first_td": 0.5, "two_plus_tds": 1.5, "three_plus_tds": 2.5}
 _SETTLEMENT_KEYS_TEXT = (
     "source_name source_event_id source_market_id selection_key game_id season week team gsis_id "
     "market_type prop_stat line_value"
@@ -94,6 +94,7 @@ _OVER_NUMBER_RE = re.compile(r"over\s+(\d+(?:\.\d+)?)", re.IGNORECASE)
 _LEADING_TEAM_RE = re.compile(r"^([A-Z]{2,3})")
 _KALSHI_MATCHUP_RE = re.compile(r"^(KXNFL[A-Z0-9]+)-(\d{2})([A-Z]{3})(\d{2})([A-Z]{4,6})(?:-(.*))?$")
 _KALSHI_PLAYER_TITLE_RE = re.compile(r"^(.+?):\s*(\d+(?:\.\d+)?)\+\s+(.+?)(?:\s*\(protected\))?$", re.IGNORECASE)
+_KALSHI_WINS_SPLIT_RE = re.compile(r"\s+wins\s+", re.IGNORECASE)
 _POLY_SLUG_GAME_RE = re.compile(r"^nfl-([a-z]{2,3})-([a-z]{2,3})-(\d{4}-\d{2}-\d{2})(?:-(.+))?$")
 _POLY_PROP_OU_RE = re.compile(r"^(.+?):\s*([A-Za-z\s]+?)\s+O/U\s+(\d+(?:\.\d+)?)$", re.IGNORECASE)
 _POLY_TD_RES = (
@@ -102,6 +103,7 @@ _POLY_TD_RES = (
 )
 
 
+@lru_cache(maxsize=4096)
 def parse_american_odds(raw: object) -> int | None:
     """Parse American odds including Bovada's `'EVEN'` string into an integer."""
     if raw is None or isinstance(raw, bool):
@@ -116,6 +118,7 @@ def parse_american_odds(raw: object) -> int | None:
     return value if abs(value) >= 100 else None
 
 
+@lru_cache(maxsize=4096)
 def american_to_decimal(american: int) -> float:
     """Convert American odds (`<= -100` or `>= +100`) to decimal odds."""
     return 1.0 + (american / 100.0 if american > 0 else 100.0 / abs(american))
@@ -126,6 +129,7 @@ def decimal_to_implied_probability(decimal_odds: float) -> float | None:
     return 1.0 / decimal_odds if math.isfinite(decimal_odds) and decimal_odds >= 1.0 else None
 
 
+@lru_cache(maxsize=65536)
 def shin_devig_two_way(prob_a: float, prob_b: float) -> tuple[float, float]:
     """De-vig a two-way probability pair via Shin (1993) bisection (exact to `1e-12`)."""
     total = prob_a + prob_b
@@ -159,8 +163,8 @@ def _safe_float(raw: object, *, unit: bool = False) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
     try:
-        value = float(str(raw).strip())
-    except ValueError:
+        value = float(raw)
+    except ValueError, TypeError:
         return None
     return value if math.isfinite(value) and (not unit or 0.0 <= value <= 1.0) else None
 
@@ -182,15 +186,16 @@ def _parse_utc(raw: object) -> datetime | None:
     return _ensure_utc(raw)
 
 
-def _parse_json_list(raw: object) -> list[Any]:
-    if isinstance(raw, list):
-        return raw
-    if isinstance(raw, str) and raw.strip().startswith("["):
-        try:
-            return parsed if isinstance(parsed := json.loads(raw), list) else []
-        except json.JSONDecodeError:
-            return []
-    return []
+@lru_cache(maxsize=4096)
+def _parse_json_str(raw: str) -> tuple[Any, ...]:
+    try:
+        return tuple(parsed) if raw.strip().startswith("[") and isinstance(parsed := json.loads(raw), list) else ()
+    except json.JSONDecodeError:
+        return ()
+
+
+def _parse_json_list(raw: object) -> Sequence[Any]:
+    return raw if isinstance(raw, list) else (_parse_json_str(raw) if isinstance(raw, str) else ())
 
 
 def _team_side(team: str | None, game: GameMatch | None, default: str = "other") -> str:
@@ -359,6 +364,7 @@ def _bovada_game_period(period_obj: object, market_desc: str, outcome_desc: str 
     return "game"
 
 
+@lru_cache(maxsize=16384)
 def _classify_bovada_market(
     dg_lower: str, market_desc: str
 ) -> tuple[str, str | None, bool, str | None, str | None] | None:
@@ -411,9 +417,11 @@ def _parse_bovada_market(
 
     pending: list[dict[str, Any]] = []
     for out in outcomes:
-        if not isinstance(out, Mapping) or str(out.get("status") or "O").upper() != "O":
-            continue
-        if not isinstance(price_obj := out.get("price"), Mapping):
+        if (
+            not isinstance(out, Mapping)
+            or str(out.get("status") or "O").upper() != "O"
+            or not isinstance(price_obj := out.get("price"), Mapping)
+        ):
             continue
         american, dec_raw = parse_american_odds(price_obj.get("american")), _safe_float(price_obj.get("decimal"))
         dec = (
@@ -425,24 +433,28 @@ def _parse_bovada_market(
             continue
 
         out_desc, out_type = _text(out, "description"), _text(out, "type").upper()
-        out_period = _bovada_game_period(period_obj, market_desc, out_desc)
-        eff_period = out_period if out_period != "game" else base_period
+        eff_period = (
+            _BOVADA_SUFFIX_PERIODS.get(m.group(1).lower(), "other")
+            if base_period == "game" and (m := _PERIOD_SUFFIX_RE.search(out_desc.strip()))
+            else base_period
+        )
         line_val = _safe_float(price_obj.get("handicap"))
         player_name, team_code, row_market_type, side = header_player, header_team, market_type, "other"
 
         if market_type in {"moneyline", "spread", "total", "team_prop"}:
             if market_type in {"moneyline", "spread"}:
                 team_code = normalize_team_code(out_desc)
-                if out_type == "H" or (ctx.game and team_code == ctx.game.home_team):
-                    side = "home"
-                elif out_type == "A" or (ctx.game and team_code == ctx.game.away_team):
-                    side = "away"
+                side = (
+                    "home"
+                    if out_type == "H" or (ctx.game and team_code == ctx.game.home_team)
+                    else ("away" if out_type == "A" or (ctx.game and team_code == ctx.game.away_team) else "other")
+                )
             else:
                 side = _ou_side(out_type, out_desc)
             sel_key = side if line_val is None else f"{side}:{line_val:g}"
-        elif prop_stat in _BOVADA_TD_LINES:
+        elif prop_stat in _TD_LINES:
             player_name, parsed_team = extract_player_and_team(_PERIOD_SUFFIX_RE.sub("", out_desc).strip())
-            team_code, side, line_val = parsed_team or team_code, "yes", _BOVADA_TD_LINES[prop_stat]
+            team_code, side, line_val = parsed_team or team_code, "yes", _TD_LINES[prop_stat]
             sel_key = _text(out, "id") or f"{player_name}:{prop_stat}"
             lower_player = (player_name or "").strip().lower()
             if lower_player in {"no touchdown scorer", "no td scorer"}:
@@ -464,7 +476,6 @@ def _parse_bovada_market(
         if row_market_type == "player_prop" and player_name:
             gsis_id, resolved_team, match_state = resolver.resolve_player(player_name, team=team_code, game=ctx.game)
             team_code = resolved_team or team_code
-
         spec = (row_market_type, prop_stat, eff_period, is_alt)
         entity = (team_code, gsis_id, player_name, match_state)
         pending.append(
@@ -489,24 +500,33 @@ def parse_bovada_coupon(
                 continue
             event_title, start_utc = _text(event, "description"), _parse_utc(event.get("startTime"))
             comps = event.get("competitors")
-            by_home = (
-                {
-                    c["home"]: _text(c, "name")
-                    for c in comps
-                    if isinstance(c, Mapping) and isinstance(c.get("home"), bool)
-                }
-                if isinstance(comps, list)
-                else {}
-            )
+            comp_list = comps if isinstance(comps, list) else ()
+            by_home = {
+                c["home"]: _text(c, "name")
+                for c in comp_list
+                if isinstance(c, Mapping) and isinstance(c.get("home"), bool)
+            }
             away_raw, home_raw = by_home.get(False), by_home.get(True)
             if (away_raw is None or home_raw is None) and " @ " in event_title:
                 left, right = event_title.split(" @ ", 1)
                 away_raw, home_raw = away_raw or left.strip(), home_raw or right.strip()
             away_team, home_team = normalize_team_code(away_raw), normalize_team_code(home_raw)
-            game = resolver.resolve_game(away_team, home_team, start_utc)
-            scope = "game" if (away_team and home_team) else "other"
-            ctx = _EventContext("bovada", source_event_id, game, start_utc, captured_at_utc)
-            event_rows.append(ctx.event_row(scope, event_title, _text(event, "link") or None, away_team, home_team))
+            ctx = _EventContext(
+                "bovada",
+                source_event_id,
+                resolver.resolve_game(away_team, home_team, start_utc),
+                start_utc,
+                captured_at_utc,
+            )
+            event_rows.append(
+                ctx.event_row(
+                    "game" if (away_team and home_team) else "other",
+                    event_title,
+                    _text(event, "link") or None,
+                    away_team,
+                    home_team,
+                )
+            )
             for dg in event.get("displayGroups") or ():
                 if isinstance(dg, Mapping):
                     dg_lower = _text(dg, "description").lower()
@@ -516,6 +536,7 @@ def parse_bovada_coupon(
     return event_rows, quote_rows
 
 
+@lru_cache(maxsize=32768)
 def _parse_kalshi_ticker_matchup(ticker: str) -> tuple[str, datetime | None, str | None, str | None, str | None]:
     if (match := _KALSHI_MATCHUP_RE.match(ticker.strip().upper())) is None:
         return ticker.split("-", 1)[0].upper(), None, None, None, None
@@ -530,6 +551,7 @@ def _parse_kalshi_ticker_matchup(ticker: str) -> tuple[str, datetime | None, str
     return series_code, hint_dt, (pair[0] if pair else None), (pair[1] if pair else None), tail
 
 
+@lru_cache(maxsize=16384)
 def _classify_kalshi_series(series_code: str, title: str) -> tuple[str, str | None, str, bool]:
     upper = series_code.upper()
     is_alt, base = upper.endswith("PROT"), upper.removesuffix("PROT")
@@ -588,14 +610,17 @@ def parse_kalshi_markets(
         elif market_type in {"spread", "total", "team_prop"}:
             if tail and (prefix_team := _LEADING_TEAM_RE.match(tail)):
                 team_code = normalize_team_code(prefix_team.group(1))
-            if team_code is None and market_type == "spread" and " wins " in title.lower():
-                team_code = normalize_team_code(title.split(" wins ", 1)[0])
+            if (
+                team_code is None
+                and market_type == "spread"
+                and len(wins_parts := _KALSHI_WINS_SPLIT_RE.split(title, maxsplit=1)) == 2
+            ):
+                team_code = normalize_team_code(wins_parts[0])
             if num_match := _OVER_NUMBER_RE.search(title):
                 raw_line = float(num_match.group(1))
-                if market_type == "spread":
-                    line_value, side = -raw_line, _team_side(team_code, game)
-                else:
-                    line_value, side = raw_line, "over"
+                line_value, side = (
+                    (-raw_line, _team_side(team_code, game)) if market_type == "spread" else (raw_line, "over")
+                )
         elif market_type == "player_prop":
             if p_match := _KALSHI_PLAYER_TITLE_RE.match(title):
                 player_name, line_value, side = p_match.group(1).strip(), float(p_match.group(2)) - 0.5, "over"
@@ -622,9 +647,9 @@ def parse_kalshi_orderbook(
     payload: object, *, ticker: str, captured_at_utc: datetime, resolver: EntityResolver
 ) -> dict[str, Any] | None:
     """Parse one Kalshi `/orderbook` (`orderbook_fp`) payload into a `silver.market_orderbook` row."""
-    if not isinstance(payload, Mapping):
-        return None
-    if not isinstance(book := (payload.get("orderbook_fp") or payload.get("orderbook")), Mapping):
+    if not isinstance(payload, Mapping) or not isinstance(
+        book := (payload.get("orderbook_fp") or payload.get("orderbook")), Mapping
+    ):
         return None
     # Kalshi returns resting YES bids and resting NO bids; YES asks are implicit `1.0 - NO bid`.
     yes_bids = _parse_book_levels(book.get("yes_dollars") or book.get("yes"), scale_cents=True)
@@ -637,6 +662,7 @@ def parse_kalshi_orderbook(
     return _orderbook_row("kalshi", ticker, captured_at_utc, meta, yes_bids, yes_asks)
 
 
+@lru_cache(maxsize=1024)
 def _classify_poly_market(sports_type: str, event_scope: str) -> tuple[str, str | None, str]:
     period, key = "game", sports_type
     for prefix, mapped in (("first_half_", "first_half"), ("second_half_", "second_half")):
@@ -685,25 +711,22 @@ def parse_polymarket_events(
             prices = [_safe_float(p, unit=True) for p in _parse_json_list(market.get("outcomePrices"))]
             tokens = [t for raw in _parse_json_list(market.get("clobTokenIds")) if (t := str(raw).strip())]
 
-            market_type, prop_stat, game_period = _classify_poly_market(
-                _text(market, "sportsMarketType").lower(), event_scope
-            )
+            sports_type = _text(market, "sportsMarketType").lower()
+            market_type, prop_stat, game_period = _classify_poly_market(sports_type, event_scope)
             line_value = _safe_float(market.get("line"))
             player_name, team_code, gsis_id, match_state = None, None, None, "not_applicable"
             is_alt = False
             for td_re, td_stat in _POLY_TD_RES:
                 if td_match := td_re.match(question):
-                    market_type, prop_stat, line_value = "player_prop", td_stat, _POLY_TD_LINES[td_stat]
+                    market_type, prop_stat, line_value = "player_prop", td_stat, _TD_LINES[td_stat]
                     player_name = group_item or td_match.group(1).strip()
                     break
             else:
-                if market_type == "player_prop" and prop_stat in _POLY_TD_LINES:
-                    line_value = _POLY_TD_LINES[prop_stat] if line_value is None else line_value
+                if market_type == "player_prop" and prop_stat in _TD_LINES:
+                    line_value = _TD_LINES[prop_stat] if line_value is None else line_value
                     is_alt = prop_stat in {"two_plus_tds", "three_plus_tds"}
-                    if ":" in question:
-                        player_name = question.split(":", 1)[0].strip()
-                    elif group_item:
-                        player_name = group_item.split(":", 1)[0].strip()
+                    if src_text := (question if ":" in question else group_item):
+                        player_name = src_text.split(":", 1)[0].strip()
                 elif market_type == "player_prop" and (ou_match := _POLY_PROP_OU_RE.match(question)):
                     player_name = ou_match.group(1).strip()
                     line_value = _safe_float(ou_match.group(3)) if line_value is None else line_value
@@ -711,15 +734,13 @@ def parse_polymarket_events(
                 gsis_id, team_code, match_state = resolver.resolve_player(player_name, team=team_code, game=game)
 
             best_bid, best_ask, spread = _clean_bid_ask(market.get("bestBid"), market.get("bestAsk"))
-            volume_usd = _safe_float(market.get("volumeNum"))
-            if volume_usd is None:
-                volume_usd = _safe_float(market.get("volume"))
+            vol_num = _safe_float(market.get("volumeNum"))
+            volume_usd = vol_num if vol_num is not None else _safe_float(market.get("volume"))
             last_trade = _safe_float(market.get("lastTradePrice"), unit=True)
-            has_trade_or_vol = (volume_usd is not None and volume_usd > 0.0) or (
-                last_trade is not None and last_trade > 0.0
-            )
             empty_book = (
-                (best_bid is None or best_bid <= 0.0) and (best_ask is None or best_ask >= 1.0) and not has_trade_or_vol
+                (best_bid is None or best_bid <= 0.0)
+                and (best_ask is None or best_ask >= 1.0)
+                and not ((volume_usd is not None and volume_usd > 0.0) or (last_trade is not None and last_trade > 0.0))
             )
             base_token = {**ctx.base, "source_market_id": source_market_id}
             for token_idx, token_id in enumerate(tokens):
@@ -742,9 +763,9 @@ def parse_polymarket_events(
                 if idx == 0:
                     row_bid, row_ask, row_spread = best_bid, best_ask, spread
                 else:
-                    inv_bid = None if best_ask is None else 1.0 - best_ask
-                    inv_ask = None if best_bid is None else 1.0 - best_bid
-                    row_bid, row_ask, row_spread = _clean_bid_ask(inv_bid, inv_ask)
+                    row_bid, row_ask, row_spread = _clean_bid_ask(
+                        None if best_ask is None else 1.0 - best_ask, None if best_bid is None else 1.0 - best_bid
+                    )
                     row_spread = spread if row_spread is None else row_spread
 
                 entity = (sel_team, gsis_id, player_name, match_state)
@@ -761,11 +782,9 @@ def parse_polymarket_books(
     payload: object, *, captured_at_utc: datetime, token_index: Mapping[str, Mapping[str, Any]]
 ) -> list[dict[str, Any]]:
     """Parse one Polymarket CLOB `POST /books` batch into `silver.market_orderbook` rows."""
-    if isinstance(payload, Mapping):
-        books = payload.get("books") if isinstance(payload.get("books"), list) else [payload]
-    elif isinstance(payload, list):
-        books = payload
-    else:
+    raw_books = payload.get("books") if isinstance(payload, Mapping) else payload
+    books = raw_books if isinstance(raw_books, list) else ([payload] if isinstance(payload, Mapping) else None)
+    if books is None:
         return []
     rows: list[dict[str, Any]] = []
     for book in books:

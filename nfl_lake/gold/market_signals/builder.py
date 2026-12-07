@@ -4,18 +4,13 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import polars as pl
 
-from nfl_lake.platform.store import (
-    LakeStore,
-    MarketSignalsState,
-    hash_gold_market_signals_code,
-    recover_interrupted_market_signals_publish,
-)
+from nfl_lake.platform import store
 from nfl_lake.silver.markets import checks
 
 GOLD_MARKET_SIGNAL_TABLE_NAMES: tuple[str, ...] = ("market_slate_signals",)
@@ -25,7 +20,17 @@ _MAX_LIQUID_EXCHANGE_SPREAD = 0.08
 _BINARY_PROP_STATS = frozenset(
     {"anytime_td", "two_plus_tds", "three_plus_tds", "four_plus_tds", "first_td", "team_first_td"}
 )
-
+_QUOTE_SCAN_TEXT = (
+    "game_id season week kickoff_utc captured_at_utc is_pre_kickoff game_period source_name market_type prop_stat "
+    "is_alternate team gsis_id player_name selection_side line_value american_odds implied_probability "
+    "vig_free_probability bid_ask_spread volume_usd"
+)
+_QUOTE_SCAN_COLUMNS = _QUOTE_SCAN_TEXT.split()
+_BOUNDARY_TEXT = (
+    "game_id _scope _ekey _prop source_name _alt captured_at_utc selection_side line_value american_odds "
+    "implied_probability vig_free_probability bid_ask_spread volume_usd"
+)
+_BOUNDARY_COLUMNS = _BOUNDARY_TEXT.split()
 _SIGNALS_SCHEMA = checks.parse_polars_schema(
     "game_id:s season:i week:i kickoff_utc:t entity_scope:s entity_key:s team:s gsis_id:s player_name:s prop_stat:s "
     "first_captured_at_utc:t latest_captured_at_utc:t observation_count:i "
@@ -48,31 +53,10 @@ class MarketSignalsBuildSummary(checks.MarketLayerBuildSummary):
     """Result summary for `build_market_signals_tables`."""
 
 
-def _opt_float(value: object) -> float | None:
-    return float(value) if value is not None else None
-
-
-def _opt_int(value: object) -> int | None:
-    return int(value) if value is not None else None
-
-
 def _effective_prob(row: Mapping[str, Any]) -> float | None:
     for col in ("vig_free_probability", "implied_probability"):
         if (val := row.get(col)) is not None and math.isfinite(fval := float(val)):
             return fval
-    return None
-
-
-def _bucket_key(row: Mapping[str, Any]) -> tuple[str, str, str, str] | None:
-    mtype, gid, alt = row["market_type"], str(row["game_id"]), row["is_alternate"]
-    if mtype == "moneyline" and row["team"]:
-        return (gid, "team", str(row["team"]), "moneyline")
-    if mtype == "spread" and row["team"] and not alt:
-        return (gid, "team", str(row["team"]), "spread")
-    if mtype == "total" and not alt:
-        return (gid, "game", gid, "game_total")
-    if mtype == "player_prop" and row["gsis_id"] and row["prop_stat"]:
-        return (gid, "player", str(row["gsis_id"]), str(row["prop_stat"]))
     return None
 
 
@@ -86,102 +70,151 @@ def _pick_bovada_snapshot(
     valid = [(line, sides) for line, sides in by_line.items() if primary in sides]
     if not valid:
         return None, None, None, None
-
-    def _key(item: tuple[float | None, dict[str, dict[str, Any]]]) -> tuple[int, float, float]:
-        line, sides = item
-        p = _effective_prob(sides[primary])
-        return (
-            0 if opposite and opposite in sides else 1,
-            abs((p if p is not None else 0.5) - 0.5),
-            line if line is not None else -1e9,
-        )
-
-    line, sides = min(valid, key=_key)
+    line, sides = min(
+        valid,
+        key=lambda item: (
+            0 if opposite and opposite in item[1] else 1,
+            abs((p if (p := _effective_prob(item[1][primary])) is not None else 0.5) - 0.5),
+            item[0] if item[0] is not None else -1e9,
+        ),
+    )
     pri, opp = sides[primary], sides.get(opposite) if opposite else None
+    pri_am, opp_am = pri.get("american_odds"), opp.get("american_odds") if opp else None
     return (
-        _opt_float(line),
+        float(line) if line is not None else None,
         _effective_prob(pri),
-        _opt_int(pri.get("american_odds")),
-        _opt_int(opp.get("american_odds")) if opp else None,
+        int(pri_am) if pri_am is not None else None,
+        int(opp_am) if opp_am is not None else None,
     )
 
 
 def _pick_exchange_quote(
-    rows: list[dict[str, Any]], source: str, allowed_sides: set[str], ref_line: float | None, match_line: bool
+    rows: list[dict[str, Any]], source: str, ref_line: float | None, match_line: bool
 ) -> tuple[float | None, float | None, float | None]:
-    src_rows = [
-        r
-        for r in rows
-        if r["source_name"] == source
-        and not r["is_alternate"]
-        and r.get("selection_side") in allowed_sides
-        and _effective_prob(r) is not None
-    ]
-    if not src_rows:
-        return None, None, None
-    latest_ts = max(r["captured_at_utc"] for r in src_rows)
-    cands = [r for r in src_rows if r["captured_at_utc"] == latest_ts]
+    cands = [r for r in rows if r["source_name"] == source]
     if match_line and ref_line is not None:
         cands = [r for r in cands if r.get("line_value") is not None and abs(float(r["line_value"]) - ref_line) <= 0.51]
     if not cands:
         return None, None, None
 
     def _rank(row: dict[str, Any]) -> tuple[int, float, float, float]:
-        sp = _opt_float(row.get("bid_ask_spread"))
+        sp = float(raw_sp) if (raw_sp := row.get("bid_ask_spread")) is not None else None
+        line_val = row.get("line_value")
         diff = (
-            abs(float(row["line_value"]) - ref_line)
-            if (match_line and ref_line is not None and row.get("line_value") is not None)
-            else 0.0
+            abs(float(line_val) - ref_line) if (match_line and ref_line is not None and line_val is not None) else 0.0
         )
-        return (
-            0 if sp is not None and sp <= _MAX_LIQUID_EXCHANGE_SPREAD else 1,
-            diff,
-            sp if sp is not None else 9.0,
-            -(_opt_float(row.get("volume_usd")) or 0.0),
-        )
+        vol = float(raw_v) if (raw_v := row.get("volume_usd")) is not None else 0.0
+        return (0 if sp is not None and sp <= _MAX_LIQUID_EXCHANGE_SPREAD else 1, diff, 9.0 if sp is None else sp, -vol)
 
     best = min(cands, key=_rank)
-    return _effective_prob(best), _opt_float(best.get("bid_ask_spread")), _opt_float(best.get("volume_usd"))
+    sp, vol = best.get("bid_ask_spread"), best.get("volume_usd")
+    return _effective_prob(best), (float(sp) if sp is not None else None), (float(vol) if vol is not None else None)
 
 
-def _build_signals_frame(lake: LakeStore) -> pl.DataFrame:
+def _non_empty(col: str) -> pl.Expr:
+    return pl.col(col).is_not_null() & (pl.col(col) != "")
+
+
+def _when_chain(pairs: Sequence[tuple[pl.Expr, pl.Expr]], default: pl.Expr, alias: str) -> pl.Expr:
+    expr = pl.when(pairs[0][0]).then(pairs[0][1])
+    for cond, val in pairs[1:]:
+        expr = expr.when(cond).then(val)
+    return expr.otherwise(default).alias(alias)
+
+
+def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
     if not (quote_path := lake.silver_markets_dir / "market_quote.parquet").is_file():
         return pl.DataFrame(schema=_SIGNALS_SCHEMA)
 
-    quotes = pl.read_parquet(quote_path).filter(
-        pl.col("is_pre_kickoff").eq(True)
-        & pl.col("game_id").is_not_null()
-        & pl.col("kickoff_utc").is_not_null()
-        & (pl.col("captured_at_utc") < pl.col("kickoff_utc"))
-        & (pl.col("game_period") == "game")
+    team_ok, is_alt, mtype = _non_empty("team"), pl.col("is_alternate").fill_null(False), pl.col("market_type")
+    is_ml, is_sp = (mtype == "moneyline") & team_ok, (mtype == "spread") & team_ok & ~is_alt
+    is_tot, is_pp = (
+        (mtype == "total") & ~is_alt,
+        (mtype == "player_prop") & _non_empty("gsis_id") & _non_empty("prop_stat"),
     )
-    if quotes.is_empty():
+    ts_col = pl.col("captured_at_utc")
+    bucketed = (
+        pl.scan_parquet(quote_path)
+        .select(_QUOTE_SCAN_COLUMNS)
+        .filter(
+            pl.col("is_pre_kickoff").eq(True)
+            & pl.col("game_id").is_not_null()
+            & pl.col("kickoff_utc").is_not_null()
+            & (ts_col < pl.col("kickoff_utc"))
+            & (pl.col("game_period") == "game")
+            & (is_ml | is_sp | is_tot | is_pp)
+        )
+        .with_columns(
+            _when_chain([(is_ml | is_sp, pl.lit("team")), (is_tot, pl.lit("game"))], pl.lit("player"), "_scope"),
+            _when_chain([(is_ml | is_sp, pl.col("team")), (is_tot, pl.col("game_id"))], pl.col("gsis_id"), "_ekey"),
+            _when_chain(
+                [(is_ml, pl.lit("moneyline")), (is_sp, pl.lit("spread")), (is_tot, pl.lit("game_total"))],
+                pl.col("prop_stat"),
+                "_prop",
+            ),
+            is_alt.alias("_alt"),
+        )
+    )
+
+    bucket_cols = ["game_id", "_scope", "_ekey", "_prop"]
+    bov_main_expr = (pl.col("source_name") == "bovada") & ~pl.col("_alt")
+    meta_lf = bucketed.group_by(bucket_cols, maintain_order=True).agg(
+        *(pl.col(c).first() for c in ("season", "week", "kickoff_utc", "gsis_id")),
+        pl.col("team").filter(team_ok).first().alias("team"),
+        pl.col("player_name").filter(_non_empty("player_name")).first().alias("player_name"),
+        ts_col.min().alias("first_ts"),
+        ts_col.max().alias("latest_ts"),
+        ts_col.n_unique().alias("obs_count"),
+        (bov_main_expr & (pl.col("selection_side") == "home")).any().alias("bov_has_home"),
+        (bov_main_expr & (pl.col("selection_side") == "away")).any().alias("bov_has_away"),
+    )
+
+    has_prob = pl.col("vig_free_probability").is_finite().fill_null(False) | pl.col(
+        "implied_probability"
+    ).is_finite().fill_null(False)
+    exch_side_ok = (
+        pl.when(pl.col("_prop").is_in(["moneyline", "spread"]))
+        .then(pl.col("selection_side").is_in(["home", "away"]))
+        .otherwise(pl.col("selection_side").is_in(["over", "yes"]))
+    )
+    exch_elig = (pl.col("source_name") != "bovada") & ~pl.col("_alt") & exch_side_ok & has_prob
+    part_cols = [*bucket_cols, "source_name", "_alt", "_exch_elig"]
+    boundary_lf = (
+        bucketed.with_columns(exch_elig.alias("_exch_elig"))
+        .filter(
+            (
+                (pl.col("source_name") == "bovada")
+                & ((ts_col == ts_col.min().over(part_cols)) | (ts_col == ts_col.max().over(part_cols)))
+            )
+            | (pl.col("_exch_elig") & (ts_col == ts_col.max().over(part_cols)))
+        )
+        .select(_BOUNDARY_COLUMNS)
+    )
+
+    meta_df, boundary_df = pl.collect_all([meta_lf, boundary_lf])
+    if meta_df.is_empty():
         return pl.DataFrame(schema=_SIGNALS_SCHEMA)
 
-    buckets: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
-    for row in quotes.iter_rows(named=True):
-        if checks.ensure_utc(row["captured_at_utc"]) < checks.ensure_utc(row["kickoff_utc"]) and (
-            key := _bucket_key(row)
-        ):
-            buckets[key].append(row)
-
-    spread_rows_by_game: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(dict)
-    for (gid, scope, ek, prop_name), bucket_rows in buckets.items():
+    meta_by_key = {
+        (str(r["game_id"]), str(r["_scope"]), str(r["_ekey"]), str(r["_prop"])): r
+        for r in meta_df.iter_rows(named=True)
+    }
+    rows_by_key: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in boundary_df.iter_rows(named=True):
+        rows_by_key[(str(row["game_id"]), str(row["_scope"]), str(row["_ekey"]), str(row["_prop"]))].append(row)
+    spread_teams_by_game: dict[str, list[str]] = defaultdict(list)
+    for gid, scope, ek, prop_name in meta_by_key:
         if scope == "team" and prop_name == "spread":
-            spread_rows_by_game[gid][ek] = bucket_rows
+            spread_teams_by_game[gid].append(ek)
 
     output_rows: list[dict[str, Any]] = []
-    for key in sorted(buckets):
-        rows = buckets[key]
+    for key in sorted(meta_by_key):
+        meta, rows = meta_by_key[key], rows_by_key.get(key, [])
         game_id, scope, entity_key, prop = key
-        first = rows[0]
-        timestamps = sorted({r["captured_at_utc"] for r in rows})
-        bov_rows = [r for r in rows if r["source_name"] == "bovada"]
-        bov_main, bov_alt = [r for r in bov_rows if not r["is_alternate"]], [r for r in bov_rows if r["is_alternate"]]
-
+        bov_main = [r for r in rows if r["source_name"] == "bovada" and not r["_alt"]]
+        bov_alt = [r for r in rows if r["source_name"] == "bovada" and r["_alt"]]
         if prop in {"moneyline", "spread"}:
-            sides = {r.get("selection_side") for r in bov_main}
-            pri, opp = ("home" if "home" in sides else "away" if "away" in sides else "yes"), None
+            pri, opp = ("home" if meta["bov_has_home"] else "away" if meta["bov_has_away"] else "yes"), None
         else:
             pri, opp = ("yes", "no") if prop in _BINARY_PROP_STATS else ("over", "under")
 
@@ -207,21 +240,15 @@ def _build_signals_frame(lake: LakeStore) -> pl.DataFrame:
         top_alt = max(alts, key=lambda r: float(r["line_value"]), default=None)
 
         match_line = prop not in {"moneyline", *_BINARY_PROP_STATS}
-        exchange_sides = {"home", "away"} if prop in {"moneyline", "spread"} else {"over", "yes"}
-        kal_p, kal_sp, kal_v = _pick_exchange_quote(rows, "kalshi", exchange_sides, lat_line, match_line)
+        kal_p, kal_sp, kal_v = _pick_exchange_quote(rows, "kalshi", lat_line, match_line)
         if prop == "spread" and kal_p is None and lat_line is not None and lat_line > 0.0:
-            opp_candidates = [
-                opp_rows
-                for opp_team, opp_rows in spread_rows_by_game.get(game_id, {}).items()
-                if opp_team != entity_key
-            ]
-            if len(opp_candidates) == 1:
-                opp_p, opp_sp, opp_v = _pick_exchange_quote(
-                    opp_candidates[0], "kalshi", {"home", "away"}, -lat_line, True
-                )
+            opp_teams = [t for t in spread_teams_by_game.get(game_id, ()) if t != entity_key]
+            if len(opp_teams) == 1:
+                opp_rows = rows_by_key.get((game_id, "team", opp_teams[0], "spread"), [])
+                opp_p, opp_sp, opp_v = _pick_exchange_quote(opp_rows, "kalshi", -lat_line, True)
                 if opp_p is not None:
                     kal_p, kal_sp, kal_v = 1.0 - opp_p, opp_sp, opp_v
-        poly_p, poly_sp, poly_v = _pick_exchange_quote(rows, "polymarket", exchange_sides, lat_line, match_line)
+        poly_p, poly_sp, poly_v = _pick_exchange_quote(rows, "polymarket", lat_line, match_line)
         if all(v is None for v in (lat_prob, lat_line, kal_p, poly_p)):
             continue
 
@@ -234,38 +261,35 @@ def _build_signals_frame(lake: LakeStore) -> pl.DataFrame:
             )
             if p is not None
         ]
+        top_imp = top_alt.get("implied_probability") if top_alt else None
+        line_steam = (lat_line - open_line) if (lat_line is not None and open_line is not None) else None
+        prob_steam = (lat_prob - open_prob) if (lat_prob is not None and open_prob is not None) else None
         output_rows.append(
             {
                 "game_id": game_id,
-                "season": _opt_int(first["season"]),
-                "week": _opt_int(first["week"]),
-                "kickoff_utc": checks.ensure_utc(first["kickoff_utc"]),
+                "season": int(meta["season"]) if meta["season"] is not None else None,
+                "week": int(meta["week"]) if meta["week"] is not None else None,
+                "kickoff_utc": checks.ensure_utc(meta["kickoff_utc"]),
                 "entity_scope": scope,
                 "entity_key": entity_key,
-                "team": next((str(r["team"]) for r in rows if r["team"]), None),
-                "gsis_id": str(first["gsis_id"]) if first["gsis_id"] else None,
-                "player_name": next((str(r["player_name"]) for r in rows if r["player_name"]), None),
+                "team": str(meta["team"]) if meta["team"] else None,
+                "gsis_id": str(meta["gsis_id"]) if meta["gsis_id"] else None,
+                "player_name": str(meta["player_name"]) if meta["player_name"] else None,
                 "prop_stat": prop,
-                "first_captured_at_utc": timestamps[0],
-                "latest_captured_at_utc": timestamps[-1],
-                "observation_count": len(timestamps),
+                "first_captured_at_utc": meta["first_ts"],
+                "latest_captured_at_utc": meta["latest_ts"],
+                "observation_count": int(meta["obs_count"]),
                 "bovada_opening_line_value": open_line,
                 "bovada_latest_line_value": lat_line,
-                "bovada_line_steam_delta": lat_line - open_line
-                if lat_line is not None and open_line is not None
-                else None,
+                "bovada_line_steam_delta": line_steam,
                 "bovada_opening_vig_free_probability": open_prob,
                 "bovada_latest_vig_free_probability": lat_prob,
-                "bovada_probability_steam_delta": lat_prob - open_prob
-                if lat_prob is not None and open_prob is not None
-                else None,
+                "bovada_probability_steam_delta": prob_steam,
                 "bovada_latest_over_american_odds": over_odds,
                 "bovada_latest_under_american_odds": under_odds,
                 "bovada_alternate_line_count": len({float(r["line_value"]) for r in alts}),
                 "bovada_max_alternate_line_value": float(top_alt["line_value"]) if top_alt else None,
-                "bovada_max_alternate_implied_probability": _opt_float(top_alt.get("implied_probability"))
-                if top_alt
-                else None,
+                "bovada_max_alternate_implied_probability": float(top_imp) if top_imp is not None else None,
                 "kalshi_latest_probability": kal_p,
                 "kalshi_latest_bid_ask_spread": kal_sp,
                 "kalshi_latest_volume_usd": kal_v,
@@ -285,14 +309,12 @@ def _build_signals_frame(lake: LakeStore) -> pl.DataFrame:
 
 def build_market_signals_checks() -> tuple[checks.DataCheck, ...]:
     """Return publish-time DuckDB data quality checks for `gold/market_signals/`."""
-    prob_cols = (
-        "bovada_opening_vig_free_probability",
-        "bovada_latest_vig_free_probability",
-        "bovada_max_alternate_implied_probability",
-        "kalshi_latest_probability",
-        "polymarket_latest_probability",
-        "consensus_vig_free_probability",
+    prob_text = (
+        "bovada_opening_vig_free_probability bovada_latest_vig_free_probability "
+        "bovada_max_alternate_implied_probability kalshi_latest_probability "
+        "polymarket_latest_probability consensus_vig_free_probability"
     )
+    prob_cols = prob_text.split()
     spread_cols = (
         "cross_source_probability_spread",
         "kalshi_latest_bid_ask_spread",
@@ -337,19 +359,19 @@ _LAYER_SPEC = checks.MarketLayerSpec(
     load_state_fn=lambda lake: lake.load_market_signals_state(),
     save_state_fn=lambda lake, state: lake.save_market_signals_state(state),
     save_quality_fn=lambda lake, quality: lake.save_market_signals_quality_report(quality),
-    recover_publish_fn=recover_interrupted_market_signals_publish,
-    code_hash_fn=hash_gold_market_signals_code,
+    recover_publish_fn=store.recover_interrupted_market_signals_publish,
+    code_hash_fn=store.hash_gold_market_signals_code,
     checks_fn=build_market_signals_checks,
     error_type=MarketSignalsBuildFailed,
     summary_type=MarketSignalsBuildSummary,
 )
 
 
-def _collect_silver_markets_inputs(lake: LakeStore) -> dict[str, str]:
+def _collect_silver_markets_inputs(lake: store.LakeStore) -> dict[str, str]:
     return checks.hash_existing_files(lake, lake.silver_markets_dir, _SILVER_MARKETS_INPUT_TABLES)
 
 
-def build_market_signals_tables(lake: LakeStore, *, dry_run: bool = False) -> MarketSignalsBuildSummary:
+def build_market_signals_tables(lake: store.LakeStore, *, dry_run: bool = False) -> MarketSignalsBuildSummary:
     """Build, validate, diff, and atomically publish `data/gold/market_signals/`."""
 
     def _build() -> tuple[dict[str, pl.DataFrame], Any]:
@@ -358,29 +380,29 @@ def build_market_signals_tables(lake: LakeStore, *, dry_run: bool = False) -> Ma
                 "silver/markets/ has no published market tables; run `silver build markets` first"
             )
         frames = {"market_slate_signals": _build_signals_frame(lake)}
-        return frames, lambda run_id, built_at, tables: MarketSignalsState(
+        return frames, lambda run_id, built_at, tables: store.MarketSignalsState(
             run_id=run_id,
             built_at=built_at,
             markets_silver_run_id=(s.run_id if (s := lake.load_markets_silver_state()) is not None else ""),
             markets_silver_inputs=silver_inputs,
             tables=tables,
-            code_sha256=hash_gold_market_signals_code(),
+            code_sha256=store.hash_gold_market_signals_code(),
         )
 
     return checks.publish_market_layer(lake, _LAYER_SPEC, _build, dry_run=dry_run)
 
 
-def find_market_signals_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
+def find_market_signals_damage(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a concise description if published `gold/market_signals/` is incomplete or damaged."""
     return checks.find_market_layer_damage(lake, _LAYER_SPEC, after_recovery=after_recovery)
 
 
-def market_signals_was_built_by_this_code(state: MarketSignalsState) -> bool:
+def market_signals_was_built_by_this_code(state: store.MarketSignalsState) -> bool:
     """Return True when the published Gold market signals state matches the current code hash."""
-    return state.code_sha256 == hash_gold_market_signals_code()
+    return state.code_sha256 == store.hash_gold_market_signals_code()
 
 
-def market_signals_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
+def market_signals_needs_rebuild(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a rebuild reason string if `gold/market_signals/` is missing, damaged, or stale."""
     return checks.market_layer_needs_rebuild(
         lake,
@@ -391,7 +413,7 @@ def market_signals_needs_rebuild(lake: LakeStore, *, after_recovery: bool = Fals
 
 
 def verify_market_signals_tables(
-    lake: LakeStore, *, deep: bool = False, snapshot: bool = False
+    lake: store.LakeStore, *, deep: bool = False, snapshot: bool = False
 ) -> tuple[int, list[str]]:
     """Verify published `gold/market_signals/` files against `manifest/market_signals_state.json`."""
     return checks.verify_market_layer_tables(lake, _LAYER_SPEC, deep=deep, snapshot=snapshot)

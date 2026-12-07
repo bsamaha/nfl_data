@@ -564,6 +564,7 @@ def test_status_warns_on_stale_job_heartbeats_and_nonzero_exit(make_cli, upstrea
 
 @pytest.mark.skipif(os.name != "nt", reason="scheduled job scripts target Windows PowerShell")
 def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
+    common = REPO_ROOT / "scripts" / "_job_common.ps1"
     wrapper = REPO_ROOT / "scripts" / "run_scheduled_job.ps1"
     heartbeat = REPO_ROOT / "scripts" / "check_job_heartbeat.ps1"
     installer = REPO_ROOT / "scripts" / "install_tasks.ps1"
@@ -572,7 +573,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     parse_cmd = "$errors = $null; " + "; ".join(
         f"[void][System.Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$errors); "
         "if ($errors.Count -gt 0) { exit 1 }"
-        for path in (wrapper, heartbeat, installer, uninstaller)
+        for path in (common, wrapper, heartbeat, installer, uninstaller)
     )
     parse_proc = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", parse_cmd],
