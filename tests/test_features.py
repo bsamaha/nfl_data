@@ -8,7 +8,7 @@ import math
 import os
 import re
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +26,8 @@ from conftest import (
     LeagueBuild,
     checksums_of_files_under,
     filler,
+    relative_checksums_under,
+    shared_fixture_dir,
     words,
     write_clean,
 )
@@ -689,11 +691,16 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
 
 
 @pytest.fixture(scope="module")
-def multiweek_build(tmp_path_factory: pytest.TempPathFactory) -> LakeStore:
-    lake = LakeStore(tmp_path_factory.mktemp("multiweek") / "lake")
-    _populate_multiweek_lake(lake)
-    assert build_feature_tables(lake).published
-    return lake
+def multiweek_build(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LakeStore]:
+    def _build(root: Path) -> dict[str, object]:
+        lake = LakeStore(root / "lake")
+        _populate_multiweek_lake(lake)
+        assert build_feature_tables(lake).published
+        return {"checksums": relative_checksums_under(root)}
+
+    root, metadata = shared_fixture_dir(tmp_path_factory, "multiweek_build", _build)
+    yield LakeStore(root / "lake")
+    assert relative_checksums_under(root) == metadata["checksums"], "a test wrote to multiweek_build"
 
 
 @pytest.fixture
@@ -990,8 +997,9 @@ def _build_with_a_player_column_emptied(
     return build_feature_tables(_lake_with_the_league_core(league_build, lake_dir), table_specs=misbehaving_specs)
 
 
+@pytest.mark.parametrize("within_allowance", [True, False], ids=["within_two_se", "beyond_two_se"])
 def test_a_next_games_share_short_of_its_margin_publishes_only_while_within_two_standard_errors(
-    league_build: LeagueBuild, tmp_path: Path
+    league_build: LeagueBuild, tmp_path: Path, within_allowance: bool
 ):
     season_in_progress, config = max(fake_league.SEASONS.items())
     week_to_come = pl.col("week") == config.played_weeks + 1
@@ -1012,16 +1020,23 @@ def test_a_next_games_share_short_of_its_margin_publishes_only_while_within_two_
         emptied = filled_next_game_row & (filled_next_game_row.cum_sum() <= rows_to_empty)
         return _build_with_a_player_column_emptied(league_build, lake_dir, column, emptied)
 
-    assert build_with_filled_next_game_rows(fewest_filled_rows_that_pass, tmp_path / "within_the_allowance").published
-    with pytest.raises(FeaturesBuildFailed) as failure:
-        build_with_filled_next_game_rows(fewest_filled_rows_that_pass - 1, tmp_path / "beyond_it")
-    errors = {outcome.name: outcome for outcome in failure.value.report.errors}
-    assert set(errors) == {"features_next_games_filled_like_past_games"}
-    assert _columns_named_by(errors["features_next_games_filled_like_past_games"]) == {("player_game_features", column)}
+    if within_allowance:
+        assert build_with_filled_next_game_rows(
+            fewest_filled_rows_that_pass, tmp_path / "within_the_allowance"
+        ).published
+    else:
+        with pytest.raises(FeaturesBuildFailed) as failure:
+            build_with_filled_next_game_rows(fewest_filled_rows_that_pass - 1, tmp_path / "beyond_it")
+        errors = {outcome.name: outcome for outcome in failure.value.report.errors}
+        assert set(errors) == {"features_next_games_filled_like_past_games"}
+        assert _columns_named_by(errors["features_next_games_filled_like_past_games"]) == {
+            ("player_game_features", column)
+        }
 
 
+@pytest.mark.parametrize("at_half", [True, False], ids=["at_half", "under_half"])
 def test_a_positions_chart_share_on_the_next_games_publishes_only_while_at_least_half_its_earlier_share(
-    league_build: LeagueBuild, tmp_path: Path
+    league_build: LeagueBuild, tmp_path: Path, at_half: bool
 ):
     season_in_progress, config = max(fake_league.SEASONS.items())
     tight_ends_of_the_week_to_come = (pl.col("classic_position") == "TE") & (pl.col("week") == config.played_weeks + 1)
@@ -1049,16 +1064,18 @@ def test_a_positions_chart_share_on_the_next_games_publishes_only_while_at_least
         )
         return _build_with_a_player_column_emptied(league_build, lake_dir, column, emptied)
 
-    assert build_with_filled_next_game_rows(fewest_filled_rows_that_pass, tmp_path / "at_half").published
-    with pytest.raises(FeaturesBuildFailed) as failure:
-        build_with_filled_next_game_rows(fewest_filled_rows_that_pass - 1, tmp_path / "under_half")
-    errors = {outcome.name: outcome for outcome in failure.value.report.errors}
-    assert set(errors) == {"features_next_games_filled_like_past_games"}
-    outcome = errors["features_next_games_filled_like_past_games"]
-    rows = [dict(zip(outcome.columns, row, strict=True)) for row in outcome.sample_rows]
-    assert [(row["table_name"], row["column_name"], row["classic_position"]) for row in rows] == [
-        ("player_game_features", column, "TE")
-    ]
+    if at_half:
+        assert build_with_filled_next_game_rows(fewest_filled_rows_that_pass, tmp_path / "at_half").published
+    else:
+        with pytest.raises(FeaturesBuildFailed) as failure:
+            build_with_filled_next_game_rows(fewest_filled_rows_that_pass - 1, tmp_path / "under_half")
+        errors = {outcome.name: outcome for outcome in failure.value.report.errors}
+        assert set(errors) == {"features_next_games_filled_like_past_games"}
+        outcome = errors["features_next_games_filled_like_past_games"]
+        rows = [dict(zip(outcome.columns, row, strict=True)) for row in outcome.sample_rows]
+        assert [(row["table_name"], row["column_name"], row["classic_position"]) for row in rows] == [
+            ("player_game_features", column, "TE")
+        ]
 
 
 class LeagueAsItStood(NamedTuple):
@@ -1067,18 +1084,30 @@ class LeagueAsItStood(NamedTuple):
 
 
 @pytest.fixture(scope="module")
-def latest_season_start(league_build: LeagueBuild, tmp_path_factory: pytest.TempPathFactory) -> list[LeagueAsItStood]:
-    season = max(fake_league.SEASONS)
-    week_1_kickoffs = sorted(
-        {game.kickoff_utc for game in fake_league.schedule() if (game.season, game.week) == (season, 1)}
-    )
-    builds = []
-    for kickoff_utc in week_1_kickoffs[:2]:
-        lake = LakeStore(tmp_path_factory.mktemp("season_start") / "lake")
-        _write_core_as_it_stood_before(league_build.lake, lake, kickoff_utc, season, 1)
-        build_feature_tables(lake)
-        builds.append(LeagueAsItStood(kickoff_utc, lake))
-    return builds
+def latest_season_start(
+    league_build: LeagueBuild, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[list[LeagueAsItStood]]:
+    def _build(root: Path) -> dict[str, object]:
+        season = max(fake_league.SEASONS)
+        week_1_kickoffs = sorted(
+            {game.kickoff_utc for game in fake_league.schedule() if (game.season, game.week) == (season, 1)}
+        )
+        entries: list[dict[str, str]] = []
+        for idx, kickoff_utc in enumerate(week_1_kickoffs[:2]):
+            subdir = f"season_start_{idx}"
+            lake = LakeStore(root / subdir / "lake")
+            _write_core_as_it_stood_before(league_build.lake, lake, kickoff_utc, season, 1)
+            build_feature_tables(lake)
+            entries.append({"subdir": subdir, "kickoff_utc": kickoff_utc.isoformat()})
+        return {"entries": entries, "checksums": relative_checksums_under(root)}
+
+    root, metadata = shared_fixture_dir(tmp_path_factory, "latest_season_start", _build)
+    builds = [
+        LeagueAsItStood(datetime.fromisoformat(entry["kickoff_utc"]), LakeStore(root / entry["subdir"] / "lake"))
+        for entry in metadata["entries"]
+    ]
+    yield builds
+    assert relative_checksums_under(root) == metadata["checksums"], "a test wrote to latest_season_start"
 
 
 def test_build_features_publishes_before_a_season_starts_and_after_its_first_game(
@@ -1828,24 +1857,35 @@ class IngestedBuilds(NamedTuple):
 
 
 @pytest.fixture(scope="module")
-def ingested_builds(tmp_path_factory: pytest.TempPathFactory, multiweek_build: LakeStore) -> IngestedBuilds:
-    root = tmp_path_factory.mktemp("ingested")
-    repo_datasets = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))["datasets"]
-    datasets: dict[str, dict] = {}
-    for dataset_dir in sorted(path for path in multiweek_build.clean_dir.iterdir() if path.is_dir()):
-        datasets[dataset_dir.name] = {**repo_datasets[dataset_dir.name], "release": dataset_dir.name}
-        shutil.copytree(dataset_dir, root / "upstream" / dataset_dir.name)
-    datasets["depth_charts_week"]["max_season"] = None
-    catalog_path = root / "datasets.yml"
-    catalog_path.write_text(yaml.safe_dump({"default_repo": "example/repo", "datasets": datasets}), encoding="utf-8")
+def ingested_builds(tmp_path_factory: pytest.TempPathFactory, multiweek_build: LakeStore) -> Iterator[IngestedBuilds]:
+    def _build(root: Path) -> dict[str, object]:
+        repo_datasets = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))["datasets"]
+        datasets: dict[str, dict] = {}
+        for dataset_dir in sorted(path for path in multiweek_build.clean_dir.iterdir() if path.is_dir()):
+            datasets[dataset_dir.name] = {**repo_datasets[dataset_dir.name], "release": dataset_dir.name}
+            shutil.copytree(dataset_dir, root / "upstream" / dataset_dir.name)
+        datasets["depth_charts_week"]["max_season"] = None
+        catalog_path = root / "datasets.yml"
+        catalog_path.write_text(
+            yaml.safe_dump({"default_repo": "example/repo", "datasets": datasets}), encoding="utf-8"
+        )
 
-    before_features = IngestedLake(LakeStore(root / "before_features"), root / "upstream", catalog_path)
-    run_update(load_catalog(catalog_path), LocalFolderSource(before_features.upstream_dir), before_features.lake)
-    assert build_silver_nfl_tables(before_features.lake).published
-    with_features = IngestedLake(LakeStore(root / "with_features"), before_features.upstream_dir, catalog_path)
-    shutil.copytree(before_features.lake.root_dir, with_features.lake.root_dir)
-    assert build_feature_tables(with_features.lake).published
-    return IngestedBuilds(before_features, with_features)
+        before_features = IngestedLake(LakeStore(root / "before_features"), root / "upstream", catalog_path)
+        run_update(load_catalog(catalog_path), LocalFolderSource(before_features.upstream_dir), before_features.lake)
+        assert build_silver_nfl_tables(before_features.lake).published
+        with_features = IngestedLake(LakeStore(root / "with_features"), before_features.upstream_dir, catalog_path)
+        shutil.copytree(before_features.lake.root_dir, with_features.lake.root_dir)
+        assert build_feature_tables(with_features.lake).published
+        return {"checksums": relative_checksums_under(root)}
+
+    root, metadata = shared_fixture_dir(tmp_path_factory, "ingested_builds", _build)
+    catalog_path = root / "datasets.yml"
+    upstream_dir = root / "upstream"
+    yield IngestedBuilds(
+        IngestedLake(LakeStore(root / "before_features"), upstream_dir, catalog_path),
+        IngestedLake(LakeStore(root / "with_features"), upstream_dir, catalog_path),
+    )
+    assert relative_checksums_under(root) == metadata["checksums"], "a test wrote to ingested_builds"
 
 
 @pytest.fixture

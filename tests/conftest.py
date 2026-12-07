@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
 import shutil
 import sys
+import time
 import urllib.error
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from pathlib import Path
 from typing import NamedTuple
+
+os.environ.setdefault("POLARS_MAX_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+if os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ.setdefault("NFL_LAKE_DUCKDB_THREADS", "1")
 
 import fake_league
 import polars as pl
@@ -27,7 +35,9 @@ from nfl_lake.bronze.batch.source import LocalFolderSource
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.cli import main
 from nfl_lake.gold.features.builder import build_feature_tables
-from nfl_lake.platform.store import LakeStore, compute_file_sha256
+from nfl_lake.platform.sql import json_scalar
+from nfl_lake.platform.store import LakeLocked, LakeStore, compute_file_sha256, replace_with_retry
+from nfl_lake.silver.nfl.checks import CheckOutcome, CheckReport
 from nfl_lake.silver.nfl.core import BuildSummary, build_silver_nfl_tables
 
 settings.register_profile("nfl_lake", deadline=None)
@@ -138,21 +148,129 @@ def relative_checksums_under(root_dir: Path) -> dict[str, str]:
     }
 
 
+def serialize_build_summary(summary: BuildSummary) -> dict[str, object]:
+    return {
+        "run_id": summary.run_id,
+        "row_counts_by_table": dict(summary.row_counts_by_table),
+        "published": summary.published,
+        "outcomes": [
+            {
+                "name": outcome.name,
+                "severity": outcome.severity,
+                "description": outcome.description,
+                "failure_count": outcome.failure_count,
+                "columns": list(outcome.columns),
+                "sample_rows": [[json_scalar(value) for value in row] for row in outcome.sample_rows],
+                "query_error": outcome.query_error,
+            }
+            for outcome in summary.report.outcomes
+        ],
+    }
+
+
+def deserialize_build_summary(payload: dict[str, object]) -> BuildSummary:
+    outcomes = [
+        CheckOutcome(
+            name=str(item["name"]),
+            severity=item["severity"],
+            description=str(item["description"]),
+            failure_count=int(item["failure_count"]),
+            columns=list(item["columns"]),
+            sample_rows=[tuple(row) for row in item["sample_rows"]],
+            query_error=item["query_error"],
+        )
+        for item in payload["outcomes"]
+    ]
+    return BuildSummary(
+        run_id=str(payload["run_id"]),
+        row_counts_by_table={str(key): int(val) for key, val in payload["row_counts_by_table"].items()},
+        report=CheckReport(outcomes=outcomes),
+        published=bool(payload["published"]),
+        changes=None,
+    )
+
+
+def shared_fixture_dir(
+    tmp_path_factory: pytest.TempPathFactory,
+    name: str,
+    builder: Callable[[Path], dict[str, object]],
+    *,
+    timeout_seconds: float = 300.0,
+) -> tuple[Path, dict[str, object]]:
+    """Build a read-only fixture directory once across pytest-xdist workers and return `(dir, metadata)`."""
+    base = tmp_path_factory.getbasetemp()
+    cache_root = (base.parent if os.environ.get("PYTEST_XDIST_WORKER") else base) / "shared_fixtures"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    fixture_dir = cache_root / name
+    ready_path = cache_root / f"{name}.ready.json"
+    lock_store = LakeStore(cache_root)
+
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        if ready_path.is_file():
+            return fixture_dir, json.loads(ready_path.read_text(encoding="utf-8"))
+        try:
+            if lock_store.is_lock_held(name):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out waiting for shared fixture {name}") from None
+                time.sleep(0.05)
+                continue
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out waiting for shared fixture {name}") from None
+            time.sleep(0.05)
+            continue
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(lock_store.acquire_lock(name))
+            except LakeLocked, PermissionError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out waiting for shared fixture {name}") from None
+                time.sleep(0.05)
+                continue
+            if ready_path.is_file():
+                return fixture_dir, json.loads(ready_path.read_text(encoding="utf-8"))
+            staging_dir = cache_root / f"{name}.staging.{os.getpid()}"
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            shutil.rmtree(fixture_dir, ignore_errors=True)
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            metadata = builder(staging_dir)
+            replace_with_retry(staging_dir, fixture_dir)
+            tmp_ready = cache_root / f"{name}.ready.{os.getpid()}.tmp"
+            tmp_ready.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
+            replace_with_retry(tmp_ready, ready_path)
+            return fixture_dir, metadata
+
+
 @pytest.fixture(scope="session")
 def league_build(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LeagueBuild]:
-    root = tmp_path_factory.mktemp("league")
-    upstream_dir, catalog_path = root / "upstream", root / "datasets.yml"
-    fake_league.league_files().write_upstream(upstream_dir)
-    catalog_spec = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))
-    for dataset_name in fake_league.DATASETS_NOT_GENERATED:
-        del catalog_spec["datasets"][dataset_name]
-    catalog_path.write_text(yaml.safe_dump(catalog_spec, sort_keys=False), encoding="utf-8")
-    lake = LakeStore(root / "lake")
-    run_update(load_catalog(catalog_path), LocalFolderSource(upstream_dir), lake)
-    build = LeagueBuild(lake, upstream_dir, catalog_path, build_silver_nfl_tables(lake), build_feature_tables(lake))
-    published = checksums_of_files_under(root)
+    def _build(root: Path) -> dict[str, object]:
+        upstream_dir, catalog_path = root / "upstream", root / "datasets.yml"
+        fake_league.league_files().write_upstream(upstream_dir)
+        catalog_spec = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))
+        for dataset_name in fake_league.DATASETS_NOT_GENERATED:
+            del catalog_spec["datasets"][dataset_name]
+        catalog_path.write_text(yaml.safe_dump(catalog_spec, sort_keys=False), encoding="utf-8")
+        lake = LakeStore(root / "lake")
+        run_update(load_catalog(catalog_path), LocalFolderSource(upstream_dir), lake)
+        core_summary = build_silver_nfl_tables(lake)
+        features_summary = build_feature_tables(lake)
+        return {
+            "core": serialize_build_summary(core_summary),
+            "features": serialize_build_summary(features_summary),
+            "checksums": relative_checksums_under(root),
+        }
+
+    root, metadata = shared_fixture_dir(tmp_path_factory, "league_build", _build)
+    build = LeagueBuild(
+        LakeStore(root / "lake"),
+        root / "upstream",
+        root / "datasets.yml",
+        deserialize_build_summary(metadata["core"]),
+        deserialize_build_summary(metadata["features"]),
+    )
     yield build
-    assert checksums_of_files_under(root) == published, "a test wrote to the league every test shares"
+    assert relative_checksums_under(root) == metadata["checksums"], "a test wrote to the league every test shares"
 
 
 def make_catalog(**datasets: dict) -> Catalog:

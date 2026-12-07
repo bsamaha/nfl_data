@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 
 import duckdb
@@ -62,9 +63,42 @@ def clean_text_sql(column_expr: str) -> str:
     return f"NULLIF(trim({column_expr}, ' ' || chr(9) || chr(10) || chr(13)), '')"
 
 
+def duckdb_thread_limit() -> int | None:
+    """Thread limit for DuckDB connections from `NFL_LAKE_DUCKDB_THREADS`, or `1` under pytest-xdist workers."""
+    raw = os.environ.get("NFL_LAKE_DUCKDB_THREADS")
+    if raw is not None and raw.strip():
+        return max(1, int(raw))
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        return 1
+    return None
+
+
+def duckdb_memory_limit() -> str | None:
+    """Memory limit for DuckDB connections from `NFL_LAKE_DUCKDB_MEMORY_LIMIT`, or `2GB` under pytest-xdist."""
+    raw = os.environ.get("NFL_LAKE_DUCKDB_MEMORY_LIMIT")
+    if raw is not None and raw.strip():
+        return raw.strip()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        return "2GB"
+    return None
+
+
+def duckdb_connect_config() -> dict[str, int | str]:
+    """DuckDB connection config overrides for thread and memory caps."""
+    config: dict[str, int | str] = {}
+    threads = duckdb_thread_limit()
+    if threads is not None:
+        config["threads"] = threads
+    memory_limit = duckdb_memory_limit()
+    if memory_limit is not None:
+        config["memory_limit"] = memory_limit
+    return config
+
+
 def open_utc_duckdb() -> duckdb.DuckDBPyConnection:
     """An in-memory DuckDB connection that shows and compares timestamps in UTC."""
-    connection = duckdb.connect()
+    config = duckdb_connect_config()
+    connection = duckdb.connect(config=config) if config else duckdb.connect()
     connection.execute("SET TimeZone = 'UTC'")
     return connection
 
@@ -83,7 +117,9 @@ def json_scalar(value: object) -> bool | int | float | str | None:
     return str(value)
 
 
-def write_cleaned_text_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
+def write_cleaned_text_parquet(
+    connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path, *, compression: str = "ZSTD"
+) -> int:
     """Write the rows of `query` to `dest_path` with every text column cleaned by `clean_text_sql`.
 
     Upstream pads a few values (`'grass '`, a line break as a practice status) and writes `''` for some empty ones,
@@ -98,7 +134,7 @@ def write_cleaned_text_parquet(connection: duckdb.DuckDBPyConnection, query: str
         for column_name, column_type in zip(relation.columns, relation.types, strict=True)
     )
     connection.execute(
-        f"COPY (SELECT {selects} FROM ({query})) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        f"COPY (SELECT {selects} FROM ({query})) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION {compression})"
     )
     return int(connection.sql(f"SELECT count(*) FROM read_parquet('{sql_path(dest_path)}')").fetchall()[0][0])
 

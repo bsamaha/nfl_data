@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import socket
+from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -21,6 +22,7 @@ from conftest import (
     REPO_CATALOG,
     REPO_ROOT,
     relative_checksums_under,
+    shared_fixture_dir,
     spool_observation,
     write_json,
 )
@@ -86,23 +88,29 @@ def _inject_ep_set_aside_row(upstream_dir: Path) -> None:
 
 
 @pytest.fixture(scope="module")
-def full_medallion_lake(tmp_path_factory: pytest.TempPathFactory) -> FullMedallionLake:
-    root = tmp_path_factory.mktemp("medallion_full")
-    upstream_dir, catalog_path = root / "upstream", root / "datasets.yml"
-    fake_league.league_files().write_upstream(upstream_dir)
-    _inject_ep_set_aside_row(upstream_dir)
-    catalog_spec = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))
-    for dataset_name in fake_league.DATASETS_NOT_GENERATED:
-        del catalog_spec["datasets"][dataset_name]
-    catalog_path.write_text(yaml.safe_dump(catalog_spec, sort_keys=False), encoding="utf-8")
+def full_medallion_lake(tmp_path_factory: pytest.TempPathFactory) -> Iterator[FullMedallionLake]:
+    def _build(root: Path) -> dict[str, object]:
+        upstream_dir, catalog_path = root / "upstream", root / "datasets.yml"
+        fake_league.league_files().write_upstream(upstream_dir)
+        _inject_ep_set_aside_row(upstream_dir)
+        catalog_spec = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))
+        for dataset_name in fake_league.DATASETS_NOT_GENERATED:
+            del catalog_spec["datasets"][dataset_name]
+        catalog_path.write_text(yaml.safe_dump(catalog_spec, sort_keys=False), encoding="utf-8")
 
-    lake = LakeStore(root / "lake")
-    run_update(load_catalog(catalog_path), LocalFolderSource(upstream_dir), lake)
-    assert build_silver_nfl_tables(lake).published
-    assert build_feature_tables(lake).published
-    assert build_projection_tables(lake).published
-    write_json(lake.manifest_dir / "listing_cache.json", {"example/repo": {"etag": '"v1"'}})
-    return FullMedallionLake(lake=lake, upstream_dir=upstream_dir, catalog_path=catalog_path)
+        lake = LakeStore(root / "lake")
+        run_update(load_catalog(catalog_path), LocalFolderSource(upstream_dir), lake)
+        assert build_silver_nfl_tables(lake).published
+        assert build_feature_tables(lake).published
+        assert build_projection_tables(lake).published
+        write_json(lake.manifest_dir / "listing_cache.json", {"example/repo": {"etag": '"v1"'}})
+        return {"checksums": relative_checksums_under(root)}
+
+    root, metadata = shared_fixture_dir(tmp_path_factory, "full_medallion_lake", _build)
+    yield FullMedallionLake(
+        lake=LakeStore(root / "lake"), upstream_dir=root / "upstream", catalog_path=root / "datasets.yml"
+    )
+    assert relative_checksums_under(root) == metadata["checksums"], "a test wrote to full_medallion_lake"
 
 
 def _legacy_snapshot_entries(snap_dir: Path) -> list[dict[str, object]]:

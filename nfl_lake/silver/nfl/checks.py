@@ -134,9 +134,9 @@ def run_checks(connection: duckdb.DuckDBPyConnection, checks: Sequence[DataCheck
         check_started = time.monotonic()
         try:
             relation = connection.sql(check.query)
-            if not _orders_its_rows(connection, check.query):
-                relation = relation.order("ALL")
             failing_rows = relation.fetchall()
+            if len(failing_rows) > 1 and not _orders_its_rows(connection, check.query):
+                failing_rows = connection.sql(check.query).order("ALL").fetchall()
             columns = list(relation.columns)
             query_error = None
         except duckdb.Error as error:
@@ -463,6 +463,7 @@ def build_core_validation_checks(
     *,
     connection: duckdb.DuckDBPyConnection,
     include_clean_cross_checks: bool = True,
+    snap_counts_table: str | None = None,
 ) -> list[DataCheck]:
     """The checks a silver/nfl build must pass, run against staged or published `silver/nfl/` tables.
 
@@ -1597,6 +1598,15 @@ def build_core_validation_checks(
                                    (SELECT count(*) FROM read_parquet('{clean_p}')) AS source_rows"""
             for name, core_p, clean_p, extra in fanout_pairs
         )
+        if snap_counts_table is not None:
+            resolved_snaps_sql = f"SELECT * FROM {snap_counts_table}"
+        else:
+            raw_snaps_sql = snap_counts_with_player_sql(clean_dir, core_dir)
+            try:
+                connection.execute(f"CREATE OR REPLACE TEMP TABLE _nfl_snap_counts_resolved AS ({raw_snaps_sql})")
+                resolved_snaps_sql = "SELECT * FROM _nfl_snap_counts_resolved"
+            except duckdb.Error:
+                resolved_snaps_sql = raw_snaps_sql
         checks.extend(
             [
                 DataCheck(
@@ -1612,7 +1622,7 @@ def build_core_validation_checks(
                                    (SELECT count(*) FROM (
                                         SELECT game_id, player_id FROM read_parquet('{clean_player_stats}')
                                         UNION
-                                        SELECT game_id, player_id FROM ({snap_counts_with_player_sql(clean_dir, core_dir)})
+                                        SELECT game_id, player_id FROM ({resolved_snaps_sql})
                                         WHERE player_id IS NOT NULL
                                    ))
                             UNION ALL
@@ -1648,7 +1658,7 @@ def build_core_validation_checks(
                     query=f"""
                         WITH mapped AS (
                             SELECT game_id, pfr_id, player_id
-                            FROM ({snap_counts_with_player_sql(clean_dir, core_dir)})
+                            FROM ({resolved_snaps_sql})
                         ),
                         stats AS (
                             SELECT count(*) AS total_rows,
@@ -2097,41 +2107,14 @@ def build_core_validation_checks(
     )
 
     dk_dst_tg_sql = dst_points_sql(dk_rules, alias="tg")
-    offense_anchor_queries = [
-        f"""
-        SELECT '{label}' AS anchor, g.game_id, '{gsis_id}' AS entity_id,
-               pg.fantasy_points_ppr AS actual_ppr,
-               {dk_offense_pg_sql} AS actual_dk,
-               CAST({expected_dk!r} AS DOUBLE) AS expected_dk
-        FROM g
-        LEFT JOIN pg ON g.game_id = pg.game_id AND pg.gsis_id = '{gsis_id}'
-        WHERE g.game_id = '{game_id}'
-          AND (
-              pg.gsis_id IS NULL
-              OR pg.fantasy_points_ppr IS NULL
-              OR abs(CAST(pg.fantasy_points_ppr AS DOUBLE) - CAST({expected_ppr!r} AS DOUBLE)) > 1e-6
-              OR abs(({dk_offense_pg_sql}) - CAST({expected_dk!r} AS DOUBLE)) > 1e-6
-          )
-        """
+    offense_anchor_values = ",\n                        ".join(
+        f"('{label}', '{game_id}', '{gsis_id}', CAST({expected_ppr!r} AS DOUBLE), CAST({expected_dk!r} AS DOUBLE))"
         for label, game_id, gsis_id, expected_ppr, expected_dk in _DK_OFFENSE_ANCHORS
-    ]
-    dst_anchor_queries = [
-        f"""
-        SELECT '{label}' AS anchor, g.game_id, '{team}' AS entity_id,
-               CAST(NULL AS DOUBLE) AS actual_ppr,
-               {dk_dst_tg_sql} AS actual_dk,
-               CAST({expected_dk!r} AS DOUBLE) AS expected_dk
-        FROM g
-        LEFT JOIN tg ON g.game_id = tg.game_id AND tg.team = '{team}'
-        WHERE g.game_id = '{game_id}'
-          AND (
-              tg.team IS NULL
-              OR ({dk_dst_tg_sql}) IS NULL
-              OR abs(({dk_dst_tg_sql}) - CAST({expected_dk!r} AS DOUBLE)) > 1e-6
-          )
-        """
+    )
+    dst_anchor_values = ",\n                        ".join(
+        f"('{label}', '{game_id}', '{team}', CAST({expected_dk!r} AS DOUBLE))"
         for label, game_id, team, expected_dk in _DK_DST_ANCHORS
-    ]
+    )
     checks.append(
         DataCheck(
             name="dk_anchor_scores_exact",
@@ -2139,9 +2122,45 @@ def build_core_validation_checks(
             description="Pinned Section 5 anchor games match exact PPR and DraftKings offense and DST scores",
             query=f"""
                 WITH g AS (SELECT game_id FROM read_parquet('{game}')),
-                     pg AS (SELECT * FROM read_parquet('{player_game}')),
-                     tg AS (SELECT * FROM read_parquet('{team_game}'))
-                {" UNION ALL ".join([*offense_anchor_queries, *dst_anchor_queries])}
+                     offense_anchors(anchor, game_id, entity_id, expected_ppr, expected_dk) AS (
+                         VALUES {offense_anchor_values}
+                     ),
+                     dst_anchors(anchor, game_id, entity_id, expected_dk) AS (
+                         VALUES {dst_anchor_values}
+                     ),
+                     offense_eval AS (
+                         SELECT a.anchor, g.game_id, a.entity_id,
+                                pg.gsis_id AS matched_id,
+                                pg.fantasy_points_ppr AS actual_ppr,
+                                {dk_offense_pg_sql} AS actual_dk,
+                                a.expected_ppr, a.expected_dk
+                         FROM offense_anchors a
+                         JOIN g ON g.game_id = a.game_id
+                         LEFT JOIN read_parquet('{player_game}') pg
+                           ON pg.game_id = g.game_id AND pg.gsis_id = a.entity_id
+                     ),
+                     dst_eval AS (
+                         SELECT a.anchor, g.game_id, a.entity_id,
+                                tg.team AS matched_id,
+                                {dk_dst_tg_sql} AS actual_dk,
+                                a.expected_dk
+                         FROM dst_anchors a
+                         JOIN g ON g.game_id = a.game_id
+                         LEFT JOIN read_parquet('{team_game}') tg
+                           ON tg.game_id = g.game_id AND tg.team = a.entity_id
+                     )
+                SELECT anchor, game_id, entity_id, actual_ppr, actual_dk, expected_dk
+                FROM offense_eval
+                WHERE matched_id IS NULL
+                   OR actual_ppr IS NULL
+                   OR abs(CAST(actual_ppr AS DOUBLE) - expected_ppr) > 1e-6
+                   OR abs(actual_dk - expected_dk) > 1e-6
+                UNION ALL
+                SELECT anchor, game_id, entity_id, CAST(NULL AS DOUBLE) AS actual_ppr, actual_dk, expected_dk
+                FROM dst_eval
+                WHERE matched_id IS NULL
+                   OR actual_dk IS NULL
+                   OR abs(actual_dk - expected_dk) > 1e-6
             """,
         )
     )

@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -23,9 +24,13 @@ from conftest import (
     GAME_2,
     LeagueBuild,
     checksums_of_files_under,
+    deserialize_build_summary,
     filler,
     populate_valid_clean_lake,
+    relative_checksums_under,
     rewrite_clean,
+    serialize_build_summary,
+    shared_fixture_dir,
     words,
     write_clean,
     write_ftn_charting_of_every_play,
@@ -61,10 +66,20 @@ class BaselineBuild:
 
 
 @pytest.fixture(scope="module")
-def baseline_build(tmp_path_factory: pytest.TempPathFactory) -> BaselineBuild:
-    lake = LakeStore(tmp_path_factory.mktemp("baseline") / "lake")
-    populate_valid_clean_lake(lake)
-    return BaselineBuild(lake.root_dir, build_silver_nfl_tables(lake))
+def baseline_build(tmp_path_factory: pytest.TempPathFactory) -> Iterator[BaselineBuild]:
+    def _build(root: Path) -> dict[str, object]:
+        lake = LakeStore(root / "lake")
+        populate_valid_clean_lake(lake)
+        summary = build_silver_nfl_tables(lake)
+        return {
+            "summary": serialize_build_summary(summary),
+            "checksums": relative_checksums_under(root),
+        }
+
+    root, metadata = shared_fixture_dir(tmp_path_factory, "baseline_build", _build)
+    build = BaselineBuild(root / "lake", deserialize_build_summary(metadata["summary"]))
+    yield build
+    assert relative_checksums_under(root) == metadata["checksums"], "a test wrote to baseline_build"
 
 
 @pytest.fixture

@@ -777,10 +777,13 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
             f"CAST(NULL AS DOUBLE) AS {name}" for name in expected_points_columns
         )
         expected_points_join = ""
+    connection.execute(
+        f"CREATE OR REPLACE TEMP TABLE _nfl_snap_counts_resolved AS ({snap_counts_with_player_sql(clean_dir, staged_core_dir)})"
+    )
     query = f"""
         WITH listed_snap AS (
             SELECT * EXCLUDE (season, week)
-            FROM ({snap_counts_with_player_sql(clean_dir, staged_core_dir)})
+            FROM _nfl_snap_counts_resolved
             WHERE player_id IS NOT NULL
         ),
         reversed_game AS (
@@ -1532,6 +1535,7 @@ def profile_tables(
     failed: type[BuildFailed],
     *,
     layer_label: str | None = None,
+    schema_only: bool = False,
 ) -> dict[str, TableQualityRecord]:
     """The share of empty values in each table's profiled columns: over all its rows and, for a table with a season
     column, since 2016 and in its latest season. A table that cannot be read is left out with a warning; one that lacks
@@ -1545,6 +1549,8 @@ def profile_tables(
             missing_columns = [col for col in spec.null_rate_columns if col not in columns]
             if missing_columns:
                 raise failed([f"{layer}/{spec.name} is missing profiled column(s): {', '.join(missing_columns)}"])
+            if schema_only:
+                continue
             if "season" not in columns:
                 null_exprs = ", ".join(
                     f'avg(CASE WHEN "{col}" IS NULL THEN 1.0 ELSE 0.0 END)' for col in spec.null_rate_columns
@@ -1668,18 +1674,24 @@ def compare_with_published(
     return table_changes
 
 
-def check_clean_readiness(lake: LakeStore, *, as_of_date: date | None = None) -> CheckReport:
+def check_clean_readiness(
+    lake: LakeStore,
+    *,
+    as_of_date: date | None = None,
+    connection: duckdb.DuckDBPyConnection | None = None,
+) -> CheckReport:
     """Run the clean-layer checks that a core build starts with, on the published clean files.
 
     Raises CoreBuildFailed when one of them fails, and CoreBuildDeferred when a recent game has not reached every
     feed yet, which is when a core build waits.
     """
-    connection = open_utc_duckdb()
+    owns_connection = connection is None
+    active_connection = open_utc_duckdb() if connection is None else connection
     try:
         clean_checks = build_clean_readiness_checks(lake.clean_dir, as_of_date=as_of_date)
         logger.info("running %d clean readiness check(s)", len(clean_checks))
         clean_checks_started = time.monotonic()
-        clean_report = run_checks(connection, clean_checks)
+        clean_report = run_checks(active_connection, clean_checks)
         logger.info(
             "clean readiness checks finished in %.1fs (%d error(s), %d warning(s))",
             time.monotonic() - clean_checks_started,
@@ -1687,7 +1699,8 @@ def check_clean_readiness(lake: LakeStore, *, as_of_date: date | None = None) ->
             len(clean_report.warnings),
         )
     finally:
-        connection.close()
+        if owns_connection:
+            active_connection.close()
     lag_warnings = [
         outcome for outcome in clean_report.warnings if outcome.name == "clean_played_games_in_core_feeds_recent_lag"
     ]
@@ -1744,7 +1757,9 @@ def finalize_layer_build(
             else None
         )
         table_profiles = (
-            profile_tables(connection, specs, staged_dir, failed, layer_label=layer_label) if report.passed else None
+            profile_tables(connection, specs, staged_dir, failed, layer_label=layer_label, schema_only=dry_run)
+            if report.passed
+            else None
         )
     finally:
         connection.close()
@@ -1804,9 +1819,9 @@ def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_dat
         shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
             clean_inputs = _hash_clean_inputs(lake)
-            clean_report = check_clean_readiness(lake, as_of_date=checks_as_of)
             connection = open_utc_duckdb()
             try:
+                clean_report = check_clean_readiness(lake, as_of_date=checks_as_of, connection=connection)
                 row_counts = build_tables(
                     connection, CORE_TABLE_SPECS, lake.clean_dir, staged_core_dir, CoreBuildFailed
                 )
@@ -1816,6 +1831,7 @@ def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_dat
                     lake.set_aside_dir,
                     table_keys=CORE_TABLE_KEYS,
                     connection=connection,
+                    snap_counts_table="_nfl_snap_counts_resolved",
                 )
             except BaseException:
                 connection.close()

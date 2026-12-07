@@ -21,6 +21,7 @@ import hashlib
 import itertools
 import logging
 import math
+import os
 import shutil
 import time
 import uuid
@@ -1044,12 +1045,7 @@ def _run_walk_forward_frames(
                     (p_y[te_idx][played_snapped] - mr[played_snapped]) / sg[played_snapped],
                 )
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        skill_futs = {pos: pool.submit(_run_skill_stage12, pos) for pos in _SKILL_POSITIONS}
-        dst_fut = pool.submit(_run_dst_track)
-        pos_scales = {pos: fut.result() for pos, fut in skill_futs.items()}
-        dst_fut.result()
-
+    def _reconcile_all_weeks() -> None:
         for sw in sw_pairs:
             season, week = sw
             t_idx = week_t_idx[sw]
@@ -1084,9 +1080,22 @@ def _run_walk_forward_frames(
                         pred_p_play_masked[p_rows] * pred_cond_masked[p_rows], is_qb, target_skill
                     )
 
-        q_futs = [pool.submit(_run_skill_quantiles, pos, pos_scales[pos]) for pos in _SKILL_POSITIONS]
-        for fut in q_futs:
-            fut.result()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        pos_scales = {pos: _run_skill_stage12(pos) for pos in _SKILL_POSITIONS}
+        _run_dst_track()
+        _reconcile_all_weeks()
+        for pos in _SKILL_POSITIONS:
+            _run_skill_quantiles(pos, pos_scales[pos])
+    else:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            skill_futs = {pos: pool.submit(_run_skill_stage12, pos) for pos in _SKILL_POSITIONS}
+            dst_fut = pool.submit(_run_dst_track)
+            pos_scales = {pos: fut.result() for pos, fut in skill_futs.items()}
+            dst_fut.result()
+            _reconcile_all_weeks()
+            q_futs = [pool.submit(_run_skill_quantiles, pos, pos_scales[pos]) for pos in _SKILL_POSITIONS]
+            for fut in q_futs:
+                fut.result()
 
     t_out_idx = np.where(target_t_mask)[0]
     p_out_idx = np.where(target_p_mask)[0]
@@ -1454,9 +1463,8 @@ def _run_main_and_before_kickoff_rebuilds(
                 _cut_feature_frame(tf_df, min_ko, cut_season, cut_week),
             )
         )
-    with ThreadPoolExecutor(max_workers=1 + len(cut_specs)) as pool:
-        main_fut = pool.submit(
-            _run_walk_forward_frames,
+    if os.environ.get("PYTEST_XDIST_WORKER") or not cut_specs:
+        row_counts = _run_walk_forward_frames(
             pf_df,
             tf_df,
             staged_projections_dir,
@@ -1466,9 +1474,8 @@ def _run_main_and_before_kickoff_rebuilds(
             metrics_out=masked_metrics,
             pregame_roster_path=roster_path,
         )
-        cut_futs = [
-            pool.submit(
-                _run_walk_forward_frames,
+        for _, cut_dir, cut_season, cut_week, pf_cut, tf_cut in cut_specs:
+            _run_walk_forward_frames(
                 pf_cut,
                 tf_cut,
                 cut_dir,
@@ -1477,11 +1484,35 @@ def _run_main_and_before_kickoff_rebuilds(
                 live_as_of_utc=live_as_of_utc,
                 pregame_roster_path=roster_path,
             )
-            for _, cut_dir, cut_season, cut_week, pf_cut, tf_cut in cut_specs
-        ]
-        row_counts = main_fut.result()
-        for fut in cut_futs:
-            fut.result()
+    else:
+        with ThreadPoolExecutor(max_workers=1 + len(cut_specs)) as pool:
+            main_fut = pool.submit(
+                _run_walk_forward_frames,
+                pf_df,
+                tf_df,
+                staged_projections_dir,
+                projection_run_id,
+                model_id,
+                live_as_of_utc=live_as_of_utc,
+                metrics_out=masked_metrics,
+                pregame_roster_path=roster_path,
+            )
+            cut_futs = [
+                pool.submit(
+                    _run_walk_forward_frames,
+                    pf_cut,
+                    tf_cut,
+                    cut_dir,
+                    f"{projection_run_id}_cut_{cut_season}_{cut_week}",
+                    model_id,
+                    live_as_of_utc=live_as_of_utc,
+                    pregame_roster_path=roster_path,
+                )
+                for _, cut_dir, cut_season, cut_week, pf_cut, tf_cut in cut_specs
+            ]
+            row_counts = main_fut.result()
+            for fut in cut_futs:
+                fut.result()
     return row_counts, [(label, cut_dir, s, w) for label, cut_dir, s, w, _, _ in cut_specs]
 
 

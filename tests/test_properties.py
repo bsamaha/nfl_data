@@ -10,6 +10,7 @@ import argparse
 import ast
 import shutil
 import string
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import duckdb
@@ -259,9 +260,20 @@ def _listed_in_this_order(rows: list[tuple]) -> str:
     return f"(VALUES {listed}) AS failing(number, letter)"
 
 
+@pytest.fixture(scope="module")
+def sample_rows_connection() -> Iterator[duckdb.DuckDBPyConnection]:
+    connection = duckdb.connect(config={"threads": 1})
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
 @given(rows=failing_rows, data=st.data())
-def test_a_checks_sample_rows_follow_its_own_order_or_else_do_not_depend_on_the_order_its_rows_come_in(rows, data):
-    connection = duckdb.connect()
+def test_a_checks_sample_rows_follow_its_own_order_or_else_do_not_depend_on_the_order_its_rows_come_in(
+    sample_rows_connection: duckdb.DuckDBPyConnection, rows, data
+):
+    connection = sample_rows_connection
     reordered = data.draw(st.permutations(rows))
     assert _sample_rows(connection, f"SELECT * FROM {_listed_in_this_order(rows)}") == _sample_rows(
         connection, f"SELECT * FROM {_listed_in_this_order(reordered)}"
@@ -303,6 +315,12 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
         "nfl_lake/platform/changes.py",
     }
     silver_platform_files = shared_platform_files | {"nfl_lake/platform/draftkings.py"}
+    base_silver_nfl = hash_silver_nfl_code()
+    base_features = hash_features_code()
+    base_projections = hash_projections_code()
+    base_silver_markets = hash_silver_markets_code()
+    base_gold_market_signals = hash_gold_market_signals_code()
+    base_silver_dfs = hash_silver_dfs_code()
     for edited_file in sorted([*package_copy.rglob("*.py"), *(tmp_path / "catalog").glob("*.yml")]):
         original = edited_file.read_bytes()
         edited_file.write_bytes(original + b"\n# edited\n")
@@ -314,34 +332,34 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
         is_silver_markets_py = rel.startswith("nfl_lake/silver/markets/") or rel in shared_platform_files
         is_gold_market_signals_py = is_silver_markets_py or rel.startswith("nfl_lake/gold/market_signals/")
         is_silver_dfs_py = rel.startswith("nfl_lake/silver/dfs/") or rel in shared_platform_files
-        assert (hash_silver_nfl_code(package_copy) != hash_silver_nfl_code()) == changes_silver, rel
-        assert (hash_features_code(package_copy) != hash_features_code()) == is_features_py, rel
-        assert (hash_projections_code(package_copy) != hash_projections_code()) == is_projections_py, rel
-        assert (hash_silver_markets_code(package_copy) != hash_silver_markets_code()) == is_silver_markets_py, rel
-        assert (
-            hash_gold_market_signals_code(package_copy) != hash_gold_market_signals_code()
-        ) == is_gold_market_signals_py, rel
-        assert (hash_silver_dfs_code(package_copy) != hash_silver_dfs_code()) == is_silver_dfs_py, rel
+        assert (hash_silver_nfl_code(package_copy) != base_silver_nfl) == changes_silver, rel
+        assert (hash_features_code(package_copy) != base_features) == is_features_py, rel
+        assert (hash_projections_code(package_copy) != base_projections) == is_projections_py, rel
+        assert (hash_silver_markets_code(package_copy) != base_silver_markets) == is_silver_markets_py, rel
+        assert (hash_gold_market_signals_code(package_copy) != base_gold_market_signals) == is_gold_market_signals_py, (
+            rel
+        )
+        assert (hash_silver_dfs_code(package_copy) != base_silver_dfs) == is_silver_dfs_py, rel
         edited_file.write_bytes(original)
 
     extra_stream = package_copy / "bronze" / "streams" / "extra_stream_probe.py"
     extra_stream.write_text("VALUE = 1\n", encoding="utf-8")
-    assert hash_silver_nfl_code(package_copy) == hash_silver_nfl_code()
-    assert hash_features_code(package_copy) == hash_features_code()
-    assert hash_projections_code(package_copy) == hash_projections_code()
-    assert hash_silver_markets_code(package_copy) == hash_silver_markets_code()
-    assert hash_gold_market_signals_code(package_copy) == hash_gold_market_signals_code()
-    assert hash_silver_dfs_code(package_copy) == hash_silver_dfs_code()
+    assert hash_silver_nfl_code(package_copy) == base_silver_nfl
+    assert hash_features_code(package_copy) == base_features
+    assert hash_projections_code(package_copy) == base_projections
+    assert hash_silver_markets_code(package_copy) == base_silver_markets
+    assert hash_gold_market_signals_code(package_copy) == base_gold_market_signals
+    assert hash_silver_dfs_code(package_copy) == base_silver_dfs
     extra_stream.unlink()
 
     extra_dfs = package_copy / "silver" / "dfs" / "extra_dfs_probe.py"
     extra_dfs.write_text("VALUE = 1\n", encoding="utf-8")
-    assert hash_silver_dfs_code(package_copy) != hash_silver_dfs_code()
-    assert hash_silver_nfl_code(package_copy) == hash_silver_nfl_code()
-    assert hash_features_code(package_copy) == hash_features_code()
-    assert hash_projections_code(package_copy) == hash_projections_code()
-    assert hash_silver_markets_code(package_copy) == hash_silver_markets_code()
-    assert hash_gold_market_signals_code(package_copy) == hash_gold_market_signals_code()
+    assert hash_silver_dfs_code(package_copy) != base_silver_dfs
+    assert hash_silver_nfl_code(package_copy) == base_silver_nfl
+    assert hash_features_code(package_copy) == base_features
+    assert hash_projections_code(package_copy) == base_projections
+    assert hash_silver_markets_code(package_copy) == base_silver_markets
+    assert hash_gold_market_signals_code(package_copy) == base_gold_market_signals
     extra_dfs.unlink()
 
     modules_importing_features = {

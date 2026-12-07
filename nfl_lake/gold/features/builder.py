@@ -14,6 +14,7 @@ silver/nfl tables the build reads and of the DraftKings rule file, and in `manif
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import shutil
 import time
@@ -35,6 +36,7 @@ from nfl_lake.platform.draftkings import (
 )
 from nfl_lake.platform.sql import (
     STRICT_MIN_SEASON,
+    duckdb_thread_limit,
     open_utc_duckdb,
     quote_name,
     skill_position_sql,
@@ -361,11 +363,17 @@ _PLAYER_WINDOWED_STATS = (
 )
 
 
+_FEATURE_PARQUET_COMPRESSION: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_FEATURE_PARQUET_COMPRESSION", default="ZSTD"
+)
+
+
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
     # From DuckDB's default thread count the build can run out of memory under a 2 GB memory_limit
     # (docs/DATA_VERIFICATION.md 3.4).
-    connection.execute("SET threads = 1")
-    return write_cleaned_text_parquet(connection, query, dest_path)
+    if duckdb_thread_limit() != 1:
+        connection.execute("SET threads = 1")
+    return write_cleaned_text_parquet(connection, query, dest_path, compression=_FEATURE_PARQUET_COMPRESSION.get())
 
 
 def _require_core_inputs(lake: LakeStore) -> None:
@@ -1513,7 +1521,7 @@ def _stems_published_at_both(columns: Sequence[str], window: str, twin: str) -> 
 
 def _core_games_played_sql(core_rows: str, columns: str) -> str:
     return f"""(
-                    SELECT {columns}, game.season, game.kickoff_utc
+                    SELECT {columns}, game.game_id, game.season, game.kickoff_utc
                     FROM {core_rows} core_row
                     JOIN core.game game USING (game_id)
                     WHERE game.home_score IS NOT NULL AND game.season >= {_LOOKBACK_MIN_SEASON}
@@ -1521,38 +1529,85 @@ def _core_games_played_sql(core_rows: str, columns: str) -> str:
 
 
 def _games_played_before_kickoff_sql(feature_rows: str, row_key: str, core_rows: str, counts: str) -> str:
+    played = _core_games_played_sql(core_rows, f"core_row.{row_key}")
     return f"""(
-                SELECT feature_row.game_id, feature_row.{row_key},
-                       feature_row.{counts}_l3, feature_row.{counts}_l8, feature_row.{counts}_season,
-                       count(played.kickoff_utc) AS games_played_before,
-                       count(played.kickoff_utc) FILTER (WHERE played.season = feature_row.season)
-                           AS games_played_before_this_season
-                FROM {feature_rows} feature_row
-                LEFT JOIN {_core_games_played_sql(core_rows, f"core_row.{row_key}")} played
-                  ON played.{row_key} = feature_row.{row_key} AND played.kickoff_utc < feature_row.kickoff_utc
-                GROUP BY ALL
+                SELECT game_id, {row_key}, {counts}_l3, {counts}_l8, {counts}_season,
+                       games_played_before, games_played_before_this_season
+                FROM (
+                    SELECT game_id, {row_key}, {counts}_l3, {counts}_l8, {counts}_season, row_kind,
+                           coalesce(
+                               sum(row_kind) OVER (
+                                   PARTITION BY {row_key}
+                                   ORDER BY kickoff_utc ASC NULLS FIRST, row_kind ASC
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                               ),
+                               0
+                           ) AS games_played_before,
+                           coalesce(
+                               sum(row_kind) OVER (
+                                   PARTITION BY {row_key}, season
+                                   ORDER BY kickoff_utc ASC NULLS FIRST, row_kind ASC
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                               ),
+                               0
+                           ) AS games_played_before_this_season
+                    FROM (
+                        SELECT feature_row.game_id, feature_row.{row_key}, feature_row.season,
+                               feature_row.kickoff_utc, feature_row.{counts}_l3, feature_row.{counts}_l8,
+                               feature_row.{counts}_season, 0 AS row_kind
+                        FROM {feature_rows} feature_row
+                        UNION ALL
+                        SELECT CAST(NULL AS VARCHAR), played.{row_key}, played.season, played.kickoff_utc,
+                               NULL, NULL, NULL, 1 AS row_kind
+                        FROM {played} played
+                        WHERE played.kickoff_utc IS NOT NULL
+                    )
+                )
+                WHERE row_kind = 0
             )"""
 
 
 def _average_of_the_last_16_games_sql(
     feature_rows: str, row_key: str, core_rows: str, value: str, column: str, half_life_in_games: int | None
 ) -> str:
-    weight = "1" if half_life_in_games is None else f"pow(2, -games_back / {half_life_in_games})"
     played = _core_games_played_sql(core_rows, f"core_row.{row_key}, {value} AS game_value")
+    if half_life_in_games is None:
+        played_avg = f"""(
+                    SELECT {row_key}, kickoff_utc,
+                           avg(game_value) OVER (
+                               PARTITION BY {row_key}
+                               ORDER BY kickoff_utc ASC, game_id ASC
+                               ROWS BETWEEN 15 PRECEDING AND CURRENT ROW
+                           ) AS average_of_the_last_16_games
+                    FROM {played}
+                )"""
+    else:
+        played_avg = f"""(
+                    SELECT {row_key}, kickoff_utc,
+                           list_sum(list_transform(
+                               range(len(vals)),
+                               lambda i: vals[len(vals) - i] * pow(2, -i / {half_life_in_games})
+                           )) / list_sum(list_transform(
+                               range(len(vals)),
+                               lambda i: pow(2, -i / {half_life_in_games})
+                           )) AS average_of_the_last_16_games
+                    FROM (
+                        SELECT {row_key}, kickoff_utc,
+                               list(game_value) OVER (
+                                   PARTITION BY {row_key}
+                                   ORDER BY kickoff_utc ASC, game_id ASC
+                                   ROWS BETWEEN 15 PRECEDING AND CURRENT ROW
+                               ) AS vals
+                        FROM {played}
+                    )
+                )"""
     return f"""(
-                SELECT game_id, {row_key}, {column},
-                       sum(game_value * {weight}) FILTER (WHERE games_back < 16)
-                           / sum({weight}) FILTER (WHERE games_back < 16) AS average_of_the_last_16_games
-                FROM (
-                    SELECT feature_row.game_id, feature_row.{row_key}, feature_row.{column}, played.game_value,
-                           row_number() OVER (
-                               PARTITION BY feature_row.game_id, feature_row.{row_key} ORDER BY played.kickoff_utc DESC
-                           ) - 1 AS games_back
-                    FROM {feature_rows} feature_row
-                    LEFT JOIN {played} played
-                      ON played.{row_key} = feature_row.{row_key} AND played.kickoff_utc < feature_row.kickoff_utc
-                )
-                GROUP BY ALL
+                SELECT feature_row.game_id, feature_row.{row_key}, feature_row.{column},
+                       played.average_of_the_last_16_games
+                FROM {feature_rows} feature_row
+                ASOF LEFT JOIN {played_avg} played
+                  ON feature_row.{row_key} = played.{row_key}
+                 AND feature_row.kickoff_utc > played.kickoff_utc
             )"""
 
 
@@ -1568,25 +1623,37 @@ def _projected_quarterbacks_last_games_sql(team_features: str) -> str:
         f"core_row.gsis_id, {started} AS was_starter, coalesce(core_row.attempts, 0) AS attempts, "
         "coalesce(core_row.sacks_suffered, 0) AS sacks_suffered",
     )
+    qb_rolling = f"""(
+                    SELECT gsis_id, kickoff_utc,
+                           count(*) FILTER (WHERE was_starter) OVER (
+                               PARTITION BY gsis_id
+                               ORDER BY kickoff_utc ASC, game_id ASC
+                               ROWS BETWEEN 15 PRECEDING AND CURRENT ROW
+                           ) AS starts_in_his_last_16_games,
+                           sum(sacks_suffered) OVER (
+                               PARTITION BY gsis_id
+                               ORDER BY kickoff_utc ASC, game_id ASC
+                               ROWS BETWEEN 7 PRECEDING AND CURRENT ROW
+                           ) / NULLIF(
+                               sum(attempts + sacks_suffered) OVER (
+                                   PARTITION BY gsis_id
+                                   ORDER BY kickoff_utc ASC, game_id ASC
+                                   ROWS BETWEEN 7 PRECEDING AND CURRENT ROW
+                               ),
+                               0
+                           ) AS sack_rate_in_his_last_8_games
+                    FROM {played}
+                )"""
     return f"""(
-                SELECT game_id, team, projected_qb_prior_starts_l16, projected_qb_sack_rate_l8,
-                       count(*) FILTER (WHERE games_back < 16 AND was_starter) AS starts_in_his_last_16_games,
-                       sum(sacks_suffered) FILTER (WHERE games_back < 8)
-                           / NULLIF(sum(attempts + sacks_suffered) FILTER (WHERE games_back < 8), 0)
-                           AS sack_rate_in_his_last_8_games
-                FROM (
-                    SELECT feature_row.game_id, feature_row.team, feature_row.projected_qb_prior_starts_l16,
-                           feature_row.projected_qb_sack_rate_l8, played.was_starter, played.attempts,
-                           played.sacks_suffered,
-                           row_number() OVER (
-                               PARTITION BY feature_row.game_id, feature_row.team ORDER BY played.kickoff_utc DESC
-                           ) - 1 AS games_back
-                    FROM read_parquet('{team_features}') feature_row
-                    LEFT JOIN {played} played
-                      ON played.gsis_id = feature_row.projected_starting_qb_id
-                     AND played.kickoff_utc < feature_row.kickoff_utc
-                )
-                GROUP BY ALL
+                SELECT feature_row.game_id, feature_row.team,
+                       feature_row.projected_qb_prior_starts_l16,
+                       feature_row.projected_qb_sack_rate_l8,
+                       coalesce(played.starts_in_his_last_16_games, 0) AS starts_in_his_last_16_games,
+                       played.sack_rate_in_his_last_8_games
+                FROM read_parquet('{team_features}') feature_row
+                ASOF LEFT JOIN {qb_rolling} played
+                  ON feature_row.projected_starting_qb_id = played.gsis_id
+                 AND feature_row.kickoff_utc > played.kickoff_utc
             )"""
 
 
@@ -1848,7 +1915,7 @@ def _write_core_as_it_stood_before(
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             connection.execute(
                 f"COPY (SELECT * FROM ({rows_as_they_stood[spec.name]}) ORDER BY {key_order}) "
-                f"TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                f"TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)"
             )
             continue
         seasons_by_file = {
@@ -1873,7 +1940,7 @@ def _write_core_as_it_stood_before(
                         SELECT * FROM read_parquet('{sql_path(source_path)}')
                         WHERE game_id IN {games_before}
                         ORDER BY {key_order}
-                    ) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION ZSTD)"""
+                    ) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)"""
                 )
 
 
@@ -1890,6 +1957,7 @@ def _rebuild_before_kickoffs(
         core_copy_dir = run_dir / f"core_as_of_{folder_name}"
         rebuild_started = time.monotonic()
         rebuild_connection = open_utc_duckdb()
+        compression_token = _FEATURE_PARQUET_COMPRESSION.set("UNCOMPRESSED")
         try:
             _write_core_as_it_stood_before(rebuild_connection, core_dir, core_copy_dir, rebuilt)
             for spec in table_specs:
@@ -1900,6 +1968,7 @@ def _rebuild_before_kickoffs(
                 [f"features rebuilt from core as it stood before {rebuilt.week_label} could not be built: {reason}"]
             ) from error
         finally:
+            _FEATURE_PARQUET_COMPRESSION.reset(compression_token)
             rebuild_connection.close()
             shutil.rmtree(core_copy_dir, ignore_errors=True)
         logger.info(
@@ -1927,6 +1996,37 @@ def _keys_with_more_than_one_row_sql(features_dir: Path) -> str:
     return f"{keys_of_each_table}\n            ORDER BY table_name, row_key"
 
 
+def _slice_matches_rebuild(
+    connection: duckdb.DuckDBPyConnection,
+    built_sql: str,
+    rebuilt_sql: str,
+    rows_where: str,
+    key_list: str,
+    key_columns: Sequence[str],
+    compared_columns: Sequence[tuple[str, str]],
+) -> bool:
+    select_cols = ", ".join(quote_name(col) for col in (*key_columns, *(c for c, _ in compared_columns)))
+    float_cols = [c for c, t in compared_columns if t in ("FLOAT", "DOUBLE")]
+    if float_cols:
+        b_signs = ", ".join(f"signbit(b.{quote_name(c)})" for c in float_cols)
+        r_signs = ", ".join(f"signbit(r.{quote_name(c)})" for c in float_cols)
+        sign_check = (
+            f" + (SELECT count(*) FROM b JOIN r USING ({key_list}) WHERE ({b_signs}) IS DISTINCT FROM ({r_signs}))"
+        )
+    else:
+        sign_check = ""
+    precheck_sql = f"""
+        WITH b AS (SELECT {select_cols} FROM {built_sql} WHERE {rows_where}),
+             r AS (SELECT {select_cols} FROM {rebuilt_sql} WHERE {rows_where})
+        SELECT (SELECT count(*) FROM (SELECT * FROM b EXCEPT ALL SELECT * FROM r))
+             + (SELECT count(*) FROM (SELECT * FROM r EXCEPT ALL SELECT * FROM b)){sign_check}
+    """
+    try:
+        return int(connection.sql(precheck_sql).fetchall()[0][0]) == 0
+    except duckdb.Error:
+        return False
+
+
 def _differences_from_rebuilds_sql(
     connection: duckdb.DuckDBPyConnection,
     features_dir: Path,
@@ -1939,16 +2039,27 @@ def _differences_from_rebuilds_sql(
             built = f"read_parquet('{sql_path(features_dir / f'{spec.name}.parquet')}')"
             rebuilt_table = f"read_parquet('{sql_path(rebuilt.features_dir / f'{spec.name}.parquet')}')"
             column_types = parquet_column_types(connection, sql_path(features_dir / f"{spec.name}.parquet"))
+            rebuilt_column_types = parquet_column_types(
+                connection, sql_path(rebuilt.features_dir / f"{spec.name}.parquet")
+            )
+            schemas_match = column_types == rebuilt_column_types
             key_list = ", ".join(quote_name(column) for column in spec.key_columns)
             row_key = _row_key_sql(spec)
             for games, rows, outcomes_compared in (
                 ("of that week", f"season = {rebuilt.season} AND week = {rebuilt.week}", False),
                 ("before that week", f"kickoff_utc < {rebuilt.first_kickoff_sql}", True),
             ):
+                compared = [
+                    (column, column_type)
+                    for column, column_type in column_types.items()
+                    if column not in spec.key_columns and not (_is_outcome_column(column) and not outcomes_compared)
+                ]
+                if schemas_match and _slice_matches_rebuild(
+                    connection, built, rebuilt_table, rows, key_list, spec.key_columns, compared
+                ):
+                    continue
                 cells = []
-                for column, column_type in column_types.items():
-                    if column in spec.key_columns or (_is_outcome_column(column) and not outcomes_compared):
-                        continue
+                for column, column_type in compared:
                     built_value, rebuilt_value = f"built.{quote_name(column)}", f"rebuilt.{quote_name(column)}"
                     differs = (
                         floats_differ_sql(built_value, rebuilt_value, 0.0)
@@ -1994,15 +2105,47 @@ def _differences_from_rebuilds_sql(
                     )
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
     emptied_by_the_rebuilds = {column for rebuilt in rebuilds for column in _game_columns_emptied_before(rebuilt)}
-    for column in parquet_column_types(connection, sql_path(core_dir / "game.parquet")):
-        if column not in emptied_by_the_rebuilds:
-            parts.append(
-                f"""
-                SELECT NULL, 'core.game', 'not yet played', count(*), '{column}', count(*), min(game_id), NULL, NULL
+    non_emptied_game_cols = [
+        column
+        for column in parquet_column_types(connection, sql_path(core_dir / "game.parquet"))
+        if column not in emptied_by_the_rebuilds
+    ]
+    if non_emptied_game_cols:
+        col_names_sql = ", ".join(f"'{column}'" for column in non_emptied_game_cols)
+        col_counts_sql = ", ".join(f"count({quote_name(column)})" for column in non_emptied_game_cols)
+        parts.append(
+            f"""
+            SELECT CAST(NULL AS VARCHAR) AS rebuilt_before,
+                   'core.game' AS table_name,
+                   'not yet played' AS games,
+                   unplayed_rows AS rows_compared,
+                   column_name,
+                   unplayed_rows AS differing_rows,
+                   first_game_id AS first_row,
+                   CAST(NULL AS VARCHAR) AS built_value,
+                   CAST(NULL AS VARCHAR) AS rebuilt_value
+            FROM (
+                SELECT count(*) AS unplayed_rows,
+                       min(game_id) AS first_game_id,
+                       unnest([{col_names_sql}]) AS column_name,
+                       unnest([{col_counts_sql}]) AS non_null_count
                 FROM {games}
                 WHERE home_score IS NULL
-                HAVING count(*) > 0 AND count({quote_name(column)}) = 0"""
             )
+            WHERE unplayed_rows > 0 AND non_null_count = 0"""
+        )
+    if not parts:
+        return """
+            SELECT CAST(NULL AS VARCHAR) AS rebuilt_before,
+                   CAST(NULL AS VARCHAR) AS table_name,
+                   CAST(NULL AS VARCHAR) AS games,
+                   CAST(NULL AS BIGINT) AS rows_compared,
+                   CAST(NULL AS VARCHAR) AS column_name,
+                   CAST(NULL AS BIGINT) AS differing_rows,
+                   CAST(NULL AS VARCHAR) AS first_row,
+                   CAST(NULL AS VARCHAR) AS built_value,
+                   CAST(NULL AS VARCHAR) AS rebuilt_value
+            WHERE false"""
     return f"""
         SELECT * FROM ({" UNION ALL ".join(parts)})
         ORDER BY games != 'of that week', differing_rows DESC, rebuilt_before, table_name, column_name"""

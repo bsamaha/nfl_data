@@ -6,11 +6,19 @@ import json
 import re
 import shutil
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 
 import polars as pl
 import pytest
-from conftest import GAME_1, GAME_2, IngestedLake, build_upstream_mirror
+from conftest import (
+    GAME_1,
+    GAME_2,
+    IngestedLake,
+    build_upstream_mirror,
+    relative_checksums_under,
+    shared_fixture_dir,
+)
 
 from nfl_lake.bronze.batch.catalog import load_catalog
 from nfl_lake.bronze.batch.ingest import run_update
@@ -64,13 +72,17 @@ def mutate_upstream_mirror(upstream_dir: Path) -> None:
 
 
 @pytest.fixture(scope="module")
-def mirror_build(tmp_path_factory: pytest.TempPathFactory) -> IngestedLake:
-    root = tmp_path_factory.mktemp("mirror")
-    build = IngestedLake(LakeStore(root / "lake"), root / "upstream", root / "datasets.yml")
-    build_upstream_mirror(build.upstream_dir, build.catalog_path)
-    run_update(load_catalog(build.catalog_path), LocalFolderSource(build.upstream_dir), build.lake)
-    assert build_silver_nfl_tables(build.lake).published
-    return build
+def mirror_build(tmp_path_factory: pytest.TempPathFactory) -> Iterator[IngestedLake]:
+    def _build(root: Path) -> dict[str, object]:
+        build = IngestedLake(LakeStore(root / "lake"), root / "upstream", root / "datasets.yml")
+        build_upstream_mirror(build.upstream_dir, build.catalog_path)
+        run_update(load_catalog(build.catalog_path), LocalFolderSource(build.upstream_dir), build.lake)
+        assert build_silver_nfl_tables(build.lake).published
+        return {"checksums": relative_checksums_under(root)}
+
+    root, metadata = shared_fixture_dir(tmp_path_factory, "mirror_build", _build)
+    yield IngestedLake(LakeStore(root / "lake"), root / "upstream", root / "datasets.yml")
+    assert relative_checksums_under(root) == metadata["checksums"], "a test wrote to mirror_build"
 
 
 @pytest.fixture

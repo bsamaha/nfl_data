@@ -11,7 +11,7 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from conftest import CliResult, LeagueBuild, checksums_of_files_under
+from conftest import CliResult, LeagueBuild, relative_checksums_under, shared_fixture_dir
 
 from nfl_lake.gold.projections.builder import (
     MODEL_ID,
@@ -37,13 +37,16 @@ from nfl_lake.platform.vocabulary import audit_lake_vocabulary
 def baseline_projections_lake(
     league_build: LeagueBuild, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[LakeStore]:
-    root = tmp_path_factory.mktemp("baseline_projections")
-    lake = league_build.copy_to(root).lake
-    summary = build_projection_tables(lake)
-    assert summary.published and summary.report.passed
-    published = checksums_of_files_under(lake.root_dir)
+    def _build(root: Path) -> dict[str, object]:
+        lake = league_build.copy_to(root).lake
+        summary = build_projection_tables(lake)
+        assert summary.published and summary.report.passed
+        return {"checksums": relative_checksums_under(lake.root_dir)}
+
+    root, metadata = shared_fixture_dir(tmp_path_factory, "baseline_projections_lake", _build)
+    lake = LakeStore(root / "lake")
     yield lake
-    assert checksums_of_files_under(lake.root_dir) == published, "a test mutated baseline_projections_lake"
+    assert relative_checksums_under(lake.root_dir) == metadata["checksums"], "a test mutated baseline_projections_lake"
 
 
 def _copy_lake(source: LakeStore, dest_dir: Path) -> LakeStore:
@@ -91,9 +94,30 @@ def _mark_one_player_out(lake) -> None:
     _edit_features(lake, edit_player=_edit)
 
 
-def _run_expecting_failure(lake, mutate_staged) -> set[str]:
+def _copy_baseline_projections_runner(baseline_projections_lake: LakeStore):
     def runner(features_dir: Path, staged_dir: Path, projection_run_id: str, model_id: str) -> dict[str, int]:
-        counts = run_walk_forward_projection_model(features_dir, staged_dir, projection_run_id, model_id)
+        staged_dir.mkdir(parents=True, exist_ok=True)
+        counts: dict[str, int] = {}
+        for name, feat_name, keys in (
+            ("team_game_projections", "team_game_features", ["game_id", "team"]),
+            ("player_game_projections", "player_game_features", ["game_id", "gsis_id"]),
+        ):
+            feat_keys = pl.read_parquet(features_dir / f"{feat_name}.parquet").select(keys)
+            frame = (
+                pl.read_parquet(baseline_projections_lake.gold_projections_dir / f"{name}.parquet")
+                .join(feat_keys, on=keys, how="semi")
+                .with_columns(pl.lit(projection_run_id).alias("projection_run_id"), pl.lit(model_id).alias("model_id"))
+            )
+            frame.write_parquet(staged_dir / f"{name}.parquet")
+            counts[name] = len(frame)
+        return counts
+
+    return runner
+
+
+def _run_expecting_failure(lake, mutate_staged, *, base_runner=run_walk_forward_projection_model) -> set[str]:
+    def runner(features_dir: Path, staged_dir: Path, projection_run_id: str, model_id: str) -> dict[str, int]:
+        counts = base_runner(features_dir, staged_dir, projection_run_id, model_id)
         return mutate_staged(features_dir, staged_dir, counts)
 
     with pytest.raises(ProjectionsBuildFailed) as exc_info:
@@ -224,7 +248,7 @@ def test_nonzero_ruled_out_projection_fails_inactive_and_bye_zero_and_publishes_
 
 
 def test_worse_than_baseline_model_fails_walk_forward_gate_and_publishes_nothing(
-    league_build: LeagueBuild, tmp_path: Path
+    league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path
 ):
     lake = league_build.copy_to(tmp_path).lake
 
@@ -276,11 +300,13 @@ def test_worse_than_baseline_model_fails_walk_forward_gate_and_publishes_nothing
         tp.write_parquet(tp_path)
         return counts
 
-    assert "projections_walk_forward_backtest_gate" in _run_expecting_failure(lake, mutate)
+    assert "projections_walk_forward_backtest_gate" in _run_expecting_failure(
+        lake, mutate, base_runner=_copy_baseline_projections_runner(baseline_projections_lake)
+    )
 
 
 def test_broken_team_conservation_and_duplicate_keys_fail_and_publish_nothing(
-    league_build: LeagueBuild, tmp_path: Path
+    league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path
 ):
     lake = league_build.copy_to(tmp_path).lake
 
@@ -306,7 +332,9 @@ def test_broken_team_conservation_and_duplicate_keys_fail_and_publish_nothing(
         tp.write_parquet(tp_path)
         return {"team_game_projections": len(tp), "player_game_projections": len(dup_pp)}
 
-    failed = _run_expecting_failure(lake, mutate)
+    failed = _run_expecting_failure(
+        lake, mutate, base_runner=_copy_baseline_projections_runner(baseline_projections_lake)
+    )
     assert {"projections_one_row_per_key", "projections_team_conservation_summary"} <= failed
 
 
@@ -834,8 +862,10 @@ def test_upgraded_publish_gates_are_warn_only_and_flag_bucket_mis_calibration(
 
     lake2 = league_build.copy_to(tmp_path / "degraded").lake
 
+    base_runner = _copy_baseline_projections_runner(baseline_projections_lake)
+
     def degrade_runner(features_dir: Path, staged_dir: Path, projection_run_id: str, model_id: str) -> dict[str, int]:
-        counts = run_walk_forward_projection_model(features_dir, staged_dir, projection_run_id, model_id)
+        counts = base_runner(features_dir, staged_dir, projection_run_id, model_id)
         staged_pp = staged_dir / "player_game_projections.parquet"
         pl.read_parquet(staged_pp).with_columns(
             pl.when(pl.col("projected_draftkings_offense_points") >= 5.0)
@@ -921,11 +951,9 @@ def test_vendor_head_to_head_comparison_report_and_cli(baseline_projections_lake
 
 
 def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_rebuild(
-    league_build: LeagueBuild, tmp_path: Path
+    baseline_projections_lake: LakeStore, tmp_path: Path
 ):
-    lake = league_build.copy_to(tmp_path).lake
-    summary1 = build_projection_tables(lake)
-    assert summary1.published
+    lake = _copy_lake(baseline_projections_lake, tmp_path)
     assert projections_needs_rebuild(lake) is None
     assert verify_projection_tables(lake) == (2, [])
 
@@ -1012,7 +1040,10 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
     assert row_second["projected_draftkings_offense_points"] == 0.0
 
 
-def test_nonfinite_float_in_team_or_player_projections_fails_check(league_build: LeagueBuild, tmp_path: Path):
+def test_nonfinite_float_in_team_or_player_projections_fails_check(
+    league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path
+):
+    base_runner = _copy_baseline_projections_runner(baseline_projections_lake)
     for table_file, column, bad_value, expected_table in (
         ("team_game_projections.parquet", "projected_draftkings_dst_points", float("nan"), "team_game_projections"),
         (
@@ -1034,7 +1065,7 @@ def test_nonfinite_float_in_team_or_player_projections_fails_check(league_build:
             _column: str = column,
             _bad_value: float = bad_value,
         ) -> dict[str, int]:
-            counts = run_walk_forward_projection_model(features_dir, staged_dir, projection_run_id, model_id)
+            counts = base_runner(features_dir, staged_dir, projection_run_id, model_id)
             target_path = staged_dir / _table_file
             pl.read_parquet(target_path).with_row_index("row_idx").with_columns(
                 pl.when(pl.col("row_idx") == 0)

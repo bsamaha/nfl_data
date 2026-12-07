@@ -19,7 +19,7 @@ from typing import Any, Literal, Self
 
 import duckdb
 
-from .sql import json_scalar, quote_name, sql_path
+from .sql import duckdb_connect_config, json_scalar, quote_name, sql_path
 from .store import LakeStore
 
 OutputFormat = Literal["table", "csv", "json"]
@@ -241,13 +241,15 @@ def connect_lake(root_dir: Path | str | None = None, *, snapshot: str | None = N
     catalog_dir = Path(tempfile.mkdtemp(prefix="nfl_lake_catalog_"))
     catalog_path = catalog_dir / "catalog.duckdb"
     read_conn: duckdb.DuckDBPyConnection | None = None
+    config = duckdb_connect_config()
+    connect_kwargs: dict[str, Any] = {"config": config} if config else {}
     try:
-        write_conn = duckdb.connect(str(catalog_path))
+        write_conn = duckdb.connect(str(catalog_path), **connect_kwargs)
         try:
             _register_lake_views(write_conn, lake)
         finally:
             write_conn.close()
-        read_conn = duckdb.connect(str(catalog_path), read_only=True)
+        read_conn = duckdb.connect(str(catalog_path), read_only=True, **connect_kwargs)
         read_conn.execute("SET TimeZone = 'UTC'")
         read_conn.execute("SET search_path = 'silver,gold,bronze_nflverse,bronze_nflverse_set_aside,bronze_markets'")
     except BaseException:
