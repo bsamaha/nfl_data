@@ -20,6 +20,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 function Resolve-NormalizedPath {
     param([Parameter(Mandatory = $true)][string]$PathText)
@@ -31,18 +32,21 @@ function Get-GitCheckoutRef {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $sha = (& git -C $WorkingDir rev-parse --short HEAD 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sha)) {
+        $shaLines = @(& git -c safe.directory=* -C $WorkingDir rev-parse --short HEAD 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $shaLines.Count -eq 0 -or [string]::IsNullOrWhiteSpace([string]$shaLines[0])) {
             return "unknown"
         }
-        $sha = $sha.Trim()
-        $tag = (& git -C $WorkingDir describe --tags --exact-match 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($tag)) {
-            return "$($tag.Trim())@$sha"
+        $sha = ([string]$shaLines[0]).Trim()
+        $tagLines = @(& git -c safe.directory=* -C $WorkingDir describe --tags --exact-match HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $tagLines.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$tagLines[0])) {
+            return "$(([string]$tagLines[0]).Trim())@$sha"
         }
-        $branch = (& git -C $WorkingDir rev-parse --abbrev-ref HEAD 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($branch) -and $branch.Trim() -ne "HEAD") {
-            return "$($branch.Trim())@$sha"
+        $branchLines = @(& git -c safe.directory=* -C $WorkingDir rev-parse --abbrev-ref HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $branchLines.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$branchLines[0])) {
+            $branch = ([string]$branchLines[0]).Trim()
+            if ($branch -ne "HEAD") {
+                return "$branch@$sha"
+            }
         }
         return $sha
     } catch {

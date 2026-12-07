@@ -2784,6 +2784,21 @@ FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
 FEATURE_TABLE_NAMES = tuple(spec.name for spec in FEATURE_TABLE_SPECS)
 
 
+def _dfs_game_line_cache_state(lake: LakeStore) -> tuple[Path, str, str]:
+    dfs_game_line_path = _resolve_dfs_game_line_path(lake.silver_nfl_dir)
+    current_sha256 = compute_file_sha256(dfs_game_line_path) if dfs_game_line_path is not None else ""
+    cache_path = lake.root_dir / "_cache" / "gold_features" / "dfs_game_line.sha256"
+    cached_sha256 = cache_path.read_text(encoding="utf-8").strip() if cache_path.is_file() else ""
+    return cache_path, current_sha256, cached_sha256
+
+
+def list_changed_features_extra_inputs(lake: LakeStore) -> list[str]:
+    _cache_path, current_sha256, cached_sha256 = _dfs_game_line_cache_state(lake)
+    if current_sha256 != cached_sha256:
+        return ["silver/dfs/dfs_game_line.parquet"]
+    return []
+
+
 def build_feature_tables(
     lake: LakeStore, *, dry_run: bool = False, table_specs: Sequence[TableSpec] = FEATURE_TABLE_SPECS
 ) -> BuildSummary:
@@ -2814,12 +2829,7 @@ def build_feature_tables(
             core_inputs = _hash_core_inputs(lake)
             draftkings_sha256 = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
             code_sha256 = hash_features_code()
-            dfs_game_line_path = _resolve_dfs_game_line_path(lake.silver_nfl_dir)
-            dfs_game_line_sha256 = compute_file_sha256(dfs_game_line_path) if dfs_game_line_path is not None else ""
-            dfs_cache_path = lake.root_dir / "_cache" / "gold_features" / "dfs_game_line.sha256"
-            cached_dfs_line_sha256 = (
-                dfs_cache_path.read_text(encoding="utf-8").strip() if dfs_cache_path.is_file() else ""
-            )
+            dfs_cache_path, dfs_game_line_sha256, cached_dfs_line_sha256 = _dfs_game_line_cache_state(lake)
             rebuilt_from_published_inputs = published_state is not None and (
                 published_state.core_inputs,
                 published_state.code_sha256,
@@ -2922,7 +2932,7 @@ def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> 
         list_changed_inputs=lambda: (
             []
             if find_silver_nfl_damage(lake, after_recovery=after_recovery) is not None
-            else list_changed_core_inputs(lake, features_state)
+            else [*list_changed_core_inputs(lake, features_state), *list_changed_features_extra_inputs(lake)]
         ),
         input_label="silver/nfl",
         was_built_by_this_code=lambda: features_was_built_by_this_code(features_state),

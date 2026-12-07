@@ -2303,6 +2303,7 @@ def test_line_as_of_utc_uses_dfs_game_line_pre_kickoff_timestamp_and_audit(leagu
         }
     ).write_parquet(dfs_dir / "dfs_game_line.parquet")
 
+    assert features_needs_rebuild(lake) is not None
     summary = build_feature_tables(lake)
     assert summary.published
     team_after = read_features(lake, "team_game_features")

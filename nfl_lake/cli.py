@@ -43,6 +43,7 @@ from .gold.features.builder import (
     features_needs_rebuild,
     features_was_built_by_this_code,
     find_features_damage,
+    list_changed_features_extra_inputs,
     verify_feature_tables,
 )
 from .gold.market_signals import (
@@ -60,6 +61,7 @@ from .gold.projections.builder import (
     ProjectionsBuildFailed,
     build_projection_tables,
     find_projections_damage,
+    list_changed_projections_extra_inputs,
     projections_needs_rebuild,
     projections_was_built_by_this_code,
     verify_projection_tables,
@@ -608,7 +610,10 @@ def _cmd_status(args: argparse.Namespace) -> None:
         quality_report_filename="features_quality_report.json",
         upstream_layer="silver/nfl",
         upstream_file_label="silver/nfl",
-        list_changed_inputs=list_changed_core_inputs,
+        list_changed_inputs=lambda lake_store, state: [
+            *list_changed_core_inputs(lake_store, state),
+            *list_changed_features_extra_inputs(lake_store),
+        ],
         upstream_damage=core_damage,
         code_mismatch_subject="nfl_lake code or DraftKings rules",
     )
@@ -625,7 +630,10 @@ def _cmd_status(args: argparse.Namespace) -> None:
         quality_report_filename="projections_quality_report.json",
         upstream_layer="gold/features",
         upstream_file_label="feature",
-        list_changed_inputs=list_changed_features_inputs,
+        list_changed_inputs=lambda lake_store, state: [
+            *list_changed_features_inputs(lake_store, state),
+            *list_changed_projections_extra_inputs(lake_store),
+        ],
         upstream_damage=features_damage,
         code_mismatch_subject="nfl_lake code or DraftKings rules",
     )

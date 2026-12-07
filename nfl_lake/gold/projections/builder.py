@@ -1547,11 +1547,14 @@ def _deterministic_projection_run_id(
     features_inputs: dict[str, str],
     draftkings_sha256: str,
     code_sha256: str,
+    roster_sha256: str = "",
 ) -> str:
     digest = hashlib.sha256()
     digest.update(model_id.encode() + b"\0" + draftkings_sha256.encode() + b"\0" + code_sha256.encode() + b"\0")
     for rel_path, sha in sorted(features_inputs.items()):
         digest.update(rel_path.encode() + b"=" + sha.encode() + b"\0")
+    if roster_sha256:
+        digest.update(b"silver/dfs/dfs_pregame_roster.parquet=" + roster_sha256.encode() + b"\0")
     return f"proj_{digest.hexdigest()[:16]}"
 
 
@@ -2457,6 +2460,21 @@ def find_projections_damage(lake: LakeStore, *, after_recovery: bool = False) ->
     )
 
 
+def _dfs_pregame_roster_cache_state(lake: LakeStore) -> tuple[Path, str, str]:
+    roster_path = _resolve_pregame_roster_path(lake.gold_features_dir)
+    current_sha256 = compute_file_sha256(roster_path) if roster_path is not None else ""
+    cache_path = lake.root_dir / "_cache" / "gold_projections" / "dfs_pregame_roster.sha256"
+    cached_sha256 = cache_path.read_text(encoding="utf-8").strip() if cache_path.is_file() else ""
+    return cache_path, current_sha256, cached_sha256
+
+
+def list_changed_projections_extra_inputs(lake: LakeStore) -> list[str]:
+    _cache_path, current_sha256, cached_sha256 = _dfs_pregame_roster_cache_state(lake)
+    if current_sha256 != cached_sha256:
+        return ["silver/dfs/dfs_pregame_roster.parquet"]
+    return []
+
+
 def projections_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a short reason why `data/gold/projections/` needs rebuilding, or None when intact and current."""
     damage = find_projections_damage(lake, after_recovery=after_recovery)
@@ -2468,7 +2486,10 @@ def projections_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) 
         list_changed_inputs=lambda: (
             []
             if _find_features_input_damage(lake, after_recovery=after_recovery) is not None
-            else list_changed_features_inputs(lake, projections_state)
+            else [
+                *list_changed_features_inputs(lake, projections_state),
+                *list_changed_projections_extra_inputs(lake),
+            ]
         ),
         input_label="feature",
         was_built_by_this_code=lambda: projections_was_built_by_this_code(projections_state),
@@ -2520,8 +2541,9 @@ def build_projection_tables(
             features_inputs = _hash_features_inputs(lake)
             draftkings_sha256 = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
             code_sha256 = hash_projections_code()
+            roster_cache_path, roster_sha256, cached_roster_sha256 = _dfs_pregame_roster_cache_state(lake)
             projection_run_id = _deterministic_projection_run_id(
-                model_id, features_inputs, draftkings_sha256, code_sha256
+                model_id, features_inputs, draftkings_sha256, code_sha256, roster_sha256
             )
             rebuilt_from_published_inputs = published_state is not None and (
                 published_state.features_inputs,
@@ -2529,7 +2551,8 @@ def build_projection_tables(
                 published_state.draftkings_sha256,
                 published_state.model_id,
                 published_state.numpy_version,
-            ) == (features_inputs, code_sha256, draftkings_sha256, model_id, np.__version__)
+                cached_roster_sha256,
+            ) == (features_inputs, code_sha256, draftkings_sha256, model_id, np.__version__, roster_sha256)
             live_as_of_utc = (
                 datetime.fromisoformat(published_state.built_at)
                 if rebuilt_from_published_inputs and published_state is not None
@@ -2598,7 +2621,7 @@ def build_projection_tables(
             except BaseException:
                 connection.close()
                 raise
-            return finalize_layer_build(
+            summary = finalize_layer_build(
                 connection,
                 lake,
                 run_id=run_id,
@@ -2637,6 +2660,10 @@ def build_projection_tables(
                     else None
                 ),
             )
+            if summary.published:
+                roster_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                roster_cache_path.write_text(roster_sha256, encoding="utf-8")
+            return summary
         finally:
             shutil.rmtree(run_staging_dir, ignore_errors=True)
 

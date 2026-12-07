@@ -909,3 +909,95 @@ def test_vendor_head_to_head_comparison_report_and_cli(league_build: LeagueBuild
     cli_res: CliResult = run_cli(lake.root_dir, "gold", "compare-vendor", "--json")
     assert cli_res.exit_code == 0
     assert "lake_mean_absolute_error" in cli_res.stdout
+
+
+def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_rebuild(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake = league_build.copy_to(tmp_path).lake
+    summary1 = build_projection_tables(lake)
+    assert summary1.published
+    assert projections_needs_rebuild(lake) is None
+    assert verify_projection_tables(lake) == (2, [])
+
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    max_season = int(pf["season"].max())
+    max_week = int(pf.filter(pl.col("season") == max_season)["week"].max())
+    eligible_last = pf.filter(
+        (pl.col("season") == max_season)
+        & (pl.col("week") == max_week)
+        & pl.col("on_active_roster")
+        & (pl.col("report_status").fill_null("") != "Out")
+    ).sort(["game_id", "gsis_id"])
+    assert len(eligible_last) >= 2
+    first_target = eligible_last.row(0, named=True)
+    second_target = eligible_last.row(1, named=True)
+
+    roster_schema = {
+        "game_id": pl.String,
+        "gsis_id": pl.String,
+        "active_status": pl.String,
+        "is_starter": pl.Boolean,
+        "kickoff_utc": pl.Datetime("us", "UTC"),
+        "known_at_main_lock": pl.Boolean,
+    }
+    roster_path = lake.root_dir / "silver" / "dfs" / "dfs_pregame_roster.parquet"
+    roster_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        [
+            {
+                "game_id": first_target["game_id"],
+                "gsis_id": first_target["gsis_id"],
+                "active_status": "Inactive",
+                "is_starter": False,
+                "kickoff_utc": first_target["kickoff_utc"],
+                "known_at_main_lock": True,
+            }
+        ],
+        schema=roster_schema,
+    ).write_parquet(roster_path)
+
+    assert projections_needs_rebuild(lake) is not None
+    summary2 = build_projection_tables(lake)
+    assert summary2.published
+    assert projections_needs_rebuild(lake) is None
+    assert verify_projection_tables(lake) == (2, [])
+
+    pp2 = pl.read_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
+    row_first = pp2.filter(
+        (pl.col("game_id") == first_target["game_id"]) & (pl.col("gsis_id") == first_target["gsis_id"])
+    ).row(0, named=True)
+    assert row_first["projected_draftkings_offense_points"] == 0.0
+
+    pl.DataFrame(
+        [
+            {
+                "game_id": first_target["game_id"],
+                "gsis_id": first_target["gsis_id"],
+                "active_status": "Inactive",
+                "is_starter": False,
+                "kickoff_utc": first_target["kickoff_utc"],
+                "known_at_main_lock": True,
+            },
+            {
+                "game_id": second_target["game_id"],
+                "gsis_id": second_target["gsis_id"],
+                "active_status": "Inactive",
+                "is_starter": False,
+                "kickoff_utc": second_target["kickoff_utc"],
+                "known_at_main_lock": True,
+            },
+        ],
+        schema=roster_schema,
+    ).write_parquet(roster_path)
+
+    assert projections_needs_rebuild(lake) is not None
+    summary3 = build_projection_tables(lake)
+    assert summary3.published
+    assert projections_needs_rebuild(lake) is None
+    assert verify_projection_tables(lake) == (2, [])
+    pp3 = pl.read_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
+    row_second = pp3.filter(
+        (pl.col("game_id") == second_target["game_id"]) & (pl.col("gsis_id") == second_target["gsis_id"])
+    ).row(0, named=True)
+    assert row_second["projected_draftkings_offense_points"] == 0.0

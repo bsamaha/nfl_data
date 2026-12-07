@@ -620,7 +620,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     assert capture_entry["job_name"] == "NFLData_BronzeCapture"
     assert capture_entry["exit_code"] == 0
     assert capture_entry["duration_seconds"] >= 0
-    assert capture_entry["checkout_ref"]
+    assert capture_entry["checkout_ref"] and capture_entry["checkout_ref"] != "unknown"
     assert (temp_lake / "_logs" / "NFLData_BronzeCapture" / f"{capture_entry['started_at_utc'][:10]}.log").is_file()
     log_contents = (
         temp_lake / "_logs" / "NFLData_BronzeCapture" / f"{capture_entry['started_at_utc'][:10]}.log"

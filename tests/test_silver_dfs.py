@@ -48,8 +48,8 @@ from nfl_lake.silver.dfs.state import (
 
 BASELINE_LAYER_HASHES = {
     "silver_nfl": "72fe108e322cf7f047f51e38195b914580eb2c4b2efe24b655ead40732f4ec5d",
-    "features": "7be90534e77539cf22f245094a2f3f762c60eddae059ebcd989fdd1cb2e9a66a",
-    "projections": "22b610055103760373161f1f3b62112e905b8b3ac0452f263e2496866fe6b6bf",
+    "features": "6e2123d1f516692319f4f8ca2310eb1874bf150cb62b329a3a38c532a46519a7",
+    "projections": "ae861099dc696612192698e7bb07b45dc89b810f4f133873486b8ea32feb1528",
     "silver_markets": "4b8e6f43d000abc959dc47de55d41fbf7bc1260deb38335c95bcc279a751327b",
     "gold_market_signals": "9ddc2eb6de3c607c8d55af68d9f8d39a3b4f1dfb6d87d904a233f1ac842e027a",
 }
