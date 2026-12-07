@@ -941,9 +941,6 @@ def recover_interrupted_core_publish(lake: LakeStore) -> str | None:
     return _recover_interrupted_layer_publish(lake, "core")
 
 
-recover_interrupted_silver_nfl_publish = recover_interrupted_core_publish
-
-
 def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
     """Put back `gold/features/` recorded in `features_state.json` when `gold build features` died while publishing."""
     return _recover_interrupted_layer_publish(lake, "features")
@@ -997,9 +994,6 @@ def recovery_restores_recorded_core(lake: LakeStore) -> bool:
     """True when `recover_interrupted_core_publish` would put back `_silver_nfl_backup/` and it holds every file
     `core_state.json` records and no other parquet file at its top level or beside a recorded file."""
     return _recovery_restores_recorded_layer(lake, "core")
-
-
-recovery_restores_recorded_silver_nfl = recovery_restores_recorded_core
 
 
 def recovery_restores_recorded_features(lake: LakeStore) -> bool:

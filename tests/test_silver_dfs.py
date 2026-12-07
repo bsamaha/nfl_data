@@ -47,11 +47,11 @@ from nfl_lake.silver.dfs.state import (
 )
 
 BASELINE_LAYER_HASHES = {
-    "silver_nfl": "72fe108e322cf7f047f51e38195b914580eb2c4b2efe24b655ead40732f4ec5d",
-    "features": "36d82ee63f6d6d66fe280254693b822f347a18101f1be826e4a7c5a9db5f4610",
-    "projections": "0be5b093bffef3d57d8d9ec114621e36bda17b6d0b2fb7b761fcc72ac6927743",
-    "silver_markets": "370c64c7be9bc31c229feb8736a3e9dbab3aa1455b5325ddd04806009a5766b9",
-    "gold_market_signals": "6173798d89608d6eb12d8e6944da914f310ef3e6b23dcfc5f0771286ce88dbbc",
+    "silver_nfl": "9f4947c3b09f6f8df3ab76ba0797081b67da1da7789620286d4024f586ce9b84",
+    "features": "cac598344b4ea4a950f5bcce6219f17d3f195acc33ee44ccd3986726623ccbfe",
+    "projections": "4d1d5012c92ee37fb563c507240ec2d98017ff99f686d96274369335893762e2",
+    "silver_markets": "c171b62b0966af91e0c1549abfca17afecb7917292a74a6f6643a2f7cbb26ea7",
+    "gold_market_signals": "c8a299918fc6a4eb4b55a1f3f2bfa979bf1d933c0c1b7f75cdc3c1e259d8acb5",
 }
 
 ZERO_COL_STUB_PARQUET_BYTES = b"PAR1\x15\x00\x15\x00\x15\x00,\x15\x00\x15\x00\x15\x00\x15\x00\x00\x00\x15\x04\x19\x00\x00\x00\x16\x00\x1c\x00\x00\x00\x00\x00\x15\x02\x00\x00\x00\x19\x00\x00\x00\x00\x00\x00PAR1"

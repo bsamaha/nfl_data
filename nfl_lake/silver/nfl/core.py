@@ -1974,9 +1974,6 @@ def find_silver_nfl_damage(lake: LakeStore, *, after_recovery: bool = False) -> 
     )
 
 
-find_core_damage = find_silver_nfl_damage
-
-
 def verify_layer_files(
     lake: LakeStore,
     specs: Sequence[TableSpec],

@@ -13,6 +13,14 @@ import duckdb
 import polars as pl
 import pytest
 
+from nfl_lake.bronze.streams.compact import (
+    BACKFILL_SCHEMA,
+    BLOBS_SCHEMA,
+    CYCLES_SCHEMA,
+    DLQ_SCHEMA,
+    DRIFT_SCHEMA,
+    OBSERVATIONS_SCHEMA,
+)
 from nfl_lake.platform.query import (
     LakeConnection,
     QueryResult,
@@ -436,3 +444,32 @@ def test_cli_query_and_profile_commands_and_error_exit_codes(tmp_path: Path, run
     ):
         code, _, _ = run_cli(lake.root_dir, *arg_error)
         assert code == 2
+
+
+def test_empty_bronze_markets_views_match_compaction_schemas(tmp_path: Path):
+    lake = LakeStore(tmp_path)
+    lake.markets_dir.mkdir(parents=True, exist_ok=True)
+    polars_to_duckdb: dict[object, str] = {
+        pl.String: "VARCHAR",
+        pl.Int32: "INTEGER",
+        pl.Int64: "BIGINT",
+        pl.Float64: "DOUBLE",
+        pl.Boolean: "BOOLEAN",
+        pl.Binary: "BLOB",
+        pl.Datetime("us", "UTC"): "TIMESTAMP WITH TIME ZONE",
+    }
+    expected_tables = (
+        ("observations", OBSERVATIONS_SCHEMA),
+        ("blobs", BLOBS_SCHEMA),
+        ("cycles", CYCLES_SCHEMA),
+        ("backfill", BACKFILL_SCHEMA),
+        ("dlq", DLQ_SCHEMA),
+        ("drift", DRIFT_SCHEMA),
+    )
+    hive_columns = [("source", "VARCHAR"), ("dt", "VARCHAR"), ("hr", "VARCHAR")]
+    with connect_lake(lake.root_dir) as conn:
+        for table_name, schema in expected_tables:
+            rows = conn.execute(f"DESCRIBE bronze_markets.{table_name}").fetchall()
+            actual = [(str(row[0]), str(row[1])) for row in rows]
+            expected = [(col, polars_to_duckdb[dtype]) for col, dtype in schema.items()] + hive_columns
+            assert actual == expected

@@ -17,8 +17,6 @@ import polars as pl
 from nfl_lake.platform.sql import NFL_FRANCHISE_CODES
 from nfl_lake.silver.markets.checks import ensure_utc as _checks_ensure_utc
 
-CANONICAL_TEAMS: frozenset[str] = frozenset(NFL_FRANCHISE_CODES)
-
 _TEAM_SPEC_TEXT = """
 ARI:arizona|cardinals; ATL:atlanta|falcons; BAL:baltimore|ravens; BUF:buffalo|bills; CAR:carolina|panthers;
 CHI:chicago|bears; CIN:cincinnati|bengals; CLE:cleveland|browns; DAL:dallas|cowboys; DEN:denver|broncos;
