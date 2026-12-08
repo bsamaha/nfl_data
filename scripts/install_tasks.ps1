@@ -8,14 +8,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "_job_common.ps1")
 
-$ScriptRepoRoot = Split-Path -Parent $PSScriptRoot
-$RepoRoot = if (-not [string]::IsNullOrWhiteSpace($WorktreeRoot)) {
-    Resolve-NormalizedPath -PathText $WorktreeRoot
-} elseif ((Split-Path -Leaf $ScriptRepoRoot) -eq "nfl_data-prod") {
-    $ScriptRepoRoot
-} else {
-    Join-Path (Split-Path -Parent $ScriptRepoRoot) "nfl_data-prod"
-}
+$RepoRoot = Resolve-RepoRoot -RepoRoot $WorktreeRoot -ScriptRoot $PSScriptRoot
 
 $PythonExe = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $PythonExe)) { throw "Virtual environment Python not found at '$PythonExe'. Run 'uv sync' in '$RepoRoot' first." }

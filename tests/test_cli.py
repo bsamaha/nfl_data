@@ -595,6 +595,60 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     temp_lake = tmp_path / "lake"
     temp_lake.mkdir()
 
+    standalone_repo = tmp_path / "standalone_checkout"
+    standalone_scripts = standalone_repo / "scripts"
+    standalone_scripts.mkdir(parents=True)
+    for script_file in (common, wrapper, installer):
+        (standalone_scripts / script_file.name).write_bytes(script_file.read_bytes())
+
+    clean_env = {key: value for key, value in os.environ.items() if key != "NFL_LAKE_ROOT"}
+    default_root_proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(standalone_scripts / "run_scheduled_job.ps1"),
+            "-JobName",
+            "NFLData_BronzeCapture",
+            "-InlineScript",
+            'Write-Output ("DEFAULT_LAKE=" + $env:NFL_LAKE_ROOT); exit 0',
+        ],
+        cwd=standalone_repo,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert default_root_proc.returncode == 0, default_root_proc.stderr
+    assert f"DEFAULT_LAKE={standalone_repo / 'data'}" in default_root_proc.stdout
+    assert (standalone_repo / "data" / "_logs" / "job_status.json").is_file()
+
+    install_missing_venv = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(standalone_scripts / "install_tasks.ps1"),
+        ],
+        cwd=standalone_repo,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert install_missing_venv.returncode != 0
+    unwrapped_stderr = "".join(install_missing_venv.stderr.split())
+    assert str(standalone_repo / ".venv" / "Scripts" / "python.exe") in unwrapped_stderr
+    assert "nfl_data-prod" not in unwrapped_stderr
+
     ok_proc = subprocess.run(
         [
             "powershell.exe",

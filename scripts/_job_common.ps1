@@ -16,7 +16,7 @@ function Resolve-LakeRoot {
     } elseif (-not [string]::IsNullOrWhiteSpace($env:NFL_LAKE_ROOT)) {
         $env:NFL_LAKE_ROOT
     } else {
-        Join-Path (Split-Path -Parent $ResolvedRepoRoot) "nfl_data\data"
+        Join-Path $ResolvedRepoRoot "data"
     }
     return Resolve-NormalizedPath -PathText $raw
 }
