@@ -47,6 +47,7 @@ FindingCategory = Literal[
     "type_drift",
     "time_boundary_violations",
     "retired_terms",
+    "unit_suffix_violations",
 ]
 ALL_FINDING_CATEGORIES: tuple[FindingCategory, ...] = (
     "homographs",
@@ -55,6 +56,7 @@ ALL_FINDING_CATEGORIES: tuple[FindingCategory, ...] = (
     "type_drift",
     "time_boundary_violations",
     "retired_terms",
+    "unit_suffix_violations",
 )
 _PER_COLUMN_CATEGORIES: tuple[FindingCategory, ...] = (
     "homographs",
@@ -62,6 +64,7 @@ _PER_COLUMN_CATEGORIES: tuple[FindingCategory, ...] = (
     "abbreviation_drift",
     "time_boundary_violations",
     "retired_terms",
+    "unit_suffix_violations",
 )
 
 _SQL_TYPE_ALIASES = {
@@ -73,6 +76,8 @@ _SQL_TYPE_ALIASES = {
     "INT8": "BIGINT",
     "TIMESTAMPTZ": "TIMESTAMP WITH TIME ZONE",
 }
+_FLOAT_SQL_TYPES = frozenset({"DOUBLE", "REAL", "FLOAT"})
+_INT_SQL_TYPES = frozenset({"INTEGER", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT", "UINTEGER", "UBIGINT"})
 _STRICT_PRE_EVENT_BOUNDARIES = frozenset({"pre_kickoff", "pre_slate_lock"})
 _DATACLASS_NAMES = frozenset({"dataclass", "dataclasses.dataclass"})
 _TYPED_DICT_NAMES = frozenset({"TypedDict", "typing.TypedDict", "typing_extensions.TypedDict"})
@@ -166,6 +171,29 @@ class PythonAuditConfig(_StrictModel):
     module_contexts: dict[str, str] = Field(default_factory=dict)
 
 
+class UnitSuffixRules(_StrictModel):
+    fraction_suffixes: tuple[str, ...] = ("_probability", "_share", "_rate")
+    display_percent_suffixes: tuple[str, ...] = ("_pct", "_pp", "_percentile")
+    currency_suffixes: tuple[str, ...] = ("_usd",)
+    allowed_percent_schemas: tuple[str, ...] = ()
+    allowed_percent_modules: tuple[str, ...] = ()
+    exempt_fields: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_suffixes(self) -> UnitSuffixRules:
+        groups = (self.fraction_suffixes, self.display_percent_suffixes, self.currency_suffixes)
+        for group in groups:
+            for suffix in group:
+                if not suffix or not suffix.startswith("_"):
+                    raise ValueError(f"unit suffix {suffix!r} must be non-empty and start with '_'")
+        seen: set[str] = set()
+        for group in groups:
+            if overlap := seen & set(group):
+                raise ValueError(f"unit suffix groups overlap on: {', '.join(sorted(overlap))}")
+            seen.update(group)
+        return self
+
+
 class KnownBaseline(_StrictModel):
     homographs: tuple[str, ...] = ()
     bare_homographs: tuple[str, ...] = ()
@@ -173,6 +201,7 @@ class KnownBaseline(_StrictModel):
     type_drift: tuple[str, ...] = ()
     time_boundary_violations: tuple[str, ...] = ()
     retired_terms: tuple[str, ...] = ()
+    unit_suffix_violations: tuple[str, ...] = ()
     code_fields: tuple[str, ...] = ()
 
     def keys_for(self, category: FindingCategory) -> frozenset[str]:
@@ -198,6 +227,7 @@ class VocabularyContract(_StrictModel):
     forbidden_abbreviations: tuple[AbbreviationRule, ...] = ()
     time_boundary_rules: TimeBoundaryRules = Field(default_factory=TimeBoundaryRules)
     retired_terms: tuple[RetiredTermRule, ...] = ()
+    unit_suffix_rules: UnitSuffixRules = Field(default_factory=UnitSuffixRules)
     python_audit: PythonAuditConfig = Field(default_factory=PythonAuditConfig)
     known_baseline: KnownBaseline = Field(default_factory=KnownBaseline)
 
@@ -229,6 +259,10 @@ class VocabularyContract(_StrictModel):
                 raise ValueError(
                     f"python_audit.module_contexts[{module!r}] references unknown context {context_name!r}"
                 )
+        if unknown_percent := [s for s in self.unit_suffix_rules.allowed_percent_schemas if s not in self.contexts]:
+            raise ValueError(
+                f"unit_suffix_rules.allowed_percent_schemas references unknown context(s): {', '.join(unknown_percent)}"
+            )
         return self
 
 
@@ -333,6 +367,66 @@ def _compile_contract_patterns(vocab: VocabularyContract) -> tuple[Any, Any, Any
     )
 
 
+def _check_unit_suffix_field(
+    merged: dict[tuple[FindingCategory, str], list[str]],
+    fq_name: str,
+    unit_name: str,
+    raw_name: str,
+    unit_rules: UnitSuffixRules,
+    unit_exempt: frozenset[str],
+    *,
+    percent_allowed: bool,
+    sql_type: str | None = None,
+) -> None:
+    if fq_name in unit_exempt or raw_name in unit_exempt:
+        return
+    if unit_rules.display_percent_suffixes and unit_name.endswith(unit_rules.display_percent_suffixes):
+        if not percent_allowed:
+            _add_finding(
+                merged,
+                "unit_suffix_violations",
+                fq_name,
+                "display-percent suffix is disallowed on internal non-display schemas and models",
+            )
+        if sql_type is not None and sql_type not in _FLOAT_SQL_TYPES and not sql_type.startswith("DECIMAL"):
+            _add_finding(
+                merged,
+                "unit_suffix_violations",
+                fq_name,
+                f"display-percent column has non-floating SQL type {sql_type!r}",
+            )
+    if (
+        sql_type is not None
+        and unit_rules.fraction_suffixes
+        and unit_name.endswith(unit_rules.fraction_suffixes)
+        and sql_type not in _FLOAT_SQL_TYPES
+        and not sql_type.startswith("DECIMAL")
+    ):
+        _add_finding(
+            merged, "unit_suffix_violations", fq_name, f"fraction-unit column has non-floating SQL type {sql_type!r}"
+        )
+    if (
+        sql_type is not None
+        and unit_rules.currency_suffixes
+        and unit_name.endswith(unit_rules.currency_suffixes)
+        and sql_type not in _FLOAT_SQL_TYPES
+        and not sql_type.startswith("DECIMAL")
+    ):
+        _add_finding(
+            merged, "unit_suffix_violations", fq_name, f"currency-unit column has non-floating SQL type {sql_type!r}"
+        )
+    if unit_name == "prob" or unit_name.endswith("_prob"):
+        _add_finding(merged, "unit_suffix_violations", fq_name, "abbreviated '_prob' suffix; spell out '_probability'")
+    if (
+        sql_type is not None
+        and (raw_name == "salary" or raw_name.endswith("_salary"))
+        and sql_type not in _INT_SQL_TYPES
+    ):
+        _add_finding(
+            merged, "unit_suffix_violations", fq_name, f"DraftKings salary column has non-integer SQL type {sql_type!r}"
+        )
+
+
 def _check_retired(
     merged: dict[tuple[FindingCategory, str], list[str]],
     name: str,
@@ -391,6 +485,9 @@ def audit_schemas(
     post_kickoff_only = frozenset(boundary_rules.post_kickoff_only)
     today_snapshot_only = frozenset(boundary_rules.today_snapshot_only)
     dynamic_post_kickoff = _dynamic_post_kickoff_sources(table_columns, boundary_rules)
+    unit_rules = vocab.unit_suffix_rules
+    unit_exempt = frozenset(unit_rules.exempt_fields)
+    allowed_percent_schemas = frozenset(unit_rules.allowed_percent_schemas)
 
     merged: dict[tuple[FindingCategory, str], list[str]] = defaultdict(list)
     type_occurrences: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
@@ -400,9 +497,11 @@ def audit_schemas(
         effective_schema = vocab.table_contexts.get(f"{schema}.{table}", schema)
         context = vocab.contexts.get(effective_schema)
         is_strict = context is not None and context.strict_column_audit
-        check_bare = is_strict or (context is not None and table not in context.pass_through_tables)
+        is_pass_through = context is not None and table in context.pass_through_tables
+        check_bare = is_strict or (context is not None and not is_pass_through)
         owned_prefixes = context.owned_column_prefixes if context is not None else ()
         enforce_time_boundary = effective_schema in enforced_schemas
+        percent_allowed = effective_schema in allowed_percent_schemas
 
         _check_retired(merged, table, f"{schema}.{table}", compiled_retired)
 
@@ -442,6 +541,18 @@ def audit_schemas(
                         _add_finding(merged, "abbreviation_drift", fq_name, f"{rule.pattern} -> {rule.canonical}")
 
             _check_retired(merged, col, fq_name, compiled_retired)
+
+            if not is_pass_through:
+                _check_unit_suffix_field(
+                    merged,
+                    fq_name,
+                    lookback_regex.sub("", col),
+                    col,
+                    unit_rules,
+                    unit_exempt,
+                    percent_allowed=percent_allowed,
+                    sql_type=norm_type,
+                )
 
             if enforce_time_boundary:
                 if col in post_kickoff_only:
@@ -594,7 +705,9 @@ def _direct_model_kind(cls: ast.ClassDef, current_module: str, symbols: Mapping[
     return None
 
 
-def extract_python_model_fields(source_by_module: Mapping[str, str]) -> tuple[PythonModelField, ...]:
+def extract_python_model_fields(
+    source_by_module: Mapping[str, str], *, package_prefix: str = "nfl_lake"
+) -> tuple[PythonModelField, ...]:
     """Extract annotated fields from Pydantic, dataclass, TypedDict, and NamedTuple models via AST."""
     parsed_trees: dict[str, ast.Module] = {}
     symbols_by_module: dict[str, dict[str, Any]] = {}
@@ -603,7 +716,7 @@ def extract_python_model_fields(source_by_module: Mapping[str, str]) -> tuple[Py
     for module, source in sorted(source_by_module.items()):
         tree = ast.parse(source)
         parsed_trees[module] = tree
-        symbols_by_module[module] = _module_symbol_map(module, tree)
+        symbols_by_module[module] = _module_symbol_map(module, tree, package_prefix=package_prefix)
         for stmt in tree.body:
             if isinstance(stmt, ast.ClassDef):
                 classes[(module, stmt.name)] = stmt
@@ -662,9 +775,10 @@ def audit_python_models(
     package_dir: Path | str | None = None,
     vocabulary: VocabularyContract | None = None,
     *,
+    package_prefix: str = "nfl_lake",
     check_stale_baseline: bool = True,
 ) -> VocabularyAuditReport:
-    """Audit Python model fields across `nfl_lake/` via AST without importing modules."""
+    """Audit Python model fields across a Python package via AST without importing modules."""
     vocab = _load_default_vocabulary() if vocabulary is None else vocabulary
     target_dir = Path(__file__).resolve().parent.parent if package_dir is None else Path(package_dir)
     if not target_dir.is_dir():
@@ -675,9 +789,12 @@ def audit_python_models(
         for path in sorted(target_dir.rglob("*.py"))
         if path.is_file()
     }
-    fields = extract_python_model_fields(source_by_module)
+    fields = extract_python_model_fields(source_by_module, package_prefix=package_prefix)
     infra_modules = frozenset(vocab.python_audit.infrastructure_modules)
     bare_set = frozenset(vocab.bare_homographs)
+    unit_rules = vocab.unit_suffix_rules
+    unit_exempt = frozenset(unit_rules.exempt_fields)
+    allowed_percent_modules = frozenset(unit_rules.allowed_percent_modules)
     compiled_prefix_patterns, compiled_abbreviations, compiled_retired, _ = _compile_contract_patterns(vocab)
 
     merged: dict[tuple[FindingCategory, str], list[str]] = defaultdict(list)
@@ -726,6 +843,19 @@ def audit_python_models(
 
         if is_domain_module and field.field_name in bare_set:
             _add_finding(merged, "bare_homographs", fq_name, f"bare ambiguous field name {field.field_name!r}")
+
+        percent_allowed = field.module in allowed_percent_modules or any(
+            field.module.startswith(f"{allowed_mod}.") for allowed_mod in allowed_percent_modules
+        )
+        _check_unit_suffix_field(
+            merged,
+            fq_name,
+            field.field_name,
+            field.field_name,
+            unit_rules,
+            unit_exempt,
+            percent_allowed=percent_allowed,
+        )
 
     code_baseline = frozenset(vocab.known_baseline.code_fields)
     findings, unexpected, baseline = _partition_findings(merged, defaultdict(lambda: code_baseline))
@@ -986,7 +1116,8 @@ def format_audit_report(report: VocabularyAuditReport, *, as_json: bool = False)
             f"[homographs={counts_by_category['homographs']}, bare={counts_by_category['bare_homographs']}, "
             f"abbreviations={counts_by_category['abbreviation_drift']}, type_drift={counts_by_category['type_drift']}, "
             f"time_boundary={counts_by_category['time_boundary_violations']}, "
-            f"retired={counts_by_category['retired_terms']}]"
+            f"retired={counts_by_category['retired_terms']}, "
+            f"unit_suffix={counts_by_category['unit_suffix_violations']}]"
         ),
         (
             f"Unexpected: {len(report.unexpected)}, Baseline: {len(report.baseline)}, "

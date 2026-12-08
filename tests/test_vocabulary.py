@@ -587,3 +587,91 @@ def test_cli_and_lake_audit_on_core_tables(tmp_path: Path, capsys: pytest.Captur
     assert json.loads(capsys.readouterr().out)["tables_analyzed"] == 8
     assert main(["--root", str(tmp_path / "missing_lake")]) == 1
     capsys.readouterr()
+
+
+def test_unit_suffix_rules_and_package_prefix_threading(tmp_path: Path):
+    vocab = load_vocabulary(DEFAULT_VOCABULARY_PATH)
+    assert vocab.unit_suffix_rules.fraction_suffixes == ("_probability", "_share", "_rate")
+    assert vocab.unit_suffix_rules.display_percent_suffixes == ("_pct", "_pp", "_percentile")
+    assert vocab.unit_suffix_rules.currency_suffixes == ("_usd",)
+    assert "silver_dfs" in vocab.contexts and vocab.contexts["silver_dfs"].pass_through_tables == ()
+
+    base = yaml.safe_load(DEFAULT_VOCABULARY_PATH.read_text(encoding="utf-8"))
+    for bad_rules in (
+        {"fraction_suffixes": ["probability"]},
+        {"fraction_suffixes": ["_pct"], "display_percent_suffixes": ["_pct"]},
+        {"allowed_percent_schemas": ["unknown_schema"]},
+    ):
+        with pytest.raises(ValidationError):
+            VocabularyContract.model_validate({**base, "unit_suffix_rules": {**base["unit_suffix_rules"], **bad_rules}})
+
+    bad_schemas = {
+        ("gold", "player_game_features"): {
+            "win_pct_l8": "DOUBLE",
+            "rush_prob": "DOUBLE",
+            "entry_fee_usd": "INTEGER",
+        },
+        ("silver", "dfs_weather"): {
+            "precipitation_probability": "DOUBLE",
+            "precipitation_prob": "DOUBLE",
+            "ownership_pct": "DOUBLE",
+        },
+        ("silver", "dfs_salary"): {
+            "salary": "DOUBLE",
+        },
+        ("draftkings_contest", "contest_summary"): {
+            "realized_ownership_pct": "DOUBLE",
+            "realized_payout_usd": "DOUBLE",
+        },
+    }
+    schema_report = audit_schemas(bad_schemas, vocab, check_stale_baseline=False)
+    assert not schema_report.passed
+    unit_keys = {f.key for f in schema_report.unexpected if f.category == "unit_suffix_violations"}
+    assert unit_keys == {
+        "gold.player_game_features.win_pct_l8",
+        "gold.player_game_features.rush_prob",
+        "gold.player_game_features.entry_fee_usd",
+        "silver.dfs_weather.precipitation_prob",
+        "silver.dfs_weather.ownership_pct",
+        "silver.dfs_salary.salary",
+    }
+
+    pkg_dir = tmp_path / "sibling_pkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "base_models.py").write_text(
+        "from pydantic import BaseModel\nclass BaseConfig(BaseModel):\n    pass\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "internal_model.py").write_text(
+        "from sibling_pkg.base_models import BaseConfig\n"
+        "class SimInput(BaseConfig):\n"
+        "    max_drawdown_pct: float\n"
+        "    rush_tfl_prob: float\n"
+        "    win_probability: float\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "report.py").write_text(
+        "from .base_models import BaseConfig\n"
+        "class DisplayRow(BaseConfig):\n"
+        "    portfolio_pct: float\n"
+        "    delta_pp: float\n"
+        "    finish_percentile: float\n",
+        encoding="utf-8",
+    )
+
+    wrong_prefix_fields = extract_python_model_fields(
+        {
+            "base_models": (pkg_dir / "base_models.py").read_text(encoding="utf-8"),
+            "internal_model": (pkg_dir / "internal_model.py").read_text(encoding="utf-8"),
+        },
+        package_prefix="nfl_lake",
+    )
+    assert wrong_prefix_fields == ()
+
+    pkg_report = audit_python_models(pkg_dir, vocab, package_prefix="sibling_pkg", check_stale_baseline=False)
+    assert not pkg_report.passed
+    assert [(f.category, f.key) for f in pkg_report.unexpected] == [
+        ("abbreviation_drift", "internal_model.SimInput.rush_tfl_prob"),
+        ("unit_suffix_violations", "internal_model.SimInput.max_drawdown_pct"),
+        ("unit_suffix_violations", "internal_model.SimInput.rush_tfl_prob"),
+    ]

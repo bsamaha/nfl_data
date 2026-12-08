@@ -669,7 +669,12 @@ def _build_core_tables(
         mfs = c("minutes_from_start")
         rk_b = ((mfs.is_null(), pl.lit("unknown")), (mfs == 0, pl.lit("at_kickoff")), (mfs < 0, pl.lit("pre_kickoff")))
         rk = _when(rk_b, pl.lit("post_kickoff")).alias("reading_kind")
-        we = we.with_columns(_gid("_sg"), rk, _utc(c("recorded_at")).alias("recorded_at_utc"))
+        we = we.with_columns(
+            _gid("_sg"),
+            rk,
+            _div100(_snum(c("precipitation_probability"), pl.Float64)).alias("precipitation_probability"),
+            _utc(c("recorded_at")).alias("recorded_at_utc"),
+        )
     out["dfs_weather"] = _fin("dfs_weather", we)
     return out
 

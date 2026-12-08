@@ -279,7 +279,7 @@ def _seed_bronze_stat_api(lake: LakeStore) -> None:
     ]
     _write_pq(stat / "nfl/game_lines/season=2026.parquet", ln_rows, _COLS["line"])
     w_rows = [
-        (20, 5001, -60, 68, 8.5, 12.0, 0.0, 0.1, False, "Open", "CLEAR", "2026-09-13T16:00:00Z"),
+        (20, 5001, -60, 68, 8.5, 12.0, 0.0, 10.0, False, "Open", "CLEAR", "2026-09-13T16:00:00Z"),
         (21, 5002, 0, 74, 0.0, 0.0, 0.0, 0.0, True, "Dome", "INDOOR", "2026-09-13T20:25:00Z"),
         (22, 5002, 30, 74, 0.0, 0.0, 0.0, 0.0, True, "Dome", "INDOOR", "2026-09-13T20:55:00Z"),
     ]
@@ -344,6 +344,9 @@ def test_build_verify_lineups_and_lock_rebuild(tmp_path: Path) -> None:
 
     recomp = pl.read_parquet(dfs_dir / "dfs_contest_projected_ownership_recomputed.parquet")
     assert recomp.height == 2 and recomp.select(pl.col("computed_after_slate").all()).item()
+
+    weather_probs = pl.read_parquet(dfs_dir / "dfs_weather.parquet").sort("weather_id")["precipitation_probability"]
+    assert weather_probs.to_list() == pytest.approx([0.1, 0.0, 0.0])
 
     roster = pl.read_parquet(dfs_dir / "dfs_pregame_roster.parquet")
     known = {(r["slate_id"], r["game_id"]): r["known_at_main_lock"] for r in roster.iter_rows(named=True)}
@@ -529,3 +532,39 @@ def test_read_contest_lineups_errors_and_edge_csvs(tmp_path: Path) -> None:
     _write_zstd(lu_p, "bad_a,bad_b\n1,2\n")
     with pytest.raises(ValueError):
         read_contest_lineups(lake.root_dir, 20001)
+
+
+def test_unit_range_checks_on_weather_precipitation_and_ownership(tmp_path: Path) -> None:
+    lake = _seed_and_build(tmp_path)
+    dfs_dir = silver_dfs_dir(lake)
+
+    w_p = dfs_dir / "dfs_weather.parquet"
+    w_orig = w_p.read_bytes()
+    for bad_val in (10.0, -0.1, float("nan")):
+        pl.read_parquet(w_p).with_columns(pl.lit(bad_val).alias("precipitation_probability")).write_parquet(w_p)
+        assert "dfs_weather_precipitation_probability_range" in _run_published_checks(lake)[0]
+    w_p.write_bytes(w_orig)
+
+    own_p = dfs_dir / "dfs_actual_ownership.parquet"
+    own_orig = own_p.read_bytes()
+    pl.read_parquet(own_p).with_columns(pl.lit(1.0001).alias("total_ownership")).write_parquet(own_p)
+    assert "dfs_actual_ownership_range" not in _run_published_checks(lake)[0]
+    pl.read_parquet(own_p).with_columns(pl.lit(1.002).alias("total_ownership")).write_parquet(own_p)
+    assert "dfs_actual_ownership_range" in _run_published_checks(lake)[0]
+    pl.read_parquet(own_p).with_columns(pl.lit(1.05).alias("actual_ownership")).write_parquet(own_p)
+    assert "dfs_actual_ownership_range" in _run_published_checks(lake)[0]
+    own_p.write_bytes(own_orig)
+
+    recomp_p = dfs_dir / "dfs_contest_projected_ownership_recomputed.parquet"
+    recomp_orig = recomp_p.read_bytes()
+    for col in ("projected_ownership", "captain_ownership", "flex_ownership"):
+        pl.read_parquet(recomp_p).with_columns(pl.lit(1.2).alias(col)).write_parquet(recomp_p)
+        assert "dfs_contest_projected_ownership_recomputed_range" in _run_published_checks(lake)[0]
+    recomp_p.write_bytes(recomp_orig)
+
+    vp_p = dfs_dir / "dfs_vendor_projection.parquet"
+    vp_orig = vp_p.read_bytes()
+    for col in ("at_slate_lock_projected_ownership", "final_pre_kickoff_projected_ownership"):
+        pl.read_parquet(vp_p).with_columns(pl.lit(15.0).alias(col)).write_parquet(vp_p)
+        assert "dfs_vendor_projection_ownership_range" in _run_published_checks(lake)[0]
+    vp_p.write_bytes(vp_orig)

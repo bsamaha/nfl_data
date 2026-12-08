@@ -322,14 +322,18 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
     base_silver_markets = hash_silver_markets_code()
     base_gold_market_signals = hash_gold_market_signals_code()
     base_silver_dfs = hash_silver_dfs_code()
-    for edited_file in sorted([*package_copy.rglob("*.py"), *(tmp_path / "catalog").glob("*.yml")]):
+    for edited_file in sorted(
+        [*package_copy.rglob("*.py"), *(tmp_path / "catalog").glob("*.yml"), *(tmp_path / "catalog").glob("*.sql")]
+    ):
         original = edited_file.read_bytes()
-        edited_file.write_bytes(original + b"\n# edited\n")
+        suffix = b"\n-- edited\n" if edited_file.suffix == ".sql" else b"\n# edited\n"
+        edited_file.write_bytes(original + suffix)
         rel = edited_file.relative_to(tmp_path).as_posix()
         is_silver_py = rel.startswith("nfl_lake/silver/nfl/") or rel in silver_platform_files
-        is_features_py = is_silver_py or rel.startswith("nfl_lake/gold/features/")
+        is_macros_sql = rel == "catalog/draftkings_macros.sql"
+        is_features_py = is_silver_py or is_macros_sql or rel.startswith("nfl_lake/gold/features/")
         is_projections_py = is_features_py or rel.startswith("nfl_lake/gold/projections/")
-        changes_silver = is_silver_py or rel == "catalog/draftkings.yml"
+        changes_silver = is_silver_py or is_macros_sql or rel == "catalog/draftkings.yml"
         is_silver_markets_py = rel.startswith("nfl_lake/silver/markets/") or rel in shared_platform_files
         is_gold_market_signals_py = is_silver_markets_py or rel.startswith("nfl_lake/gold/market_signals/")
         is_silver_dfs_py = rel.startswith("nfl_lake/silver/dfs/") or rel in shared_platform_files

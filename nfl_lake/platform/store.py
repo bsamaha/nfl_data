@@ -124,6 +124,7 @@ def SILVER_NFL_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path, ...]:
             *(package_dir / "silver" / "nfl").glob("*.py"),
             *(package_dir / "platform" / name for name in (*_SHARED_PLATFORM_MODULES, "draftkings.py")),
             package_dir.parent / "catalog" / "draftkings.yml",
+            package_dir.parent / "catalog" / "draftkings_macros.sql",
         ],
     )
 
@@ -134,6 +135,7 @@ def GOLD_FEATURES_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path, ..
         package_dir,
         [
             *(path for path in SILVER_NFL_CODE_PATHS(package_dir) if path.suffix == ".py"),
+            package_dir.parent / "catalog" / "draftkings_macros.sql",
             *(package_dir / "gold" / "features").glob("*.py"),
         ],
     )

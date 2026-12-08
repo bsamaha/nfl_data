@@ -26,6 +26,11 @@ _LOCK_DIFF = (
 _RATE_BOUNDS = " OR ".join(
     f"{c} < 0.0 OR {c} > 1.0" for c in ("filled_rate", "mean_fill_ratio", "share_under_5pct_rake", "share_true_overlay")
 )
+_MAX_TOTAL_OWNERSHIP_WITH_ROUNDING = 1.001
+
+
+def _out_of_range_sql(column: str, *, max_val: float = 1.0) -> str:
+    return f"({column} IS NOT NULL AND (NOT isfinite({column}) OR {column} < 0.0 OR {column} > {max_val}))"
 
 
 def _sql_check(name: str, desc: str, query: str, severity: CheckSeverity = "error") -> DataCheck:
@@ -87,6 +92,36 @@ _SQL_CHECKS: tuple[DataCheck, ...] = (
         "SELECT format, room_label, fee_bucket, seat_bucket, slate_type, start_window, contest_count, filled_rate, "
         "mean_fill_ratio, share_under_5pct_rake, share_true_overlay FROM silver_dfs.dfs_contest_rake_summary_2026 "
         f"WHERE contest_count <= 0 OR {_RATE_BOUNDS} OR mean_overlay_usd < 0.0",
+    ),
+    _sql_check(
+        "dfs_weather_precipitation_probability_range",
+        "Every non-null dfs_weather.precipitation_probability is finite and normalized in [0, 1].",
+        "SELECT game_id, weather_id, precipitation_probability FROM silver_dfs.dfs_weather "
+        f"WHERE {_out_of_range_sql('precipitation_probability')}",
+    ),
+    _sql_check(
+        "dfs_actual_ownership_range",
+        f"Non-null actual_ownership is in [0, 1] and total_ownership is in [0, {_MAX_TOTAL_OWNERSHIP_WITH_ROUNDING}].",
+        "SELECT contest_id, slate_player_id, slot, actual_ownership, total_ownership "
+        f"FROM silver_dfs.dfs_actual_ownership WHERE {_out_of_range_sql('actual_ownership')} "
+        f"OR {_out_of_range_sql('total_ownership', max_val=_MAX_TOTAL_OWNERSHIP_WITH_ROUNDING)}",
+    ),
+    _sql_check(
+        "dfs_contest_projected_ownership_recomputed_range",
+        "Non-null recomputed projected_ownership, captain_ownership, and flex_ownership are finite and in [0, 1].",
+        "SELECT slate_id, group_or_contest_key, stat_api_player_id, projected_ownership, "
+        "captain_ownership, flex_ownership FROM silver_dfs.dfs_contest_projected_ownership_recomputed "
+        f"WHERE {_out_of_range_sql('projected_ownership')} "
+        f"OR {_out_of_range_sql('captain_ownership')} "
+        f"OR {_out_of_range_sql('flex_ownership')}",
+    ),
+    _sql_check(
+        "dfs_vendor_projection_ownership_range",
+        "Non-null vendor at_slate_lock_projected_ownership and final_pre_kickoff_projected_ownership are finite and in [0, 1].",
+        "SELECT slate_id, slate_player_id, at_slate_lock_projected_ownership, final_pre_kickoff_projected_ownership "
+        "FROM silver_dfs.dfs_vendor_projection "
+        f"WHERE {_out_of_range_sql('at_slate_lock_projected_ownership')} "
+        f"OR {_out_of_range_sql('final_pre_kickoff_projected_ownership')}",
     ),
 )
 
