@@ -62,9 +62,9 @@ from nfl_lake.platform.store import (
     format_utc_iso,
     hash_silver_nfl_code,
     list_changed_files,
+    publish_layer,
     recover_interrupted_core_publish,
     recovery_restores_recorded_core,
-    replace_with_retry,
     utc_now,
 )
 
@@ -1485,37 +1485,17 @@ def publish_staged_tables(
     """
     layer = layer_label or published_dir.name
     state_file = state_filename or f"{published_dir.name}_state.json"
-    shutil.rmtree(backup_dir, ignore_errors=True)
-    try:
-        published_dir.parent.mkdir(parents=True, exist_ok=True)
-        if published_dir.exists():
-            replace_with_retry(published_dir, backup_dir)
-        try:
-            replace_with_retry(staged_dir, published_dir)
-        except OSError:
-            if backup_dir.exists():
-                replace_with_retry(backup_dir, published_dir)
-            raise
-    except OSError as error:
-        reason = error.strerror or error
-        raise failed(
-            [f"{published_dir} could not be replaced ({reason}); close any program using a file in it and try again"]
-        ) from error
-    try:
-        save_state()
-    except OSError as error:
-        replace_with_retry(published_dir, staged_dir)
-        if backup_dir.exists():
-            replace_with_retry(backup_dir, published_dir)
-        reason = error.strerror or error
-        raise failed(
-            [f"manifest/{state_file} could not be written ({reason}); close any program using it and try again"]
-        ) from error
-    try:
-        save_quality_report()
-    except OSError as error:
-        logger.warning("the quality report of %s/ could not be written (%s)", layer, error.strerror or error)
-    shutil.rmtree(backup_dir, ignore_errors=True)
+    publish_layer(
+        staged_dir=staged_dir,
+        published_dir=published_dir,
+        backup_dir=backup_dir,
+        save_state=save_state,
+        save_quality_report=save_quality_report,
+        build_error_type=failed,
+        layer_name=layer,
+        state_filename=state_file,
+        make_error=lambda msg: failed([msg]),
+    )
 
 
 def _aggregate_null_rates(null_rate_columns: tuple[str, ...], rows: Sequence[tuple]) -> dict[str, float]:

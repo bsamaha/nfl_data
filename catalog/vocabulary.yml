@@ -611,6 +611,7 @@ python_audit:
     - silver.nfl.__init__
     - silver.nfl.checks
     - silver.nfl.core
+    - silver.nfl.table_specs
     - gold.__init__
     - gold.features.__init__
     - gold.features.builder

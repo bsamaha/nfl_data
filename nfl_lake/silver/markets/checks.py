@@ -24,7 +24,7 @@ from nfl_lake.platform.store import (
     compute_file_sha256,
     format_utc_iso,
     list_changed_files,
-    replace_with_retry,
+    publish_layer,
     utc_now,
 )
 from nfl_lake.silver.nfl.checks import CheckOutcome, CheckReport, DataCheck, run_checks
@@ -273,9 +273,7 @@ def _table_changes_to_records(changes: Mapping[str, TableChange]) -> dict[str, T
 def publish_market_layer[SummaryT: MarketLayerBuildSummary](
     lake: LakeStore,
     spec: MarketLayerSpec[SummaryT],
-    build_frames_and_state: Callable[
-        [], tuple[Mapping[str, pl.DataFrame], Callable[[str, str, dict[str, CoreTableRecord]], Any]]
-    ],
+    build_frames_and_state: Callable[[], tuple[Any, ...]],
     *,
     dry_run: bool = False,
 ) -> SummaryT:
@@ -287,8 +285,13 @@ def publish_market_layer[SummaryT: MarketLayerBuildSummary](
     staged_dir, output_dir = lake.staging_dir / run_id, spec.output_dir(lake)
 
     with lake.acquire_lock(spec.lock_resource):
-        recovery_note = spec.recover_publish_fn(lake)
-        frames, make_state = build_frames_and_state()
+        recovery_note = None if dry_run else spec.recover_publish_fn(lake)
+        built = build_frames_and_state()
+        if len(built) == 2:
+            frames, make_state = built
+            make_post_publish = None
+        else:
+            frames, make_state, make_post_publish = built
         shutil.rmtree(staged_dir, ignore_errors=True)
         staged_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -324,31 +327,24 @@ def publish_market_layer[SummaryT: MarketLayerBuildSummary](
                 raise spec.error_type(f"{spec.build_command} failed hard check(s): {names}")
 
             if not dry_run:
-                output_dir.parent.mkdir(parents=True, exist_ok=True)
-                backup_dir = spec.backup_dir(lake)
-                shutil.rmtree(backup_dir, ignore_errors=True)
-                moved_old = output_dir.exists()
-                if moved_old:
-                    replace_with_retry(output_dir, backup_dir)
-                try:
-                    replace_with_retry(staged_dir, output_dir)
-                    spec.save_state_fn(lake, make_state(run_id, format_utc_iso(utc_now()), table_records))
-                    spec.save_quality_fn(
-                        lake,
-                        QualityReport(
-                            run_id=run_id,
-                            checks=_check_outcomes_to_records(check_report),
-                            table_profiles={},
-                            table_changes=_table_changes_to_records(table_changes),
-                        ),
-                    )
-                except BaseException:
-                    if moved_old and backup_dir.exists() and not output_dir.exists():
-                        replace_with_retry(backup_dir, output_dir)
-                    raise
-                finally:
-                    if backup_dir.exists():
-                        shutil.rmtree(backup_dir, ignore_errors=True)
+                state_obj = make_state(run_id, format_utc_iso(utc_now()), table_records)
+                quality_obj = QualityReport(
+                    run_id=run_id,
+                    checks=_check_outcomes_to_records(check_report),
+                    table_profiles={},
+                    table_changes=_table_changes_to_records(table_changes),
+                )
+                publish_layer(
+                    staged_dir=staged_dir,
+                    published_dir=output_dir,
+                    backup_dir=spec.backup_dir(lake),
+                    save_state=lambda: spec.save_state_fn(lake, state_obj),
+                    save_quality_report=lambda: spec.save_quality_fn(lake, quality_obj),
+                    build_error_type=spec.error_type,
+                    layer_name=spec.layer_name,
+                    state_filename=Path(spec.state_file).name,
+                    post_publish=(lambda: make_post_publish(run_id)) if make_post_publish is not None else None,
+                )
 
             return spec.summary_type(
                 run_id=run_id,
