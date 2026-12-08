@@ -1,10 +1,13 @@
 """Read-only DuckDB lake catalog, query execution, table profiling, and CLI tests."""
 
+import contextvars
 import csv
 import gc
 import io
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import FrozenInstanceError
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -30,6 +33,17 @@ from nfl_lake.platform.query import (
     format_table_profile,
     profile_table,
     run_read_only_query,
+)
+from nfl_lake.platform.sql import (
+    ExecutionBudget,
+    default_execution_budget,
+    duckdb_connect_config,
+    duckdb_memory_limit,
+    duckdb_thread_limit,
+    open_utc_duckdb,
+    resolve_execution_budget,
+    resolve_max_threads,
+    use_execution_budget,
 )
 from nfl_lake.platform.store import LakeStore, SnapshotFileEntry, SnapshotRecord, compute_file_sha256
 
@@ -473,3 +487,67 @@ def test_empty_bronze_markets_views_match_compaction_schemas(tmp_path: Path):
             actual = [(str(row[0]), str(row[1])) for row in rows]
             expected = [(col, polars_to_duckdb[dtype]) for col, dtype in schema.items()] + hive_columns
             assert actual == expected
+
+
+def test_execution_budget_validation_scoping_env_and_duckdb_config(monkeypatch: pytest.MonkeyPatch):
+    budget = ExecutionBudget(max_processes=2, max_threads=4, duckdb_threads=1, duckdb_memory_limit=" 1GB ")
+    assert budget.duckdb_memory_limit == "1GB"
+    assert ExecutionBudget.__slots__ == ("max_processes", "max_threads", "duckdb_threads", "duckdb_memory_limit")
+    with pytest.raises(FrozenInstanceError):
+        budget.max_threads = 8
+
+    for bad_kwargs in (
+        {"max_processes": 0},
+        {"max_threads": -1},
+        {"duckdb_threads": 0},
+        {"duckdb_threads": True},
+        {"duckdb_memory_limit": "   "},
+    ):
+        with pytest.raises(ValueError):
+            ExecutionBudget(**bad_kwargs)
+
+    baseline = default_execution_budget()
+    with use_execution_budget(ExecutionBudget(max_threads=3, duckdb_threads=1, duckdb_memory_limit="512MB")) as outer:
+        assert outer.max_threads == 3
+        assert duckdb_thread_limit() == 1
+        assert duckdb_memory_limit() == "512MB"
+        assert duckdb_connect_config() == {"threads": 1, "memory_limit": "512MB"}
+        with use_execution_budget(None) as same:
+            assert same == outer
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker_budget = pool.submit(contextvars.copy_context().run, default_execution_budget).result()
+        assert worker_budget == outer
+        with use_execution_budget(ExecutionBudget(max_threads=2)) as inner:
+            assert inner.max_threads == 2
+            assert inner.duckdb_threads == 1
+            assert inner.duckdb_memory_limit == "512MB"
+        assert default_execution_budget() == outer
+        with pytest.raises(RuntimeError), use_execution_budget(ExecutionBudget(max_threads=5)):
+            raise RuntimeError("abort")
+        assert default_execution_budget() == outer
+    assert default_execution_budget() == baseline
+
+    monkeypatch.setenv("NFL_LAKE_MAX_THREADS", "6")
+    monkeypatch.setenv("NFL_LAKE_DUCKDB_THREADS", "2")
+    monkeypatch.setenv("NFL_LAKE_DUCKDB_MEMORY_LIMIT", "1536MB")
+    with use_execution_budget(ExecutionBudget(), inherit=False):
+        env_budget = default_execution_budget()
+        assert env_budget == ExecutionBudget(max_threads=6, duckdb_threads=2, duckdb_memory_limit="1536MB")
+        assert resolve_max_threads(20, default_cap=16) == 6
+        assert resolve_max_threads(20, ExecutionBudget(max_threads=24), default_cap=16) == 20
+    with use_execution_budget(ExecutionBudget(), inherit=False):
+        monkeypatch.delenv("NFL_LAKE_MAX_THREADS", raising=False)
+        assert resolve_max_threads(20, default_cap=16) == 16
+
+    explicit = ExecutionBudget(max_threads=2, duckdb_threads=1, duckdb_memory_limit="256MB")
+    resolved = resolve_execution_budget(explicit)
+    assert resolved.max_threads == 2
+    assert resolved.duckdb_threads == 1
+    assert resolved.duckdb_memory_limit == "256MB"
+    con = open_utc_duckdb(explicit)
+    try:
+        tz, threads = con.execute("SELECT current_setting('TimeZone'), current_setting('threads')").fetchall()[0]
+        assert tz == "UTC"
+        assert int(threads) == 1
+    finally:
+        con.close()

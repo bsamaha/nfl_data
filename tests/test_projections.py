@@ -3,16 +3,19 @@ injection, vocabulary compliance, CLI lifecycle, and frozen snapshots."""
 
 from __future__ import annotations
 
+import ast
 import itertools
 import shutil
 from collections.abc import Iterator
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
+import polars.testing as pl_testing
 import pytest
 from conftest import CliResult, LeagueBuild, relative_checksums_under, shared_fixture_dir
 
+import nfl_lake
 from nfl_lake.gold.projections.builder import (
     MODEL_ID,
     PROJECTION_MIN_SEASON,
@@ -29,6 +32,7 @@ from nfl_lake.gold.projections.comparison import (
     format_vendor_comparison_report,
 )
 from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
+from nfl_lake.platform.sql import ExecutionBudget
 from nfl_lake.platform.store import LakeStore, compute_file_sha256, recover_interrupted_projections_publish
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
 
@@ -1086,3 +1090,62 @@ def test_nonfinite_float_in_team_or_player_projections_fails_check(
         ]
         assert len(range_outcomes) == 1
         assert (expected_table, column, "1") in range_outcomes[0].sample_rows
+
+
+def test_projections_multi_worker_budget_matches_single_worker_bit_for_bit(league_build: LeagueBuild, tmp_path: Path):
+    fixed_as_of = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    seq_dir = tmp_path / "wf_seq"
+    par_dir = tmp_path / "wf_par"
+    run_walk_forward_projection_model(
+        league_build.lake.features_dir,
+        seq_dir,
+        "run_parity",
+        live_as_of_utc=fixed_as_of,
+        budget=ExecutionBudget(max_threads=1),
+    )
+    run_walk_forward_projection_model(
+        league_build.lake.features_dir,
+        par_dir,
+        "run_parity",
+        live_as_of_utc=fixed_as_of,
+        budget=ExecutionBudget(max_threads=2),
+    )
+    for table_name in PROJECTION_TABLE_NAMES:
+        seq_path = seq_dir / f"{table_name}.parquet"
+        par_path = par_dir / f"{table_name}.parquet"
+        assert compute_file_sha256(seq_path) == compute_file_sha256(par_path)
+        pl_testing.assert_frame_equal(pl.read_parquet(seq_path), pl.read_parquet(par_path))
+
+    lake_seq = league_build.copy_to(tmp_path / "lake_seq").lake
+    lake_par = league_build.copy_to(tmp_path / "lake_par").lake
+    summary_seq = build_projection_tables(lake_seq, budget=ExecutionBudget(max_threads=1))
+    summary_par = build_projection_tables(lake_par, budget=ExecutionBudget(max_threads=2))
+    assert summary_seq.published and summary_seq.report.passed
+    assert summary_par.published and summary_par.report.passed
+    for table_name in PROJECTION_TABLE_NAMES:
+        frame_seq = pl.read_parquet(lake_seq.projections_dir / f"{table_name}.parquet").drop("projection_as_of_utc")
+        frame_par = pl.read_parquet(lake_par.projections_dir / f"{table_name}.parquet").drop("projection_as_of_utc")
+        pl_testing.assert_frame_equal(frame_seq, frame_par)
+
+
+def _find_xdist_worker_refs(source: str) -> list[int]:
+    lines = {
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and "PYTEST_XDIST_WORKER" in node.value
+    }
+    for lineno, line in enumerate(source.splitlines(), start=1):
+        if "PYTEST_XDIST_WORKER" in line:
+            lines.add(lineno)
+    return sorted(lines)
+
+
+def test_no_pytest_xdist_worker_references_in_nfl_lake():
+    package_dir = Path(nfl_lake.__file__).parent
+    offenders: list[str] = []
+    for module_path in sorted(package_dir.rglob("*.py")):
+        lines = _find_xdist_worker_refs(module_path.read_text(encoding="utf-8"))
+        for lineno in lines:
+            offenders.append(f"{module_path.relative_to(package_dir.parent).as_posix()}:{lineno}")
+    assert not offenders
+    assert _find_xdist_worker_refs('worker = os.environ.get("PYTEST_XDIST_WORKER")\n') == [1]

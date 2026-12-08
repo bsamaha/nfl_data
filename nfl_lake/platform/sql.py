@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import math
 import os
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
@@ -63,41 +67,142 @@ def clean_text_sql(column_expr: str) -> str:
     return f"NULLIF(trim({column_expr}, ' ' || chr(9) || chr(10) || chr(13)), '')"
 
 
-def duckdb_thread_limit() -> int | None:
-    """Thread limit for DuckDB connections from `NFL_LAKE_DUCKDB_THREADS`, or `1` under pytest-xdist workers."""
-    raw = os.environ.get("NFL_LAKE_DUCKDB_THREADS")
+@dataclass(frozen=True, slots=True)
+class ExecutionBudget:
+    """Concurrency and DuckDB resource caps for `nfl_lake` builds and queries."""
+
+    max_processes: int | None = None
+    max_threads: int | None = None
+    duckdb_threads: int | None = None
+    duckdb_memory_limit: str | None = None
+
+    def __post_init__(self) -> None:
+        for field_name in ("max_processes", "max_threads", "duckdb_threads"):
+            value = getattr(self, field_name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                raise ValueError(f"{field_name} must be a positive integer, got {value!r}")
+        if self.duckdb_memory_limit is not None:
+            if not isinstance(self.duckdb_memory_limit, str) or not self.duckdb_memory_limit.strip():
+                raise ValueError(f"duckdb_memory_limit must be a non-empty string, got {self.duckdb_memory_limit!r}")
+            object.__setattr__(self, "duckdb_memory_limit", self.duckdb_memory_limit.strip())
+
+
+_CONFIGURED_EXECUTION_BUDGET = ExecutionBudget()
+_ACTIVE_EXECUTION_BUDGET: contextvars.ContextVar[tuple[ExecutionBudget, bool] | None] = contextvars.ContextVar(
+    "_ACTIVE_EXECUTION_BUDGET", default=None
+)
+
+
+def _parse_positive_env_int(name: str) -> int | None:
+    raw = os.environ.get(name)
     if raw is not None and raw.strip():
         return max(1, int(raw))
-    if os.environ.get("PYTEST_XDIST_WORKER"):
-        return 1
     return None
 
 
-def duckdb_memory_limit() -> str | None:
-    """Memory limit for DuckDB connections from `NFL_LAKE_DUCKDB_MEMORY_LIMIT`, or `2GB` under pytest-xdist."""
-    raw = os.environ.get("NFL_LAKE_DUCKDB_MEMORY_LIMIT")
+def _parse_env_str(name: str) -> str | None:
+    raw = os.environ.get(name)
     if raw is not None and raw.strip():
         return raw.strip()
-    if os.environ.get("PYTEST_XDIST_WORKER"):
-        return "2GB"
     return None
 
 
-def duckdb_connect_config() -> dict[str, int | str]:
+def _env_execution_budget() -> ExecutionBudget:
+    return ExecutionBudget(
+        max_threads=_parse_positive_env_int("NFL_LAKE_MAX_THREADS"),
+        duckdb_threads=_parse_positive_env_int("NFL_LAKE_DUCKDB_THREADS"),
+        duckdb_memory_limit=_parse_env_str("NFL_LAKE_DUCKDB_MEMORY_LIMIT"),
+    )
+
+
+def _merge_execution_budgets(primary: ExecutionBudget, fallback: ExecutionBudget) -> ExecutionBudget:
+    return ExecutionBudget(
+        max_processes=primary.max_processes if primary.max_processes is not None else fallback.max_processes,
+        max_threads=primary.max_threads if primary.max_threads is not None else fallback.max_threads,
+        duckdb_threads=primary.duckdb_threads if primary.duckdb_threads is not None else fallback.duckdb_threads,
+        duckdb_memory_limit=(
+            primary.duckdb_memory_limit if primary.duckdb_memory_limit is not None else fallback.duckdb_memory_limit
+        ),
+    )
+
+
+def default_execution_budget() -> ExecutionBudget:
+    """Return the active execution budget, reading env vars for unset fields and falling back to configured caps."""
+    entry = _ACTIVE_EXECUTION_BUDGET.get()
+    if entry is not None:
+        active, inherit = entry
+        base = _merge_execution_budgets(active, _CONFIGURED_EXECUTION_BUDGET) if inherit else active
+    else:
+        base = _CONFIGURED_EXECUTION_BUDGET
+    return _merge_execution_budgets(base, _env_execution_budget())
+
+
+def configure_execution_budget(budget: ExecutionBudget | None) -> ExecutionBudget:
+    """Set the process-wide default `ExecutionBudget` fallback."""
+    global _CONFIGURED_EXECUTION_BUDGET
+    _CONFIGURED_EXECUTION_BUDGET = budget if budget is not None else ExecutionBudget()
+    return _CONFIGURED_EXECUTION_BUDGET
+
+
+@contextlib.contextmanager
+def use_execution_budget(budget: ExecutionBudget | None, *, inherit: bool = True) -> Iterator[ExecutionBudget]:
+    """Temporarily apply `budget` in the current contextvar scope."""
+    if budget is None:
+        yield default_execution_budget()
+        return
+    entry = _ACTIVE_EXECUTION_BUDGET.get()
+    if inherit:
+        parent = entry[0] if entry is not None else _CONFIGURED_EXECUTION_BUDGET
+        effective_inherit = entry[1] if entry is not None else True
+        scoped = (_merge_execution_budgets(budget, parent), effective_inherit)
+    else:
+        scoped = (budget, False)
+    token = _ACTIVE_EXECUTION_BUDGET.set(scoped)
+    try:
+        yield default_execution_budget()
+    finally:
+        _ACTIVE_EXECUTION_BUDGET.reset(token)
+
+
+def resolve_execution_budget(budget: ExecutionBudget | None = None) -> ExecutionBudget:
+    """Resolve `budget` by filling unset fields from `default_execution_budget()`."""
+    default = default_execution_budget()
+    return default if budget is None else _merge_execution_budgets(budget, default)
+
+
+def resolve_max_threads(
+    requested: int, budget: ExecutionBudget | None = None, *, default_cap: int | None = None
+) -> int:
+    """Cap `requested` worker threads against `budget.max_threads` (or `default_cap` when unset)."""
+    cap = resolve_execution_budget(budget).max_threads
+    effective_cap = default_cap if cap is None else cap
+    return max(1, min(requested, effective_cap) if effective_cap is not None else requested)
+
+
+def duckdb_thread_limit(budget: ExecutionBudget | None = None) -> int | None:
+    """Thread limit for DuckDB connections from `ExecutionBudget` or `NFL_LAKE_DUCKDB_THREADS`."""
+    return resolve_execution_budget(budget).duckdb_threads
+
+
+def duckdb_memory_limit(budget: ExecutionBudget | None = None) -> str | None:
+    """Memory limit for DuckDB connections from `ExecutionBudget` or `NFL_LAKE_DUCKDB_MEMORY_LIMIT`."""
+    return resolve_execution_budget(budget).duckdb_memory_limit
+
+
+def duckdb_connect_config(budget: ExecutionBudget | None = None) -> dict[str, int | str]:
     """DuckDB connection config overrides for thread and memory caps."""
+    resolved = resolve_execution_budget(budget)
     config: dict[str, int | str] = {}
-    threads = duckdb_thread_limit()
-    if threads is not None:
-        config["threads"] = threads
-    memory_limit = duckdb_memory_limit()
-    if memory_limit is not None:
-        config["memory_limit"] = memory_limit
+    if resolved.duckdb_threads is not None:
+        config["threads"] = resolved.duckdb_threads
+    if resolved.duckdb_memory_limit is not None:
+        config["memory_limit"] = resolved.duckdb_memory_limit
     return config
 
 
-def open_utc_duckdb() -> duckdb.DuckDBPyConnection:
+def open_utc_duckdb(budget: ExecutionBudget | None = None) -> duckdb.DuckDBPyConnection:
     """An in-memory DuckDB connection that shows and compares timestamps in UTC."""
-    config = duckdb_connect_config()
+    config = duckdb_connect_config(budget)
     connection = duckdb.connect(config=config) if config else duckdb.connect()
     connection.execute("SET TimeZone = 'UTC'")
     return connection

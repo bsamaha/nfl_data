@@ -10,6 +10,7 @@ from pathlib import Path
 
 from nfl_lake.platform import store
 from nfl_lake.platform.changes import TableChange
+from nfl_lake.platform.sql import ExecutionBudget, resolve_max_threads
 from nfl_lake.platform.store import DfsSilverState
 from nfl_lake.silver.nfl.checks import CheckReport
 
@@ -97,23 +98,31 @@ def save_dfs_quality_report(lake: store.LakeStore, quality_report: store.Quality
     lake.save_dfs_quality_report(quality_report)
 
 
-def _hash_paths(lake: store.LakeStore, paths: Sequence[Path]) -> dict[str, str]:
+def _hash_paths(
+    lake: store.LakeStore, paths: Sequence[Path], *, budget: ExecutionBudget | None = None
+) -> dict[str, str]:
     if not paths:
         return {}
-    with ThreadPoolExecutor(max_workers=min(16, len(paths))) as pool:
-        digests = list(pool.map(store.compute_file_sha256, paths))
+    workers = resolve_max_threads(len(paths), budget, default_cap=16)
+    if workers == 1:
+        digests = [store.compute_file_sha256(p) for p in paths]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            digests = list(pool.map(store.compute_file_sha256, paths))
     return {lake.relative_posix_path(p): d for p, d in zip(paths, digests, strict=True)}
 
 
-def collect_bronze_stat_api_inputs(lake: store.LakeStore) -> dict[str, str]:
+def collect_bronze_stat_api_inputs(lake: store.LakeStore, *, budget: ExecutionBudget | None = None) -> dict[str, str]:
     """Return `{lake_relative_posix: sha256}` for all files under `bronze/stat_api`."""
     sd = bronze_stat_api_dir(lake)
-    return _hash_paths(lake, [p for p in sorted(sd.rglob("*")) if p.is_file()] if sd.is_dir() else [])
+    return _hash_paths(lake, [p for p in sorted(sd.rglob("*")) if p.is_file()] if sd.is_dir() else [], budget=budget)
 
 
-def collect_silver_nfl_inputs(lake: store.LakeStore) -> dict[str, str]:
+def collect_silver_nfl_inputs(lake: store.LakeStore, *, budget: ExecutionBudget | None = None) -> dict[str, str]:
     """Return `{lake_relative_posix: sha256}` for `silver/nfl` input tables read by `silver/dfs`."""
-    return _hash_paths(lake, [p for n in _SILVER_NFL_INPUT_TABLES if (p := lake.silver_nfl_dir / n).is_file()])
+    return _hash_paths(
+        lake, [p for n in _SILVER_NFL_INPUT_TABLES if (p := lake.silver_nfl_dir / n).is_file()], budget=budget
+    )
 
 
 def recover_interrupted_silver_dfs_publish(lake: store.LakeStore) -> str | None:
@@ -163,7 +172,9 @@ def find_silver_dfs_damage(lake: store.LakeStore, *, after_recovery: bool = Fals
     return None
 
 
-def silver_dfs_needs_rebuild(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
+def silver_dfs_needs_rebuild(
+    lake: store.LakeStore, *, after_recovery: bool = False, budget: ExecutionBudget | None = None
+) -> str | None:
     """Return a rebuild reason when Bronze/Silver inputs, code hash, or published files differ from state."""
     if (damage := find_silver_dfs_damage(lake, after_recovery=after_recovery)) is not None:
         return damage
@@ -172,8 +183,10 @@ def silver_dfs_needs_rebuild(lake: store.LakeStore, *, after_recovery: bool = Fa
         return "silver/dfs/ has not been built yet" if sd.is_dir() and any(p.is_file() for p in sd.rglob("*")) else None
     if state.code_sha256 != hash_silver_dfs_code():
         return "silver/dfs code changed"
-    if ch := store.list_changed_files(collect_bronze_stat_api_inputs(lake), state.bronze_stat_api_inputs):
+    if ch := store.list_changed_files(
+        collect_bronze_stat_api_inputs(lake, budget=budget), state.bronze_stat_api_inputs
+    ):
         return f"{len(ch)} bronze/stat_api file(s) changed"
-    if ch := store.list_changed_files(collect_silver_nfl_inputs(lake), state.silver_nfl_inputs):
+    if ch := store.list_changed_files(collect_silver_nfl_inputs(lake, budget=budget), state.silver_nfl_inputs):
         return f"{len(ch)} silver/nfl file(s) changed"
     return None

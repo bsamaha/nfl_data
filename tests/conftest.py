@@ -20,8 +20,6 @@ from typing import NamedTuple
 os.environ.setdefault("POLARS_MAX_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
-if os.environ.get("PYTEST_XDIST_WORKER"):
-    os.environ.setdefault("NFL_LAKE_DUCKDB_THREADS", "1")
 
 import fake_league
 import polars as pl
@@ -35,10 +33,15 @@ from nfl_lake.bronze.batch.source import LocalFolderSource
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.cli import main
 from nfl_lake.gold.features.builder import build_feature_tables
-from nfl_lake.platform.sql import json_scalar
+from nfl_lake.platform.sql import ExecutionBudget, configure_execution_budget, json_scalar
 from nfl_lake.platform.store import LakeLocked, LakeStore, compute_file_sha256, replace_with_retry
 from nfl_lake.silver.nfl.checks import CheckOutcome, CheckReport
 from nfl_lake.silver.nfl.core import BuildSummary, build_silver_nfl_tables
+
+if os.environ.get("PYTEST_XDIST_WORKER"):
+    configure_execution_budget(
+        ExecutionBudget(max_processes=1, max_threads=1, duckdb_threads=1, duckdb_memory_limit="2GB")
+    )
 
 settings.register_profile("nfl_lake", deadline=None)
 settings.load_profile("nfl_lake")
