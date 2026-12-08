@@ -11,6 +11,7 @@ from typing import Any
 import polars as pl
 
 from nfl_lake.platform import store
+from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
 from nfl_lake.silver.markets import checks
 
 GOLD_MARKET_SIGNAL_TABLE_NAMES: tuple[str, ...] = ("market_slate_signals",)
@@ -137,10 +138,9 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
         pl.scan_parquet(quote_path)
         .select(_QUOTE_SCAN_COLUMNS)
         .filter(
-            pl.col("is_pre_kickoff").eq(True)
+            pl.col("is_pre_kickoff").eq(True).fill_null(False)
             & pl.col("game_id").is_not_null()
-            & pl.col("kickoff_utc").is_not_null()
-            & (ts_col < pl.col("kickoff_utc"))
+            & as_of_polars_expr(PerGameKickoffCutoff(), timestamp_col="captured_at_utc", kickoff_col="kickoff_utc")
             & (pl.col("game_period") == "game")
             & (is_ml | is_sp | is_tot | is_pp)
         )

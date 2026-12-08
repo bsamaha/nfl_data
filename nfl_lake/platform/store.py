@@ -108,7 +108,7 @@ def _hash_relative_files(package_dir: Path, file_paths: Sequence[Path]) -> str:
     return digest.hexdigest()
 
 
-_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py")
+_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py", "clock.py")
 
 
 def _sorted_unique_paths(package_dir: Path, paths: Sequence[Path]) -> tuple[Path, ...]:

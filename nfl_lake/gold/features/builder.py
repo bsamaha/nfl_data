@@ -27,6 +27,7 @@ from typing import NamedTuple
 import duckdb
 
 from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
+from nfl_lake.platform.clock import PerGameKickoffCutoff, SlateLockCutoff, as_of_predicate_sql
 from nfl_lake.platform.draftkings import (
     DEFAULT_DRAFTKINGS_PATH,
     dst_points_sql,
@@ -427,11 +428,17 @@ def _build_team_game_features_table(
     _register_core_views(connection, core_dir)
     rules = load_draftkings_rules()
     dfs_game_line_path = _resolve_dfs_game_line_path(core_dir)
+    pre_ko_line_pred = as_of_predicate_sql(
+        PerGameKickoffCutoff(), alias="l", timestamp_col="captured_at_utc", kickoff_col="g.kickoff_utc"
+    )
+    any_ko_line_pred = as_of_predicate_sql(
+        PerGameKickoffCutoff(strict=False), alias="l", timestamp_col="captured_at_utc", kickoff_col="g.kickoff_utc"
+    )
     dfs_game_lines_sql = (
         f"""
             SELECT l.game_id,
-                   max(l.captured_at_utc) FILTER (WHERE l.captured_at_utc < g.kickoff_utc) AS pre_ko_captured_at_utc,
-                   max(l.captured_at_utc) FILTER (WHERE l.captured_at_utc <= g.kickoff_utc) AS any_captured_at_utc
+                   max(l.captured_at_utc) FILTER (WHERE {pre_ko_line_pred}) AS pre_ko_captured_at_utc,
+                   max(l.captured_at_utc) FILTER (WHERE {any_ko_line_pred}) AS any_captured_at_utc
             FROM read_parquet('{sql_path(dfs_game_line_path)}') l
             JOIN core.game g USING (game_id)
             GROUP BY l.game_id"""
@@ -1942,6 +1949,22 @@ def _write_core_as_it_stood_before(
                         ORDER BY {key_order}
                     ) TO '{sql_path(dest_path)}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)"""
                 )
+    dfs_game_line_path = _resolve_dfs_game_line_path(core_dir)
+    if dfs_game_line_path is not None:
+        cut_dfs_line_path = dest_dir.parent / "dfs" / "dfs_game_line.parquet"
+        cut_dfs_line_path.parent.mkdir(parents=True, exist_ok=True)
+        cut_clock = SlateLockCutoff(rebuilt.first_kickoff, enforce_per_game_kickoff=True)
+        cut_pred = as_of_predicate_sql(
+            cut_clock, alias="l", timestamp_col="captured_at_utc", kickoff_col="g.kickoff_utc"
+        )
+        connection.execute(
+            f"""COPY (
+                SELECT l.*
+                FROM read_parquet('{sql_path(dfs_game_line_path)}') l
+                JOIN {games} g USING (game_id)
+                WHERE {cut_pred}
+            ) TO '{sql_path(cut_dfs_line_path)}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)"""
+        )
 
 
 def _rebuild_before_kickoffs(
@@ -1954,7 +1977,8 @@ def _rebuild_before_kickoffs(
     for (season, week), first_kickoff in _weeks_to_rebuild_before_kickoff(connection, core_dir).items():
         folder_name = f"{season}_week_{week}"
         rebuilt = FeaturesRebuiltBeforeKickoff(season, week, first_kickoff, run_dir / f"features_as_of_{folder_name}")
-        core_copy_dir = run_dir / f"core_as_of_{folder_name}"
+        rebuild_root = run_dir / f"core_as_of_{folder_name}"
+        core_copy_dir = rebuild_root / "nfl"
         rebuild_started = time.monotonic()
         rebuild_connection = open_utc_duckdb()
         compression_token = _FEATURE_PARQUET_COMPRESSION.set("UNCOMPRESSED")
@@ -1970,7 +1994,7 @@ def _rebuild_before_kickoffs(
         finally:
             _FEATURE_PARQUET_COMPRESSION.reset(compression_token)
             rebuild_connection.close()
-            shutil.rmtree(core_copy_dir, ignore_errors=True)
+            shutil.rmtree(rebuild_root, ignore_errors=True)
         logger.info(
             "rebuilt the feature tables from core as it stood before the first kickoff of %s in %.1fs",
             rebuilt.week_label,
@@ -2066,6 +2090,8 @@ def _differences_from_rebuilds_sql(
                         if column_type in ("FLOAT", "DOUBLE")
                         else f"{built_value} IS DISTINCT FROM {rebuilt_value}"
                     )
+                    if column == "line_as_of_utc" and not outcomes_compared:
+                        differs = f"built.kickoff_utc <= {rebuilt.first_kickoff_sql} AND ({differs})"
                     cells.append(
                         f"CASE WHEN {differs} THEN {{'column_name': '{column}', "
                         f"'built_value': CAST({built_value} AS VARCHAR), "

@@ -15,6 +15,7 @@ from typing import Any
 import polars as pl
 
 from nfl_lake.platform import store
+from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
 from nfl_lake.platform.sql import open_utc_duckdb, sql_path
 from nfl_lake.silver.markets import checks, parsers
 from nfl_lake.silver.markets.entities import EntityResolver
@@ -67,7 +68,8 @@ _CHUNK_FLUSH_ROWS, _DECODED_BLOB_CACHE_MAX = 200_000, 16
 _BOVADA_PRE_GAME_EXPR = (
     (pl.col("source_name") == "bovada")
     & (pl.col("game_period") == "game")
-    & (pl.col("is_pre_kickoff").is_null() | pl.col("is_pre_kickoff"))
+    & pl.col("is_pre_kickoff").eq(True).fill_null(False)
+    & as_of_polars_expr(PerGameKickoffCutoff(), timestamp_col="captured_at_utc", kickoff_col="kickoff_utc")
 )
 
 

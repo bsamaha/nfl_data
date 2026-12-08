@@ -18,6 +18,7 @@ import polars as pl
 
 from nfl_lake.platform import store
 from nfl_lake.platform.changes import compare_table
+from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
 from nfl_lake.platform.sql import open_utc_duckdb, sql_path
 from nfl_lake.silver.dfs import state as dfs_state
 from nfl_lake.silver.dfs.checks import run_silver_dfs_checks
@@ -95,10 +96,13 @@ def _fin(name: str, df: pl.DataFrame) -> pl.DataFrame:
     return df.select([pl.col(k).cast(dt) for k, dt in sc.items()]).sort(list(dfs_state.SILVER_DFS_TABLE_KEYS[name]))
 
 
-def _utc(expr: pl.Expr) -> pl.Expr:
+def _utc(expr: pl.Expr, *, assume_utc_if_naive: bool = False) -> pl.Expr:
     s = expr.cast(pl.String).str.strip_chars().replace("", None)
+    parsed = s.str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False)
+    if not assume_utc_if_naive:
+        return parsed
     naive = s.str.to_datetime("%Y-%m-%dT%H:%M:%S%.f", time_unit="us", strict=False).dt.replace_time_zone("UTC")
-    return pl.coalesce(s.str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False), naive)
+    return pl.coalesce(parsed, naive)
 
 
 def _snum(expr: pl.Expr, dtype: pl.DataType) -> pl.Expr:
@@ -322,8 +326,19 @@ def _build_recomputed(stat_dir: Path, sm_st: pl.DataFrame, resolve_gsis: Callabl
     )
     op = _lj(own_sl, sm_st, "slate_id")
     es = pl.coalesce("own_lock_ts", "slate_start_time_utc")
-    after = (c("as_of_utc").is_not_null() & es.is_not_null() & (c("as_of_utc") > es)).fill_null(False)
-    op = op.with_columns(after.alias("computed_after_slate"))
+    op = op.with_columns(es.alias("_effective_lock_ts"))
+    after = (
+        pl.when(c("as_of_utc").is_not_null() & c("_effective_lock_ts").is_not_null())
+        .then(
+            ~as_of_polars_expr(
+                PerGameKickoffCutoff(strict=False),
+                timestamp_col="as_of_utc",
+                kickoff_col="_effective_lock_ts",
+            )
+        )
+        .otherwise(None)
+    )
+    op = op.with_columns(after.alias("computed_after_slate")).drop("_effective_lock_ts")
     op = op.select("slate_id", "as_of_utc", "model_name", "computed_after_slate", "players").explode("players")
     op = op.filter(c("players").is_not_null()).unnest("players").rename({"name": "player_name"})
     op = op.with_columns(_snum(c("player_id"), pl.Int64).alias("stat_api_player_id")).filter(
@@ -396,8 +411,10 @@ def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
     )
     vp = resolve_gsis(vp, ext_col="operator_player_id", pre_col="_pre_gsis")
 
-    st_c, lu_c = c("slate_start_time_utc"), c("last_update_time_utc")
-    fast = st_c.is_not_null() & lu_c.is_not_null() & (lu_c <= st_c)
+    st_c = c("slate_start_time_utc")
+    fast = as_of_polars_expr(
+        PerGameKickoffCutoff(strict=False), timestamp_col="last_update_time_utc", kickoff_col="slate_start_time_utc"
+    )
     h_cols = ("_rid", "slate_start_time_utc", fast.alias("_fast"), "update_history")
     h_in = vp.filter(c("update_history").list.len() > 0).select(*h_cols)
     hist = h_in.explode("update_history").filter(c("update_history").is_not_null()).unnest("update_history")
@@ -411,7 +428,9 @@ def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
     if need.is_empty():
         rebuilt = pl.DataFrame(schema=r_sc)
     else:
-        bef = c("_hts") <= st_c
+        bef = as_of_polars_expr(
+            PerGameKickoffCutoff(strict=False), timestamp_col="_hts", kickoff_col="slate_start_time_utc"
+        )
         c_e = [_snum(c("current_value").struct.field(f), pl.Float64).alias(f"_c_{f}") for f in _LOCK_FIELDS]
         p_e = [_snum(c("previous_value").struct.field(f), pl.Float64).alias(f"_p_{f}") for f in _LOCK_FIELDS]
         need = need.select("_rid", "slate_start_time_utc", "_hts", *c_e, *p_e).sort(
@@ -592,7 +611,10 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
         r_ren = {"canon_gid": "game_id", "g_season": "season", "g_week": "week", "_gsis_pid": "gsis_id"}
         r_ren |= {"team_code": "team", "g_kickoff_utc": "kickoff_utc"}
         ko_c, ss_c = c("kickoff_utc"), c("slate_start_time_utc")
-        known = pl.when(ko_c.is_not_null() & ss_c.is_not_null()).then(ko_c <= ss_c).otherwise(None)
+        known_pre = as_of_polars_expr(
+            PerGameKickoffCutoff(strict=False), timestamp_col="kickoff_utc", kickoff_col="slate_start_time_utc"
+        )
+        known = pl.when(ko_c.is_not_null() & ss_c.is_not_null()).then(known_pre).otherwise(None)
         ros = ros.rename(r_ren).with_columns(known.alias("known_at_main_lock"))
     out["dfs_pregame_roster"] = _fin("dfs_pregame_roster", ros)
 
@@ -607,15 +629,22 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
         ln = ln.with_columns(c("is_opening").fill_null(False), _utc(c("captured_at")).alias("captured_at_utc"))
         ln = _lj(ln, gsel("canon_gid", "g_kickoff_utc"), "_sg", "stat_gid")
         ca_c, gk_c = c("captured_at_utc"), c("g_kickoff_utc")
-        pre = ca_c.is_not_null() & gk_c.is_not_null() & (ca_c < gk_c)
-        lk = _when(((c("is_opening"), pl.lit("opening")), (pre, pl.lit("pregame"))), pl.lit("closing"))
+        pre = as_of_polars_expr(PerGameKickoffCutoff(), timestamp_col="captured_at_utc", kickoff_col="g_kickoff_utc")
+        lk = _when(
+            (
+                (ca_c.is_null() | gk_c.is_null(), pl.lit("unknown")),
+                (~pre, pl.lit("post_kickoff")),
+                (c("is_opening"), pl.lit("opening")),
+            ),
+            pl.lit("pregame"),
+        )
         ln = ln.with_columns(_gid("_sg"), lk.alias("line_kind"))
     out["dfs_game_line"] = _fin("dfs_game_line", ln)
 
     if not (we := rd("dfs_weather")).is_empty():
         we = _lj(we, gsel("canon_gid", "g_season"), "_sg", "stat_gid").rename({"g_season": "season"})
         mfs = c("minutes_from_start")
-        rk_b = ((mfs.is_null() | (mfs == 0), pl.lit("at_kickoff")), (mfs < 0, pl.lit("pre_kickoff")))
+        rk_b = ((mfs.is_null(), pl.lit("unknown")), (mfs == 0, pl.lit("at_kickoff")), (mfs < 0, pl.lit("pre_kickoff")))
         rk = _when(rk_b, pl.lit("post_kickoff")).alias("reading_kind")
         we = we.with_columns(_gid("_sg"), rk, _utc(c("recorded_at")).alias("recorded_at_utc"))
     out["dfs_weather"] = _fin("dfs_weather", we)

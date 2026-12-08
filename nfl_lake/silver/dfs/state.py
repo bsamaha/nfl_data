@@ -14,7 +14,7 @@ from nfl_lake.platform.store import DfsSilverState
 from nfl_lake.silver.nfl.checks import CheckReport
 
 _PACKAGE_DIR = Path(__file__).resolve().parent.parent.parent
-_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py")
+_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py", "clock.py")
 _SILVER_NFL_INPUT_TABLES = ("game.parquet", "player.parquet")
 SILVER_DFS_LOCK_RESOURCE = "silver_dfs"
 DFS_STATE_FILENAME = "dfs_silver_state.json"

@@ -590,6 +590,7 @@ python_audit:
     - bronze.streams.sources.polymarket
     - platform.__init__
     - platform.changes
+    - platform.clock
     - platform.migrate
     - platform.query
     - platform.sql

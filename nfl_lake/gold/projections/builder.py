@@ -35,6 +35,7 @@ import numpy as np
 import polars as pl
 
 from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
+from nfl_lake.platform.clock import SlateLockCutoff, as_of_polars_expr
 from nfl_lake.platform.draftkings import DEFAULT_DRAFTKINGS_PATH
 from nfl_lake.platform.sql import open_utc_duckdb, quote_name, sql_path
 from nfl_lake.platform.store import (
@@ -577,22 +578,32 @@ def _load_pregame_roster_flags(
     zeros = np.zeros(len(game_ids), dtype=np.float64)
     if pregame_roster_path is None or not pregame_roster_path.is_file():
         return zeros, zeros.copy(), zeros.copy()
-    ros_df = (
-        pl.read_parquet(
-            pregame_roster_path,
-            columns=["game_id", "gsis_id", "active_status", "is_starter", "kickoff_utc", "known_at_main_lock"],
-        )
-        .filter(
-            pl.col("gsis_id").is_not_null()
-            & pl.col("known_at_main_lock").fill_null(False)
-            & (pl.col("kickoff_utc") <= max_kickoff_utc)
-        )
-        .group_by(["game_id", "gsis_id"])
-        .agg(
-            (pl.col("active_status") == "Active").any().alias("_pg_active"),
-            (pl.col("active_status") == "Inactive").any().alias("_pg_inactive"),
-            pl.col("is_starter").fill_null(False).any().alias("_pg_starter"),
-        )
+    roster_schema = set(pl.read_parquet_schema(pregame_roster_path))
+    read_cols = ["game_id", "gsis_id", "active_status", "is_starter", "kickoff_utc", "known_at_main_lock"]
+    if "slate_id" in roster_schema:
+        read_cols.append("slate_id")
+    ko_cutoff_expr = as_of_polars_expr(
+        SlateLockCutoff(max_kickoff_utc, enforce_per_game_kickoff=False),
+        timestamp_col="kickoff_utc",
+        kickoff_col=None,
+    )
+    ros_df = pl.read_parquet(pregame_roster_path, columns=read_cols).filter(
+        pl.col("gsis_id").is_not_null() & pl.col("known_at_main_lock").fill_null(False) & ko_cutoff_expr
+    )
+    slate_path = pregame_roster_path.parent / "dfs_slate.parquet"
+    if "slate_id" in roster_schema and slate_path.is_file():
+        slate_schema = set(pl.read_parquet_schema(slate_path))
+        slate_cols = [col for col in ("slate_id", "format", "is_main") if col in slate_schema]
+        if {"slate_id", "is_main"}.issubset(slate_cols):
+            slates = pl.read_parquet(slate_path, columns=slate_cols)
+            main_expr = pl.col("is_main").fill_null(False)
+            if "format" in slate_cols:
+                main_expr = (pl.col("format") == "classic") & main_expr
+            ros_df = ros_df.join(slates.filter(main_expr).select("slate_id").unique(), on="slate_id", how="inner")
+    ros_df = ros_df.group_by(["game_id", "gsis_id"]).agg(
+        (pl.col("active_status") == "Active").any().alias("_pg_active"),
+        (pl.col("active_status") == "Inactive").any().alias("_pg_inactive"),
+        pl.col("is_starter").fill_null(False).any().alias("_pg_starter"),
     )
     if ros_df.is_empty():
         return zeros, zeros.copy(), zeros.copy()
