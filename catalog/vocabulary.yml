@@ -29,7 +29,7 @@ contexts:
       - points_allowed_
   silver_dfs:
     time_boundary: mixed_fact
-    strict_column_audit: false
+    strict_column_audit: true
     pass_through_tables: []
   gold:
     time_boundary: pre_kickoff_and_outcome
@@ -558,6 +558,7 @@ unit_suffix_rules:
     - _rate
   display_percent_suffixes:
     - _pct
+  reporting_percent_suffixes:
     - _pp
     - _percentile
   currency_suffixes:
@@ -575,7 +576,6 @@ unit_suffix_rules:
     - silver.player_game.defense_pct
     - silver.player_game.fg_pct
     - silver.player_game.ngs_pass_expected_completion_pct
-    - silver.player_game.ngs_rush_pct_over_expected
     - silver.player_game.offense_pct
     - silver.player_game.pat_pct
     - silver.player_game.pfr_def_completion_pct
@@ -664,7 +664,13 @@ known_baseline:
     - silver.game.result
     - silver.game.total
     - silver.player.status
-  abbreviation_drift: []
+  abbreviation_drift:
+    - silver.dfs_actual_ownership.actual_ownership
+    - silver.dfs_contest.room_label
+    - silver.dfs_contest_rake_summary_2026.room_label
+    - silver.dfs_props_consensus.outcome_type
+    - silver.dfs_slate.draft_group_id
+    - silver.dfs_vendor_projection.baseline_fantasy_pts
   type_drift:
     - jersey_number
     - passing_yards

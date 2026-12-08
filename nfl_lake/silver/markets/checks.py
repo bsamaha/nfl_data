@@ -68,6 +68,7 @@ class MarketLayerSpec[SummaryT: MarketLayerBuildSummary]:
     checks_fn: Callable[[], Sequence[DataCheck]]
     error_type: type[RuntimeError]
     summary_type: type[SummaryT]
+    recovery_restores_fn: Callable[[LakeStore], bool] | None = None
 
     @property
     def lock_resource(self) -> str:
@@ -273,7 +274,9 @@ def _table_changes_to_records(changes: Mapping[str, TableChange]) -> dict[str, T
 def publish_market_layer[SummaryT: MarketLayerBuildSummary](
     lake: LakeStore,
     spec: MarketLayerSpec[SummaryT],
-    build_frames_and_state: Callable[[], tuple[Any, ...]],
+    build_frames_and_state: Callable[
+        [], tuple[dict[str, pl.DataFrame], Callable[..., Any], Callable[[str], None] | None]
+    ],
     *,
     dry_run: bool = False,
 ) -> SummaryT:
@@ -286,12 +289,7 @@ def publish_market_layer[SummaryT: MarketLayerBuildSummary](
 
     with lake.acquire_lock(spec.lock_resource):
         recovery_note = None if dry_run else spec.recover_publish_fn(lake)
-        built = build_frames_and_state()
-        if len(built) == 2:
-            frames, make_state = built
-            make_post_publish = None
-        else:
-            frames, make_state, make_post_publish = built
+        frames, make_state, make_post_publish = build_frames_and_state()
         shutil.rmtree(staged_dir, ignore_errors=True)
         staged_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -363,10 +361,16 @@ def find_market_layer_damage(
     lake: LakeStore, spec: MarketLayerSpec[Any], *, after_recovery: bool = False
 ) -> str | None:
     """Return a concise description if a published market layer is incomplete or damaged."""
+    if after_recovery and spec.recovery_restores_fn is not None and spec.recovery_restores_fn(lake):
+        return None
     backup_dir = spec.backup_dir(lake)
     if not after_recovery and backup_dir.exists():
         return f"{backup_dir.name}/ left by an interrupted publish"
-    output_dir, state = spec.output_dir(lake), spec.load_state_fn(lake)
+    output_dir = spec.output_dir(lake)
+    try:
+        state = spec.load_state_fn(lake)
+    except ValueError:
+        return f"{spec.state_file} is damaged"
     if state is None:
         if output_dir.exists() and any(output_dir.rglob("*.parquet")):
             return f"{spec.layer_name}/ has parquet files without {spec.state_file}"

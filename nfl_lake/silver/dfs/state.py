@@ -127,7 +127,7 @@ def collect_silver_nfl_inputs(lake: store.LakeStore, *, budget: ExecutionBudget 
 
 def recover_interrupted_silver_dfs_publish(lake: store.LakeStore) -> str | None:
     """Restore `silver/dfs/` from `_silver_dfs_backup/` if a previous publish died mid-swap."""
-    return store._recover_interrupted_layer_publish(lake, "dfs_silver")
+    return store.recover_interrupted_dfs_silver_publish(lake)
 
 
 def silver_dfs_was_built_by_this_code(state: DfsSilverState) -> bool:
@@ -136,7 +136,7 @@ def silver_dfs_was_built_by_this_code(state: DfsSilverState) -> bool:
 
 def find_silver_dfs_damage(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a concise description if published `silver/dfs/` is incomplete or damaged."""
-    if after_recovery and store._recovery_restores_recorded_layer(lake, "dfs_silver"):
+    if after_recovery and store.recovery_restores_recorded_dfs_silver(lake):
         return None
     bak_dir, out_dir = silver_dfs_backup_dir(lake), silver_dfs_dir(lake)
     if not after_recovery and bak_dir.exists():

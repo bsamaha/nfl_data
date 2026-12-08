@@ -36,6 +36,7 @@ from nfl_lake.platform.query import (
 )
 from nfl_lake.platform.sql import (
     ExecutionBudget,
+    configure_execution_budget,
     default_execution_budget,
     duckdb_connect_config,
     duckdb_memory_limit,
@@ -527,17 +528,49 @@ def test_execution_budget_validation_scoping_env_and_duckdb_config(monkeypatch: 
         assert default_execution_budget() == outer
     assert default_execution_budget() == baseline
 
-    monkeypatch.setenv("NFL_LAKE_MAX_THREADS", "6")
-    monkeypatch.setenv("NFL_LAKE_DUCKDB_THREADS", "2")
-    monkeypatch.setenv("NFL_LAKE_DUCKDB_MEMORY_LIMIT", "1536MB")
-    with use_execution_budget(ExecutionBudget(), inherit=False):
-        env_budget = default_execution_budget()
-        assert env_budget == ExecutionBudget(max_threads=6, duckdb_threads=2, duckdb_memory_limit="1536MB")
+    monkeypatch.delenv("NFL_LAKE_MAX_THREADS", raising=False)
+    monkeypatch.delenv("NFL_LAKE_DUCKDB_THREADS", raising=False)
+    monkeypatch.delenv("NFL_LAKE_DUCKDB_MEMORY_LIMIT", raising=False)
+    prev_configured = default_execution_budget()
+    try:
+        configure_execution_budget(
+            ExecutionBudget(max_processes=4, max_threads=8, duckdb_threads=4, duckdb_memory_limit="4GB")
+        )
+        assert default_execution_budget() == ExecutionBudget(
+            max_processes=4, max_threads=8, duckdb_threads=4, duckdb_memory_limit="4GB"
+        )
+
+        monkeypatch.setenv("NFL_LAKE_MAX_THREADS", "6")
+        monkeypatch.setenv("NFL_LAKE_DUCKDB_THREADS", "2")
+        monkeypatch.setenv("NFL_LAKE_DUCKDB_MEMORY_LIMIT", "1536MB")
+        assert default_execution_budget() == ExecutionBudget(
+            max_processes=4, max_threads=6, duckdb_threads=2, duckdb_memory_limit="1536MB"
+        )
         assert resolve_max_threads(20, default_cap=16) == 6
         assert resolve_max_threads(20, ExecutionBudget(max_threads=24), default_cap=16) == 20
-    with use_execution_budget(ExecutionBudget(), inherit=False):
+
+        with use_execution_budget(ExecutionBudget(max_threads=3)) as active_inherited:
+            assert active_inherited == ExecutionBudget(
+                max_processes=4, max_threads=3, duckdb_threads=2, duckdb_memory_limit="1536MB"
+            )
+            assert resolve_max_threads(20, default_cap=16) == 3
+
+        with use_execution_budget(ExecutionBudget(max_threads=2), inherit=False) as isolated:
+            assert isolated == ExecutionBudget(max_threads=2)
+            assert default_execution_budget() == ExecutionBudget(max_threads=2)
+            assert resolve_max_threads(20, default_cap=16) == 2
+            with use_execution_budget(ExecutionBudget(duckdb_threads=1)) as nested_isolated:
+                assert nested_isolated == ExecutionBudget(max_threads=2, duckdb_threads=1)
+
+        with use_execution_budget(ExecutionBudget(), inherit=False) as empty_isolated:
+            assert empty_isolated == ExecutionBudget()
+            assert resolve_max_threads(20, default_cap=16) == 16
+
+        configure_execution_budget(ExecutionBudget())
         monkeypatch.delenv("NFL_LAKE_MAX_THREADS", raising=False)
         assert resolve_max_threads(20, default_cap=16) == 16
+    finally:
+        configure_execution_budget(prev_configured)
 
     explicit = ExecutionBudget(max_threads=2, duckdb_threads=1, duckdb_memory_limit="256MB")
     resolved = resolve_execution_budget(explicit)

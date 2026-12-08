@@ -173,7 +173,8 @@ class PythonAuditConfig(_StrictModel):
 
 class UnitSuffixRules(_StrictModel):
     fraction_suffixes: tuple[str, ...] = ("_probability", "_share", "_rate")
-    display_percent_suffixes: tuple[str, ...] = ("_pct", "_pp", "_percentile")
+    display_percent_suffixes: tuple[str, ...] = ("_pct",)
+    reporting_percent_suffixes: tuple[str, ...] = ("_pp", "_percentile")
     currency_suffixes: tuple[str, ...] = ("_usd",)
     allowed_percent_schemas: tuple[str, ...] = ()
     allowed_percent_modules: tuple[str, ...] = ()
@@ -181,7 +182,12 @@ class UnitSuffixRules(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_suffixes(self) -> UnitSuffixRules:
-        groups = (self.fraction_suffixes, self.display_percent_suffixes, self.currency_suffixes)
+        groups = (
+            self.fraction_suffixes,
+            self.display_percent_suffixes,
+            self.reporting_percent_suffixes,
+            self.currency_suffixes,
+        )
         for group in groups:
             for suffix in group:
                 if not suffix or not suffix.startswith("_"):
@@ -395,6 +401,19 @@ def _check_unit_suffix_field(
                 fq_name,
                 f"display-percent column has non-floating SQL type {sql_type!r}",
             )
+    if (
+        sql_type is not None
+        and unit_rules.reporting_percent_suffixes
+        and unit_name.endswith(unit_rules.reporting_percent_suffixes)
+        and sql_type not in _FLOAT_SQL_TYPES
+        and not sql_type.startswith("DECIMAL")
+    ):
+        _add_finding(
+            merged,
+            "unit_suffix_violations",
+            fq_name,
+            f"reporting-percent column has non-floating SQL type {sql_type!r}",
+        )
     if (
         sql_type is not None
         and unit_rules.fraction_suffixes

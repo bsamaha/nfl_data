@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from compression import zstd
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -99,7 +99,16 @@ def _seed_minimal_lake(lake: store.LakeStore) -> None:
         _contest(20003, 9002, "NFL $20 Single Entry", 2000, 200000, 100, 120, **se_kw),
         _contest(20004, 9001, "NFL $5 Head to Head", 500, 900, 2, 2, paid=1, first=900),
         _contest(20005, 9001, "NFL $5 Qualifier", 500, 10000, 20, 25, paid=2, first=5000, qual=True),
-        _contest(20006, 9001, "NFL Future Week", 500, 10000, 20, 23, start="2026-12-06T18:00:00+00:00"),
+        _contest(
+            20006,
+            9001,
+            "NFL Future Week",
+            500,
+            10000,
+            20,
+            23,
+            start=(datetime.now(UTC) + timedelta(days=7)).isoformat(),
+        ),
     ]
     _write_pq(stat / "dfs/contests_dk/season=2026.parquet", contests, _CONTEST_COLS)
 

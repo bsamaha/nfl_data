@@ -18,6 +18,7 @@ against a trailing baseline). Only if every `error` check passes is that folder 
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 import hashlib
 import itertools
 import logging
@@ -1421,7 +1422,16 @@ def _cut_feature_frame(
     df: pl.DataFrame, min_ko: object, cut_season: int, cut_week: int, extra_null: Sequence[str] = ()
 ) -> pl.DataFrame:
     is_cut_week = (pl.col("season") == cut_season) & (pl.col("week") == cut_week)
-    df_cut = df.filter((pl.col("kickoff_utc") < min_ko) | is_cut_week)
+    before_cut_expr = (
+        as_of_polars_expr(
+            SlateLockCutoff(min_ko - timedelta(microseconds=1), enforce_per_game_kickoff=False),
+            timestamp_col="kickoff_utc",
+            kickoff_col=None,
+        )
+        if isinstance(min_ko, datetime)
+        else pl.lit(False)
+    )
+    df_cut = df.filter(before_cut_expr | is_cut_week)
     return df_cut.with_columns(
         pl.when(is_cut_week).then(pl.lit(False)).otherwise(pl.col("is_played")).alias("is_played"),
         *(
@@ -1492,8 +1502,9 @@ def _run_main_and_before_kickoff_rebuilds(
                 _cut_feature_frame(tf_df, min_ko, cut_season, cut_week),
             )
         )
-    workers = resolve_max_threads(1 + len(cut_specs), budget)
-    if workers == 1 or not cut_specs:
+    resolved_budget = resolve_execution_budget(budget)
+    outer_workers = resolve_max_threads(1 + len(cut_specs), resolved_budget)
+    if outer_workers == 1 or not cut_specs:
         row_counts = _run_walk_forward_frames(
             pf_df,
             tf_df,
@@ -1503,7 +1514,7 @@ def _run_main_and_before_kickoff_rebuilds(
             live_as_of_utc=live_as_of_utc,
             metrics_out=masked_metrics,
             pregame_roster_path=roster_path,
-            budget=budget,
+            budget=resolved_budget,
         )
         for _, cut_dir, cut_season, cut_week, pf_cut, tf_cut in cut_specs:
             _run_walk_forward_frames(
@@ -1514,35 +1525,60 @@ def _run_main_and_before_kickoff_rebuilds(
                 model_id,
                 live_as_of_utc=live_as_of_utc,
                 pregame_roster_path=roster_path,
-                budget=budget,
+                budget=resolved_budget,
             )
     else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        inner_threads = (
+            max(1, (resolved_budget.max_threads - outer_workers) // outer_workers)
+            if resolved_budget.max_threads is not None
+            else None
+        )
+        inner_duckdb = (
+            max(1, resolved_budget.duckdb_threads // outer_workers)
+            if resolved_budget.duckdb_threads is not None
+            else None
+        )
+        inner_budget = dataclasses.replace(resolved_budget, max_threads=inner_threads, duckdb_threads=inner_duckdb)
+
+        def _run_sub_build(
+            pf_arg: pl.DataFrame,
+            tf_arg: pl.DataFrame,
+            out_dir: Path,
+            sub_run_id: str,
+            *,
+            metrics_arg: dict[str, float] | None = None,
+        ) -> dict[str, int]:
+            with use_execution_budget(inner_budget, inherit=False):
+                return _run_walk_forward_frames(
+                    pf_arg,
+                    tf_arg,
+                    out_dir,
+                    sub_run_id,
+                    model_id,
+                    live_as_of_utc=live_as_of_utc,
+                    metrics_out=metrics_arg,
+                    pregame_roster_path=roster_path,
+                    budget=inner_budget,
+                )
+
+        with ThreadPoolExecutor(max_workers=outer_workers) as pool:
             main_fut = pool.submit(
                 contextvars.copy_context().run,
-                _run_walk_forward_frames,
+                _run_sub_build,
                 pf_df,
                 tf_df,
                 staged_projections_dir,
                 projection_run_id,
-                model_id,
-                live_as_of_utc=live_as_of_utc,
-                metrics_out=masked_metrics,
-                pregame_roster_path=roster_path,
-                budget=budget,
+                metrics_arg=masked_metrics,
             )
             cut_futs = [
                 pool.submit(
                     contextvars.copy_context().run,
-                    _run_walk_forward_frames,
+                    _run_sub_build,
                     pf_cut,
                     tf_cut,
                     cut_dir,
                     f"{projection_run_id}_cut_{cut_season}_{cut_week}",
-                    model_id,
-                    live_as_of_utc=live_as_of_utc,
-                    pregame_roster_path=roster_path,
-                    budget=budget,
                 )
                 for _, cut_dir, cut_season, cut_week, pf_cut, tf_cut in cut_specs
             ]

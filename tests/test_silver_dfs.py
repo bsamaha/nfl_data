@@ -348,6 +348,9 @@ def test_build_verify_lineups_and_lock_rebuild(tmp_path: Path) -> None:
     weather_probs = pl.read_parquet(dfs_dir / "dfs_weather.parquet").sort("weather_id")["precipitation_probability"]
     assert weather_probs.to_list() == pytest.approx([0.1, 0.0, 0.0])
 
+    props_df = pl.read_parquet(dfs_dir / "dfs_props_consensus.parquet").sort("prop_id")
+    assert props_df["line_kind"].to_list() == ["opening", "pregame"]
+
     roster = pl.read_parquet(dfs_dir / "dfs_pregame_roster.parquet")
     known = {(r["slate_id"], r["game_id"]): r["known_at_main_lock"] for r in roster.iter_rows(named=True)}
     assert known[("9001", "2026_01_BUF_NE")] is True

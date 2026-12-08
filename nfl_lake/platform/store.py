@@ -886,9 +886,17 @@ def publish_layer(
             moved_old = True
         try:
             replace_fn(staged_dir, published_dir)
-        except OSError:
+        except OSError as swap_error:
             if moved_old and backup_dir.exists():
-                replace_fn(backup_dir, published_dir)
+                try:
+                    replace_fn(backup_dir, published_dir)
+                except OSError as rollback_error:
+                    swap_reason = swap_error.strerror or swap_error
+                    rollback_reason = rollback_error.strerror or rollback_error
+                    raise build_error(
+                        f"{published_dir} could not be replaced ({swap_reason}) and rollback failed "
+                        f"({rollback_reason}); backup remains in {backup_dir}"
+                    ) from swap_error
             raise
     except OSError as error:
         reason = error.strerror or error
@@ -926,6 +934,14 @@ def publish_layer(
             f"manifest/{state_filename} could not be written ({reason}); close any program using it and try again"
         ) from exc
 
+    backup_cleanup_warning: str | None = None
+    if backup_dir.exists():
+        try:
+            shutil.rmtree(backup_dir, ignore_errors=False)
+        except OSError as error:
+            backup_cleanup_warning = f"backup directory {backup_dir} could not be removed ({error.strerror or error})"
+            logger.warning("%s", backup_cleanup_warning)
+
     quality_report_warning: str | None = None
     try:
         save_quality_report()
@@ -934,15 +950,10 @@ def publish_layer(
         logger.warning("%s", quality_report_warning)
 
     if post_publish is not None:
-        post_publish()
-
-    backup_cleanup_warning: str | None = None
-    if backup_dir.exists():
         try:
-            shutil.rmtree(backup_dir, ignore_errors=False)
+            post_publish()
         except OSError as error:
-            backup_cleanup_warning = f"backup directory {backup_dir} could not be removed ({error.strerror or error})"
-            logger.warning("%s", backup_cleanup_warning)
+            logger.warning("post-publish step for %s/ failed (%s)", layer_name, error.strerror or error)
 
     return LayerPublishResult(
         published=True,
@@ -1106,6 +1117,11 @@ def recover_interrupted_market_signals_publish(lake: LakeStore) -> str | None:
     return _recover_interrupted_layer_publish(lake, "market_signals")
 
 
+def recover_interrupted_dfs_silver_publish(lake: LakeStore) -> str | None:
+    """Put back `silver/dfs/` recorded in `dfs_silver_state.json` when `silver build dfs` died mid-publish."""
+    return _recover_interrupted_layer_publish(lake, "dfs_silver")
+
+
 def _recovery_restores_recorded_layer(lake: LakeStore, layer_key: str) -> bool:
     spec = _LAYER_SPECS[layer_key]
     layer_dir = lake.root_dir / spec.layer_path
@@ -1150,6 +1166,24 @@ def recovery_restores_recorded_projections(lake: LakeStore) -> bool:
     """True when `recover_interrupted_projections_publish` would put back `_gold_projections_backup/` and it holds
     every file `projections_state.json` records and no other parquet file at its top level."""
     return _recovery_restores_recorded_layer(lake, "projections")
+
+
+def recovery_restores_recorded_markets_silver(lake: LakeStore) -> bool:
+    """True when `recover_interrupted_markets_silver_publish` would put back `_silver_markets_backup/` and it holds
+    every file `markets_silver_state.json` records and no other parquet file at its top level."""
+    return _recovery_restores_recorded_layer(lake, "markets_silver")
+
+
+def recovery_restores_recorded_market_signals(lake: LakeStore) -> bool:
+    """True when `recover_interrupted_market_signals_publish` would put back `_gold_market_signals_backup/` and it
+    holds every file `market_signals_state.json` records and no other parquet file at its top level."""
+    return _recovery_restores_recorded_layer(lake, "market_signals")
+
+
+def recovery_restores_recorded_dfs_silver(lake: LakeStore) -> bool:
+    """True when `recover_interrupted_dfs_silver_publish` would put back `_silver_dfs_backup/` and it holds every
+    file `dfs_silver_state.json` records and no other parquet file at its top level."""
+    return _recovery_restores_recorded_layer(lake, "dfs_silver")
 
 
 def list_changed_files(current: dict[str, str], recorded: dict[str, str]) -> list[str]:

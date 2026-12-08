@@ -39,6 +39,7 @@ from nfl_lake.bronze.batch.contract import (
     dataset_clean_contract,
 )
 from nfl_lake.bronze.batch.source import SourceError, UpstreamFile, UpstreamListing, UpstreamSource
+from nfl_lake.platform.sql import resolve_max_threads
 from nfl_lake.platform.store import (
     LakeStore,
     compute_file_sha256,
@@ -388,7 +389,7 @@ def _fetch_targets(
     # The folders that workers share are made here: threads creating one folder at the same moment can fail on Windows.
     for dataset_name in {target.dataset.name for target in targets_to_fetch}:
         (staging_dir / "raw" / dataset_name).mkdir(parents=True, exist_ok=True)
-    with concurrent_futures.ThreadPoolExecutor(workers) as executor:
+    with concurrent_futures.ThreadPoolExecutor(max_workers=resolve_max_threads(workers)) as executor:
         target_by_future = {
             executor.submit(_fetch_one_target, source, lake, target, staging_dir): target for target in targets_to_fetch
         }

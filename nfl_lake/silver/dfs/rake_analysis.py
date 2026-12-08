@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 import duckdb
 import polars as pl
 
-from nfl_lake.platform.clock import CompletedWeekCutoff, SlateLockCutoff, as_of_predicate_sql
-
-DEFAULT_RAKE_CUTOFF = SlateLockCutoff(
-    datetime(2026, 12, 4, 0, 0, tzinfo=UTC),
-    enforce_per_game_kickoff=False,
-)
+from nfl_lake.platform.clock import CompletedWeekCutoff, PerGameKickoffCutoff, SlateLockCutoff, as_of_predicate_sql
+from nfl_lake.platform.store import utc_now
 
 _FORMAT_SQL = (
     "CASE WHEN lower(coalesce(c.contest_name, '')) LIKE '%showdown%' THEN 'showdown' "
@@ -76,10 +70,29 @@ def _resolve_table_ref(con: duckdb.DuckDBPyConnection, table: str) -> str | None
 
 
 def _rake_clock_sql(
-    con: duckdb.DuckDBPyConnection, clock: SlateLockCutoff | CompletedWeekCutoff, join: str
+    con: duckdb.DuckDBPyConnection,
+    clock: SlateLockCutoff | CompletedWeekCutoff | PerGameKickoffCutoff | None,
+    join: str,
+    *,
+    inclusive: bool = True,
 ) -> tuple[str, str]:
+    if clock is None:
+        clock = SlateLockCutoff(utc_now(), enforce_per_game_kickoff=False)
+    if isinstance(clock, PerGameKickoffCutoff):
+        pred = as_of_predicate_sql(
+            SlateLockCutoff(utc_now(), enforce_per_game_kickoff=False),
+            alias="c",
+            timestamp_col="start_time_utc",
+            kickoff_col=None,
+        )
+        if clock.strict or not inclusive:
+            pred = pred.replace(" <= ", " < ")
+        return pred, join
     if isinstance(clock, SlateLockCutoff):
-        return as_of_predicate_sql(clock, alias="c", timestamp_col="start_time_utc", kickoff_col=None), join
+        pred = as_of_predicate_sql(clock, alias="c", timestamp_col="start_time_utc", kickoff_col=None)
+        if not inclusive:
+            pred = pred.replace(" <= ", " < ")
+        return pred, join
     if isinstance(clock, CompletedWeekCutoff):
         if clock.max_week is not None:
             if not join:
@@ -96,14 +109,16 @@ def _query_rake(
     con: duckdb.DuckDBPyConnection,
     schema: dict[str, pl.DataType],
     body: str,
-    clock: SlateLockCutoff | CompletedWeekCutoff = DEFAULT_RAKE_CUTOFF,
+    clock: SlateLockCutoff | CompletedWeekCutoff | PerGameKickoffCutoff | None = None,
     cols: str = "",
     join: str = "",
     where: str = "",
+    *,
+    inclusive: bool = True,
 ) -> pl.DataFrame:
     if (contest_ref := _resolve_table_ref(con, "dfs_contest")) is None:
         return pl.DataFrame(schema=schema)
-    clock_sql, resolved_join = _rake_clock_sql(con, clock, join)
+    clock_sql, resolved_join = _rake_clock_sql(con, clock, join, inclusive=inclusive)
     aggs = ", ".join(f"{_AGG_EXPRS[c]} AS {c}" for c in schema if c in _AGG_EXPRS)
     sql = (
         f"WITH base AS (SELECT {_FORMAT_SQL} AS format, c.room_label AS room_label, {_FEE_BUCKET_SQL} AS fee_bucket"
@@ -117,7 +132,9 @@ def _query_rake(
 
 def compute_2026_fill_and_rake_summary(
     connection: duckdb.DuckDBPyConnection,
-    clock: SlateLockCutoff | CompletedWeekCutoff = DEFAULT_RAKE_CUTOFF,
+    clock: SlateLockCutoff | CompletedWeekCutoff | PerGameKickoffCutoff | None = None,
+    *,
+    inclusive: bool = True,
 ) -> pl.DataFrame:
     """Compute 2026 guaranteed completed contest fill and effective-rake summary by 6 dimensions."""
     slate = _resolve_table_ref(connection, "dfs_slate")
@@ -128,12 +145,14 @@ def compute_2026_fill_and_rake_summary(
         "SELECT format, room_label, fee_bucket, seat_bucket, slate_type, start_window, {aggs} "
         "FROM base GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY 1, 2, 3, 4, 5, 6"
     )
-    return _query_rake(connection, RAKE_SUMMARY_SCHEMA, body, clock=clock, cols=cols, join=join)
+    return _query_rake(connection, RAKE_SUMMARY_SCHEMA, body, clock=clock, cols=cols, join=join, inclusive=inclusive)
 
 
 def compute_2026_room_fee_rake_summary(
     connection: duckdb.DuckDBPyConnection,
-    clock: SlateLockCutoff | CompletedWeekCutoff = DEFAULT_RAKE_CUTOFF,
+    clock: SlateLockCutoff | CompletedWeekCutoff | PerGameKickoffCutoff | None = None,
+    *,
+    inclusive: bool = True,
 ) -> pl.DataFrame:
     """Compute 2026 format x room_label x fee_bucket summary rows ($1-$33 and combined $6-33)."""
     body = (
@@ -147,4 +166,5 @@ def compute_2026_room_fee_rake_summary(
         body,
         clock=clock,
         where=" AND c.entry_fee_usd BETWEEN 1.0 AND 33.0",
+        inclusive=inclusive,
     )

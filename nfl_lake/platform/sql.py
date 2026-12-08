@@ -127,14 +127,16 @@ def _merge_execution_budgets(primary: ExecutionBudget, fallback: ExecutionBudget
 
 
 def default_execution_budget() -> ExecutionBudget:
-    """Return the active execution budget, reading env vars for unset fields and falling back to configured caps."""
+    """Return the active execution budget (`active > env > configured`, with `inherit=False` isolated)."""
     entry = _ACTIVE_EXECUTION_BUDGET.get()
     if entry is not None:
         active, inherit = entry
-        base = _merge_execution_budgets(active, _CONFIGURED_EXECUTION_BUDGET) if inherit else active
-    else:
-        base = _CONFIGURED_EXECUTION_BUDGET
-    return _merge_execution_budgets(base, _env_execution_budget())
+        if not inherit:
+            return active
+        return _merge_execution_budgets(
+            active, _merge_execution_budgets(_env_execution_budget(), _CONFIGURED_EXECUTION_BUDGET)
+        )
+    return _merge_execution_budgets(_env_execution_budget(), _CONFIGURED_EXECUTION_BUDGET)
 
 
 def configure_execution_budget(budget: ExecutionBudget | None) -> ExecutionBudget:
@@ -152,9 +154,7 @@ def use_execution_budget(budget: ExecutionBudget | None, *, inherit: bool = True
         return
     entry = _ACTIVE_EXECUTION_BUDGET.get()
     if inherit:
-        parent = entry[0] if entry is not None else _CONFIGURED_EXECUTION_BUDGET
-        effective_inherit = entry[1] if entry is not None else True
-        scoped = (_merge_execution_budgets(budget, parent), effective_inherit)
+        scoped = (_merge_execution_budgets(budget, entry[0]), entry[1]) if entry is not None else (budget, True)
     else:
         scoped = (budget, False)
     token = _ACTIVE_EXECUTION_BUDGET.set(scoped)
