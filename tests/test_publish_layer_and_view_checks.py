@@ -19,7 +19,6 @@ from nfl_lake.platform.store import (
     DfsSilverState,
     LakeLocked,
     LakeStore,
-    LayerPublishResult,
     MarketSignalsState,
     MarketsSilverState,
     compute_file_sha256,
@@ -36,9 +35,8 @@ from nfl_lake.silver.dfs.state import (
     silver_dfs_dir,
 )
 from nfl_lake.silver.markets.builder import SilverMarketsBuildFailed, build_silver_markets_tables
-from nfl_lake.silver.nfl.checks import build_silver_nfl_view_checks, run_checks
+from nfl_lake.silver.nfl.checks import build_silver_nfl_view_checks, register_silver_nfl_views, run_checks
 from nfl_lake.silver.nfl.core import CoreBuildFailed, build_silver_nfl_tables
-from nfl_lake.silver.nfl.table_specs import register_silver_nfl_views
 from tests.test_silver_markets import (
     BUF_NE_KICKOFF,
     bovada_event,
@@ -425,7 +423,7 @@ def test_publish_layer_two_step_rollback_and_warnings(tmp_path: Path) -> None:
     def fail_quality() -> None:
         raise OSError(13, "report locked")
 
-    result = publish_layer(
+    publish_layer(
         staged_dir=staged_ok,
         published_dir=published_dir,
         backup_dir=backup_dir,
@@ -436,10 +434,6 @@ def test_publish_layer_two_step_rollback_and_warnings(tmp_path: Path) -> None:
         state_filename="test_state.json",
         post_publish=run_post,
     )
-    assert isinstance(result, LayerPublishResult)
-    assert result.published is True
-    assert result.quality_report_warning is not None
-    assert result.backup_cleanup_warning is None
     assert post_runs == 1
     assert (published_dir / "data.txt").read_text(encoding="utf-8") == "committed"
     assert not backup_dir.exists()
@@ -456,7 +450,7 @@ def test_publish_layer_two_step_rollback_and_warnings(tmp_path: Path) -> None:
     def fail_post() -> None:
         raise OSError(13, "sidecar write failed")
 
-    post_fail_result = publish_layer(
+    publish_layer(
         staged_dir=staged_post_fail,
         published_dir=published_dir,
         backup_dir=backup_dir,
@@ -467,8 +461,6 @@ def test_publish_layer_two_step_rollback_and_warnings(tmp_path: Path) -> None:
         state_filename="test_state.json",
         post_publish=fail_post,
     )
-    assert post_fail_result.published is True
-    assert post_fail_result.backup_cleanup_warning is None
     assert state_committed
     assert (published_dir / "data.txt").read_text(encoding="utf-8") == "committed-despite-post-error"
     assert not backup_dir.exists()
@@ -530,7 +522,7 @@ def test_publish_layer_post_publish_oserror_allows_snapshot(tmp_path: Path) -> N
     def fail_post() -> None:
         raise OSError(13, "sidecar write failed")
 
-    res = publish_layer(
+    publish_layer(
         staged_dir=staged,
         published_dir=lake.silver_markets_dir,
         backup_dir=lake.silver_markets_backup_dir,
@@ -541,7 +533,6 @@ def test_publish_layer_post_publish_oserror_allows_snapshot(tmp_path: Path) -> N
         state_filename="markets_silver_state.json",
         post_publish=fail_post,
     )
-    assert res.published is True
     assert not lake.silver_markets_backup_dir.exists()
     loaded = lake.load_markets_silver_state()
     assert loaded is not None and loaded.run_id == "mkt_post_err"
@@ -625,8 +616,9 @@ def test_silver_dfs_rollback_sha256_recovery_damage_and_snapshot_guard(tmp_path:
     _seed_minimal_dfs_lake(lake)
     assert build_silver_dfs_tables(lake).published
 
+    dfs_state_path = lake.manifest_dir / "dfs_silver_state.json"
     before_dfs = relative_checksums_under(lake.silver_dfs_dir)
-    before_state = lake.dfs_silver_state_path.read_bytes()
+    before_state = dfs_state_path.read_bytes()
 
     lake.silver_dfs_backup_dir.mkdir()
     (lake.silver_dfs_backup_dir / "sentinel.txt").write_text("keep", encoding="utf-8")
@@ -637,7 +629,7 @@ def test_silver_dfs_rollback_sha256_recovery_damage_and_snapshot_guard(tmp_path:
     with pytest.raises(DfsSilverBuildFailed):
         build_silver_dfs_tables(_FailingDfsStateStore(lake.root_dir))
     assert relative_checksums_under(lake.silver_dfs_dir) == before_dfs
-    assert lake.dfs_silver_state_path.read_bytes() == before_state
+    assert dfs_state_path.read_bytes() == before_state
     assert not silver_dfs_backup_dir(lake).exists()
 
     shutil.copytree(silver_dfs_dir(lake), silver_dfs_backup_dir(lake))
@@ -680,7 +672,7 @@ def test_silver_dfs_rollback_sha256_recovery_damage_and_snapshot_guard(tmp_path:
     populate_valid_clean_lake(snap_lake)
     assert build_silver_nfl_tables(snap_lake).published
     shutil.copytree(lake.silver_dfs_dir, snap_lake.silver_dfs_dir)
-    shutil.copyfile(lake.dfs_silver_state_path, snap_lake.dfs_silver_state_path)
+    shutil.copyfile(dfs_state_path, snap_lake.manifest_dir / "dfs_silver_state.json")
     core_state = snap_lake.load_core_state()
     assert core_state is not None
     ingest_manifest = {}

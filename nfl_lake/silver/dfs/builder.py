@@ -103,13 +103,34 @@ def _fin(name: str, df: pl.DataFrame) -> pl.DataFrame:
     return df.select([pl.col(k).cast(dt) for k, dt in sc.items()]).sort(list(dfs_state.SILVER_DFS_TABLE_KEYS[name]))
 
 
-def _utc(expr: pl.Expr, *, assume_utc_if_naive: bool = False) -> pl.Expr:
-    s = expr.cast(pl.String).str.strip_chars().replace("", None)
-    parsed = s.str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False)
-    if not assume_utc_if_naive:
-        return parsed
-    naive = s.str.to_datetime("%Y-%m-%dT%H:%M:%S%.f", time_unit="us", strict=False).dt.replace_time_zone("UTC")
-    return pl.coalesce(parsed, naive)
+def _utc(expr: pl.Expr) -> pl.Expr:
+    return (
+        expr.cast(pl.String)
+        .str.strip_chars()
+        .replace("", None)
+        .str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False)
+    )
+
+
+def _as_of_nullable(ts_col: str, ko_col: str, *, strict: bool = False, negate: bool = False) -> pl.Expr:
+    expr = as_of_polars_expr(PerGameKickoffCutoff(strict=strict), timestamp_col=ts_col, kickoff_col=ko_col)
+    return (
+        pl.when(pl.col(ts_col).is_not_null() & pl.col(ko_col).is_not_null())
+        .then(~expr if negate else expr)
+        .otherwise(None)
+    )
+
+
+def _line_kind_expr() -> pl.Expr:
+    post = _as_of_nullable("captured_at_utc", "g_kickoff_utc", strict=True, negate=True)
+    return _when(
+        (
+            (post.is_null(), pl.lit("unknown")),
+            (post, pl.lit("post_kickoff")),
+            (pl.col("is_opening"), pl.lit("opening")),
+        ),
+        pl.lit("pregame"),
+    ).alias("line_kind")
 
 
 def _snum(expr: pl.Expr, dtype: pl.DataType) -> pl.Expr:
@@ -170,9 +191,7 @@ def _norm_team(df: pl.DataFrame, col: str = "team") -> pl.DataFrame:
     return df.with_columns(expr)
 
 
-def _scan_bronze_stat_api(
-    lake: store.LakeStore, *, budget: ExecutionBudget | None = None
-) -> tuple[dict[str, str], dict[str, tuple[str, int]]]:
+def _scan_bronze_stat_api(lake: store.LakeStore) -> tuple[dict[str, str], dict[str, tuple[str, int]]]:
     stat_dir = dfs_state.bronze_stat_api_dir(lake)
     paths = [p for p in sorted(stat_dir.rglob("*")) if p.is_file()] if stat_dir.is_dir() else []
     if not paths:
@@ -185,7 +204,7 @@ def _scan_bronze_stat_api(
             return hashlib.sha256(raw).hexdigest(), (m.group(1), count_lineup_csv_bytes(raw))
         return store.compute_file_sha256(path), None
 
-    workers = resolve_max_threads(len(paths), budget, default_cap=16)
+    workers = resolve_max_threads(len(paths), default_cap=16)
     if workers == 1:
         results = [_work(p) for p in paths]
     else:
@@ -299,9 +318,7 @@ def _build_game_lookup(stat_dir: Path, silver_nfl_dir: Path) -> pl.DataFrame:
     return pl.DataFrame([(sg, *v) for sg, v in game_map.items()], schema=sc, orient="row")
 
 
-def _load_json_dir(
-    folder: Path, schema: pl.Schema, req: bytes | None = None, *, budget: ExecutionBudget | None = None
-) -> pl.DataFrame:
+def _load_json_dir(folder: Path, schema: pl.Schema, req: bytes | None = None) -> pl.DataFrame:
     paths = sorted(folder.glob("*.json.zst")) if folder.is_dir() else []
     if not paths:
         return pl.DataFrame(schema=schema)
@@ -310,7 +327,7 @@ def _load_json_dir(
         raw = zstd.decompress(path.read_bytes())
         return None if (req is not None and req not in raw) else pl.read_json(raw, schema=schema)
 
-    workers = resolve_max_threads(len(paths), budget, default_cap=16)
+    workers = resolve_max_threads(len(paths), default_cap=16)
     if workers == 1:
         frames = [df for p in paths if (df := _one(p)) is not None]
     else:
@@ -319,15 +336,13 @@ def _load_json_dir(
     return pl.concat(frames) if frames else pl.DataFrame(schema=schema)
 
 
-def _build_recomputed(
-    stat_dir: Path, sm_st: pl.DataFrame, resolve_gsis: Callable, *, budget: ExecutionBudget | None = None
-) -> tuple[pl.DataFrame, ...]:
+def _build_recomputed(stat_dir: Path, sm_st: pl.DataFrame, resolve_gsis: Callable) -> tuple[pl.DataFrame, ...]:
     c, tbl = pl.col, "dfs_contest_projected_ownership_recomputed"
 
     def _empty(name: str) -> pl.DataFrame:
         return pl.DataFrame(schema=_SCHEMAS[name])
 
-    own_raw = _load_json_dir(stat_dir / "dfs" / "projected_ownership_dk_2026", _OWN_SCHEMA, budget=budget)
+    own_raw = _load_json_dir(stat_dir / "dfs" / "projected_ownership_dk_2026", _OWN_SCHEMA)
     if own_raw.is_empty():
         e_lk, e_kk = (
             pl.DataFrame(schema=_sc("slate_id:s own_lock_ts:t")),
@@ -346,20 +361,10 @@ def _build_recomputed(
         ["slate_id", "stat_gid"], keep="last"
     )
     op = _lj(own_sl, sm_st, "slate_id")
-    es = pl.coalesce("own_lock_ts", "slate_start_time_utc")
-    op = op.with_columns(es.alias("_effective_lock_ts"))
-    after = (
-        pl.when(c("as_of_utc").is_not_null() & c("_effective_lock_ts").is_not_null())
-        .then(
-            ~as_of_polars_expr(
-                PerGameKickoffCutoff(strict=False),
-                timestamp_col="as_of_utc",
-                kickoff_col="_effective_lock_ts",
-            )
-        )
-        .otherwise(None)
-    )
-    op = op.with_columns(after.alias("computed_after_slate")).drop("_effective_lock_ts")
+    op = op.with_columns(pl.coalesce("own_lock_ts", "slate_start_time_utc").alias("_effective_lock_ts"))
+    op = op.with_columns(
+        _as_of_nullable("as_of_utc", "_effective_lock_ts", negate=True).alias("computed_after_slate")
+    ).drop("_effective_lock_ts")
     op = op.select("slate_id", "as_of_utc", "model_name", "computed_after_slate", "players").explode("players")
     op = op.filter(c("players").is_not_null()).unnest("players").rename({"name": "player_name"})
     op = op.with_columns(_snum(c("player_id"), pl.Int64).alias("stat_api_player_id")).filter(
@@ -390,10 +395,10 @@ def _build_recomputed(
     return own_lock, own_kick, _fin(tbl, pl.concat([s_lvl, g_lvl]))
 
 
-def _build_vendor_projections(stat_dir: Path, ctx: tuple, *, budget: ExecutionBudget | None = None) -> pl.DataFrame:
+def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
     sm_st, sg_df, game_df, sp_lookup, own_lock, own_kick, resolve_gsis = ctx
     c = pl.col
-    proj_raw = _load_json_dir(stat_dir / "dfs" / "projections_dk_2026", _PROJ_SCHEMA, req=b"available", budget=budget)
+    proj_raw = _load_json_dir(stat_dir / "dfs" / "projections_dk_2026", _PROJ_SCHEMA, req=b"available")
     proj_raw = proj_raw.filter(c("projection_status") == "available") if not proj_raw.is_empty() else proj_raw
     if proj_raw.is_empty():
         return pl.DataFrame(schema=_SCHEMAS["dfs_vendor_projection"])
@@ -478,9 +483,7 @@ def _build_vendor_projections(stat_dir: Path, ctx: tuple, *, budget: ExecutionBu
     return _fin("dfs_vendor_projection", vp.with_columns(c("has_update_history").fill_null(False), fb_u, ts_u, *lk_e))
 
 
-def _build_core_tables(
-    lake: store.LakeStore, lineups_by_cid: dict[str, tuple[str, int]], *, budget: ExecutionBudget | None = None
-) -> dict[str, pl.DataFrame]:
+def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[str, int]]) -> dict[str, pl.DataFrame]:
     stat_dir, c = dfs_state.bronze_stat_api_dir(lake), pl.col
     if not stat_dir.is_dir():
         return {name: pl.DataFrame(schema=_SCHEMAS[name]) for name in _CORE_TABLES}
@@ -621,10 +624,10 @@ def _build_core_tables(
     out["dfs_actual_ownership"] = _fin("dfs_actual_ownership", own)
 
     sm_st = slate_meta.select("slate_id", "slate_start_time_utc")
-    own_lock, own_kick, recomp = _build_recomputed(stat_dir, sm_st, resolve_gsis, budget=budget)
+    own_lock, own_kick, recomp = _build_recomputed(stat_dir, sm_st, resolve_gsis)
     out["dfs_contest_projected_ownership_recomputed"] = recomp
     vp_ctx = (sm_st, sg_df, game_df, sp_lookup, own_lock, own_kick, resolve_gsis)
-    out["dfs_vendor_projection"] = _build_vendor_projections(stat_dir, vp_ctx, budget=budget)
+    out["dfs_vendor_projection"] = _build_vendor_projections(stat_dir, vp_ctx)
 
     if not (ros := rd("dfs_pregame_roster")).is_empty():
         ros = ros.filter(c("stat_gid").is_not_null() & c("stat_api_player_id").is_not_null())
@@ -633,45 +636,22 @@ def _build_core_tables(
         ros = _lj(_lj(ros, slates_by_gid, "stat_gid").with_columns(c("slate_id").fill_null("")), sm_st, "slate_id")
         r_ren = {"canon_gid": "game_id", "g_season": "season", "g_week": "week", "_gsis_pid": "gsis_id"}
         r_ren |= {"team_code": "team", "g_kickoff_utc": "kickoff_utc"}
-        ko_c, ss_c = c("kickoff_utc"), c("slate_start_time_utc")
-        known_pre = as_of_polars_expr(
-            PerGameKickoffCutoff(strict=False), timestamp_col="kickoff_utc", kickoff_col="slate_start_time_utc"
+        ros = ros.rename(r_ren).with_columns(
+            _as_of_nullable("kickoff_utc", "slate_start_time_utc").alias("known_at_main_lock")
         )
-        known = pl.when(ko_c.is_not_null() & ss_c.is_not_null()).then(known_pre).otherwise(None)
-        ros = ros.rename(r_ren).with_columns(known.alias("known_at_main_lock"))
     out["dfs_pregame_roster"] = _fin("dfs_pregame_roster", ros)
 
     if not (pr := rd("dfs_props_consensus")).is_empty():
         pr = pr.with_columns(c("is_opening").fill_null(False), _utc(c("captured_at")).alias("captured_at_utc"))
         pr = _lj(pr, gsel("canon_gid", "g_kickoff_utc"), "stat_api_game_id", "stat_gid")
         pr = _lj(pr, pid_df, "stat_api_player_id").rename({"_gsis_pid": "gsis_id"})
-        ca_c, gk_c = c("captured_at_utc"), c("g_kickoff_utc")
-        pre = as_of_polars_expr(PerGameKickoffCutoff(), timestamp_col="captured_at_utc", kickoff_col="g_kickoff_utc")
-        lk_p = _when(
-            (
-                (ca_c.is_null() | gk_c.is_null(), pl.lit("unknown")),
-                (~pre, pl.lit("post_kickoff")),
-                (c("is_opening"), pl.lit("opening")),
-            ),
-            pl.lit("pregame"),
-        )
-        pr = pr.with_columns(_gid("stat_api_game_id"), lk_p.alias("line_kind"))
+        pr = pr.with_columns(_gid("stat_api_game_id"), _line_kind_expr())
     out["dfs_props_consensus"] = _fin("dfs_props_consensus", pr)
 
     if not (ln := rd("dfs_game_line")).is_empty():
         ln = ln.with_columns(c("is_opening").fill_null(False), _utc(c("captured_at")).alias("captured_at_utc"))
         ln = _lj(ln, gsel("canon_gid", "g_kickoff_utc"), "_sg", "stat_gid")
-        ca_c, gk_c = c("captured_at_utc"), c("g_kickoff_utc")
-        pre = as_of_polars_expr(PerGameKickoffCutoff(), timestamp_col="captured_at_utc", kickoff_col="g_kickoff_utc")
-        lk = _when(
-            (
-                (ca_c.is_null() | gk_c.is_null(), pl.lit("unknown")),
-                (~pre, pl.lit("post_kickoff")),
-                (c("is_opening"), pl.lit("opening")),
-            ),
-            pl.lit("pregame"),
-        )
-        ln = ln.with_columns(_gid("_sg"), lk.alias("line_kind"))
+        ln = ln.with_columns(_gid("_sg"), _line_kind_expr())
     out["dfs_game_line"] = _fin("dfs_game_line", ln)
 
     if not (we := rd("dfs_weather")).is_empty():
@@ -714,9 +694,9 @@ def build_silver_dfs_tables(
 
     with use_execution_budget(resolved_budget), lake.acquire_lock(dfs_state.SILVER_DFS_LOCK_RESOURCE):
         recovery_note = None if dry_run else dfs_state.recover_interrupted_silver_dfs_publish(lake)
-        bronze_inputs, lineups_by_cid = _scan_bronze_stat_api(lake, budget=resolved_budget)
-        silver_nfl_inputs = dfs_state.collect_silver_nfl_inputs(lake, budget=resolved_budget)
-        frames = _build_core_tables(lake, lineups_by_cid, budget=resolved_budget)
+        bronze_inputs, lineups_by_cid = _scan_bronze_stat_api(lake)
+        silver_nfl_inputs = dfs_state.collect_silver_nfl_inputs(lake)
+        frames = _build_core_tables(lake, lineups_by_cid)
         shutil.rmtree(staged_dir, ignore_errors=True)
         staged_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -733,14 +713,12 @@ def build_silver_dfs_tables(
 
             for name in _CORE_TABLES:
                 _stage(name, frames[name])
-            con, keys = open_utc_duckdb(resolved_budget), dfs_state.SILVER_DFS_TABLE_KEYS
+            con, keys = open_utc_duckdb(), dfs_state.SILVER_DFS_TABLE_KEYS
             try:
                 _register_dfs_views(con, staged_dir, _CORE_TABLES)
                 _stage(_RAKE_TABLE, compute_2026_fill_and_rake_summary(con))
                 _register_dfs_views(con, staged_dir, (_RAKE_TABLE,))
-                check_report = run_silver_dfs_checks(
-                    con, lake, include_bronze_reconciliation=True, budget=resolved_budget
-                )
+                check_report = run_silver_dfs_checks(con, lake, include_bronze_reconciliation=True)
                 table_changes = {}
                 for n in dfs_state.SILVER_DFS_TABLE_NAMES:
                     pub = [p] if (p := output_dir / f"{n}.parquet").is_file() else []
@@ -820,37 +798,36 @@ def verify_silver_dfs_tables(
         for pq in sorted(output_dir.rglob("*.parquet")):
             if (rel := lake.relative_posix_path(pq)) not in recorded_files:
                 errors.append(f"{rel}: untracked file on disk; run silver build dfs to clean up")
-    if deep and present:
-        workers = resolve_max_threads(len(present), resolved_budget, default_cap=16)
-        if workers == 1:
-            digests = [store.compute_file_sha256(x[1]) for x in present]
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                digests = list(pool.map(store.compute_file_sha256, [x[1] for x in present]))
-        for (rel, _, exp), act in zip(present, digests, strict=True):
-            if act != exp:
-                errors.append(f"silver/dfs: sha256 mismatch for {rel}")
-    if not errors:
-        con = open_utc_duckdb(resolved_budget)
-        try:
-            for name in dfs_state.SILVER_DFS_TABLE_NAMES:
-                recorded_rows = state.tables[name].rows
-                pq = sql_path(output_dir / f"{name}.parquet")
-                try:
-                    actual_rows = int(con.execute(f"SELECT count(*) FROM read_parquet('{pq}')").fetchall()[0][0])
-                except duckdb.Error as error:
-                    errors.append(f"silver/dfs/{name}: cannot be read ({error}); run silver build dfs")
-                    continue
-                if actual_rows != recorded_rows:
-                    errors.append(
-                        f"silver/dfs/{name}: has {actual_rows} rows, recorded {recorded_rows}; run silver build dfs"
-                    )
-            if not errors:
-                _register_dfs_views(con, output_dir)
-                report = run_silver_dfs_checks(
-                    con, lake, include_bronze_reconciliation=not snapshot, budget=resolved_budget
-                )
-                errors.extend(f"silver/dfs check {o.name} failed ({o.failure_count} rows)" for o in report.errors)
-        finally:
-            con.close()
+    with use_execution_budget(resolved_budget):
+        if deep and present:
+            workers = resolve_max_threads(len(present), default_cap=16)
+            if workers == 1:
+                digests = [store.compute_file_sha256(x[1]) for x in present]
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    digests = list(pool.map(store.compute_file_sha256, [x[1] for x in present]))
+            for (rel, _, exp), act in zip(present, digests, strict=True):
+                if act != exp:
+                    errors.append(f"silver/dfs: sha256 mismatch for {rel}")
+        if not errors:
+            con = open_utc_duckdb()
+            try:
+                for name in dfs_state.SILVER_DFS_TABLE_NAMES:
+                    recorded_rows = state.tables[name].rows
+                    pq = sql_path(output_dir / f"{name}.parquet")
+                    try:
+                        actual_rows = int(con.execute(f"SELECT count(*) FROM read_parquet('{pq}')").fetchall()[0][0])
+                    except duckdb.Error as error:
+                        errors.append(f"silver/dfs/{name}: cannot be read ({error}); run silver build dfs")
+                        continue
+                    if actual_rows != recorded_rows:
+                        errors.append(
+                            f"silver/dfs/{name}: has {actual_rows} rows, recorded {recorded_rows}; run silver build dfs"
+                        )
+                if not errors:
+                    _register_dfs_views(con, output_dir)
+                    report = run_silver_dfs_checks(con, lake, include_bronze_reconciliation=not snapshot)
+                    errors.extend(f"silver/dfs check {o.name} failed ({o.failure_count} rows)" for o in report.errors)
+            finally:
+                con.close()
     return len(present), errors

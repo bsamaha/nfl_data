@@ -80,9 +80,9 @@ def test_load_default_draftkings_rules():
 
 
 def test_compiled_draftkings_macros_sql_matches_generator():
-    assert DEFAULT_DRAFTKINGS_MACROS_PATH.read_text(encoding="utf-8") == generate_draftkings_macros_sql(
-        load_draftkings_rules()
-    )
+    sql = DEFAULT_DRAFTKINGS_MACROS_PATH.read_text(encoding="utf-8")
+    assert sql == generate_draftkings_macros_sql(load_draftkings_rules())
+    assert max(len(line) for line in sql.splitlines()) <= 120
 
 
 def test_draftkings_macros_match_legacy_sql_across_edges_and_left_join_nulls(tmp_path: Path):

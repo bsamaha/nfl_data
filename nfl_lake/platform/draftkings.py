@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 
@@ -133,6 +133,37 @@ def load_draftkings_rules(path: Path | str | None = None) -> DraftKingsRules:
     return DraftKingsRules.model_validate(yaml.safe_load(Path(path).read_text(encoding="utf-8")))
 
 
+_OFFENSE_COL_MAP = {
+    "passing_yards": "passing_yards",
+    "passing_tds": "passing_tds",
+    "passing_interceptions": "passing_interceptions",
+    "rushing_yards": "rushing_yards",
+    "rushing_tds": "rushing_tds",
+    "receiving_yards": "receiving_yards",
+    "receiving_tds": "receiving_tds",
+    "receptions": "receptions",
+    "fumbles_lost": "fumbles_lost_total",
+    "two_point_conversions": "",
+    "return_tds": "special_teams_tds",
+    "offensive_fumble_recovery_tds": "offensive_fumble_recovery_tds",
+}
+_DST_COL_MAP = {
+    "sacks": "team_def_sacks",
+    "interceptions": "def_interceptions",
+    "fumble_recoveries": "fumble_recovery_opp",
+    "safeties": "def_safeties",
+    "defensive_tds": "",
+    "blocked_kicks": "",
+    "kick_punt_return_tds": "special_teams_tds",
+    "two_point_returns": "def_2pt_made",
+}
+_OFFENSE_BONUSES = (
+    ("passing_yards", "passing_300_yards_bonus"),
+    ("rushing_yards", "rushing_100_yards_bonus"),
+    ("receiving_yards", "receiving_100_yards_bonus"),
+)
+
+
 def _col_prefix(alias: str) -> str:
     cleaned = alias.strip().rstrip(".")
     return f"{cleaned}." if cleaned else ""
@@ -146,52 +177,98 @@ def _sql_col(prefix: str, column: str) -> str:
     return f"CAST(coalesce({prefix}{column}, 0) AS DOUBLE)"
 
 
-def _yardage_bonus_sql(yards_expr: str, bonus: YardageBonus) -> str:
-    return f"(CASE WHEN {yards_expr} >= {bonus.threshold} THEN {_sql_double(bonus.points)} ELSE {_sql_double(0.0)} END)"
+def _sum_sql(parts: Sequence[str], *, indent: str | None = None, close_indent: str = "") -> str:
+    if indent is None:
+        return "(" + " + ".join(parts) + ")"
+    return f"(\n{indent}" + f"\n{indent}+ ".join(parts) + f"\n{close_indent})"
 
 
-def _weighted_sum_sql(terms: Sequence[tuple[float, str]]) -> str:
-    return "(" + " + ".join(f"{_sql_double(weight)} * {expr}" for weight, expr in terms) + ")"
+def _yardage_bonus_sql(yards_expr: str, bonus: YardageBonus, *, indent: str | None = None) -> str:
+    case_head = f"CASE WHEN {yards_expr} >= {bonus.threshold}"
+    case_tail = f"THEN {_sql_double(bonus.points)} ELSE {_sql_double(0.0)} END"
+    if indent is None:
+        return f"({case_head} {case_tail})"
+    inner = f"{indent}    "
+    return f"(\n{inner}{case_head}\n{inner}{case_tail}\n{indent})"
+
+
+def _points_allowed_case_sql(pa_expr: str, dst: DstScoringRules, *, indent: str | None = None) -> str:
+    null_guard = f"{pa_expr} IS NULL OR NOT isfinite(CAST({pa_expr} AS DOUBLE)) OR {pa_expr} < 0"
+    clauses = []
+    for bracket in dst.parsed_brackets():
+        if bracket.high is None:
+            cond = f"{pa_expr} >= {bracket.low}"
+        elif bracket.low == bracket.high:
+            cond = f"{pa_expr} = {bracket.low}"
+        else:
+            cond = f"{pa_expr} BETWEEN {bracket.low} AND {bracket.high}"
+        clauses.append(f"WHEN {cond} THEN {_sql_double(bracket.points)}")
+    if indent is None:
+        head = f"WHEN {null_guard} THEN CAST(NULL AS DOUBLE)"
+        return "(CASE " + " ".join((head, *clauses, "ELSE CAST(NULL AS DOUBLE)")) + " END)"
+    inner, cont = f"{indent}    ", f"{indent}        "
+    when_lines = [
+        f"{inner}CASE",
+        f"{cont}WHEN {pa_expr} IS NULL",
+        f"{cont}    OR NOT isfinite(CAST({pa_expr} AS DOUBLE))",
+        f"{cont}    OR {pa_expr} < 0",
+        f"{cont}THEN CAST(NULL AS DOUBLE)",
+        *(f"{cont}{c}" for c in clauses),
+        f"{cont}ELSE CAST(NULL AS DOUBLE)",
+        f"{inner}END",
+    ]
+    return "(\n" + "\n".join(when_lines) + f"\n{indent})"
+
+
+def _weighted_sum_sql(
+    rules_section: object,
+    fields: Sequence[str],
+    exprs: Mapping[str, str],
+    *extra_terms: str,
+    indent: str | None = None,
+) -> str:
+    terms = [f"{_sql_double(getattr(rules_section, field))} * {exprs[field]}" for field in fields]
+    return _sum_sql([*terms, *extra_terms], indent=indent)
+
+
+def _offense_exprs(p: str, *, indent: str | None = None, close_indent: str = "") -> dict[str, str]:
+    two_pts = [
+        _sql_col(p, c) for c in ("passing_2pt_conversions", "rushing_2pt_conversions", "receiving_2pt_conversions")
+    ]
+    return {
+        f: _sum_sql(two_pts, indent=indent, close_indent=close_indent) if not col else _sql_col(p, col)
+        for f, col in _OFFENSE_COL_MAP.items()
+    }
+
+
+def _defense_fumble_return_tds_sql(p: str, *, indent: str | None = None) -> str:
+    a, b = _sql_col(p, "fumble_recovery_tds"), _sql_col(p, "offensive_fumble_recovery_tds")
+    if indent is None:
+        return f"({a} - {b})"
+    inner = f"{indent}    "
+    return f"(\n{inner}{a}\n{inner}- {b}\n{indent})"
+
+
+def _dst_exprs(p: str, *, indent: str | None = None, close_indent: str = "") -> dict[str, str]:
+    blocks = [_sql_col(p, c) for c in ("def_punt_blocks", "def_pat_blocks", "def_fg_blocks")]
+    return {
+        "points_allowed": f"{p}points_allowed_excluding_offense",
+        **{f: _sql_col(p, col) for f, col in _DST_COL_MAP.items() if col},
+        "defensive_tds": _sum_sql(
+            [_sql_col(p, "def_tds"), _defense_fumble_return_tds_sql(p, indent=indent)],
+            indent=indent,
+            close_indent=close_indent,
+        ),
+        "blocked_kicks": _sum_sql(blocks, indent=indent, close_indent=close_indent),
+    }
 
 
 def offense_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> str:
     """DuckDB SQL expression for DraftKings offensive player points using `DOUBLE` arithmetic."""
     o = (_load_default_rules() if rules is None else rules).offense
-    p = _col_prefix(alias)
-    pass_yds, rush_yds, rec_yds = (
-        _sql_col(p, "passing_yards"),
-        _sql_col(p, "rushing_yards"),
-        _sql_col(p, "receiving_yards"),
-    )
-    two_pts = f"({_sql_col(p, 'passing_2pt_conversions')} + {_sql_col(p, 'rushing_2pt_conversions')} + {_sql_col(p, 'receiving_2pt_conversions')})"
-    base = _weighted_sum_sql(
-        (
-            (o.passing_yards, pass_yds),
-            (o.passing_tds, _sql_col(p, "passing_tds")),
-            (o.passing_interceptions, _sql_col(p, "passing_interceptions")),
-            (o.rushing_yards, rush_yds),
-            (o.rushing_tds, _sql_col(p, "rushing_tds")),
-            (o.receiving_yards, rec_yds),
-            (o.receiving_tds, _sql_col(p, "receiving_tds")),
-            (o.receptions, _sql_col(p, "receptions")),
-            (o.fumbles_lost, _sql_col(p, "fumbles_lost_total")),
-            (o.two_point_conversions, two_pts),
-            (o.return_tds, _sql_col(p, "special_teams_tds")),
-            (o.offensive_fumble_recovery_tds, _sql_col(p, "offensive_fumble_recovery_tds")),
-        )
-    )
-    bonuses = " + ".join(
-        (
-            _yardage_bonus_sql(pass_yds, o.passing_300_yards_bonus),
-            _yardage_bonus_sql(rush_yds, o.rushing_100_yards_bonus),
-            _yardage_bonus_sql(rec_yds, o.receiving_100_yards_bonus),
-        )
-    )
-    return f"({base[1:-1]} + {bonuses})"
-
-
-def _defense_fumble_return_tds_sql(p: str) -> str:
-    return f"({_sql_col(p, 'fumble_recovery_tds')} - {_sql_col(p, 'offensive_fumble_recovery_tds')})"
+    exprs = _offense_exprs(_col_prefix(alias))
+    bonuses = [_yardage_bonus_sql(exprs[col], getattr(o, bonus)) for col, bonus in _OFFENSE_BONUSES]
+    return _weighted_sum_sql(o, tuple(_OFFENSE_COL_MAP), exprs, *bonuses)
 
 
 def dst_touchdowns_sql(*, alias: str = "") -> str:
@@ -204,164 +281,60 @@ def dst_touchdowns_sql(*, alias: str = "") -> str:
 def dst_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> str:
     """DuckDB SQL expression for DraftKings DST points (`NULL` when `points_allowed_excluding_offense` is NULL, non-finite, or negative)."""
     d = (_load_default_rules() if rules is None else rules).dst
-    p = _col_prefix(alias)
-    pa_col = f"{p}points_allowed_excluding_offense"
-    blocked_kicks = (
-        f"({_sql_col(p, 'def_punt_blocks')} + {_sql_col(p, 'def_pat_blocks')} + {_sql_col(p, 'def_fg_blocks')})"
-    )
-    pa_case = _points_allowed_case_sql(pa_col, d)
-    weighted = _weighted_sum_sql(
-        (
-            (d.sacks, _sql_col(p, "team_def_sacks")),
-            (d.interceptions, _sql_col(p, "def_interceptions")),
-            (d.fumble_recoveries, _sql_col(p, "fumble_recovery_opp")),
-            (d.safeties, _sql_col(p, "def_safeties")),
-            (d.defensive_tds, f"({_sql_col(p, 'def_tds')} + {_defense_fumble_return_tds_sql(p)})"),
-            (d.blocked_kicks, blocked_kicks),
-            (d.kick_punt_return_tds, _sql_col(p, "special_teams_tds")),
-            (d.two_point_returns, _sql_col(p, "def_2pt_made")),
-        )
-    )
-    return f"({weighted[1:-1]} + {pa_case})"
+    exprs = _dst_exprs(_col_prefix(alias))
+    return _weighted_sum_sql(d, tuple(_DST_COL_MAP), exprs, _points_allowed_case_sql(exprs["points_allowed"], d))
 
 
-def _points_allowed_case_sql(pa_expr: str, dst: DstScoringRules) -> str:
-    bracket_clauses = [
-        f"WHEN {pa_expr} IS NULL OR NOT isfinite(CAST({pa_expr} AS DOUBLE)) OR {pa_expr} < 0 THEN CAST(NULL AS DOUBLE)"
-    ]
-    for bracket in dst.parsed_brackets():
-        if bracket.high is None:
-            cond = f"{pa_expr} >= {bracket.low}"
-        elif bracket.low == bracket.high:
-            cond = f"{pa_expr} = {bracket.low}"
-        else:
-            cond = f"{pa_expr} BETWEEN {bracket.low} AND {bracket.high}"
-        bracket_clauses.append(f"WHEN {cond} THEN {_sql_double(bracket.points)}")
-    bracket_clauses.append("ELSE CAST(NULL AS DOUBLE)")
-    return "(CASE " + " ".join(bracket_clauses) + " END)"
+def _macro_sql(header: str, items: Sequence[str], suffix: str) -> str:
+    return f"CREATE OR REPLACE MACRO {header}(\n" + ",\n".join(f"    {item}" for item in items) + f"\n){suffix};"
 
 
 def generate_draftkings_macros_sql(rules: DraftKingsRules | None = None) -> str:
     """Compile DuckDB SQL macros from `DraftKingsRules` matching `offense_points_sql`/`dst_points_sql`."""
     resolved = _load_default_rules() if rules is None else rules
     o, d = resolved.offense, resolved.dst
-    pass_yds, rush_yds, rec_yds = (
-        _sql_col("", "passing_yards"),
-        _sql_col("", "rushing_yards"),
-        _sql_col("", "receiving_yards"),
+    off_fields, dst_fields = tuple(_OFFENSE_COL_MAP), tuple(_DST_COL_MAP)
+    off_exprs = {f: _sql_col("", f) for f in off_fields}
+    dst_exprs = {"points_allowed": "points_allowed", **{f: _sql_col("", f) for f in dst_fields}}
+    pg_exprs = _offense_exprs("pg.", indent="        ", close_indent="    ")
+    tg_exprs = _dst_exprs("tg.", indent="        ", close_indent="    ")
+    off_bonuses = [_yardage_bonus_sql(off_exprs[c], getattr(o, b), indent="    ") for c, b in _OFFENSE_BONUSES]
+    macros = (
+        _macro_sql(
+            "dk_offense_points",
+            off_fields,
+            f" AS {_weighted_sum_sql(o, off_fields, off_exprs, *off_bonuses, indent='    ')}",
+        ),
+        _macro_sql(
+            "dk_dst_touchdowns",
+            ("defensive_tds", "kick_punt_return_tds"),
+            f" AS {_sum_sql([_sql_col('', 'defensive_tds'), _sql_col('', 'kick_punt_return_tds')], indent='    ')}",
+        ),
+        _macro_sql(
+            "dk_dst_points",
+            ("points_allowed", *dst_fields),
+            f" AS {_weighted_sum_sql(d, dst_fields, dst_exprs, _points_allowed_case_sql('points_allowed', d, indent='    '), indent='    ')}",
+        ),
+        _macro_sql(
+            "dk_offense_points_row(pg) AS dk_offense_points",
+            [f"pg.{col}" if col else pg_exprs[f] for f, col in _OFFENSE_COL_MAP.items()],
+            "",
+        ),
+        _macro_sql(
+            "dk_dst_touchdowns_row(tg) AS dk_dst_touchdowns",
+            (tg_exprs["defensive_tds"], "tg.special_teams_tds"),
+            "",
+        ),
+        _macro_sql(
+            "dk_dst_points_row(tg) AS dk_dst_points",
+            [
+                "tg.points_allowed_excluding_offense",
+                *(f"tg.{col}" if col else tg_exprs[f] for f, col in _DST_COL_MAP.items()),
+            ],
+            "",
+        ),
     )
-    offense_base = _weighted_sum_sql(
-        (
-            (o.passing_yards, pass_yds),
-            (o.passing_tds, _sql_col("", "passing_tds")),
-            (o.passing_interceptions, _sql_col("", "passing_interceptions")),
-            (o.rushing_yards, rush_yds),
-            (o.rushing_tds, _sql_col("", "rushing_tds")),
-            (o.receiving_yards, rec_yds),
-            (o.receiving_tds, _sql_col("", "receiving_tds")),
-            (o.receptions, _sql_col("", "receptions")),
-            (o.fumbles_lost, _sql_col("", "fumbles_lost")),
-            (o.two_point_conversions, _sql_col("", "two_point_conversions")),
-            (o.return_tds, _sql_col("", "return_tds")),
-            (o.offensive_fumble_recovery_tds, _sql_col("", "offensive_fumble_recovery_tds")),
-        )
-    )
-    offense_bonuses = " + ".join(
-        (
-            _yardage_bonus_sql(pass_yds, o.passing_300_yards_bonus),
-            _yardage_bonus_sql(rush_yds, o.rushing_100_yards_bonus),
-            _yardage_bonus_sql(rec_yds, o.receiving_100_yards_bonus),
-        )
-    )
-    offense_body = f"({offense_base[1:-1]} + {offense_bonuses})"
-
-    dst_td_body = f"({_sql_col('', 'defensive_tds')} + {_sql_col('', 'kick_punt_return_tds')})"
-
-    dst_weighted = _weighted_sum_sql(
-        (
-            (d.sacks, _sql_col("", "sacks")),
-            (d.interceptions, _sql_col("", "interceptions")),
-            (d.fumble_recoveries, _sql_col("", "fumble_recoveries")),
-            (d.safeties, _sql_col("", "safeties")),
-            (d.defensive_tds, _sql_col("", "defensive_tds")),
-            (d.blocked_kicks, _sql_col("", "blocked_kicks")),
-            (d.kick_punt_return_tds, _sql_col("", "kick_punt_return_tds")),
-            (d.two_point_returns, _sql_col("", "two_point_returns")),
-        )
-    )
-    dst_body = f"({dst_weighted[1:-1]} + {_points_allowed_case_sql('points_allowed', d)})"
-
-    pg_two_pts = f"({_sql_col('pg.', 'passing_2pt_conversions')} + {_sql_col('pg.', 'rushing_2pt_conversions')} + {_sql_col('pg.', 'receiving_2pt_conversions')})"
-    tg_def_tds = f"({_sql_col('tg.', 'def_tds')} + {_defense_fumble_return_tds_sql('tg.')})"
-    tg_blocks = f"({_sql_col('tg.', 'def_punt_blocks')} + {_sql_col('tg.', 'def_pat_blocks')} + {_sql_col('tg.', 'def_fg_blocks')})"
-
-    statements = (
-        "CREATE OR REPLACE MACRO dk_offense_points(",
-        "    passing_yards,",
-        "    passing_tds,",
-        "    passing_interceptions,",
-        "    rushing_yards,",
-        "    rushing_tds,",
-        "    receiving_yards,",
-        "    receiving_tds,",
-        "    receptions,",
-        "    fumbles_lost,",
-        "    two_point_conversions,",
-        "    return_tds,",
-        "    offensive_fumble_recovery_tds",
-        f") AS {offense_body};",
-        "",
-        "CREATE OR REPLACE MACRO dk_dst_touchdowns(",
-        "    defensive_tds,",
-        "    kick_punt_return_tds",
-        f") AS {dst_td_body};",
-        "",
-        "CREATE OR REPLACE MACRO dk_dst_points(",
-        "    points_allowed,",
-        "    sacks,",
-        "    interceptions,",
-        "    fumble_recoveries,",
-        "    safeties,",
-        "    defensive_tds,",
-        "    blocked_kicks,",
-        "    kick_punt_return_tds,",
-        "    two_point_returns",
-        f") AS {dst_body};",
-        "",
-        "CREATE OR REPLACE MACRO dk_offense_points_row(pg) AS dk_offense_points(",
-        "    pg.passing_yards,",
-        "    pg.passing_tds,",
-        "    pg.passing_interceptions,",
-        "    pg.rushing_yards,",
-        "    pg.rushing_tds,",
-        "    pg.receiving_yards,",
-        "    pg.receiving_tds,",
-        "    pg.receptions,",
-        "    pg.fumbles_lost_total,",
-        f"    {pg_two_pts},",
-        "    pg.special_teams_tds,",
-        "    pg.offensive_fumble_recovery_tds",
-        ");",
-        "",
-        "CREATE OR REPLACE MACRO dk_dst_touchdowns_row(tg) AS dk_dst_touchdowns(",
-        f"    {tg_def_tds},",
-        "    tg.special_teams_tds",
-        ");",
-        "",
-        "CREATE OR REPLACE MACRO dk_dst_points_row(tg) AS dk_dst_points(",
-        "    tg.points_allowed_excluding_offense,",
-        "    tg.team_def_sacks,",
-        "    tg.def_interceptions,",
-        "    tg.fumble_recovery_opp,",
-        "    tg.def_safeties,",
-        f"    {tg_def_tds},",
-        f"    {tg_blocks},",
-        "    tg.special_teams_tds,",
-        "    tg.def_2pt_made",
-        ");",
-        "",
-    )
-    return "\n".join(statements)
+    return "\n\n".join(macros) + "\n"
 
 
 def register_draftkings_macros(

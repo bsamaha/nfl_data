@@ -8,7 +8,7 @@ if [ "$(git symbolic-ref --short -q HEAD)" = "master" ]; then
 fi
 
 # The checks below read the files on disk, so those must be the files being committed.
-if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard -- '*.py')" ]; then
+if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard -- '*.py' '*.md' '*.yml' '*.sql' '*.ps1')" ]; then
     echo "pre-commit: files on disk differ from what is staged; stage them, or stash what is not yours to commit" >&2
     git status --short >&2
     exit 1
