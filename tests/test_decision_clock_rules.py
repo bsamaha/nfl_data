@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import threading
 from compression import zstd
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -27,7 +28,7 @@ from nfl_lake.platform.clock import (
     latest_as_of_sql,
     parse_strict_utc,
 )
-from nfl_lake.platform.sql import open_utc_duckdb
+from nfl_lake.platform.sql import ExecutionBudget, open_utc_duckdb, use_execution_budget
 from nfl_lake.platform.store import LakeStore
 from nfl_lake.silver.dfs import (
     build_silver_dfs_tables,
@@ -35,7 +36,6 @@ from nfl_lake.silver.dfs import (
     compute_2026_room_fee_rake_summary,
 )
 from nfl_lake.silver.markets import build_silver_markets_tables
-from tests.test_silver_dfs import ZERO_COL_STUB_PARQUET_BYTES
 from tests.test_silver_markets import BUF_NE_KICKOFF, bovada_event, bovada_ou, seed_silver_nfl
 
 _HARDCODED_TIMESTAMPTZ_RE = re.compile(r"TIMESTAMPTZ\s+'20\d\d-", re.IGNORECASE)
@@ -49,11 +49,14 @@ _FAIL_OPEN_IS_NULL_RE = re.compile(
     r"start_time_utc|kickoff_utc|slate_start_time_utc|last_update_time_utc)\s*(?:<=|<)",
     re.IGNORECASE,
 )
+_GOVERNED_TS_NAMES = (
+    r"captured_at_utc|recorded_at_utc|as_of_utc|at_slate_lock_source_timestamp_utc|"
+    r"last_update_time_utc|start_time_utc|kickoff_utc|snapshot_utc|"
+    r"injury_report_modified_utc|slate_start_time_utc|projection_as_of_utc"
+)
 _GOVERNED_TS_SQL_RE = re.compile(
-    r"(?:\b(?:captured_at_utc|recorded_at_utc|as_of_utc|at_slate_lock_source_timestamp_utc|"
-    r"last_update_time_utc|start_time_utc)\b\s*(?:<=|>=|<|>)"
-    r"|(?:<=|>=|<|>)\s*\b(?:captured_at_utc|recorded_at_utc|as_of_utc|at_slate_lock_source_timestamp_utc|"
-    r"last_update_time_utc|start_time_utc)\b)"
+    rf"(?:\b(?:{_GOVERNED_TS_NAMES})\b\s*(?:<=|>=|<|>)"
+    rf"|(?:<=|>=|<|>)\s*\b(?:{_GOVERNED_TS_NAMES})\b)"
 )
 _GOVERNED_AST_VARS = frozenset(
     {
@@ -63,6 +66,11 @@ _GOVERNED_AST_VARS = frozenset(
         "at_slate_lock_source_timestamp_utc",
         "last_update_time_utc",
         "start_time_utc",
+        "kickoff_utc",
+        "snapshot_utc",
+        "injury_report_modified_utc",
+        "slate_start_time_utc",
+        "projection_as_of_utc",
         "ca_c",
         "lu_c",
         "ts_col",
@@ -80,29 +88,107 @@ _GOVERNED_QUERY_MODULES = frozenset(
         "gold/projections/builder.py",
     }
 )
-_FAIL_OPEN_SQL_EXEMPTIONS: dict[str, str] = {
-    "platform/clock.py": "Implements explicit allow_null_timestamp=True opt-in predicate.",
-    "silver/markets/checks.py": "Negative publish-time check asserting is_pre_kickoff=true has non-null kickoff < captured.",
+_FAIL_OPEN_SQL_EXEMPTIONS: dict[tuple[str, str], str] = {
+    ("platform/clock.py", "as_of_predicate_sql"): "Implements explicit allow_null_timestamp=True opt-in predicate.",
+    (
+        "silver/markets/checks.py",
+        "build_silver_markets_checks",
+    ): "Negative publish-time check asserting is_pre_kickoff=true has non-null kickoff < captured.",
 }
-_GOVERNED_TS_SQL_EXEMPTIONS: dict[str, str] = {
-    "platform/clock.py": "Authoritative DecisionClock SQL predicate builder.",
-    "silver/markets/checks.py": "Negative publish-time check detecting post-kickoff rows marked is_pre_kickoff=true.",
-    "silver/dfs/checks.py": "Negative publish-time check detecting at_slate_lock_source_timestamp_utc > slate_start_time_utc.",
+_GOVERNED_TS_SQL_EXEMPTIONS: dict[tuple[str, str], str] = {
+    ("platform/clock.py", "PerGameKickoffCutoff"): "Public docstring illustrating timestamp < kickoff_utc.",
+    ("platform/clock.py", "as_of_predicate_sql"): "Authoritative DecisionClock SQL predicate builder.",
+    (
+        "silver/markets/checks.py",
+        "build_silver_markets_checks",
+    ): "Negative publish-time check detecting post-kickoff rows marked is_pre_kickoff=true.",
+    (
+        "silver/dfs/checks.py",
+        "<module>",
+    ): "Negative publish-time checks detecting at_slate_lock_source_timestamp_utc > slate_start_time_utc and lock diffs.",
+    (
+        "gold/market_signals/builder.py",
+        "build_market_signals_checks",
+    ): "Negative publish-time check detecting latest_captured_at_utc >= kickoff_utc.",
+    (
+        "gold/projections/builder.py",
+        "build_projection_validation_checks",
+    ): "Negative publish-time check detecting projection_as_of_utc >= kickoff_utc.",
+    (
+        "gold/features/builder.py",
+        "_build_team_game_features_table",
+    ): "Historical ASOF rolling join comparing prior game kickoff_utc < sched.kickoff_utc.",
+    (
+        "gold/features/builder.py",
+        "_build_player_game_features_table",
+    ): "Historical ASOF rolling join comparing prior game kickoff_utc < c.kickoff_utc.",
+    (
+        "gold/features/builder.py",
+        "_average_of_the_last_16_games_sql",
+    ): "Feature validation check comparing prior played game kickoff_utc < feature_row.kickoff_utc.",
+    (
+        "gold/features/builder.py",
+        "_projected_quarterbacks_last_games_sql",
+    ): "Feature validation check comparing prior played QB game kickoff_utc < feature_row.kickoff_utc.",
+    (
+        "gold/features/builder.py",
+        "_game_columns_emptied_before",
+    ): "Before-kickoff rebuild test slice helper filtering kickoff_utc >= first_kickoff.",
+    (
+        "gold/features/builder.py",
+        "_write_core_as_it_stood_before",
+    ): "Before-kickoff rebuild test slice helper filtering kickoff_utc < first_kickoff.",
+    (
+        "gold/features/builder.py",
+        "_differences_from_rebuilds_sql",
+    ): "Before-kickoff rebuild diff helper filtering kickoff_utc < first_kickoff.",
+    (
+        "silver/nfl/core.py",
+        "_build_game_depth_chart_table",
+    ): "As-of snapshot join requiring snapshot_utc < kickoff_utc.",
+    (
+        "silver/nfl/checks.py",
+        "build_silver_nfl_view_checks",
+    ): "Anchor check anchor_5_depth_chart_asof verifying snapshot_utc < kickoff_utc.",
 }
 
 
-def _collect_string_constants(tree: ast.AST) -> list[tuple[int, str]]:
-    found: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            found.append((node.lineno, node.value))
-        elif isinstance(node, ast.JoinedStr):
-            parts = [
-                part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "{expr}"
-                for part in node.values
-            ]
-            found.append((node.lineno, "".join(parts)))
-    return found
+def _iter_scoped_nodes(node: ast.AST, scope: str = "<module>") -> list[tuple[str, ast.AST]]:
+    collected: list[tuple[str, ast.AST]] = [(scope, node)]
+    if isinstance(node, ast.JoinedStr):
+        for part in node.values:
+            if isinstance(part, ast.FormattedValue):
+                collected.extend(_iter_scoped_nodes(part.value, scope))
+        return collected
+    next_scope = (
+        node.name
+        if scope == "<module>" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        else scope
+    )
+    for child in ast.iter_child_nodes(node):
+        collected.extend(_iter_scoped_nodes(child, next_scope))
+    return collected
+
+
+def _is_hardcoded_year_datetime_call(node: ast.Call) -> bool:
+    func = node.func
+    is_datetime = (isinstance(func, ast.Name) and func.id == "datetime") or (
+        isinstance(func, ast.Attribute) and func.attr == "datetime"
+    )
+    if not is_datetime:
+        return False
+    year_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "year"), None)
+    return isinstance(year_arg, ast.Constant) and isinstance(year_arg.value, int) and 2020 <= year_arg.value <= 2029
+
+
+def _is_fail_open_fill_null_true(node: ast.Call) -> bool:
+    if not (isinstance(node.func, ast.Attribute) and node.func.attr == "fill_null"):
+        return False
+    if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value is True:
+        return True
+    return any(
+        kw.arg == "value" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in node.keywords
+    )
 
 
 def _contains_is_null_bitor(node: ast.BinOp) -> bool:
@@ -139,20 +225,38 @@ def find_decision_clock_violations(source: str, rel_path: str) -> list[tuple[int
     tree = ast.parse(source)
     findings: list[tuple[int, str]] = []
 
-    for lineno, text in _collect_string_constants(tree):
-        if _HARDCODED_TIMESTAMPTZ_RE.search(text):
-            findings.append((lineno, "hardcoded_timestamptz"))
-        if rel_path not in _FAIL_OPEN_SQL_EXEMPTIONS and (
-            _FAIL_OPEN_COALESCE_RE.search(text) or _FAIL_OPEN_IS_NULL_RE.search(text)
-        ):
-            findings.append((lineno, "fail_open_sql"))
-        if rel_path not in _GOVERNED_TS_SQL_EXEMPTIONS and _GOVERNED_TS_SQL_RE.search(text):
-            findings.append((lineno, "ungoverned_timestamp_sql"))
+    for scope, node in _iter_scoped_nodes(tree):
+        text: str | None = None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+        elif isinstance(node, ast.JoinedStr):
+            parts = [
+                part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "{expr}"
+                for part in node.values
+            ]
+            text = "".join(parts)
 
-    if rel_path != "platform/clock.py":
-        for node in ast.walk(tree):
+        if text is not None:
+            if _HARDCODED_TIMESTAMPTZ_RE.search(text):
+                findings.append((node.lineno, "hardcoded_timestamptz"))
+            if (rel_path, scope) not in _FAIL_OPEN_SQL_EXEMPTIONS and (
+                _FAIL_OPEN_COALESCE_RE.search(text) or _FAIL_OPEN_IS_NULL_RE.search(text)
+            ):
+                findings.append((node.lineno, "fail_open_sql"))
+            if (rel_path, scope) not in _GOVERNED_TS_SQL_EXEMPTIONS and _GOVERNED_TS_SQL_RE.search(text):
+                findings.append((node.lineno, "ungoverned_timestamp_sql"))
+
+        if rel_path != "platform/clock.py":
             if isinstance(node, ast.BinOp) and _contains_is_null_bitor(node):
                 findings.append((node.lineno, "fail_open_polars_or"))
+            if isinstance(node, ast.Call) and _is_fail_open_fill_null_true(node):
+                findings.append((node.lineno, "fail_open_fill_null_true"))
+            if (
+                rel_path in _GOVERNED_QUERY_MODULES
+                and isinstance(node, ast.Call)
+                and _is_hardcoded_year_datetime_call(node)
+            ):
+                findings.append((node.lineno, "hardcoded_datetime_cutoff"))
             if (
                 rel_path in _GOVERNED_QUERY_MODULES
                 and isinstance(node, ast.Compare)
@@ -514,7 +618,103 @@ def test_silver_dfs_naive_timestamps_null_recomputed_and_classifications(tmp_pat
         ],
         orient="row",
     ).write_parquet(stat / "nfl/game_lines/season=2026.parquet")
-    (stat / "nfl/game_player_props/season=2026.parquet").write_bytes(ZERO_COL_STUB_PARQUET_BYTES)
+    pl.DataFrame(
+        [
+            (
+                1,
+                2026,
+                5001,
+                101,
+                6,
+                "passing_yds",
+                "player_pass_yds",
+                "over_under",
+                255.5,
+                -110,
+                -110,
+                None,
+                5,
+                True,
+                "2026-09-10T12:00:00Z",
+            ),
+            (
+                2,
+                2026,
+                5001,
+                101,
+                6,
+                "passing_yds",
+                "player_pass_yds",
+                "over_under",
+                260.5,
+                -110,
+                -110,
+                None,
+                5,
+                False,
+                "2026-09-13T16:30:00Z",
+            ),
+            (
+                3,
+                2026,
+                5001,
+                101,
+                6,
+                "passing_yds",
+                "player_pass_yds",
+                "over_under",
+                265.5,
+                -110,
+                -110,
+                None,
+                5,
+                True,
+                "2026-09-13T17:00:00Z",
+            ),
+            (
+                4,
+                2026,
+                5001,
+                101,
+                6,
+                "passing_yds",
+                "player_pass_yds",
+                "over_under",
+                270.5,
+                -110,
+                -110,
+                None,
+                5,
+                False,
+                None,
+            ),
+        ],
+        schema=[
+            "id",
+            "season_id",
+            "game_id",
+            "player_id",
+            "operator_id",
+            "category",
+            "market_key",
+            "outcome_type",
+            "line",
+            "over_odds",
+            "under_odds",
+            "yes_odds",
+            "book_count",
+            "is_opening",
+            "captured_at",
+        ],
+        schema_overrides={
+            "line": pl.Float64,
+            "over_odds": pl.Int64,
+            "under_odds": pl.Int64,
+            "yes_odds": pl.Int64,
+            "captured_at": pl.String,
+        },
+        orient="row",
+    ).write_parquet(stat / "nfl/game_player_props/season=2026.parquet")
     pl.DataFrame(
         [
             (20, 5001, None, 70, 5.0, 8.0, 0.0, 0.1, False, "Open", "CLEAR", "2026-09-13T16:00:00+00:00"),
@@ -550,6 +750,10 @@ def test_silver_dfs_naive_timestamps_null_recomputed_and_classifications(tmp_pat
     weather = pl.read_parquet(lake.silver_dfs_dir / "dfs_weather.parquet").sort("weather_id")
     assert weather["reading_kind"].to_list() == ["unknown", "at_kickoff"]
 
+    props = pl.read_parquet(lake.silver_dfs_dir / "dfs_props_consensus.parquet").sort("prop_id")
+    assert props["line_kind"].to_list() == ["opening", "pregame", "post_kickoff", "unknown"]
+    assert props["captured_at_utc"].to_list()[3] is None
+
 
 def test_rake_analysis_accepts_explicit_decision_clock() -> None:
     con = open_utc_duckdb()
@@ -574,16 +778,30 @@ def test_rake_analysis_accepts_explicit_decision_clock() -> None:
         early = compute_2026_fill_and_rake_summary(
             con, clock=SlateLockCutoff(datetime(2026, 10, 1, 0, 0, tzinfo=UTC), enforce_per_game_kickoff=False)
         )
+        exact_inclusive = compute_2026_fill_and_rake_summary(
+            con,
+            clock=SlateLockCutoff(datetime(2026, 9, 13, 17, 0, tzinfo=UTC), enforce_per_game_kickoff=False),
+            inclusive=True,
+        )
+        exact_exclusive = compute_2026_fill_and_rake_summary(
+            con,
+            clock=SlateLockCutoff(datetime(2026, 9, 13, 17, 0, tzinfo=UTC), enforce_per_game_kickoff=False),
+            inclusive=False,
+        )
         late = compute_2026_room_fee_rake_summary(
             con, clock=SlateLockCutoff(datetime(2026, 12, 7, 0, 0, tzinfo=UTC), enforce_per_game_kickoff=False)
         )
         wk = compute_2026_fill_and_rake_summary(con, clock=CompletedWeekCutoff(max_season=2026, max_week=10))
+        strict_now = compute_2026_fill_and_rake_summary(con, clock=PerGameKickoffCutoff(strict=True))
     finally:
         con.close()
 
     assert early["contest_count"].to_list() == [1]
+    assert exact_inclusive["contest_count"].to_list() == [1]
+    assert exact_exclusive["contest_count"].to_list() == []
     assert late["contest_count"].to_list() == [2]
     assert wk["contest_count"].to_list() == [1]
+    assert strict_now["contest_count"].to_list() == [1, 1]
 
 
 def test_features_rebuild_cuts_dfs_game_line_at_first_kickoff(league_build, tmp_path: Path) -> None:
@@ -741,7 +959,10 @@ def test_decision_clock_ast_rule_catches_synthetic_violations() -> None:
     assert find_decision_clock_violations(bad_tz, "silver/dfs/probe.py") == [(1, "hardcoded_timestamptz")]
 
     bad_coalesce = 'SQL = "SELECT * FROM t WHERE COALESCE(injury_report_modified_utc <= $cu, TRUE)"'
-    assert find_decision_clock_violations(bad_coalesce, "silver/markets/probe.py") == [(1, "fail_open_sql")]
+    assert find_decision_clock_violations(bad_coalesce, "silver/markets/probe.py") == [
+        (1, "fail_open_sql"),
+        (1, "ungoverned_timestamp_sql"),
+    ]
 
     bad_is_null = 'SQL = "SELECT * FROM t WHERE captured_at_utc IS NULL OR captured_at_utc <= kickoff_utc"'
     assert find_decision_clock_violations(bad_is_null, "silver/markets/probe.py") == [
@@ -757,3 +978,73 @@ def test_decision_clock_ast_rule_catches_synthetic_violations() -> None:
         (1, "missing_clock_import"),
         (2, "ungoverned_timestamp_compare"),
     ]
+
+    bad_datetime = "from nfl_lake.platform.clock import SlateLockCutoff\nCUTOFF = SlateLockCutoff(datetime(2026, 12, 4, 0, 0, tzinfo=UTC))\n"
+    assert find_decision_clock_violations(bad_datetime, "silver/dfs/rake_analysis.py") == [
+        (2, "hardcoded_datetime_cutoff")
+    ]
+
+    bad_fill_null = 'EXPR = pl.col("known_at_main_lock").fill_null(True)\n'
+    assert find_decision_clock_violations(bad_fill_null, "silver/dfs/probe.py") == [(1, "fail_open_fill_null_true")]
+
+    bad_kickoff_sql = 'SQL = "SELECT * FROM t WHERE snapshot_utc < kickoff_utc"\n'
+    assert find_decision_clock_violations(bad_kickoff_sql, "gold/projections/probe.py") == [
+        (1, "ungoverned_timestamp_sql")
+    ]
+
+    second_query_in_checks = (
+        "def build_silver_markets_checks():\n"
+        '    return "WHERE is_pre_kickoff = true AND (kickoff_utc IS NULL OR captured_at_utc >= kickoff_utc)"\n'
+        "def extra_unfiltered_query():\n"
+        '    return "SELECT * FROM silver_markets.market_quote WHERE captured_at_utc <= kickoff_utc"\n'
+    )
+    assert find_decision_clock_violations(second_query_in_checks, "silver/markets/checks.py") == [
+        (4, "ungoverned_timestamp_sql")
+    ]
+
+    second_query_in_dfs_checks = (
+        '_SQL_CHECKS = ("WHERE at_slate_lock_source_timestamp_utc > slate_start_time_utc",)\n'
+        "def extra_dfs_query():\n"
+        '    return "SELECT * FROM silver_dfs.dfs_vendor_projection WHERE slate_start_time_utc <= kickoff_utc"\n'
+    )
+    assert find_decision_clock_violations(second_query_in_dfs_checks, "silver/dfs/checks.py") == [
+        (3, "ungoverned_timestamp_sql")
+    ]
+
+
+def test_projections_nested_execution_budget_caps_live_worker_threads(league_build, tmp_path: Path) -> None:
+    lake_two = league_build.copy_to(tmp_path / "lake_two").lake
+    lake_one = league_build.copy_to(tmp_path / "lake_one").lake
+
+    stop_event = threading.Event()
+    peak_pool_threads = 0
+
+    def _sample_threads() -> None:
+        nonlocal peak_pool_threads
+        while not stop_event.is_set():
+            live_pool = sum(1 for t in threading.enumerate() if t.name.startswith("ThreadPoolExecutor-"))
+            peak_pool_threads = max(peak_pool_threads, live_pool)
+            stop_event.wait(0.0005)
+
+    sampler = threading.Thread(target=_sample_threads, daemon=True)
+    sampler.start()
+    try:
+        with use_execution_budget(ExecutionBudget(max_threads=2), inherit=False):
+            summary_two = build_projection_tables(lake_two)
+    finally:
+        stop_event.set()
+        sampler.join(timeout=2.0)
+
+    assert summary_two.published
+    assert peak_pool_threads <= 2
+
+    with use_execution_budget(ExecutionBudget(max_threads=1), inherit=False):
+        summary_one = build_projection_tables(lake_one)
+    assert summary_one.published
+    proj_two = pl.read_parquet(lake_two.gold_projections_dir / "player_game_projections.parquet").drop(
+        "projection_as_of_utc"
+    )
+    proj_one = pl.read_parquet(lake_one.gold_projections_dir / "player_game_projections.parquet").drop(
+        "projection_as_of_utc"
+    )
+    assert proj_two.equals(proj_one)

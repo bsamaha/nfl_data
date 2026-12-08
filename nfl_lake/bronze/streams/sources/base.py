@@ -21,6 +21,7 @@ from nfl_lake.bronze.streams.drift import (
 )
 from nfl_lake.bronze.streams.spool import CompletenessStatus, EndpointStateRecord, StreamSpool
 from nfl_lake.bronze.streams.transport import DlqWriteRecord, HttpTransport, TransportError, truncate_utf8_snippet
+from nfl_lake.platform.sql import resolve_max_threads
 from nfl_lake.platform.store import LakeStore
 
 
@@ -583,7 +584,7 @@ def run_workers[T, R](
 ) -> list[R]:
     """Execute `worker` across `items` concurrently when live pooling is enabled, else sequentially."""
     if max_workers > 1 and len(items) > 1:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as executor:
+        with ThreadPoolExecutor(max_workers=resolve_max_threads(min(max_workers, len(items)))) as executor:
             return list(executor.map(worker, items))
     outputs: list[R] = []
     for item in items:

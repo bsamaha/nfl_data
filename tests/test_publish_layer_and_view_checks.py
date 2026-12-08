@@ -381,6 +381,38 @@ def test_publish_layer_two_step_rollback_and_warnings(tmp_path: Path) -> None:
     assert (backup_dir / "data.txt").read_text(encoding="utf-8") == "old"
     shutil.rmtree(backup_dir)
 
+    pub_swap = tmp_path / "pub_swap"
+    stg_swap = tmp_path / "stg_swap"
+    bak_swap = tmp_path / "_bak_swap"
+    pub_swap.mkdir()
+    (pub_swap / "data.txt").write_text("old", encoding="utf-8")
+    stg_swap.mkdir()
+    (stg_swap / "data.txt").write_text("new", encoding="utf-8")
+    swap_rollback_calls: list[tuple[Path, Path]] = []
+
+    def fail_swap_and_rollback(src: Path, dst: Path) -> None:
+        swap_rollback_calls.append((src, dst))
+        if len(swap_rollback_calls) in (2, 3):
+            raise OSError(13, "locked")
+        replace_with_retry(src, dst)
+
+    with pytest.raises(_DummyBuildError):
+        publish_layer(
+            staged_dir=stg_swap,
+            published_dir=pub_swap,
+            backup_dir=bak_swap,
+            save_state=mark_state,
+            save_quality_report=lambda: None,
+            build_error_type=_DummyBuildError,
+            layer_name="test/layer",
+            state_filename="test_state.json",
+            replace_fn=fail_swap_and_rollback,
+        )
+    assert not state_called
+    assert bak_swap.exists()
+    assert (bak_swap / "data.txt").read_text(encoding="utf-8") == "old"
+    shutil.rmtree(bak_swap)
+
     staged_ok = tmp_path / "staged_ok"
     staged_ok.mkdir()
     (staged_ok / "data.txt").write_text("committed", encoding="utf-8")
@@ -411,6 +443,110 @@ def test_publish_layer_two_step_rollback_and_warnings(tmp_path: Path) -> None:
     assert post_runs == 1
     assert (published_dir / "data.txt").read_text(encoding="utf-8") == "committed"
     assert not backup_dir.exists()
+
+    staged_post_fail = tmp_path / "staged_post_fail"
+    staged_post_fail.mkdir()
+    (staged_post_fail / "data.txt").write_text("committed-despite-post-error", encoding="utf-8")
+    state_committed = False
+
+    def commit_state() -> None:
+        nonlocal state_committed
+        state_committed = True
+
+    def fail_post() -> None:
+        raise OSError(13, "sidecar write failed")
+
+    post_fail_result = publish_layer(
+        staged_dir=staged_post_fail,
+        published_dir=published_dir,
+        backup_dir=backup_dir,
+        save_state=commit_state,
+        save_quality_report=lambda: None,
+        build_error_type=_DummyBuildError,
+        layer_name="test/layer",
+        state_filename="test_state.json",
+        post_publish=fail_post,
+    )
+    assert post_fail_result.published is True
+    assert post_fail_result.backup_cleanup_warning is None
+    assert state_committed
+    assert (published_dir / "data.txt").read_text(encoding="utf-8") == "committed-despite-post-error"
+    assert not backup_dir.exists()
+
+
+def test_publish_layer_post_publish_oserror_allows_snapshot(tmp_path: Path) -> None:
+    lake = LakeStore(tmp_path / "snap_post_fail")
+    populate_valid_clean_lake(lake)
+    assert build_silver_nfl_tables(lake).published
+    core_state = lake.load_core_state()
+    assert core_state is not None
+    ingest_manifest = {}
+    for rel_path, sha in core_state.clean_inputs.items():
+        parts = Path(rel_path).parts
+        dataset, filename = parts[-2], parts[-1]
+        ingest_manifest[f"{dataset}/{filename}"] = {
+            "dataset": dataset,
+            "filename": filename,
+            "season": None,
+            "clean_rows": 1,
+            "raw_rows": 1,
+            "set_aside_rows": 0,
+            "deduped_rows": 0,
+            "columns": [],
+            "contract": {},
+            "clean_sha256": sha,
+            "set_aside_sha256": None,
+            "raw_sha256": sha,
+            "raw_size": 1,
+            "raw_path": None,
+            "upstream_updated_at": "2026-01-01T00:00:00Z",
+            "upstream_built_at": "2026-01-01T00:00:00Z",
+            "published_at": "2026-01-01T00:00:00Z",
+            "run_id": "test_run",
+        }
+    lake.save_ingest_manifest(ingest_manifest)
+
+    lake.silver_markets_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"id": [1]}).write_parquet(lake.silver_markets_dir / "market_event.parquet")
+
+    staged = tmp_path / "staged_markets"
+    staged.mkdir()
+    new_pq = staged / "market_event.parquet"
+    pl.DataFrame({"id": [2]}).write_parquet(new_pq)
+    state = MarketsSilverState(
+        run_id="mkt_post_err",
+        built_at="2026-12-08T00:00:00Z",
+        bronze_market_inputs={},
+        silver_nfl_inputs={},
+        tables={
+            "market_event": {
+                "rows": 1,
+                "files": {"silver/markets/market_event.parquet": compute_file_sha256(new_pq)},
+            }
+        },
+        code_sha256="0" * 64,
+    )
+
+    def fail_post() -> None:
+        raise OSError(13, "sidecar write failed")
+
+    res = publish_layer(
+        staged_dir=staged,
+        published_dir=lake.silver_markets_dir,
+        backup_dir=lake.silver_markets_backup_dir,
+        save_state=lambda: lake.save_markets_silver_state(state),
+        save_quality_report=lambda: None,
+        build_error_type=SilverMarketsBuildFailed,
+        layer_name="silver/markets",
+        state_filename="markets_silver_state.json",
+        post_publish=fail_post,
+    )
+    assert res.published is True
+    assert not lake.silver_markets_backup_dir.exists()
+    loaded = lake.load_markets_silver_state()
+    assert loaded is not None and loaded.run_id == "mkt_post_err"
+    snap = create_snapshot(lake, name="snap_after_post_err")
+    assert snap.snapshot_id == "snap_after_post_err"
 
 
 def test_silver_nfl_rollback_and_dry_run_preserves_backup(tmp_path: Path) -> None:

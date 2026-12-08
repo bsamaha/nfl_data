@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -364,6 +364,7 @@ _LAYER_SPEC = checks.MarketLayerSpec(
     checks_fn=build_market_signals_checks,
     error_type=MarketSignalsBuildFailed,
     summary_type=MarketSignalsBuildSummary,
+    recovery_restores_fn=store.recovery_restores_recorded_market_signals,
 )
 
 
@@ -374,20 +375,24 @@ def _collect_silver_markets_inputs(lake: store.LakeStore) -> dict[str, str]:
 def build_market_signals_tables(lake: store.LakeStore, *, dry_run: bool = False) -> MarketSignalsBuildSummary:
     """Build, validate, diff, and atomically publish `data/gold/market_signals/`."""
 
-    def _build() -> tuple[dict[str, pl.DataFrame], Any]:
+    def _build() -> tuple[dict[str, pl.DataFrame], Callable[..., Any], Callable[[str], None] | None]:
         if not (silver_inputs := _collect_silver_markets_inputs(lake)):
             raise MarketSignalsBuildFailed(
                 "silver/markets/ has no published market tables; run `silver build markets` first"
             )
         frames = {"market_slate_signals": _build_signals_frame(lake)}
-        return frames, lambda run_id, built_at, tables: store.MarketSignalsState(
-            run_id=run_id,
-            built_at=built_at,
-            markets_silver_run_id=(s.run_id if (s := lake.load_markets_silver_state()) is not None else ""),
-            markets_silver_inputs=silver_inputs,
-            tables=tables,
-            code_sha256=store.hash_gold_market_signals_code(),
-        )
+
+        def _make_state(run_id: str, built_at: str, tables: dict[str, Any]) -> store.MarketSignalsState:
+            return store.MarketSignalsState(
+                run_id=run_id,
+                built_at=built_at,
+                markets_silver_run_id=(s.run_id if (s := lake.load_markets_silver_state()) is not None else ""),
+                markets_silver_inputs=silver_inputs,
+                tables=tables,
+                code_sha256=store.hash_gold_market_signals_code(),
+            )
+
+        return frames, _make_state, None
 
     return checks.publish_market_layer(lake, _LAYER_SPEC, _build, dry_run=dry_run)
 

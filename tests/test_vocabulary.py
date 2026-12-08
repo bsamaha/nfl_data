@@ -592,14 +592,18 @@ def test_cli_and_lake_audit_on_core_tables(tmp_path: Path, capsys: pytest.Captur
 def test_unit_suffix_rules_and_package_prefix_threading(tmp_path: Path):
     vocab = load_vocabulary(DEFAULT_VOCABULARY_PATH)
     assert vocab.unit_suffix_rules.fraction_suffixes == ("_probability", "_share", "_rate")
-    assert vocab.unit_suffix_rules.display_percent_suffixes == ("_pct", "_pp", "_percentile")
+    assert vocab.unit_suffix_rules.display_percent_suffixes == ("_pct",)
+    assert vocab.unit_suffix_rules.reporting_percent_suffixes == ("_pp", "_percentile")
     assert vocab.unit_suffix_rules.currency_suffixes == ("_usd",)
+    assert "silver.player_game.ngs_rush_pct_over_expected" not in vocab.unit_suffix_rules.exempt_fields
     assert "silver_dfs" in vocab.contexts and vocab.contexts["silver_dfs"].pass_through_tables == ()
+    assert vocab.contexts["silver_dfs"].strict_column_audit is True
 
     base = yaml.safe_load(DEFAULT_VOCABULARY_PATH.read_text(encoding="utf-8"))
     for bad_rules in (
         {"fraction_suffixes": ["probability"]},
         {"fraction_suffixes": ["_pct"], "display_percent_suffixes": ["_pct"]},
+        {"display_percent_suffixes": ["_pp"], "reporting_percent_suffixes": ["_pp"]},
         {"allowed_percent_schemas": ["unknown_schema"]},
     ):
         with pytest.raises(ValidationError):
@@ -608,6 +612,9 @@ def test_unit_suffix_rules_and_package_prefix_threading(tmp_path: Path):
     bad_schemas = {
         ("gold", "player_game_features"): {
             "win_pct_l8": "DOUBLE",
+            "delta_pp": "DOUBLE",
+            "rank_percentile": "DOUBLE",
+            "bad_pp": "INTEGER",
             "rush_prob": "DOUBLE",
             "entry_fee_usd": "INTEGER",
         },
@@ -619,6 +626,10 @@ def test_unit_suffix_rules_and_package_prefix_threading(tmp_path: Path):
         ("silver", "dfs_salary"): {
             "salary": "DOUBLE",
         },
+        ("silver", "dfs_slate"): {
+            "draft_group_id": "VARCHAR",
+            "opp_team": "VARCHAR",
+        },
         ("draftkings_contest", "contest_summary"): {
             "realized_ownership_pct": "DOUBLE",
             "realized_payout_usd": "DOUBLE",
@@ -629,12 +640,23 @@ def test_unit_suffix_rules_and_package_prefix_threading(tmp_path: Path):
     unit_keys = {f.key for f in schema_report.unexpected if f.category == "unit_suffix_violations"}
     assert unit_keys == {
         "gold.player_game_features.win_pct_l8",
+        "gold.player_game_features.bad_pp",
         "gold.player_game_features.rush_prob",
         "gold.player_game_features.entry_fee_usd",
         "silver.dfs_weather.precipitation_prob",
         "silver.dfs_weather.ownership_pct",
         "silver.dfs_salary.salary",
     }
+    abbrev_unexpected = {f.key for f in schema_report.unexpected if f.category == "abbreviation_drift"}
+    assert abbrev_unexpected == {
+        "silver.dfs_slate.opp_team",
+        "silver.dfs_weather.precipitation_prob",
+        "gold.player_game_features.rush_prob",
+    }
+    assert any(
+        f.category == "abbreviation_drift" and f.key == "silver.dfs_slate.draft_group_id"
+        for f in schema_report.baseline
+    )
 
     pkg_dir = tmp_path / "sibling_pkg"
     pkg_dir.mkdir()
@@ -646,6 +668,8 @@ def test_unit_suffix_rules_and_package_prefix_threading(tmp_path: Path):
         "from sibling_pkg.base_models import BaseConfig\n"
         "class SimInput(BaseConfig):\n"
         "    max_drawdown_pct: float\n"
+        "    delta_pp: float\n"
+        "    finish_percentile: float\n"
         "    rush_tfl_prob: float\n"
         "    win_probability: float\n",
         encoding="utf-8",

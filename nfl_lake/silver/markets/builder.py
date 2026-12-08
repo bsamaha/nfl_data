@@ -5,7 +5,7 @@ from __future__ import annotations
 import gc
 import json
 from collections import Counter, OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from compression import zstd
 from dataclasses import dataclass
 from datetime import datetime
@@ -96,6 +96,7 @@ _LAYER_SPEC = checks.MarketLayerSpec(
     checks_fn=checks.build_silver_markets_checks,
     error_type=SilverMarketsBuildFailed,
     summary_type=SilverMarketsBuildSummary,
+    recovery_restores_fn=store.recovery_restores_recorded_markets_silver,
 )
 
 
@@ -534,7 +535,7 @@ def _merge_incremental_frames(
 def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False) -> SilverMarketsBuildSummary:
     """Build, validate, diff, and atomically publish `data/silver/markets/` tables."""
 
-    def _build() -> tuple[dict[str, pl.DataFrame], Any]:
+    def _build() -> tuple[dict[str, pl.DataFrame], Callable[..., Any], Callable[[str], None] | None]:
         bronze_inputs, silver_nfl_inputs = _collect_bronze_market_inputs(lake), _collect_silver_nfl_inputs(lake)
         if (baseline := _try_load_incremental_baseline(lake, bronze_inputs, silver_nfl_inputs)) is not None:
             existing_frames, poly_token_index, new_obs = baseline

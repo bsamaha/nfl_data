@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections import defaultdict
 from compression import zstd
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,10 @@ from conftest import spool_observation
 
 from nfl_lake.bronze.streams.compact import compact_market_spool
 from nfl_lake.bronze.streams.spool import StreamSpool
+from nfl_lake.gold.market_signals import (
+    build_market_signals_tables,
+    find_market_signals_damage,
+)
 from nfl_lake.platform import store
 from nfl_lake.platform.query import connect_lake
 from nfl_lake.silver import markets
@@ -798,6 +803,49 @@ def test_silver_markets_detects_untracked_parquet_and_row_count_tampering(tmp_pa
         extra.unlink()
         if extra.parent != lake.silver_markets_dir:
             extra.parent.rmdir()
+
+
+def test_market_layers_handle_corrupt_state_json_and_after_recovery(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake)
+    spool = StreamSpool(lake)
+    t_pre = datetime(2026, 12, 3, 20, 0, tzinfo=UTC)
+    spool_observation(spool, "c1", "bovada", "coupon", _sample_bovada_payload(), t_pre, items=2)
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_pre + timedelta(minutes=30))
+    assert markets.build_silver_markets_tables(lake).published
+    assert build_market_signals_tables(lake).published
+
+    shutil.copytree(lake.silver_markets_dir, lake.silver_markets_backup_dir)
+    q_path = lake.silver_markets_dir / "market_quote.parquet"
+    q_orig = q_path.read_bytes()
+    q_path.unlink()
+    assert markets.find_silver_markets_damage(lake) is not None
+    assert markets.find_silver_markets_damage(lake, after_recovery=True) is None
+    assert store.recover_interrupted_markets_silver_publish(lake) is not None
+    assert q_path.read_bytes() == q_orig
+    assert markets.find_silver_markets_damage(lake) is None
+
+    shutil.copytree(lake.gold_market_signals_dir, lake.gold_market_signals_backup_dir)
+    sig_path = lake.gold_market_signals_dir / "market_slate_signals.parquet"
+    sig_orig = sig_path.read_bytes()
+    sig_path.unlink()
+    assert find_market_signals_damage(lake) is not None
+    assert find_market_signals_damage(lake, after_recovery=True) is None
+    assert store.recover_interrupted_market_signals_publish(lake) is not None
+    assert sig_path.read_bytes() == sig_orig
+    assert find_market_signals_damage(lake) is None
+
+    mkt_state_path = lake.manifest_dir / "markets_silver_state.json"
+    mkt_state_orig = mkt_state_path.read_bytes()
+    mkt_state_path.write_text("{broken", encoding="utf-8")
+    assert markets.find_silver_markets_damage(lake) is not None
+    mkt_state_path.write_bytes(mkt_state_orig)
+
+    sig_state_path = lake.manifest_dir / "market_signals_state.json"
+    sig_state_orig = sig_state_path.read_bytes()
+    sig_state_path.write_text("{broken", encoding="utf-8")
+    assert find_market_signals_damage(lake) is not None
+    sig_state_path.write_bytes(sig_state_orig)
 
     assert markets.find_silver_markets_damage(lake) is None
     assert markets.verify_silver_markets_tables(lake, deep=False) == (len(markets.SILVER_MARKET_TABLE_NAMES), [])

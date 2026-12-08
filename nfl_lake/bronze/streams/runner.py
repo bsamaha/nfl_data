@@ -39,6 +39,7 @@ from nfl_lake.bronze.streams.sources.kalshi import KalshiSource
 from nfl_lake.bronze.streams.sources.polymarket import PolymarketSource
 from nfl_lake.bronze.streams.spool import CompletenessStatus, JobWatermarkRecord, StreamSpool
 from nfl_lake.bronze.streams.transport import CircuitBreakerState, HttpTransport, TransportError
+from nfl_lake.platform.sql import resolve_max_threads
 from nfl_lake.platform.store import LakeLocked, LakeStore, utc_now
 
 _DT_DIR_PATTERN = re.compile(r"^dt=(\d{4}-\d{2}-\d{2})$")
@@ -225,7 +226,7 @@ def _dispatch_sources[T](
     parallel: bool,
 ) -> tuple[T, ...]:
     if parallel and len(target_sources) > 1:
-        with ThreadPoolExecutor(max_workers=len(target_sources)) as executor:
+        with ThreadPoolExecutor(max_workers=resolve_max_threads(len(target_sources))) as executor:
             return tuple(executor.map(worker, target_sources))
     return tuple(worker(source_name) for source_name in target_sources)
 

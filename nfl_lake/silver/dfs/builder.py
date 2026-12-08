@@ -642,10 +642,20 @@ def _build_core_tables(
     out["dfs_pregame_roster"] = _fin("dfs_pregame_roster", ros)
 
     if not (pr := rd("dfs_props_consensus")).is_empty():
-        pr = _lj(pr.with_columns(c("is_opening").fill_null(False)), gsel("canon_gid"), "stat_api_game_id", "stat_gid")
+        pr = pr.with_columns(c("is_opening").fill_null(False), _utc(c("captured_at")).alias("captured_at_utc"))
+        pr = _lj(pr, gsel("canon_gid", "g_kickoff_utc"), "stat_api_game_id", "stat_gid")
         pr = _lj(pr, pid_df, "stat_api_player_id").rename({"_gsis_pid": "gsis_id"})
-        lk_p = pl.when("is_opening").then(pl.lit("opening")).otherwise(pl.lit("closing")).alias("line_kind")
-        pr = pr.with_columns(_gid("stat_api_game_id"), lk_p, _utc(c("captured_at")).alias("captured_at_utc"))
+        ca_c, gk_c = c("captured_at_utc"), c("g_kickoff_utc")
+        pre = as_of_polars_expr(PerGameKickoffCutoff(), timestamp_col="captured_at_utc", kickoff_col="g_kickoff_utc")
+        lk_p = _when(
+            (
+                (ca_c.is_null() | gk_c.is_null(), pl.lit("unknown")),
+                (~pre, pl.lit("post_kickoff")),
+                (c("is_opening"), pl.lit("opening")),
+            ),
+            pl.lit("pregame"),
+        )
+        pr = pr.with_columns(_gid("stat_api_game_id"), lk_p.alias("line_kind"))
     out["dfs_props_consensus"] = _fin("dfs_props_consensus", pr)
 
     if not (ln := rd("dfs_game_line")).is_empty():
