@@ -19,7 +19,14 @@ import polars as pl
 from nfl_lake.platform import store
 from nfl_lake.platform.changes import compare_table
 from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
-from nfl_lake.platform.sql import open_utc_duckdb, sql_path
+from nfl_lake.platform.sql import (
+    ExecutionBudget,
+    open_utc_duckdb,
+    resolve_execution_budget,
+    resolve_max_threads,
+    sql_path,
+    use_execution_budget,
+)
 from nfl_lake.silver.dfs import state as dfs_state
 from nfl_lake.silver.dfs.checks import run_silver_dfs_checks
 from nfl_lake.silver.dfs.lineups import count_lineup_csv_bytes
@@ -163,7 +170,9 @@ def _norm_team(df: pl.DataFrame, col: str = "team") -> pl.DataFrame:
     return df.with_columns(expr)
 
 
-def _scan_bronze_stat_api(lake: store.LakeStore) -> tuple[dict[str, str], dict[str, tuple[str, int]]]:
+def _scan_bronze_stat_api(
+    lake: store.LakeStore, *, budget: ExecutionBudget | None = None
+) -> tuple[dict[str, str], dict[str, tuple[str, int]]]:
     stat_dir = dfs_state.bronze_stat_api_dir(lake)
     paths = [p for p in sorted(stat_dir.rglob("*")) if p.is_file()] if stat_dir.is_dir() else []
     if not paths:
@@ -176,8 +185,12 @@ def _scan_bronze_stat_api(lake: store.LakeStore) -> tuple[dict[str, str], dict[s
             return hashlib.sha256(raw).hexdigest(), (m.group(1), count_lineup_csv_bytes(raw))
         return store.compute_file_sha256(path), None
 
-    with ThreadPoolExecutor(max_workers=min(16, len(paths))) as pool:
-        results = list(pool.map(_work, paths))
+    workers = resolve_max_threads(len(paths), budget, default_cap=16)
+    if workers == 1:
+        results = [_work(p) for p in paths]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_work, paths))
     inputs, lineups = {}, {}
     for path, (digest, info) in zip(paths, results, strict=True):
         inputs[rel := lake.relative_posix_path(path)] = digest
@@ -286,7 +299,9 @@ def _build_game_lookup(stat_dir: Path, silver_nfl_dir: Path) -> pl.DataFrame:
     return pl.DataFrame([(sg, *v) for sg, v in game_map.items()], schema=sc, orient="row")
 
 
-def _load_json_dir(folder: Path, schema: pl.Schema, req: bytes | None = None) -> pl.DataFrame:
+def _load_json_dir(
+    folder: Path, schema: pl.Schema, req: bytes | None = None, *, budget: ExecutionBudget | None = None
+) -> pl.DataFrame:
     paths = sorted(folder.glob("*.json.zst")) if folder.is_dir() else []
     if not paths:
         return pl.DataFrame(schema=schema)
@@ -295,18 +310,24 @@ def _load_json_dir(folder: Path, schema: pl.Schema, req: bytes | None = None) ->
         raw = zstd.decompress(path.read_bytes())
         return None if (req is not None and req not in raw) else pl.read_json(raw, schema=schema)
 
-    with ThreadPoolExecutor(max_workers=min(16, len(paths))) as pool:
-        frames = [df for df in pool.map(_one, paths) if df is not None]
+    workers = resolve_max_threads(len(paths), budget, default_cap=16)
+    if workers == 1:
+        frames = [df for p in paths if (df := _one(p)) is not None]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            frames = [df for df in pool.map(_one, paths) if df is not None]
     return pl.concat(frames) if frames else pl.DataFrame(schema=schema)
 
 
-def _build_recomputed(stat_dir: Path, sm_st: pl.DataFrame, resolve_gsis: Callable) -> tuple[pl.DataFrame, ...]:
+def _build_recomputed(
+    stat_dir: Path, sm_st: pl.DataFrame, resolve_gsis: Callable, *, budget: ExecutionBudget | None = None
+) -> tuple[pl.DataFrame, ...]:
     c, tbl = pl.col, "dfs_contest_projected_ownership_recomputed"
 
     def _empty(name: str) -> pl.DataFrame:
         return pl.DataFrame(schema=_SCHEMAS[name])
 
-    own_raw = _load_json_dir(stat_dir / "dfs" / "projected_ownership_dk_2026", _OWN_SCHEMA)
+    own_raw = _load_json_dir(stat_dir / "dfs" / "projected_ownership_dk_2026", _OWN_SCHEMA, budget=budget)
     if own_raw.is_empty():
         e_lk, e_kk = (
             pl.DataFrame(schema=_sc("slate_id:s own_lock_ts:t")),
@@ -369,10 +390,10 @@ def _build_recomputed(stat_dir: Path, sm_st: pl.DataFrame, resolve_gsis: Callabl
     return own_lock, own_kick, _fin(tbl, pl.concat([s_lvl, g_lvl]))
 
 
-def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
+def _build_vendor_projections(stat_dir: Path, ctx: tuple, *, budget: ExecutionBudget | None = None) -> pl.DataFrame:
     sm_st, sg_df, game_df, sp_lookup, own_lock, own_kick, resolve_gsis = ctx
     c = pl.col
-    proj_raw = _load_json_dir(stat_dir / "dfs" / "projections_dk_2026", _PROJ_SCHEMA, req=b"available")
+    proj_raw = _load_json_dir(stat_dir / "dfs" / "projections_dk_2026", _PROJ_SCHEMA, req=b"available", budget=budget)
     proj_raw = proj_raw.filter(c("projection_status") == "available") if not proj_raw.is_empty() else proj_raw
     if proj_raw.is_empty():
         return pl.DataFrame(schema=_SCHEMAS["dfs_vendor_projection"])
@@ -457,7 +478,9 @@ def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
     return _fin("dfs_vendor_projection", vp.with_columns(c("has_update_history").fill_null(False), fb_u, ts_u, *lk_e))
 
 
-def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[str, int]]) -> dict[str, pl.DataFrame]:
+def _build_core_tables(
+    lake: store.LakeStore, lineups_by_cid: dict[str, tuple[str, int]], *, budget: ExecutionBudget | None = None
+) -> dict[str, pl.DataFrame]:
     stat_dir, c = dfs_state.bronze_stat_api_dir(lake), pl.col
     if not stat_dir.is_dir():
         return {name: pl.DataFrame(schema=_SCHEMAS[name]) for name in _CORE_TABLES}
@@ -598,10 +621,10 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
     out["dfs_actual_ownership"] = _fin("dfs_actual_ownership", own)
 
     sm_st = slate_meta.select("slate_id", "slate_start_time_utc")
-    own_lock, own_kick, recomp = _build_recomputed(stat_dir, sm_st, resolve_gsis)
+    own_lock, own_kick, recomp = _build_recomputed(stat_dir, sm_st, resolve_gsis, budget=budget)
     out["dfs_contest_projected_ownership_recomputed"] = recomp
     vp_ctx = (sm_st, sg_df, game_df, sp_lookup, own_lock, own_kick, resolve_gsis)
-    out["dfs_vendor_projection"] = _build_vendor_projections(stat_dir, vp_ctx)
+    out["dfs_vendor_projection"] = _build_vendor_projections(stat_dir, vp_ctx, budget=budget)
 
     if not (ros := rd("dfs_pregame_roster")).is_empty():
         ros = ros.filter(c("stat_gid").is_not_null() & c("stat_api_player_id").is_not_null())
@@ -664,18 +687,21 @@ def _cell(v: object) -> object:
     return v if v is None or isinstance(v, (bool, int, float, str)) else str(v)
 
 
-def build_silver_dfs_tables(lake: store.LakeStore, *, dry_run: bool = False) -> dfs_state.DfsSilverBuildSummary:
+def build_silver_dfs_tables(
+    lake: store.LakeStore, *, dry_run: bool = False, budget: ExecutionBudget | None = None
+) -> dfs_state.DfsSilverBuildSummary:
     """Build, validate, diff, and atomically publish `data/silver/dfs/` tables."""
     if lake.read_only:
         raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
+    resolved_budget = resolve_execution_budget(budget)
     run_id = f"dfs_{store.utc_now():%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
     staged_dir, output_dir = lake.staging_dir / run_id, dfs_state.silver_dfs_dir(lake)
 
-    with lake.acquire_lock(dfs_state.SILVER_DFS_LOCK_RESOURCE):
+    with use_execution_budget(resolved_budget), lake.acquire_lock(dfs_state.SILVER_DFS_LOCK_RESOURCE):
         recovery_note = None if dry_run else dfs_state.recover_interrupted_silver_dfs_publish(lake)
-        bronze_inputs, lineups_by_cid = _scan_bronze_stat_api(lake)
-        silver_nfl_inputs = dfs_state.collect_silver_nfl_inputs(lake)
-        frames = _build_core_tables(lake, lineups_by_cid)
+        bronze_inputs, lineups_by_cid = _scan_bronze_stat_api(lake, budget=resolved_budget)
+        silver_nfl_inputs = dfs_state.collect_silver_nfl_inputs(lake, budget=resolved_budget)
+        frames = _build_core_tables(lake, lineups_by_cid, budget=resolved_budget)
         shutil.rmtree(staged_dir, ignore_errors=True)
         staged_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -692,12 +718,14 @@ def build_silver_dfs_tables(lake: store.LakeStore, *, dry_run: bool = False) -> 
 
             for name in _CORE_TABLES:
                 _stage(name, frames[name])
-            con, keys = open_utc_duckdb(), dfs_state.SILVER_DFS_TABLE_KEYS
+            con, keys = open_utc_duckdb(resolved_budget), dfs_state.SILVER_DFS_TABLE_KEYS
             try:
                 _register_dfs_views(con, staged_dir, _CORE_TABLES)
                 _stage(_RAKE_TABLE, compute_2026_fill_and_rake_summary(con))
                 _register_dfs_views(con, staged_dir, (_RAKE_TABLE,))
-                check_report = run_silver_dfs_checks(con, lake, include_bronze_reconciliation=True)
+                check_report = run_silver_dfs_checks(
+                    con, lake, include_bronze_reconciliation=True, budget=resolved_budget
+                )
                 table_changes = {}
                 for n in dfs_state.SILVER_DFS_TABLE_NAMES:
                     pub = [p] if (p := output_dir / f"{n}.parquet").is_file() else []
@@ -752,9 +780,10 @@ def build_silver_dfs_tables(lake: store.LakeStore, *, dry_run: bool = False) -> 
 
 
 def verify_silver_dfs_tables(
-    lake: store.LakeStore, *, deep: bool = False, snapshot: bool = False
+    lake: store.LakeStore, *, deep: bool = False, snapshot: bool = False, budget: ExecutionBudget | None = None
 ) -> tuple[int, list[str]]:
     """Verify published `silver/dfs/` files and DuckDB checks against `manifest/dfs_silver_state.json`."""
+    resolved_budget = resolve_execution_budget(budget)
     output_dir, state = dfs_state.silver_dfs_dir(lake), dfs_state.load_dfs_silver_state(lake)
     if state is None:
         orphan = not snapshot and output_dir.exists() and any(output_dir.rglob("*.parquet"))
@@ -777,13 +806,17 @@ def verify_silver_dfs_tables(
             if (rel := lake.relative_posix_path(pq)) not in recorded_files:
                 errors.append(f"{rel}: untracked file on disk; run silver build dfs to clean up")
     if deep and present:
-        with ThreadPoolExecutor(max_workers=min(16, len(present))) as pool:
-            digests = list(pool.map(store.compute_file_sha256, [x[1] for x in present]))
+        workers = resolve_max_threads(len(present), resolved_budget, default_cap=16)
+        if workers == 1:
+            digests = [store.compute_file_sha256(x[1]) for x in present]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                digests = list(pool.map(store.compute_file_sha256, [x[1] for x in present]))
         for (rel, _, exp), act in zip(present, digests, strict=True):
             if act != exp:
                 errors.append(f"silver/dfs: sha256 mismatch for {rel}")
     if not errors:
-        con = open_utc_duckdb()
+        con = open_utc_duckdb(resolved_budget)
         try:
             for name in dfs_state.SILVER_DFS_TABLE_NAMES:
                 recorded_rows = state.tables[name].rows
@@ -799,7 +832,9 @@ def verify_silver_dfs_tables(
                     )
             if not errors:
                 _register_dfs_views(con, output_dir)
-                report = run_silver_dfs_checks(con, lake, include_bronze_reconciliation=not snapshot)
+                report = run_silver_dfs_checks(
+                    con, lake, include_bronze_reconciliation=not snapshot, budget=resolved_budget
+                )
                 errors.extend(f"silver/dfs check {o.name} failed ({o.failure_count} rows)" for o in report.errors)
         finally:
             con.close()

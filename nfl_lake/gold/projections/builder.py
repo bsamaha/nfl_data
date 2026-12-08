@@ -17,11 +17,11 @@ against a trailing baseline). Only if every `error` check passes is that folder 
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import itertools
 import logging
 import math
-import os
 import shutil
 import time
 import uuid
@@ -37,7 +37,15 @@ import polars as pl
 from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
 from nfl_lake.platform.clock import SlateLockCutoff, as_of_polars_expr
 from nfl_lake.platform.draftkings import DEFAULT_DRAFTKINGS_PATH
-from nfl_lake.platform.sql import open_utc_duckdb, quote_name, sql_path
+from nfl_lake.platform.sql import (
+    ExecutionBudget,
+    open_utc_duckdb,
+    quote_name,
+    resolve_execution_budget,
+    resolve_max_threads,
+    sql_path,
+    use_execution_budget,
+)
 from nfl_lake.platform.store import (
     LakeStore,
     ProjectionsState,
@@ -694,6 +702,7 @@ def _run_walk_forward_frames(
     live_as_of_utc: datetime | None = None,
     metrics_out: dict[str, float] | None = None,
     pregame_roster_path: Path | None = None,
+    budget: ExecutionBudget | None = None,
 ) -> dict[str, int]:
     staged_projections_dir.mkdir(parents=True, exist_ok=True)
     n_p, n_t = len(pf_df), len(tf_df)
@@ -1091,20 +1100,26 @@ def _run_walk_forward_frames(
                         pred_p_play_masked[p_rows] * pred_cond_masked[p_rows], is_qb, target_skill
                     )
 
-    if os.environ.get("PYTEST_XDIST_WORKER"):
+    workers = resolve_max_threads(5, budget)
+    if workers == 1:
         pos_scales = {pos: _run_skill_stage12(pos) for pos in _SKILL_POSITIONS}
         _run_dst_track()
         _reconcile_all_weeks()
         for pos in _SKILL_POSITIONS:
             _run_skill_quantiles(pos, pos_scales[pos])
     else:
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            skill_futs = {pos: pool.submit(_run_skill_stage12, pos) for pos in _SKILL_POSITIONS}
-            dst_fut = pool.submit(_run_dst_track)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            skill_futs = {
+                pos: pool.submit(contextvars.copy_context().run, _run_skill_stage12, pos) for pos in _SKILL_POSITIONS
+            }
+            dst_fut = pool.submit(contextvars.copy_context().run, _run_dst_track)
             pos_scales = {pos: fut.result() for pos, fut in skill_futs.items()}
             dst_fut.result()
             _reconcile_all_weeks()
-            q_futs = [pool.submit(_run_skill_quantiles, pos, pos_scales[pos]) for pos in _SKILL_POSITIONS]
+            q_futs = [
+                pool.submit(contextvars.copy_context().run, _run_skill_quantiles, pos, pos_scales[pos])
+                for pos in _SKILL_POSITIONS
+            ]
             for fut in q_futs:
                 fut.result()
 
@@ -1264,6 +1279,7 @@ def run_walk_forward_projection_model(
     live_as_of_utc: datetime | None = None,
     metrics_out: dict[str, float] | None = None,
     pregame_roster_path: Path | None = None,
+    budget: ExecutionBudget | None = None,
 ) -> dict[str, int]:
     """Run strictly point-in-time walk-forward projections from `features_dir` into `staged_projections_dir`."""
     pf_df, tf_df = _read_sorted_feature_frames(features_dir)
@@ -1279,6 +1295,7 @@ def run_walk_forward_projection_model(
         live_as_of_utc=live_as_of_utc,
         metrics_out=metrics_out,
         pregame_roster_path=resolved_roster,
+        budget=budget,
     )
 
 
@@ -1454,6 +1471,7 @@ def _run_main_and_before_kickoff_rebuilds(
     *,
     live_as_of_utc: datetime,
     masked_metrics: dict[str, float],
+    budget: ExecutionBudget | None = None,
 ) -> tuple[dict[str, int], list[tuple[str, Path, int, int]]]:
     pf_df, tf_df = _read_sorted_feature_frames(features_dir)
     roster_path = _resolve_pregame_roster_path(features_dir)
@@ -1474,7 +1492,8 @@ def _run_main_and_before_kickoff_rebuilds(
                 _cut_feature_frame(tf_df, min_ko, cut_season, cut_week),
             )
         )
-    if os.environ.get("PYTEST_XDIST_WORKER") or not cut_specs:
+    workers = resolve_max_threads(1 + len(cut_specs), budget)
+    if workers == 1 or not cut_specs:
         row_counts = _run_walk_forward_frames(
             pf_df,
             tf_df,
@@ -1484,6 +1503,7 @@ def _run_main_and_before_kickoff_rebuilds(
             live_as_of_utc=live_as_of_utc,
             metrics_out=masked_metrics,
             pregame_roster_path=roster_path,
+            budget=budget,
         )
         for _, cut_dir, cut_season, cut_week, pf_cut, tf_cut in cut_specs:
             _run_walk_forward_frames(
@@ -1494,10 +1514,12 @@ def _run_main_and_before_kickoff_rebuilds(
                 model_id,
                 live_as_of_utc=live_as_of_utc,
                 pregame_roster_path=roster_path,
+                budget=budget,
             )
     else:
-        with ThreadPoolExecutor(max_workers=1 + len(cut_specs)) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             main_fut = pool.submit(
+                contextvars.copy_context().run,
                 _run_walk_forward_frames,
                 pf_df,
                 tf_df,
@@ -1507,9 +1529,11 @@ def _run_main_and_before_kickoff_rebuilds(
                 live_as_of_utc=live_as_of_utc,
                 metrics_out=masked_metrics,
                 pregame_roster_path=roster_path,
+                budget=budget,
             )
             cut_futs = [
                 pool.submit(
+                    contextvars.copy_context().run,
                     _run_walk_forward_frames,
                     pf_cut,
                     tf_cut,
@@ -1518,6 +1542,7 @@ def _run_main_and_before_kickoff_rebuilds(
                     model_id,
                     live_as_of_utc=live_as_of_utc,
                     pregame_roster_path=roster_path,
+                    budget=budget,
                 )
                 for _, cut_dir, cut_season, cut_week, pf_cut, tf_cut in cut_specs
             ]
@@ -2136,15 +2161,17 @@ def build_projection_tables(
     dry_run: bool = False,
     model_runner: ProjectionModelRunner = run_walk_forward_projection_model,
     model_id: str = MODEL_ID,
+    budget: ExecutionBudget | None = None,
 ) -> BuildSummary:
     """Build DraftKings Classic projection tables into staging, run checks, and publish only if all errors pass."""
+    resolved_budget = resolve_execution_budget(budget)
     build_started = time.monotonic()
     started_at = utc_now().replace(microsecond=0)
     run_id = f"proj_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
     run_staging_dir = lake.staging_dir / run_id
     staged_projections_dir = run_staging_dir / "gold_projections"
 
-    with lake.acquire_lock("gold_projections"):
+    with use_execution_budget(resolved_budget), lake.acquire_lock("gold_projections"):
         if not dry_run:
             recover_interrupted_projections_publish(lake)
         features_damage = _find_features_input_damage(lake)
@@ -2203,6 +2230,7 @@ def build_projection_tables(
                         model_id,
                         live_as_of_utc=live_as_of_utc,
                         masked_metrics=masked_metrics,
+                        budget=resolved_budget,
                     )
                 else:
                     row_counts = model_runner(
@@ -2239,7 +2267,7 @@ def build_projection_tables(
                     )
                 )
 
-            connection = open_utc_duckdb()
+            connection = open_utc_duckdb(resolved_budget)
             try:
                 projection_checks = build_projection_validation_checks(
                     staged_projections_dir,

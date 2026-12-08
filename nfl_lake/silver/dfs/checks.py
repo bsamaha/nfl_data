@@ -11,7 +11,7 @@ from pathlib import Path
 
 import duckdb
 
-from nfl_lake.platform.sql import sql_path
+from nfl_lake.platform.sql import ExecutionBudget, resolve_max_threads, sql_path
 from nfl_lake.platform.store import LakeStore
 from nfl_lake.silver.dfs.rake_analysis import compute_2026_room_fee_rake_summary
 from nfl_lake.silver.dfs.state import SILVER_DFS_TABLE_KEYS, bronze_stat_api_dir
@@ -149,26 +149,35 @@ def _is_available_projection_slate(path: Path) -> bool:
     return json.loads(zstd.decompress(path.read_bytes())).get("projection_status") == "available"
 
 
-def _count_available_projection_slates(proj_dir: Path) -> int:
+def _count_available_projection_slates(proj_dir: Path, *, budget: ExecutionBudget | None = None) -> int:
     paths = sorted(proj_dir.glob("*.json.zst")) if proj_dir.is_dir() else []
     if len(paths) < 4:
         return sum(_is_available_projection_slate(p) for p in paths)
-    with ThreadPoolExecutor(max_workers=min(16, len(paths))) as pool:
+    workers = resolve_max_threads(len(paths), budget, default_cap=16)
+    if workers == 1:
+        return sum(_is_available_projection_slate(p) for p in paths)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         return sum(pool.map(_is_available_projection_slate, paths))
 
 
-def _bronze_count(con: duckdb.DuckDBPyConnection, stat_dir: Path, source: str, expr: str) -> int:
+def _bronze_count(
+    con: duckdb.DuckDBPyConnection, stat_dir: Path, source: str, expr: str, *, budget: ExecutionBudget | None = None
+) -> int:
     if source.endswith(".parquet"):
         read_sql = read_good_parquets_sql(con, sorted(stat_dir.glob(source)))
         return _scalar_int(con, f"SELECT {expr} FROM {read_sql}") if read_sql else 0
     target = stat_dir / source
     if source.endswith("projections_dk_2026"):
-        return _count_available_projection_slates(target)
+        return _count_available_projection_slates(target, budget=budget)
     return sum(1 for _ in target.rglob("*.csv.zst")) if target.is_dir() else 0
 
 
 def run_silver_dfs_checks(
-    connection: duckdb.DuckDBPyConnection, lake: LakeStore | None = None, *, include_bronze_reconciliation: bool = True
+    connection: duckdb.DuckDBPyConnection,
+    lake: LakeStore | None = None,
+    *,
+    include_bronze_reconciliation: bool = True,
+    budget: ExecutionBudget | None = None,
 ) -> CheckReport:
     """Run all SQL, lineup-file, and bronze-reconciliation checks for `silver_dfs.*`."""
     outcomes = list(run_checks(connection, build_silver_dfs_checks()).outcomes)
@@ -194,7 +203,7 @@ def run_silver_dfs_checks(
                     (m, s, b)
                     for m, tbl, expr, src in _BRONZE_RECON_SPECS
                     if (s := _scalar_int(connection, f"SELECT {expr} FROM silver_dfs.{tbl}"))
-                    != (b := _bronze_count(connection, stat_dir, src, expr))
+                    != (b := _bronze_count(connection, stat_dir, src, expr, budget=budget))
                 ]
                 if stat_dir.is_dir()
                 else []
