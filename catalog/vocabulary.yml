@@ -30,20 +30,7 @@ contexts:
   silver_dfs:
     time_boundary: mixed_fact
     strict_column_audit: false
-    pass_through_tables:
-      - dfs_slate
-      - dfs_salary
-      - dfs_realized_points
-      - dfs_contest
-      - dfs_contest_payout
-      - dfs_actual_ownership
-      - dfs_vendor_projection
-      - dfs_contest_projected_ownership_recomputed
-      - dfs_pregame_roster
-      - dfs_props_consensus
-      - dfs_game_line
-      - dfs_weather
-      - dfs_contest_rake_summary_2026
+    pass_through_tables: []
   gold:
     time_boundary: pre_kickoff_and_outcome
     strict_column_audit: true
@@ -564,6 +551,43 @@ retired_terms:
     replacement: quality_report
     reason: Retired quality-report wording.
 
+unit_suffix_rules:
+  fraction_suffixes:
+    - _probability
+    - _share
+    - _rate
+  display_percent_suffixes:
+    - _pct
+    - _pp
+    - _percentile
+  currency_suffixes:
+    - _usd
+  allowed_percent_schemas:
+    - draftkings_contest
+    - lineup_optimizer
+  allowed_percent_modules:
+    - report
+    - backtest
+    - benchmark
+    - replay
+  # Upstream nflverse, NGS, and PFR columns preserved on non-strict silver tables.
+  exempt_fields:
+    - silver.player_game.defense_pct
+    - silver.player_game.fg_pct
+    - silver.player_game.ngs_pass_expected_completion_pct
+    - silver.player_game.ngs_rush_pct_over_expected
+    - silver.player_game.offense_pct
+    - silver.player_game.pat_pct
+    - silver.player_game.pfr_def_completion_pct
+    - silver.player_game.pfr_def_missed_tackle_pct
+    - silver.player_game.pfr_pass_bad_throw_pct
+    - silver.player_game.pfr_pass_drop_pct
+    - silver.player_game.pfr_pass_times_pressured_pct
+    - silver.player_game.pfr_rec_drop_pct
+    - silver.player_game.st_pct
+    - silver.team_game.fg_pct
+    - silver.team_game.pat_pct
+
 python_audit:
   infrastructure_modules:
     - __init__
@@ -628,6 +652,15 @@ known_baseline:
     - silver.game_depth_chart.depth_rank
   bare_homographs:
     - silver.depth_chart_week.position
+    - silver.dfs_actual_ownership.position
+    - silver.dfs_actual_ownership.salary
+    - silver.dfs_actual_ownership.slot
+    - silver.dfs_contest.status
+    - silver.dfs_contest_projected_ownership_recomputed.position
+    - silver.dfs_salary.position
+    - silver.dfs_salary.salary
+    - silver.dfs_vendor_projection.position
+    - silver.dfs_vendor_projection.salary
     - silver.game.result
     - silver.game.total
     - silver.player.status
@@ -640,6 +673,7 @@ known_baseline:
     - rushing_yards
   time_boundary_violations: []
   retired_terms: []
+  unit_suffix_violations: []
   code_fields:
     - platform.draftkings.YardageBonus.points
     - platform.draftkings.PointsAllowedBracket.points

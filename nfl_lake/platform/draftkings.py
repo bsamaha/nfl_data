@@ -13,10 +13,12 @@ from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
 
+import duckdb
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DEFAULT_DRAFTKINGS_PATH = Path(__file__).resolve().parent.parent.parent / "catalog" / "draftkings.yml"
+DEFAULT_DRAFTKINGS_MACROS_PATH = Path(__file__).resolve().parent.parent.parent / "catalog" / "draftkings_macros.sql"
 
 _SINGLE_PA_PATTERN = re.compile(r"^(\d+)$")
 _RANGE_PA_PATTERN = re.compile(r"^(\d+)-(\d+)$")
@@ -207,19 +209,7 @@ def dst_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> 
     blocked_kicks = (
         f"({_sql_col(p, 'def_punt_blocks')} + {_sql_col(p, 'def_pat_blocks')} + {_sql_col(p, 'def_fg_blocks')})"
     )
-    bracket_clauses = [
-        f"WHEN {pa_col} IS NULL OR NOT isfinite(CAST({pa_col} AS DOUBLE)) OR {pa_col} < 0 THEN CAST(NULL AS DOUBLE)"
-    ]
-    for bracket in d.parsed_brackets():
-        if bracket.high is None:
-            cond = f"{pa_col} >= {bracket.low}"
-        elif bracket.low == bracket.high:
-            cond = f"{pa_col} = {bracket.low}"
-        else:
-            cond = f"{pa_col} BETWEEN {bracket.low} AND {bracket.high}"
-        bracket_clauses.append(f"WHEN {cond} THEN {_sql_double(bracket.points)}")
-    bracket_clauses.append("ELSE CAST(NULL AS DOUBLE)")
-    pa_case = "(CASE " + " ".join(bracket_clauses) + " END)"
+    pa_case = _points_allowed_case_sql(pa_col, d)
     weighted = _weighted_sum_sql(
         (
             (d.sacks, _sql_col(p, "team_def_sacks")),
@@ -233,3 +223,155 @@ def dst_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> 
         )
     )
     return f"({weighted[1:-1]} + {pa_case})"
+
+
+def _points_allowed_case_sql(pa_expr: str, dst: DstScoringRules) -> str:
+    bracket_clauses = [
+        f"WHEN {pa_expr} IS NULL OR NOT isfinite(CAST({pa_expr} AS DOUBLE)) OR {pa_expr} < 0 THEN CAST(NULL AS DOUBLE)"
+    ]
+    for bracket in dst.parsed_brackets():
+        if bracket.high is None:
+            cond = f"{pa_expr} >= {bracket.low}"
+        elif bracket.low == bracket.high:
+            cond = f"{pa_expr} = {bracket.low}"
+        else:
+            cond = f"{pa_expr} BETWEEN {bracket.low} AND {bracket.high}"
+        bracket_clauses.append(f"WHEN {cond} THEN {_sql_double(bracket.points)}")
+    bracket_clauses.append("ELSE CAST(NULL AS DOUBLE)")
+    return "(CASE " + " ".join(bracket_clauses) + " END)"
+
+
+def generate_draftkings_macros_sql(rules: DraftKingsRules | None = None) -> str:
+    """Compile DuckDB SQL macros from `DraftKingsRules` matching `offense_points_sql`/`dst_points_sql`."""
+    resolved = _load_default_rules() if rules is None else rules
+    o, d = resolved.offense, resolved.dst
+    pass_yds, rush_yds, rec_yds = (
+        _sql_col("", "passing_yards"),
+        _sql_col("", "rushing_yards"),
+        _sql_col("", "receiving_yards"),
+    )
+    offense_base = _weighted_sum_sql(
+        (
+            (o.passing_yards, pass_yds),
+            (o.passing_tds, _sql_col("", "passing_tds")),
+            (o.passing_interceptions, _sql_col("", "passing_interceptions")),
+            (o.rushing_yards, rush_yds),
+            (o.rushing_tds, _sql_col("", "rushing_tds")),
+            (o.receiving_yards, rec_yds),
+            (o.receiving_tds, _sql_col("", "receiving_tds")),
+            (o.receptions, _sql_col("", "receptions")),
+            (o.fumbles_lost, _sql_col("", "fumbles_lost")),
+            (o.two_point_conversions, _sql_col("", "two_point_conversions")),
+            (o.return_tds, _sql_col("", "return_tds")),
+            (o.offensive_fumble_recovery_tds, _sql_col("", "offensive_fumble_recovery_tds")),
+        )
+    )
+    offense_bonuses = " + ".join(
+        (
+            _yardage_bonus_sql(pass_yds, o.passing_300_yards_bonus),
+            _yardage_bonus_sql(rush_yds, o.rushing_100_yards_bonus),
+            _yardage_bonus_sql(rec_yds, o.receiving_100_yards_bonus),
+        )
+    )
+    offense_body = f"({offense_base[1:-1]} + {offense_bonuses})"
+
+    dst_td_body = f"({_sql_col('', 'defensive_tds')} + {_sql_col('', 'kick_punt_return_tds')})"
+
+    dst_weighted = _weighted_sum_sql(
+        (
+            (d.sacks, _sql_col("", "sacks")),
+            (d.interceptions, _sql_col("", "interceptions")),
+            (d.fumble_recoveries, _sql_col("", "fumble_recoveries")),
+            (d.safeties, _sql_col("", "safeties")),
+            (d.defensive_tds, _sql_col("", "defensive_tds")),
+            (d.blocked_kicks, _sql_col("", "blocked_kicks")),
+            (d.kick_punt_return_tds, _sql_col("", "kick_punt_return_tds")),
+            (d.two_point_returns, _sql_col("", "two_point_returns")),
+        )
+    )
+    dst_body = f"({dst_weighted[1:-1]} + {_points_allowed_case_sql('points_allowed', d)})"
+
+    pg_two_pts = f"({_sql_col('pg.', 'passing_2pt_conversions')} + {_sql_col('pg.', 'rushing_2pt_conversions')} + {_sql_col('pg.', 'receiving_2pt_conversions')})"
+    tg_def_tds = f"({_sql_col('tg.', 'def_tds')} + {_defense_fumble_return_tds_sql('tg.')})"
+    tg_blocks = f"({_sql_col('tg.', 'def_punt_blocks')} + {_sql_col('tg.', 'def_pat_blocks')} + {_sql_col('tg.', 'def_fg_blocks')})"
+
+    statements = (
+        "CREATE OR REPLACE MACRO dk_offense_points(",
+        "    passing_yards,",
+        "    passing_tds,",
+        "    passing_interceptions,",
+        "    rushing_yards,",
+        "    rushing_tds,",
+        "    receiving_yards,",
+        "    receiving_tds,",
+        "    receptions,",
+        "    fumbles_lost,",
+        "    two_point_conversions,",
+        "    return_tds,",
+        "    offensive_fumble_recovery_tds",
+        f") AS {offense_body};",
+        "",
+        "CREATE OR REPLACE MACRO dk_dst_touchdowns(",
+        "    defensive_tds,",
+        "    kick_punt_return_tds",
+        f") AS {dst_td_body};",
+        "",
+        "CREATE OR REPLACE MACRO dk_dst_points(",
+        "    points_allowed,",
+        "    sacks,",
+        "    interceptions,",
+        "    fumble_recoveries,",
+        "    safeties,",
+        "    defensive_tds,",
+        "    blocked_kicks,",
+        "    kick_punt_return_tds,",
+        "    two_point_returns",
+        f") AS {dst_body};",
+        "",
+        "CREATE OR REPLACE MACRO dk_offense_points_row(pg) AS dk_offense_points(",
+        "    pg.passing_yards,",
+        "    pg.passing_tds,",
+        "    pg.passing_interceptions,",
+        "    pg.rushing_yards,",
+        "    pg.rushing_tds,",
+        "    pg.receiving_yards,",
+        "    pg.receiving_tds,",
+        "    pg.receptions,",
+        "    pg.fumbles_lost_total,",
+        f"    {pg_two_pts},",
+        "    pg.special_teams_tds,",
+        "    pg.offensive_fumble_recovery_tds",
+        ");",
+        "",
+        "CREATE OR REPLACE MACRO dk_dst_touchdowns_row(tg) AS dk_dst_touchdowns(",
+        f"    {tg_def_tds},",
+        "    tg.special_teams_tds",
+        ");",
+        "",
+        "CREATE OR REPLACE MACRO dk_dst_points_row(tg) AS dk_dst_points(",
+        "    tg.points_allowed_excluding_offense,",
+        "    tg.team_def_sacks,",
+        "    tg.def_interceptions,",
+        "    tg.fumble_recovery_opp,",
+        "    tg.def_safeties,",
+        f"    {tg_def_tds},",
+        f"    {tg_blocks},",
+        "    tg.special_teams_tds,",
+        "    tg.def_2pt_made",
+        ");",
+        "",
+    )
+    return "\n".join(statements)
+
+
+def register_draftkings_macros(
+    connection: duckdb.DuckDBPyConnection,
+    rules: DraftKingsRules | None = None,
+) -> None:
+    """Register DraftKings Classic DuckDB SQL macros on `connection`."""
+    sql = (
+        DEFAULT_DRAFTKINGS_MACROS_PATH.read_text(encoding="utf-8")
+        if rules is None
+        else generate_draftkings_macros_sql(rules)
+    )
+    connection.execute(sql)

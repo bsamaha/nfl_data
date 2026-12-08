@@ -13,10 +13,14 @@ from conftest import words
 from pydantic import ValidationError
 
 from nfl_lake.platform.draftkings import (
+    DEFAULT_DRAFTKINGS_MACROS_PATH,
     DEFAULT_DRAFTKINGS_PATH,
     dst_points_sql,
+    dst_touchdowns_sql,
+    generate_draftkings_macros_sql,
     load_draftkings_rules,
     offense_points_sql,
+    register_draftkings_macros,
 )
 from nfl_lake.silver.nfl.checks import build_core_validation_checks, run_checks
 from nfl_lake.silver.nfl.core import CORE_TABLE_KEYS
@@ -73,6 +77,103 @@ def test_load_default_draftkings_rules():
     assert rules.offense.passing_300_yards_bonus.threshold == 300
     assert rules.offense.passing_300_yards_bonus.points == 3
     assert rules.dst.sacks == 1
+
+
+def test_compiled_draftkings_macros_sql_matches_generator():
+    assert DEFAULT_DRAFTKINGS_MACROS_PATH.read_text(encoding="utf-8") == generate_draftkings_macros_sql(
+        load_draftkings_rules()
+    )
+
+
+def test_draftkings_macros_match_legacy_sql_across_edges_and_left_join_nulls(tmp_path: Path):
+    offense_cases = [
+        _off_row(passing_yards=61, rushing_yards=8),
+        _off_row(passing_yards=299, passing_tds=2, rushing_yards=99, receiving_yards=99),
+        _off_row(
+            passing_yards=300,
+            passing_tds=3,
+            passing_interceptions=1,
+            rushing_yards=100,
+            rushing_tds=1,
+            receiving_yards=100,
+            receiving_tds=1,
+            receptions=7,
+            fumbles_lost_total=1,
+            passing_2pt_conversions=1,
+            rushing_2pt_conversions=1,
+            receiving_2pt_conversions=1,
+            special_teams_tds=1,
+            offensive_fumble_recovery_tds=1,
+        ),
+        _off_row(),
+        {k: None for k in STAT_KEYS_OFFENSE},
+    ]
+    dst_cases = [
+        _dst_row(points_allowed_excluding_offense=0, team_def_sacks=4.0, def_safeties=1),
+        _dst_row(points_allowed_excluding_offense=6, def_interceptions=2, def_punt_blocks=1),
+        _dst_row(points_allowed_excluding_offense=13, fumble_recovery_opp=1, def_pat_blocks=1),
+        _dst_row(points_allowed_excluding_offense=20, fumble_recovery_tds=2, offensive_fumble_recovery_tds=1),
+        _dst_row(points_allowed_excluding_offense=27, def_tds=1, special_teams_tds=1, def_fg_blocks=1),
+        _dst_row(points_allowed_excluding_offense=34, def_2pt_made=1),
+        _dst_row(points_allowed_excluding_offense=35),
+        _dst_row(points_allowed_excluding_offense=-1, team_def_sacks=2.0),
+        _dst_row(points_allowed_excluding_offense=None, team_def_sacks=2.0),
+        _dst_row(points_allowed_excluding_offense=float("nan")),
+        _dst_row(points_allowed_excluding_offense=float("inf")),
+    ]
+
+    raw_custom = yaml.safe_load(DEFAULT_DRAFTKINGS_PATH.read_text(encoding="utf-8"))
+    raw_custom["offense"]["passing_tds"] = 6
+    raw_custom["offense"]["passing_300_yards_bonus"] = {"threshold": 250, "points": 5}
+    raw_custom["dst"]["points_allowed_brackets"] = {"0-3": 12, "4-10": 5, "11+": -2}
+    custom_path = tmp_path / "custom_dk.yml"
+    custom_path.write_text(yaml.safe_dump(raw_custom), encoding="utf-8")
+    custom_rules = load_draftkings_rules(custom_path)
+
+    for rules_arg in (None, custom_rules):
+        connection = duckdb.connect(":memory:")
+        try:
+            register_draftkings_macros(connection, rules_arg)
+
+            off_cols_ddl = ", ".join(f"{k} DOUBLE" for k in STAT_KEYS_OFFENSE)
+            connection.execute(f"CREATE TABLE pg (row_id INTEGER, {off_cols_ddl})")
+            for idx, row in enumerate(offense_cases):
+                vals = [idx, *[row[k] for k in STAT_KEYS_OFFENSE]]
+                placeholders = ", ".join("?" for _ in vals)
+                connection.execute(f"INSERT INTO pg VALUES ({placeholders})", vals)
+            connection.execute("CREATE TABLE pg_keys (row_id INTEGER)")
+            for idx in range(len(offense_cases) + 1):
+                connection.execute("INSERT INTO pg_keys VALUES (?)", [idx])
+
+            off_rows = connection.execute(
+                f"SELECT k.row_id, {offense_points_sql(rules_arg, alias='pg')}, dk_offense_points_row(pg) "
+                "FROM pg_keys k LEFT JOIN pg USING (row_id) ORDER BY k.row_id"
+            ).fetchall()
+            assert len(off_rows) == len(offense_cases) + 1
+            for _, legacy_val, macro_val in off_rows:
+                assert macro_val == legacy_val
+
+            dst_cols_ddl = ", ".join(f"{k} DOUBLE" for k in STAT_KEYS_DST)
+            connection.execute(f"CREATE TABLE tg (row_id INTEGER, {dst_cols_ddl})")
+            for idx, row in enumerate(dst_cases):
+                vals = [idx, *[row[k] for k in STAT_KEYS_DST]]
+                placeholders = ", ".join("?" for _ in vals)
+                connection.execute(f"INSERT INTO tg VALUES ({placeholders})", vals)
+            connection.execute("CREATE TABLE tg_keys (row_id INTEGER)")
+            for idx in range(len(dst_cases) + 1):
+                connection.execute("INSERT INTO tg_keys VALUES (?)", [idx])
+
+            dst_rows = connection.execute(
+                f"SELECT k.row_id, {dst_points_sql(rules_arg, alias='tg')}, dk_dst_points_row(tg), "
+                f"{dst_touchdowns_sql(alias='tg')}, dk_dst_touchdowns_row(tg) "
+                "FROM tg_keys k LEFT JOIN tg USING (row_id) ORDER BY k.row_id"
+            ).fetchall()
+            assert len(dst_rows) == len(dst_cases) + 1
+            for _, legacy_pts, macro_pts, legacy_tds, macro_tds in dst_rows:
+                assert macro_pts == legacy_pts
+                assert macro_tds == legacy_tds
+        finally:
+            connection.close()
 
 
 def test_custom_yaml_weights_propagate_to_duckdb_sql(tmp_path: Path):

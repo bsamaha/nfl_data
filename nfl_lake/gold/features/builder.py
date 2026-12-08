@@ -30,10 +30,8 @@ from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
 from nfl_lake.platform.clock import PerGameKickoffCutoff, SlateLockCutoff, as_of_predicate_sql
 from nfl_lake.platform.draftkings import (
     DEFAULT_DRAFTKINGS_PATH,
-    dst_points_sql,
-    dst_touchdowns_sql,
     load_draftkings_rules,
-    offense_points_sql,
+    register_draftkings_macros,
 )
 from nfl_lake.platform.sql import (
     STRICT_MIN_SEASON,
@@ -426,7 +424,7 @@ def _build_team_game_features_table(
     connection: duckdb.DuckDBPyConnection, core_dir: Path, staged_features_dir: Path
 ) -> int:
     _register_core_views(connection, core_dir)
-    rules = load_draftkings_rules()
+    register_draftkings_macros(connection)
     dfs_game_line_path = _resolve_dfs_game_line_path(core_dir)
     pre_ko_line_pred = as_of_predicate_sql(
         PerGameKickoffCutoff(), alias="l", timestamp_col="captured_at_utc", kickoff_col="g.kickoff_utc"
@@ -448,8 +446,8 @@ def _build_team_game_features_table(
                    CAST(NULL AS TIMESTAMPTZ) AS any_captured_at_utc WHERE false"""
     )
 
-    draftkings_dst_points_expr = dst_points_sql(rules, alias="team_stats")
-    draftkings_offense_points_expr = offense_points_sql(rules, alias="pg")
+    draftkings_dst_points_expr = "dk_dst_points_row(team_stats)"
+    draftkings_offense_points_expr = "dk_offense_points_row(pg)"
     qb_listing_is_candidate = _depth_chart_listing_is_candidate_sql(
         listing="listing", season="listing.season", week="listing.week"
     )
@@ -634,7 +632,7 @@ def _build_team_game_features_table(
                 CAST(coalesce(team_stats.fumble_recovery_opp, 0) AS DOUBLE) AS def_fumble_recoveries,
                 CAST(coalesce(team_stats.def_interceptions, 0) + coalesce(team_stats.fumble_recovery_opp, 0) AS DOUBLE)
                     AS def_takeaways,
-                {dst_touchdowns_sql(alias="team_stats")} + CAST(coalesce(team_stats.def_safeties, 0) AS DOUBLE)
+                dk_dst_touchdowns_row(team_stats) + CAST(coalesce(team_stats.def_safeties, 0) AS DOUBLE)
                     AS def_td_and_safety_events,
                 opponent_offense_plays.epa_per_play AS def_epa_per_play_allowed,
                 opponent_offense_plays.dropback_qb_epa AS def_pass_epa_allowed_sum,
@@ -732,7 +730,7 @@ def _build_team_game_features_table(
             CASE WHEN team_context.is_played THEN CAST(team_stats.def_interceptions AS DOUBLE) END AS realized_dst_interceptions,
             CASE WHEN team_context.is_played THEN CAST(team_stats.fumble_recovery_opp AS DOUBLE) END AS realized_dst_fumble_recoveries,
             CASE WHEN team_context.is_played THEN CAST(team_stats.def_safeties AS DOUBLE) END AS realized_dst_safeties,
-            CASE WHEN team_context.is_played THEN {dst_touchdowns_sql(alias="team_stats")} END AS realized_dst_touchdowns,
+            CASE WHEN team_context.is_played THEN dk_dst_touchdowns_row(team_stats) END AS realized_dst_touchdowns,
             CASE WHEN team_context.is_played THEN CAST(coalesce(team_stats.def_punt_blocks, 0) + coalesce(team_stats.def_pat_blocks, 0) + coalesce(team_stats.def_fg_blocks, 0) AS DOUBLE) END AS realized_dst_blocked_kicks,
             CASE WHEN team_context.is_played THEN CAST(team_stats.def_2pt_made AS DOUBLE) END AS realized_dst_two_point_returns,
             CASE WHEN team_context.is_played THEN CAST(team_stats.points_allowed_excluding_offense AS DOUBLE) END AS realized_points_allowed_excluding_offense,
@@ -752,9 +750,10 @@ def _build_player_game_features_table(
 ) -> int:
     _register_core_views(connection, core_dir)
     rules = load_draftkings_rules()
+    register_draftkings_macros(connection)
     team_features_path = staged_features_dir / "team_game_features.parquet"
 
-    draftkings_offense_points_expr = offense_points_sql(rules, alias="pg")
+    draftkings_offense_points_expr = "dk_offense_points_row(pg)"
     passing_bonus_threshold = rules.offense.passing_300_yards_bonus.threshold
     rushing_bonus_threshold = rules.offense.rushing_100_yards_bonus.threshold
     receiving_bonus_threshold = rules.offense.receiving_100_yards_bonus.threshold
@@ -1737,7 +1736,7 @@ def _windows_holding_the_same_games_differ_sql(
             (
                 team,
                 "core.team_game",
-                f"{dst_touchdowns_sql(alias='core_row')} + CAST(coalesce(core_row.def_safeties, 0) AS DOUBLE)",
+                "dk_dst_touchdowns_row(core_row) + CAST(coalesce(core_row.def_safeties, 0) AS DOUBLE)",
                 "def_td_and_safety_events_per_game_l16",
                 None,
                 "def_td_and_safety_events_per_game_l16 averages the last 16 games played before kickoff",
@@ -2192,8 +2191,8 @@ def build_feature_validation_checks(
     team_features = sql_path(features_dir / "team_game_features.parquet")
     player_features = sql_path(features_dir / "player_game_features.parquet")
 
-    draftkings_rules = load_draftkings_rules()
-    draftkings_offense_points_expr = offense_points_sql(draftkings_rules, alias="pg")
+    register_draftkings_macros(connection)
+    draftkings_offense_points_expr = "dk_offense_points_row(pg)"
 
     team_column_types = parquet_column_types(connection, team_features)
     player_column_types = parquet_column_types(connection, player_features)

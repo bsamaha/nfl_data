@@ -18,7 +18,7 @@ from pathlib import Path
 
 import duckdb
 
-from nfl_lake.platform.draftkings import dst_points_sql, load_draftkings_rules, offense_points_sql
+from nfl_lake.platform.draftkings import load_draftkings_rules, register_draftkings_macros
 from nfl_lake.platform.sql import (
     NGS_WEEK_AS_SCHEDULE_WEEK,
     STRICT_MIN_SEASON,
@@ -1819,7 +1819,8 @@ def build_silver_nfl_view_checks(
     )
 
     dk_rules = load_draftkings_rules()
-    dk_offense_pg_sql = offense_points_sql(dk_rules, alias="pg")
+    register_draftkings_macros(connection)
+    dk_offense_pg_sql = "dk_offense_points_row(pg)"
     o = dk_rules.offense
     ppr_terms = [
         "CAST(pg.fantasy_points_ppr AS DOUBLE)",
@@ -1862,7 +1863,7 @@ def build_silver_nfl_view_checks(
         )
     )
 
-    dk_dst_tg_sql = dst_points_sql(dk_rules, alias="tg")
+    dk_dst_tg_sql = "dk_dst_points_row(tg)"
     offense_anchor_values = ",\n                        ".join(
         f"('{label}', '{game_id}', '{gsis_id}', CAST({expected_ppr!r} AS DOUBLE), CAST({expected_dk!r} AS DOUBLE))"
         for label, game_id, gsis_id, expected_ppr, expected_dk in _DK_OFFENSE_ANCHORS
