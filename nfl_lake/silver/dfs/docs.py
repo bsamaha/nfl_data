@@ -66,7 +66,7 @@ def render_silver_dfs_readme() -> str:
 def write_silver_dfs_readme(target_path: Path | None = None) -> Path:
     """Write the generated `silver/dfs` README to `target_path` (default: package README.md)."""
     destination = DEFAULT_README_PATH if target_path is None else Path(target_path)
-    destination.write_text(render_silver_dfs_readme(), encoding="utf-8")
+    destination.write_text(render_silver_dfs_readme(), encoding="utf-8", newline="\n")
     return destination
 
 
