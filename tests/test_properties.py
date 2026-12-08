@@ -313,6 +313,7 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
         "nfl_lake/platform/sql.py",
         "nfl_lake/platform/store.py",
         "nfl_lake/platform/changes.py",
+        "nfl_lake/platform/clock.py",
     }
     silver_platform_files = shared_platform_files | {"nfl_lake/platform/draftkings.py"}
     base_silver_nfl = hash_silver_nfl_code()

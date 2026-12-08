@@ -80,12 +80,18 @@ def compare_lake_vs_vendor_projections(
     try:
         connection.execute("SET threads = 1")
         vendor_cols = {row[0] for row in connection.execute(f"DESCRIBE SELECT * FROM {vendor_reader}").fetchall()}
-        col_order = (
-            ("final_pre_kickoff_projection", "at_slate_lock_projection")
-            if use_final_pre_kickoff
-            else ("at_slate_lock_projection", "final_pre_kickoff_projection")
-        ) + ("vendor_projection", "projection")
-        vendor_col = next((col for col in col_order if col in vendor_cols), None)
+        if use_final_pre_kickoff:
+            col_order = ("final_pre_kickoff_projection", "at_slate_lock_projection", "vendor_projection", "projection")
+            vendor_col = next((col for col in col_order if col in vendor_cols), None)
+        elif "at_slate_lock_projection" in vendor_cols:
+            vendor_col = "at_slate_lock_projection"
+        elif "final_pre_kickoff_projection" in vendor_cols or vendor_path is None:
+            raise ValueError(
+                "at_slate_lock_projection is required when use_final_pre_kickoff=False; "
+                "refusing silent fallback to final_pre_kickoff_projection"
+            )
+        else:
+            vendor_col = next((col for col in ("vendor_projection", "projection") if col in vendor_cols), None)
         if vendor_col is None:
             raise ValueError(f"could not locate a vendor projection column in {sorted(vendor_cols)}")
 

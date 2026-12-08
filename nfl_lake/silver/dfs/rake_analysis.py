@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import duckdb
 import polars as pl
+
+from nfl_lake.platform.clock import CompletedWeekCutoff, SlateLockCutoff, as_of_predicate_sql
+
+DEFAULT_RAKE_CUTOFF = SlateLockCutoff(
+    datetime(2026, 12, 4, 0, 0, tzinfo=UTC),
+    enforce_per_game_kickoff=False,
+)
 
 _FORMAT_SQL = (
     "CASE WHEN lower(coalesce(c.contest_name, '')) LIKE '%showdown%' THEN 'showdown' "
@@ -29,7 +38,7 @@ _START_WINDOW_SQL = (
 _BASE_WHERE_SQL = (
     "c.season = 2026 AND c.is_guaranteed = TRUE AND c.entry_count > 0 AND c.entry_fee_usd > 0.0 "
     "AND c.prize_pool_usd > 0.0 AND c.room_label NOT IN ('head_to_head', 'satellite') "
-    "AND c.start_time_utc < TIMESTAMPTZ '2026-12-04 00:00:00+00' AND c.max_entries >= 10"
+    "AND c.max_entries >= 10"
 )
 _AGG_EXPRS: dict[str, str] = {
     "contest_count": "CAST(count(*) AS INTEGER)",
@@ -66,28 +75,50 @@ def _resolve_table_ref(con: duckdb.DuckDBPyConnection, table: str) -> str | None
     return f"{min(schemas)}.{table}" if schemas else None
 
 
+def _rake_clock_sql(
+    con: duckdb.DuckDBPyConnection, clock: SlateLockCutoff | CompletedWeekCutoff, join: str
+) -> tuple[str, str]:
+    if isinstance(clock, SlateLockCutoff):
+        return as_of_predicate_sql(clock, alias="c", timestamp_col="start_time_utc", kickoff_col=None), join
+    if isinstance(clock, CompletedWeekCutoff):
+        if clock.max_week is not None:
+            if not join:
+                slate = _resolve_table_ref(con, "dfs_slate")
+                if slate is None:
+                    raise ValueError("CompletedWeekCutoff with max_week requires dfs_slate table")
+                join = f"LEFT JOIN {slate} s ON c.slate_id = s.slate_id"
+            return as_of_predicate_sql(clock, alias="c", season_col="season", week_col="s.week"), join
+        return as_of_predicate_sql(clock, alias="c", season_col="season"), join
+    raise TypeError(f"unsupported rake analysis clock: {type(clock)!r}")
+
+
 def _query_rake(
     con: duckdb.DuckDBPyConnection,
     schema: dict[str, pl.DataType],
     body: str,
+    clock: SlateLockCutoff | CompletedWeekCutoff = DEFAULT_RAKE_CUTOFF,
     cols: str = "",
     join: str = "",
     where: str = "",
 ) -> pl.DataFrame:
     if (contest_ref := _resolve_table_ref(con, "dfs_contest")) is None:
         return pl.DataFrame(schema=schema)
+    clock_sql, resolved_join = _rake_clock_sql(con, clock, join)
     aggs = ", ".join(f"{_AGG_EXPRS[c]} AS {c}" for c in schema if c in _AGG_EXPRS)
     sql = (
         f"WITH base AS (SELECT {_FORMAT_SQL} AS format, c.room_label AS room_label, {_FEE_BUCKET_SQL} AS fee_bucket"
         f"{cols}, c.entry_count, c.max_entries, c.entry_fee_usd, c.prize_pool_usd, "
         "coalesce(c.effective_rake, 1.0 - c.prize_pool_usd / (c.entry_count * c.entry_fee_usd)) AS effective_rake "
-        f"FROM {contest_ref} c {join} WHERE {_BASE_WHERE_SQL}{where}) {body.format(aggs=aggs)}"
+        f"FROM {contest_ref} c {resolved_join} WHERE {_BASE_WHERE_SQL} AND {clock_sql}{where}) {body.format(aggs=aggs)}"
     )
     rows = con.execute(sql).fetchall()
     return pl.DataFrame(rows, schema=schema, orient="row") if rows else pl.DataFrame(schema=schema)
 
 
-def compute_2026_fill_and_rake_summary(connection: duckdb.DuckDBPyConnection) -> pl.DataFrame:
+def compute_2026_fill_and_rake_summary(
+    connection: duckdb.DuckDBPyConnection,
+    clock: SlateLockCutoff | CompletedWeekCutoff = DEFAULT_RAKE_CUTOFF,
+) -> pl.DataFrame:
     """Compute 2026 guaranteed completed contest fill and effective-rake summary by 6 dimensions."""
     slate = _resolve_table_ref(connection, "dfs_slate")
     join = f"LEFT JOIN {slate} s ON c.slate_id = s.slate_id" if slate else ""
@@ -97,14 +128,23 @@ def compute_2026_fill_and_rake_summary(connection: duckdb.DuckDBPyConnection) ->
         "SELECT format, room_label, fee_bucket, seat_bucket, slate_type, start_window, {aggs} "
         "FROM base GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY 1, 2, 3, 4, 5, 6"
     )
-    return _query_rake(connection, RAKE_SUMMARY_SCHEMA, body, cols=cols, join=join)
+    return _query_rake(connection, RAKE_SUMMARY_SCHEMA, body, clock=clock, cols=cols, join=join)
 
 
-def compute_2026_room_fee_rake_summary(connection: duckdb.DuckDBPyConnection) -> pl.DataFrame:
+def compute_2026_room_fee_rake_summary(
+    connection: duckdb.DuckDBPyConnection,
+    clock: SlateLockCutoff | CompletedWeekCutoff = DEFAULT_RAKE_CUTOFF,
+) -> pl.DataFrame:
     """Compute 2026 format x room_label x fee_bucket summary rows ($1-$33 and combined $6-33)."""
     body = (
         "SELECT * FROM (SELECT format, room_label, fee_bucket, {aggs} FROM base GROUP BY 1, 2, 3 "
         "UNION ALL SELECT format, room_label, '$6-33' AS fee_bucket, {aggs} FROM base "
         "WHERE fee_bucket IN ('$6-15', '$16-33') GROUP BY 1, 2) ORDER BY 1, 2, 3"
     )
-    return _query_rake(connection, ROOM_FEE_SUMMARY_SCHEMA, body, where=" AND c.entry_fee_usd BETWEEN 1.0 AND 33.0")
+    return _query_rake(
+        connection,
+        ROOM_FEE_SUMMARY_SCHEMA,
+        body,
+        clock=clock,
+        where=" AND c.entry_fee_usd BETWEEN 1.0 AND 33.0",
+    )
