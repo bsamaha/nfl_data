@@ -15,11 +15,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import duckdb
 
 from nfl_lake.platform.draftkings import load_draftkings_rules, register_draftkings_macros
 from nfl_lake.platform.sql import (
+    NFL_FRANCHISE_CODES,
     NGS_WEEK_AS_SCHEDULE_WEEK,
     STRICT_MIN_SEASON,
     TEMPERATURE_IN_WEATHER_TEXT,
@@ -31,38 +33,54 @@ from nfl_lake.platform.sql import (
     sql_path,
 )
 
-from .table_specs import (
-    SILVER_NFL_TABLE_KEYS,
-    CheckSeverity,
-    DataCheck,
-    build_declarative_silver_nfl_checks,
-    register_silver_nfl_views,
-    view_column_types,
-)
-
 logger = logging.getLogger("nfl_lake")
+
+CheckSeverity = Literal["error", "warn"]
+
+SILVER_NFL_TABLE_KEYS: dict[str, tuple[str, ...]] = {
+    "game": ("game_id",),
+    "team_game": ("game_id", "team"),
+    "player": ("gsis_id",),
+    "player_game": ("game_id", "gsis_id"),
+    "play": ("game_id", "play_id"),
+    "player_week_availability": ("season", "week", "team", "gsis_id"),
+    "depth_chart_snapshot": ("snapshot_utc", "team", "pos_id", "pos_rank"),
+    "depth_chart_week": ("season", "week", "game_type", "team", "gsis_id", "formation", "depth_position", "depth_rank"),
+    "game_depth_chart": ("game_id", "team", "formation", "depth_position", "pos_slot", "depth_rank", "player_key"),
+}
+
+
+@dataclass(frozen=True)
+class DataCheck:
+    name: str
+    severity: CheckSeverity
+    description: str
+    query: str
+
 
 _HISTORICAL_PLAYLESS_GAMES = ("1999_01_BAL_STL", "2000_03_SD_KC", "2000_06_BUF_MIA")
 _HISTORICAL_PLAYLESS_GAMES_SQL_LIST = ", ".join(f"'{game_id}'" for game_id in _HISTORICAL_PLAYLESS_GAMES)
 # Upstream merges both teams of 16 Jacksonville home games (2001-2002) into the visitor's row (section 2.13 of docs/DATA_VERIFICATION.md).
 _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP = (
     *_HISTORICAL_PLAYLESS_GAMES,
-    "2001_01_PIT_JAX",
-    "2001_02_TEN_JAX",
-    "2001_03_CLE_JAX",
-    "2001_06_BUF_JAX",
-    "2001_09_CIN_JAX",
-    "2001_11_BAL_JAX",
-    "2001_12_GB_JAX",
-    "2001_16_KC_JAX",
-    "2002_01_IND_JAX",
-    "2002_04_NYJ_JAX",
-    "2002_05_PHI_JAX",
-    "2002_08_HOU_JAX",
-    "2002_10_WAS_JAX",
-    "2002_13_PIT_JAX",
-    "2002_14_CLE_JAX",
-    "2002_16_TEN_JAX",
+    *[
+        "2001_01_PIT_JAX",
+        "2001_02_TEN_JAX",
+        "2001_03_CLE_JAX",
+        "2001_06_BUF_JAX",
+        "2001_09_CIN_JAX",
+        "2001_11_BAL_JAX",
+        "2001_12_GB_JAX",
+        "2001_16_KC_JAX",
+        "2002_01_IND_JAX",
+        "2002_04_NYJ_JAX",
+        "2002_05_PHI_JAX",
+        "2002_08_HOU_JAX",
+        "2002_10_WAS_JAX",
+        "2002_13_PIT_JAX",
+        "2002_14_CLE_JAX",
+        "2002_16_TEN_JAX",
+    ],
 )
 _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP_SQL_LIST = ", ".join(
     f"'{game_id}'" for game_id in _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP
@@ -237,11 +255,10 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
     """
 
     checks = [
-        DataCheck(
-            name="clean_reg_game_counts",
-            severity="error",
-            description="Completed seasons match expected NFL regular-season game counts (248 / 256 / 272; 271 in 2022)",
-            query=f"""
+        _check(
+            "clean_reg_game_counts",
+            "Completed seasons match expected NFL regular-season game counts (248 / 256 / 272; 271 in 2022)",
+            f"""
                 WITH season_counts AS (
                     SELECT season,
                            count(*) FILTER (WHERE game_type = 'REG') AS reg_total,
@@ -264,11 +281,10 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
                   )
             """,
         ),
-        DataCheck(
-            name="clean_no_orphan_game_ids",
-            severity="error",
-            description="Every game_id in pbp, stats_player_week, stats_team_week, snap_counts, and pfr_week_* exists in schedules",
-            query=f"""
+        _check(
+            "clean_no_orphan_game_ids",
+            "Every game_id in pbp, stats_player_week, stats_team_week, snap_counts, and pfr_week_* exists in schedules",
+            f"""
                 WITH all_game_ids AS ({orphan_sources})
                 SELECT all_game_ids.source, all_game_ids.game_id
                 FROM all_game_ids
@@ -276,49 +292,38 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
                 WHERE g.game_id IS NULL
             """,
         ),
-        DataCheck(
-            name="clean_played_games_in_core_feeds",
-            severity="error",
-            description="Every played game from before the latest season, or played more than two days before today's UTC date, appears in pbp, stats_player_week, stats_team_week, and snap_counts (2013+)",
-            query=f"{missing_core_feeds_cte} SELECT missing_from, game_id FROM missing WHERE season < latest_season OR gameday < DATE '{cutoff_sql}'",
+        _check(
+            "clean_played_games_in_core_feeds",
+            "Every played game from before the latest season, or played more than two days before today's UTC date, appears in pbp, stats_player_week, stats_team_week, and snap_counts (2013+)",
+            f"{missing_core_feeds_cte} SELECT missing_from, game_id FROM missing WHERE season < latest_season OR gameday < DATE '{cutoff_sql}'",
         ),
-        DataCheck(
-            name="clean_played_games_in_core_feeds_recent_lag",
-            severity="warn",
-            description="Latest-season games played today or on the two days before (UTC dates) that are still missing from pbp, stats_player_week, stats_team_week or snap_counts",
-            query=f"{missing_core_feeds_cte} SELECT missing_from, game_id, gameday FROM missing WHERE season = latest_season AND gameday >= DATE '{cutoff_sql}'",
+        _check(
+            "clean_played_games_in_core_feeds_recent_lag",
+            "Latest-season games played today or on the two days before (UTC dates) that are still missing from pbp, stats_player_week, stats_team_week or snap_counts",
+            f"{missing_core_feeds_cte} SELECT missing_from, game_id, gameday FROM missing WHERE season = latest_season AND gameday >= DATE '{cutoff_sql}'",
+            "warn",
         ),
     ]
 
-    if any((clean_dir / "pbp_participation").glob("*.parquet")):
-        checks.append(
-            DataCheck(
-                name="clean_participation_no_orphan_game_ids",
-                severity="error",
-                description="Every nflverse_game_id in pbp_participation exists in schedules",
-                query=f"""
-                    SELECT DISTINCT src.nflverse_game_id AS game_id
-                    FROM read_parquet('{participation}', union_by_name=true) src
-                    LEFT JOIN read_parquet('{sched}') g ON src.nflverse_game_id = g.game_id
-                    WHERE g.game_id IS NULL
-                """,
+    for dataset_name, check_name, feed_sql, union_opt in (
+        ("pbp_participation", "clean_participation_no_orphan_game_ids", participation, ", union_by_name=true"),
+        ("ftn_charting", "clean_ftn_no_orphan_game_ids", ftn, ""),
+    ):
+        if any((clean_dir / dataset_name).glob("*.parquet")):
+            checks.append(
+                _check(
+                    check_name,
+                    f"Every nflverse_game_id in {dataset_name} exists in schedules",
+                    f"""
+                        SELECT DISTINCT src.nflverse_game_id AS game_id
+                        FROM read_parquet('{feed_sql}'{union_opt}) src
+                        LEFT JOIN read_parquet('{sched}') g ON src.nflverse_game_id = g.game_id
+                        WHERE g.game_id IS NULL
+                    """,
+                )
             )
-        )
 
     if any((clean_dir / "ftn_charting").glob("*.parquet")):
-        checks.append(
-            DataCheck(
-                name="clean_ftn_no_orphan_game_ids",
-                severity="error",
-                description="Every nflverse_game_id in ftn_charting exists in schedules",
-                query=f"""
-                    SELECT DISTINCT src.nflverse_game_id AS game_id
-                    FROM read_parquet('{ftn}') src
-                    LEFT JOIN read_parquet('{sched}') g ON src.nflverse_game_id = g.game_id
-                    WHERE g.game_id IS NULL
-                """,
-            )
-        )
         uncharted_games = f"""
             SELECT played.game_id, played.season, played.week, CAST(played.gameday AS DATE) AS gameday
             FROM read_parquet('{sched}') played
@@ -326,11 +331,10 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
             WHERE played.season >= 2022 AND played.home_score IS NOT NULL AND charted.game_id IS NULL
         """
         checks.append(
-            DataCheck(
-                name="clean_ftn_covers_played_games",
-                severity="error",
-                description=f"Every game since 2022 played more than {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before the core build (UTC dates) is in ftn_charting",
-                query=f"""
+            _check(
+                "clean_ftn_covers_played_games",
+                f"Every game since 2022 played more than {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before the core build (UTC dates) is in ftn_charting",
+                f"""
                     SELECT game_id, season, week, gameday
                     FROM ({uncharted_games})
                     WHERE gameday < DATE '{ftn_cutoff_sql}'
@@ -339,16 +343,16 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
             )
         )
         checks.append(
-            DataCheck(
-                name="clean_ftn_in_season_lag",
-                severity="warn",
-                description=f"Games since 2022 played on the day of the core build or the {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before (UTC dates) that ftn_charting does not have yet",
-                query=f"""
+            _check(
+                "clean_ftn_in_season_lag",
+                f"Games since 2022 played on the day of the core build or the {_DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME} days before (UTC dates) that ftn_charting does not have yet",
+                f"""
                     SELECT game_id, season, week, gameday
                     FROM ({uncharted_games})
                     WHERE gameday >= DATE '{ftn_cutoff_sql}'
                     ORDER BY season, week, game_id
                 """,
+                "warn",
             )
         )
 
@@ -359,17 +363,17 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
         if any((clean_dir / feed_name).glob("*.parquet")):
             union_opt = ", union_by_name=true" if union_flag else ""
             checks.append(
-                DataCheck(
-                    name=name,
-                    severity="warn",
-                    description=f"Played games since {min_season} not yet {'in' if union_flag else 'published in'} {feed_name}",
-                    query=f"""
+                _check(
+                    name,
+                    f"Played games since {min_season} not yet {'in' if union_flag else 'published in'} {feed_name}",
+                    f"""
                         SELECT g.game_id, g.season, g.week
                         FROM read_parquet('{sched}') g
                         LEFT JOIN (SELECT DISTINCT game_id FROM read_parquet('{feed_path}'{union_opt})) f USING (game_id)
                         WHERE g.season >= {min_season} AND g.home_score IS NOT NULL AND f.game_id IS NULL
                         ORDER BY g.season, g.week, g.game_id
                     """,
+                    "warn",
                 )
             )
 
@@ -392,6 +396,133 @@ _DK_DST_ANCHORS = (
     ("anchor_8_den_dst_dk", "2024_13_CLE_DEN", "DEN", 20.0),
     ("anchor_8_cle_dst_dk", "2024_13_CLE_DEN", "CLE", 3.0),
 )
+
+
+_STAT_NONNEG = ("completions", "attempts", "carries", "receptions", "targets")
+_STAT_NONNULL = (*_STAT_NONNEG, "passing_yards", "rushing_yards", "receiving_yards")
+_STAT_PCT_COLS = ("offense_pct", "defense_pct", "st_pct")
+_STAT_RANGE_PREDS = (
+    *(f"{col} IS NULL" for col in _STAT_NONNULL),
+    *(f"{col} < 0" for col in _STAT_NONNEG),
+    "completions > attempts",
+    "receptions > targets",
+    "fg_made > fg_att",
+    "pat_made > pat_att",
+    "sack_yards_lost > 0",
+    "def_sack_yards < 0",
+    "passing_yards < -50 OR passing_yards > 650",
+    "rushing_yards < -60 OR rushing_yards > 350",
+    "receiving_yards < -50 OR receiving_yards > 380",
+    *(f"({col} IS NOT NULL AND ({col} < 0 OR {col} > 1))" for col in _STAT_PCT_COLS),
+    "NOT has_stat_line AND coalesce(offense_snaps, 0) + coalesce(defense_snaps, 0) + coalesce(st_snaps, 0) = 0",
+)
+
+
+def register_silver_nfl_views(connection: duckdb.DuckDBPyConnection, core_dir: Path) -> None:
+    """Create schema `silver_nfl` and register a DuckDB view for each Silver NFL table under `core_dir`."""
+    connection.execute("CREATE SCHEMA IF NOT EXISTS silver_nfl")
+    for table_name in SILVER_NFL_TABLE_KEYS:
+        if table_name == "play":
+            play_dir = core_dir / "play"
+            play_glob = (
+                play_dir / "play_*.parquet"
+                if play_dir.is_dir() and any(play_dir.glob("play_*.parquet"))
+                else play_dir / "*.parquet"
+            )
+            if play_dir.is_dir() and any(play_dir.glob("*.parquet")):
+                connection.execute(
+                    f"CREATE OR REPLACE VIEW silver_nfl.play AS SELECT * FROM read_parquet('{sql_path(play_glob)}', union_by_name=true)"
+                )
+            else:
+                connection.execute("DROP VIEW IF EXISTS silver_nfl.play")
+        elif (table_file := core_dir / f"{table_name}.parquet").is_file():
+            connection.execute(
+                f"CREATE OR REPLACE VIEW silver_nfl.{table_name} AS SELECT * FROM read_parquet('{sql_path(table_file)}')"
+            )
+        else:
+            connection.execute(f"DROP VIEW IF EXISTS silver_nfl.{table_name}")
+
+
+def view_column_types(connection: duckdb.DuckDBPyConnection, view_name: str) -> dict[str, str]:
+    """Return `{column_name: duckdb_type}` for a registered DuckDB view, or `{}` if unavailable."""
+    try:
+        rows = connection.sql(f"DESCRIBE SELECT * FROM {view_name}").fetchall()
+    except duckdb.Error:
+        return {}
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def _check(name: str, description: str, query: str, severity: CheckSeverity = "error") -> DataCheck:
+    return DataCheck(name=name, severity=severity, description=description, query=query)
+
+
+def _unique_key_check(table_keys: Mapping[str, Sequence[str]]) -> DataCheck:
+    query = " UNION ALL ".join(
+        f"""
+        SELECT '{table_name}' AS table_name,
+               count(*) - count(DISTINCT ({", ".join(key_columns)})) AS dups,
+               count(*) FILTER (WHERE {" OR ".join(f"{column} IS NULL" for column in key_columns)}) AS nulls
+        FROM silver_nfl.{table_name}
+        HAVING dups > 0 OR nulls > 0
+        """
+        for table_name, key_columns in table_keys.items()
+    )
+    return DataCheck("core_keys_unique", "error", "Primary keys are unique and non-null on every core table", query)
+
+
+def _foreign_key_check(name: str, desc: str, refs: Sequence[tuple[str, str, str, str, str, str]]) -> DataCheck:
+    query = " UNION ALL ".join(
+        f"""
+        SELECT '{key_name}' AS fk, c.{child_col} AS bad_key
+        FROM silver_nfl.{child_tbl} c LEFT JOIN silver_nfl.{parent_tbl} p
+          ON c.{child_col} = p.{parent_col}
+        WHERE {extra} p.{parent_col} IS NULL
+        """
+        for key_name, child_tbl, child_col, parent_tbl, parent_col, extra in refs
+    )
+    return DataCheck(name, "error", desc, query)
+
+
+def _enum_domain_check(
+    name: str, desc: str, domain_columns: Sequence[tuple[str, str]], allowed_values: Sequence[str]
+) -> DataCheck:
+    allowed_sql = ", ".join(f"'{code}'" for code in allowed_values)
+    unions = "\n                    UNION ALL ".join(
+        f"SELECT '{tbl}.{col}' AS col_name, {col} AS team_code FROM silver_nfl.{tbl}" for tbl, col in domain_columns
+    )
+    query = f"""
+        WITH team_vals AS ({unions})
+        SELECT col_name, team_code, count(*) AS cnt
+        FROM team_vals
+        WHERE team_code IS NOT NULL AND team_code NOT IN ({allowed_sql})
+        GROUP BY col_name, team_code
+    """
+    return DataCheck(name, "error", desc, query)
+
+
+def _gated_nullness_check(
+    name: str, desc: str, table: str, select_cols: Sequence[str], rules: Sequence[tuple[str, Sequence[str]]]
+) -> DataCheck:
+    preds = " OR ".join(
+        f"({gate_sql} AND ({' OR '.join(f'{col} IS NOT NULL' for col in cols)}))" for gate_sql, cols in rules
+    )
+    return DataCheck(name, "error", desc, f"SELECT {', '.join(select_cols)} FROM silver_nfl.{table} WHERE {preds}")
+
+
+def _nonfinite_float_check(
+    connection: duckdb.DuckDBPyConnection, name: str, desc: str, table: str, key_cols: Sequence[str]
+) -> DataCheck:
+    float_cols = [
+        col
+        for col, dtype in view_column_types(connection, f"silver_nfl.{table}").items()
+        if dtype in ("FLOAT", "DOUBLE")
+    ]
+    where_sql = (
+        "\n                   OR ".join(f'("{col}" IS NOT NULL AND NOT isfinite("{col}"))' for col in float_cols)
+        if float_cols
+        else "false"
+    )
+    return DataCheck(name, "error", desc, f"SELECT {', '.join(key_cols)} FROM silver_nfl.{table} WHERE {where_sql}")
 
 
 def parquet_column_types(
@@ -466,8 +597,6 @@ def build_silver_nfl_view_checks(
     if include_clean_cross_checks and (clean_dir is None or set_aside_dir is None):
         raise ValueError("clean_dir and set_aside_dir are required when include_clean_cross_checks is True")
 
-    declarative = build_declarative_silver_nfl_checks(connection, table_keys=effective_keys)
-
     if include_clean_cross_checks:
         assert clean_dir is not None and set_aside_dir is not None
         clean_schedules = sql_path(clean_dir / "schedules" / "games.parquet")
@@ -501,7 +630,7 @@ def build_silver_nfl_view_checks(
         if has_expected_points
         else ""
     )
-    team_sum_cols = (
+    team_sum_cols = [
         "completions",
         "attempts",
         "passing_yards",
@@ -514,8 +643,8 @@ def build_silver_nfl_view_checks(
         "targets",
         "receiving_yards",
         "receiving_tds",
-    )
-    pg_pass_through_cols = (
+    ]
+    pg_pass_through_cols = [
         "target_share",
         "air_yards_share",
         "wopr",
@@ -523,8 +652,8 @@ def build_silver_nfl_view_checks(
         "offense_snaps",
         "defense_snaps",
         "st_snaps",
-    )
-    pg_feed_cols = (
+    ]
+    pg_feed_cols = [
         "ngs_pass_cpoe",
         "ngs_rush_efficiency",
         "ngs_rec_avg_separation",
@@ -534,20 +663,28 @@ def build_silver_nfl_view_checks(
         "pfr_rush_yards_before_contact",
         "pfr_rec_drops",
         "pfr_def_pressures",
-    )
+    ]
 
     season_after_the_known_box_score_games = 1 + max(
         int(game_id.split("_")[0]) for game_id in _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP
     )
     checks = [
-        declarative["core_keys_unique"],
+        _unique_key_check(effective_keys),
         # Upstream gives a few PFR ids to another player of the same name (section 2.8 of docs/DATA_VERIFICATION.md).
-        declarative["core_one_game_per_player_week"],
-        DataCheck(
-            name="core_one_game_per_team_week",
-            severity="error",
-            description="No team has played two games in the same week",
-            query="""
+        _check(
+            "core_one_game_per_player_week",
+            "No player has player_game rows in two games of the same week",
+            """
+                SELECT season, week, gsis_id, list(game_id ORDER BY game_id) AS game_ids
+                FROM silver_nfl.player_game
+                GROUP BY season, week, gsis_id
+                HAVING count(*) > 1
+            """,
+        ),
+        _check(
+            "core_one_game_per_team_week",
+            "No team has played two games in the same week",
+            """
                 SELECT season, week, team, list(game_id ORDER BY game_id) AS game_ids
                 FROM (
                     SELECT season, week, game_id, home_team AS team FROM silver_nfl.game WHERE home_score IS NOT NULL
@@ -558,11 +695,10 @@ def build_silver_nfl_view_checks(
                 HAVING count(*) > 1
             """,
         ),
-        DataCheck(
-            name="core_passers_are_quarterbacks_on_the_roster",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, at least 99% of player_game rows with 10 or more pass attempts have roster_position QB",
-            query=f"""
+        _check(
+            "core_passers_are_quarterbacks_on_the_roster",
+            f"For {STRICT_MIN_SEASON}+, at least 99% of player_game rows with 10 or more pass attempts have roster_position QB",
+            f"""
                 SELECT count(*) AS passer_rows,
                        count(*) FILTER (WHERE roster_position IS DISTINCT FROM 'QB') AS not_quarterback_on_roster
                 FROM silver_nfl.player_game
@@ -572,11 +708,10 @@ def build_silver_nfl_view_checks(
         ),
         # Upstream calls a player's position today and his position that week both `position`; they differ on 53% of
         # rows (Section 2.9 of docs/DATA_VERIFICATION.md).
-        DataCheck(
-            name="core_player_labels_agree_across_tables",
-            severity="error",
-            description="player_game's full_name and career_position are player's, and its roster_position is player_week_availability's, on at least 99% of rows",
-            query="""
+        _check(
+            "core_player_labels_agree_across_tables",
+            "player_game's full_name and career_position are player's, and its roster_position is player_week_availability's, on at least 99% of rows",
+            """
                 WITH players_on_the_weekly_roster AS (
                     SELECT season, week, team, gsis_id, roster_position
                     FROM silver_nfl.player_week_availability
@@ -600,17 +735,14 @@ def build_silver_nfl_view_checks(
                 WHERE rows_differing > 0.01 * rows_compared
             """,
         ),
-        DataCheck(
-            name="core_snap_count_position_agrees_with_the_roster",
-            severity="error",
-            description=(
-                "On rows with snap counts, snap_count_position names the roster's QB, RB, WR or TE (FB and HB as RB) on "
-                "at least 95% of those rows in each season with 100 or more, and where career_position, the position "
-                "today, names another one, it names the roster's more often than career_position's in each season with "
-                f"10 or more such rows. From {STRICT_MIN_SEASON} the roster is that week's; before, it is the player's "
-                f"first {STRICT_MIN_SEASON} roster row, for players who have one"
-            ),
-            query=f"""
+        _check(
+            "core_snap_count_position_agrees_with_the_roster",
+            "On rows with snap counts, snap_count_position names the roster's QB, RB, WR or TE (FB and HB as RB) on "
+            "at least 95% of those rows in each season with 100 or more, and where career_position, the position "
+            "today, names another one, it names the roster's more often than career_position's in each season with "
+            f"10 or more such rows. From {STRICT_MIN_SEASON} the roster is that week's; before, it is the player's "
+            f"first {STRICT_MIN_SEASON} roster row, for players who have one",
+            f"""
                 WITH first_roster_position AS (
                     SELECT gsis_id, roster_position
                     FROM silver_nfl.player_week_availability
@@ -653,11 +785,10 @@ def build_silver_nfl_view_checks(
                        <= count(*) FILTER (WHERE in_snap_counts IS NOT DISTINCT FROM today)
             """,
         ),
-        DataCheck(
-            name="core_participation_lists_eleven_per_side",
-            severity="warn",
-            description=f"Outside {_SEASONS_WITH_PARTICIPATION_COUNTS_OFF}, no team-season has more than 20 pass or run plays whose participation lists other than 11 players on offense or on defense",
-            query=f"""
+        _check(
+            "core_participation_lists_eleven_per_side",
+            f"Outside {_SEASONS_WITH_PARTICIPATION_COUNTS_OFF}, no team-season has more than 20 pass or run plays whose participation lists other than 11 players on offense or on defense",
+            f"""
                 WITH plays_not_eleven AS (
                     SELECT season, posteam AS team, 'offense' AS side, count(*) AS plays
                     FROM silver_nfl.play
@@ -673,13 +804,13 @@ def build_silver_nfl_view_checks(
                 FROM plays_not_eleven
                 WHERE plays > 20 AND season NOT IN ({_SEASONS_WITH_PARTICIPATION_COUNTS_OFF})
             """,
+            "warn",
         ),
         # Next Gen Stats publishes these four on a 0-100 scale and player_game divides them by 100 (section 2.12 of docs/DATA_VERIFICATION.md).
-        DataCheck(
-            name="core_ngs_percentages_from_0_to_1",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, the median of each Next Gen Stats percentage in player_game lies between 0.05 and 1",
-            query=f"""
+        _check(
+            "core_ngs_percentages_from_0_to_1",
+            f"For {STRICT_MIN_SEASON}+, the median of each Next Gen Stats percentage in player_game lies between 0.05 and 1",
+            f"""
                 SELECT *
                 FROM (
                     SELECT median(ngs_pass_aggressiveness) AS pass_aggressiveness,
@@ -696,34 +827,30 @@ def build_silver_nfl_view_checks(
                    OR receiving_intended_air_yards_share IS NULL OR receiving_intended_air_yards_share NOT BETWEEN 0.05 AND 1
             """,
         ),
-        DataCheck(
-            name="core_box_scores_add_up_except_known_games",
-            severity="error",
-            description=(
-                f"Every played game's team stats add up to its score, except {len(_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP)} "
-                f"known games before {season_after_the_known_box_score_games}"
-            ),
-            query=f"""
+        _check(
+            "core_box_scores_add_up_except_known_games",
+            f"Every played game's team stats add up to its score, except {len(_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP)} "
+            f"known games before {season_after_the_known_box_score_games}",
+            f"""
                 SELECT game_id, season
                 FROM silver_nfl.game
                 WHERE box_scores_add_up = false AND game_id NOT IN ({_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP_SQL_LIST})
             """,
         ),
-        DataCheck(
-            name="core_box_scores_of_known_games_still_do_not_add_up",
-            severity="warn",
-            description="Each known game that core_box_scores_add_up_except_known_games allows still has team stats that do not add up to its score",
-            query=f"""
+        _check(
+            "core_box_scores_of_known_games_still_do_not_add_up",
+            "Each known game that core_box_scores_add_up_except_known_games allows still has team stats that do not add up to its score",
+            f"""
                 SELECT game_id, season
                 FROM silver_nfl.game
                 WHERE box_scores_add_up = true AND game_id IN ({_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP_SQL_LIST})
             """,
+            "warn",
         ),
-        DataCheck(
-            name="core_team_game_symmetry",
-            severity="error",
-            description=f"Every played game ({STRICT_MIN_SEASON}+) has 1 home and 1 away team_game row with matching reciprocal opponents",
-            query=f"""
+        _check(
+            "core_team_game_symmetry",
+            f"Every played game ({STRICT_MIN_SEASON}+) has 1 home and 1 away team_game row with matching reciprocal opponents",
+            f"""
                 WITH tg AS (SELECT game_id, team, opponent, is_designated_home FROM silver_nfl.team_game WHERE season >= {STRICT_MIN_SEASON})
                 SELECT game_id, count(*) AS rows_in_game,
                        count(*) FILTER (WHERE is_designated_home) AS home_rows,
@@ -737,13 +864,48 @@ def build_silver_nfl_view_checks(
                 WHERE b.team IS NULL
             """,
         ),
-        declarative["core_players_bridge_ids_unique"],
-        declarative["core_foreign_keys_hold"],
-        DataCheck(
-            name="core_snap_rows_not_given_to_a_namesake",
-            severity="error",
-            description="No player_game row with snaps but no stat line and no roster row of its team that week is of a player with no stat line for that team that season while another player of his name has one",
-            query="""
+        _check(
+            "core_players_bridge_ids_unique",
+            "player.pfr_id and player.espn_id are unique among non-null values (safe for 1:1 bridge joins)",
+            "\nUNION ALL\n".join(
+                f"SELECT '{col}' AS id_col, {col} AS id_val, count(*) AS cnt FROM silver_nfl.player "
+                f"WHERE {col} IS NOT NULL AND {col} != '' GROUP BY {col} HAVING count(*) > 1"
+                for col in ("pfr_id", "espn_id")
+            ),
+        ),
+        _foreign_key_check(
+            "core_foreign_keys_hold",
+            (
+                f"Every game_id in team_game/player_game/play/game_depth_chart and every non-null "
+                f"depth_chart_week.game_id exists in game, and every {STRICT_MIN_SEASON}+ player_game.gsis_id exists in player"
+            ),
+            (
+                ("team_game.game_id", "team_game", "game_id", "game", "game_id", ""),
+                ("player_game.game_id", "player_game", "game_id", "game", "game_id", ""),
+                ("play.game_id", "play", "game_id", "game", "game_id", ""),
+                (
+                    "depth_chart_week.game_id",
+                    "depth_chart_week",
+                    "game_id",
+                    "game",
+                    "game_id",
+                    "c.game_id IS NOT NULL AND",
+                ),
+                ("game_depth_chart.game_id", "game_depth_chart", "game_id", "game", "game_id", ""),
+                (
+                    "player_game.gsis_id",
+                    "player_game",
+                    "gsis_id",
+                    "player",
+                    "gsis_id",
+                    f"c.season >= {STRICT_MIN_SEASON} AND",
+                ),
+            ),
+        ),
+        _check(
+            "core_snap_rows_not_given_to_a_namesake",
+            "No player_game row with snaps but no stat line and no roster row of its team that week is of a player with no stat line for that team that season while another player of his name has one",
+            """
                 WITH team_season_stat_line AS (
                     SELECT DISTINCT season, team, gsis_id, full_name FROM silver_nfl.player_game WHERE has_stat_line
                 )
@@ -762,12 +924,23 @@ def build_silver_nfl_view_checks(
                 GROUP BY ALL
             """,
         ),
-        declarative["core_depth_chart_week_players_on_the_team"],
-        DataCheck(
-            name="core_depth_chart_week_covers_every_game",
-            severity="error",
-            description="In the seasons depth_chart_week holds, every played team-game has a chart of its own week and game type",
-            query="""
+        _check(
+            "core_depth_chart_week_players_on_the_team",
+            "Every depth_chart_week player is listed with that team in player_week_availability in the same season",
+            """
+                SELECT dcw.season, dcw.team, dcw.gsis_id, count(*) AS chart_rows
+                FROM silver_nfl.depth_chart_week dcw
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM silver_nfl.player_week_availability s
+                    WHERE s.season = dcw.season AND s.team = dcw.team AND s.gsis_id = dcw.gsis_id
+                )
+                GROUP BY ALL
+            """,
+        ),
+        _check(
+            "core_depth_chart_week_covers_every_game",
+            "In the seasons depth_chart_week holds, every played team-game has a chart of its own week and game type",
+            """
                 WITH played AS (
                     SELECT game_id, season, home_team AS team FROM silver_nfl.game WHERE home_score IS NOT NULL
                     UNION ALL
@@ -783,11 +956,10 @@ def build_silver_nfl_view_checks(
             """,
         ),
         # Weekly depth chart files carry no timestamp; section 2.15 of docs/DATA_VERIFICATION.md shows they reflect pre-game starters.
-        DataCheck(
-            name="core_depth_chart_week_made_before_its_game",
-            severity="error",
-            description="Where a team's starting QB changed, the chart of that game lists the previous starter as QB1 more often than the new one",
-            query="""
+        _check(
+            "core_depth_chart_week_made_before_its_game",
+            "Where a team's starting QB changed, the chart of that game lists the previous starter as QB1 more often than the new one",
+            """
                 WITH starts AS (
                     SELECT game_id, season, week, home_team AS team, home_qb_id AS qb_id
                     FROM silver_nfl.game WHERE home_score IS NOT NULL
@@ -816,11 +988,10 @@ def build_silver_nfl_view_checks(
             """,
         ),
         # From 2022 upstream play_id is out of chronological order; order_sequence restores play order (section 2.16 of docs/DATA_VERIFICATION.md).
-        DataCheck(
-            name="core_scores_never_go_down_in_play_order",
-            severity="warn",
-            description="From 2001, every play has an order_sequence, and within a game, ordered by it and then play_id, no score is lower than on the play before",
-            query="""
+        _check(
+            "core_scores_never_go_down_in_play_order",
+            "From 2001, every play has an order_sequence, and within a game, ordered by it and then play_id, no score is lower than on the play before",
+            """
                 SELECT game_id, play_id, order_sequence, total_home_score, total_away_score
                 FROM (
                     SELECT game_id, play_id, order_sequence, total_home_score, total_away_score,
@@ -834,18 +1005,51 @@ def build_silver_nfl_view_checks(
                    OR total_home_score < previous_home_score
                    OR total_away_score < previous_away_score
             """,
+            "warn",
         ),
-        declarative["core_only_32_current_teams"],
-        declarative["core_kickoff_utc_valid"],
-        DataCheck(
-            name="core_injury_report_times_in_the_afternoon",
-            severity="error",
-            description=(
-                f"Every season from {STRICT_MIN_SEASON} to 2024 has injury report times, on at least 99% of its rows "
-                "on the injury report (report_status or practice_status filled), and in every season that has them "
-                "the median injury_report_modified_utc falls between 13:00 and 18:00 US Eastern"
+        _enum_domain_check(
+            "core_only_32_current_teams",
+            "Every non-null team column across every core table uses only the 32 current NFL team codes",
+            tuple(
+                (tbl, col)
+                for item in [
+                    "game.home_team",
+                    "game.away_team",
+                    "team_game.team",
+                    "team_game.opponent",
+                    "player.latest_team",
+                    "player.draft_team",
+                    "player_game.team",
+                    "player_game.opponent",
+                    "play.home_team",
+                    "play.away_team",
+                    "play.posteam",
+                    "play.defteam",
+                    "player_week_availability.team",
+                    "depth_chart_snapshot.team",
+                    "depth_chart_week.team",
+                    "game_depth_chart.team",
+                ]
+                for tbl, col in (item.split("."),)
             ),
-            query=f"""
+            NFL_FRANCHISE_CODES,
+        ),
+        _check(
+            "core_kickoff_utc_valid",
+            "From 2000 onward, game.kickoff_utc is non-null UTC and never falls in 04:00-12:59 UTC",
+            """
+                SELECT game_id, season, gameday, gametime, kickoff_utc
+                FROM silver_nfl.game
+                WHERE season >= 2000
+                  AND (kickoff_utc IS NULL OR extract('hour' FROM kickoff_utc AT TIME ZONE 'UTC') BETWEEN 4 AND 12)
+            """,
+        ),
+        _check(
+            "core_injury_report_times_in_the_afternoon",
+            f"Every season from {STRICT_MIN_SEASON} to 2024 has injury report times, on at least 99% of its rows "
+            "on the injury report (report_status or practice_status filled), and in every season that has them "
+            "the median injury_report_modified_utc falls between 13:00 and 18:00 US Eastern",
+            f"""
                 WITH report_time AS (
                     SELECT season,
                            report_status IS NOT NULL OR practice_status IS NOT NULL AS on_injury_report,
@@ -866,22 +1070,20 @@ def build_silver_nfl_view_checks(
                     ))
             """,
         ),
-        DataCheck(
-            name="core_pass_td_equals_rec_td",
-            severity="error",
-            description="Within every (game_id, team), sum(player_game.passing_tds) equals sum(player_game.receiving_tds)",
-            query="""
+        _check(
+            "core_pass_td_equals_rec_td",
+            "Within every (game_id, team), sum(player_game.passing_tds) equals sum(player_game.receiving_tds)",
+            """
                 SELECT game_id, team, sum(coalesce(passing_tds, 0)) AS pass_tds, sum(coalesce(receiving_tds, 0)) AS rec_tds
                 FROM silver_nfl.player_game
                 GROUP BY game_id, team
                 HAVING sum(coalesce(passing_tds, 0)) != sum(coalesce(receiving_tds, 0))
             """,
         ),
-        DataCheck(
-            name="core_player_sums_equal_team",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, sum(player_game) matches team_game across all 12 core offensive stat columns",
-            query=f"""
+        _check(
+            "core_player_sums_equal_team",
+            f"For {STRICT_MIN_SEASON}+, sum(player_game) matches team_game across all 12 core offensive stat columns",
+            f"""
                 WITH p AS (
                     SELECT game_id, team,
                            {", ".join(f"sum(coalesce({col}, 0)) AS {col}" for col in team_sum_cols)}
@@ -899,11 +1101,10 @@ def build_silver_nfl_view_checks(
                   AND ({" OR ".join(f"coalesce(p.{col}, 0) != coalesce(t.{col}, 0)" for col in team_sum_cols)})
             """,
         ),
-        DataCheck(
-            name="core_team_points_equal_schedule",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, team_game scoring plays add up to game.home_score / away_score",
-            query=f"""
+        _check(
+            "core_team_points_equal_schedule",
+            f"For {STRICT_MIN_SEASON}+, team_game scoring plays add up to game.home_score / away_score",
+            f"""
                 WITH calc AS (
                     SELECT game_id, team, points_scored,
                            6 * (coalesce(passing_tds, 0) + coalesce(rushing_tds, 0) + coalesce(def_tds, 0)
@@ -920,11 +1121,10 @@ def build_silver_nfl_view_checks(
                 WHERE points_scored IS NULL OR derived_points != points_scored
             """,
         ),
-        DataCheck(
-            name="core_pbp_equals_team_boxscore",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, play sums (including lateral_rushing_yards) equal team_game passing/rushing yards and TDs",
-            query=f"""
+        _check(
+            "core_pbp_equals_team_boxscore",
+            f"For {STRICT_MIN_SEASON}+, play sums (including lateral_rushing_yards) equal team_game passing/rushing yards and TDs",
+            f"""
                 WITH p AS (
                     SELECT game_id, posteam AS team,
                            sum(coalesce(passing_yards, 0)) AS pass_yds,
@@ -951,11 +1151,10 @@ def build_silver_nfl_view_checks(
                   )
             """,
         ),
-        DataCheck(
-            name="core_team_def_sacks_matches_play",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, team_game.team_def_sacks equals sum(play.sack) for that defense",
-            query=f"""
+        _check(
+            "core_team_def_sacks_matches_play",
+            f"For {STRICT_MIN_SEASON}+, team_game.team_def_sacks equals sum(play.sack) for that defense",
+            f"""
                 WITH p AS (
                     SELECT game_id, defteam AS team, CAST(sum(coalesce(sack, 0)) AS INTEGER) AS play_sacks
                     FROM silver_nfl.play
@@ -969,13 +1168,21 @@ def build_silver_nfl_view_checks(
                   AND t.team_def_sacks IS DISTINCT FROM coalesce(p.play_sacks, 0)
             """,
         ),
-        declarative["core_targets_vs_attempts_gap"],
+        _check(
+            "core_targets_vs_attempts_gap",
+            f"For {STRICT_MIN_SEASON}+, team_game.attempts - team_game.targets stays within [0, 15]",
+            f"""
+                SELECT game_id, team, attempts, targets, attempts - targets AS gap
+                FROM silver_nfl.team_game
+                WHERE season >= {STRICT_MIN_SEASON}
+                  AND (attempts IS NULL OR targets IS NULL OR attempts - targets < 0 OR attempts - targets > 15)
+            """,
+        ),
         # Guards against upstream snap_counts listing players under the opposing team in Super Bowls (section 2.6 of docs/DATA_VERIFICATION.md).
-        DataCheck(
-            name="core_full_time_offense_one_snap_count",
-            severity="error",
-            description="Within a team-game, every player_game row with a 100% offense share has the same offense_snaps",
-            query="""
+        _check(
+            "core_full_time_offense_one_snap_count",
+            "Within a team-game, every player_game row with a 100% offense share has the same offense_snaps",
+            """
                 SELECT game_id, team, count(*) AS full_time_players,
                        min(offense_snaps) AS fewest_snaps, max(offense_snaps) AS most_snaps
                 FROM silver_nfl.player_game
@@ -984,12 +1191,22 @@ def build_silver_nfl_view_checks(
                 HAVING min(offense_snaps) != max(offense_snaps)
             """,
         ),
-        declarative["core_stat_ranges_valid"],
-        DataCheck(
-            name="core_starting_qb_played",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, every played game's home_qb_id and away_qb_id played at least one offensive snap",
-            query=f"""
+        _check(
+            "core_stat_ranges_valid",
+            f"For {STRICT_MIN_SEASON}+, completions <= attempts, receptions <= targets, "
+            "snap shares in [0, 1], and key stats within realistic NFL bounds",
+            f"""
+                SELECT game_id, gsis_id, completions, attempts, receptions, targets,
+                       passing_yards, rushing_yards, receiving_yards, offense_pct, defense_pct, st_pct
+                FROM silver_nfl.player_game
+                WHERE season >= {STRICT_MIN_SEASON}
+                  AND ({" OR ".join(f"({pred})" for pred in _STAT_RANGE_PREDS)})
+            """,
+        ),
+        _check(
+            "core_starting_qb_played",
+            f"For {STRICT_MIN_SEASON}+, every played game's home_qb_id and away_qb_id played at least one offensive snap",
+            f"""
                 WITH starters AS (
                     SELECT game_id, home_team AS team, home_qb_id AS qb_id
                     FROM silver_nfl.game
@@ -1006,13 +1223,21 @@ def build_silver_nfl_view_checks(
                 WHERE s.qb_id IS NULL OR coalesce(pg.offense_snaps, 0) = 0
             """,
         ),
-        declarative["core_weather_bounds_valid"],
+        _check(
+            "core_weather_bounds_valid",
+            "Every game's temp lies in [-25, 125] F and wind lies in [0, 55] mph",
+            """
+                SELECT game_id, season, temp, wind
+                FROM silver_nfl.game
+                WHERE (temp IS NOT NULL AND temp NOT BETWEEN -25 AND 125)
+                   OR (wind IS NOT NULL AND wind NOT BETWEEN 0 AND 55)
+            """,
+        ),
         # Stadiums occasionally replace surfaces mid-season and upstream mislabels isolated games, so this warns without blocking (section 2.13 of docs/DATA_VERIFICATION.md).
-        DataCheck(
-            name="core_home_surface_this_season",
-            severity="warn",
-            description="In the latest season, a played Home game has no surface, or the played Home games of one stadium list two surfaces",
-            query="""
+        _check(
+            "core_home_surface_this_season",
+            "In the latest season, a played Home game has no surface, or the played Home games of one stadium list two surfaces",
+            """
                 WITH home_games AS (
                     SELECT game_id, season, stadium_id, surface
                     FROM silver_nfl.game
@@ -1027,17 +1252,27 @@ def build_silver_nfl_view_checks(
                 GROUP BY season, stadium_id
                 HAVING count(DISTINCT surface) > 1
             """,
+            "warn",
         ),
-        declarative["core_no_nonfinite_floats_in_player_game"],
-        declarative["core_no_nonfinite_floats_in_play"],
-        DataCheck(
-            name="core_player_game_pass_through_coverage",
-            severity="error",
-            description=(
-                "Pass-through columns in player_game meet era fill-rate floors (2009+ shares, 2016+ roster/snaps) "
-                "and snap counts are null or non-null together"
-            ),
-            query=f"""
+        _nonfinite_float_check(
+            connection,
+            "core_no_nonfinite_floats_in_player_game",
+            "No NaN or Infinity values appear in any float column of player_game",
+            "player_game",
+            ("game_id", "gsis_id"),
+        ),
+        _nonfinite_float_check(
+            connection,
+            "core_no_nonfinite_floats_in_play",
+            "No NaN or Infinity values appear in any float column of play",
+            "play",
+            ("game_id", "play_id"),
+        ),
+        _check(
+            "core_player_game_pass_through_coverage",
+            "Pass-through columns in player_game meet era fill-rate floors (2009+ shares, 2016+ roster/snaps) "
+            "and snap counts are null or non-null together",
+            f"""
                 SELECT season, count(*) AS n_rows,
                        {_pct_selects(pg_pass_through_cols)}
                 FROM silver_nfl.player_game
@@ -1059,15 +1294,12 @@ def build_silver_nfl_view_checks(
                 GROUP BY season
             """,
         ),
-        DataCheck(
-            name="core_player_game_feed_coverage_by_week",
-            severity="error",
-            description=(
-                f"For {STRICT_MIN_SEASON}+, every regular-season week and every season's postseason (one period) "
-                "with 500+ player_game rows meets the NGS and expected-points fill-rate floors, and from 2018 the RYOE "
-                "and PFR ones, leaving out the rows of the latest two played weeks of the latest season"
-            ),
-            query=f"""
+        _check(
+            "core_player_game_feed_coverage_by_week",
+            f"For {STRICT_MIN_SEASON}+, every regular-season week and every season's postseason (one period) "
+            "with 500+ player_game rows meets the NGS and expected-points fill-rate floors, and from 2018 the RYOE "
+            "and PFR ones, leaving out the rows of the latest two played weeks of the latest season",
+            f"""
                 WITH latest_week AS (
                     SELECT season, week
                     FROM silver_nfl.player_game
@@ -1092,12 +1324,37 @@ def build_silver_nfl_view_checks(
                    )
             """,
         ),
-        declarative["core_play_pass_through_gating_valid"],
-        DataCheck(
-            name="core_snap_only_position_compatible",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, snap-only players off the week's roster with >= 20 offensive snaps do not map to defensive players",
-            query=f"""
+        _gated_nullness_check(
+            "core_play_pass_through_gating_valid",
+            "Pass-gated, dropback-gated, and scrimmage-gated columns in play are null outside their valid play types",
+            "play",
+            ("game_id", "play_id", "play_type", "qb_dropback"),
+            (
+                (
+                    "play_type IS DISTINCT FROM 'pass'",
+                    ["was_pressure", "defense_man_zone_type", "defense_coverage_type", "ftn_read_thrown"],
+                ),
+                (
+                    "qb_dropback IS DISTINCT FROM 1",
+                    ["number_of_pass_rushers", "time_to_throw", "route", "ngs_air_yards"],
+                ),
+                (
+                    "play_type IN ('kickoff', 'punt', 'extra_point', 'field_goal')",
+                    [
+                        "offense_rb_count",
+                        "offense_te_count",
+                        "offense_wr_count",
+                        "defense_dl_count",
+                        "defense_lb_count",
+                        "defense_db_count",
+                    ],
+                ),
+            ),
+        ),
+        _check(
+            "core_snap_only_position_compatible",
+            f"For {STRICT_MIN_SEASON}+, snap-only players off the week's roster with >= 20 offensive snaps do not map to defensive players",
+            f"""
                 SELECT game_id, gsis_id, full_name, career_position, offense_snaps
                 FROM silver_nfl.player_game
                 WHERE season >= {STRICT_MIN_SEASON}
@@ -1107,11 +1364,10 @@ def build_silver_nfl_view_checks(
                   AND career_position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')
             """,
         ),
-        DataCheck(
-            name="core_betting_columns_point_the_right_way",
-            severity="error",
-            description="The team the moneyline favours (team_vig_free_win_probability > 0.5) is the one the spread favours in at least 97% of team-games, and a team's points follow its own implied total more closely than its opponent's",
-            query="""
+        _check(
+            "core_betting_columns_point_the_right_way",
+            "The team the moneyline favours (team_vig_free_win_probability > 0.5) is the one the spread favours in at least 97% of team-games, and a team's points follow its own implied total more closely than its opponent's",
+            """
                 WITH favourites AS (
                     SELECT count(*) AS team_games_with_both_lines,
                            count(*) FILTER (WHERE (team_vig_free_win_probability > 0.5) = (favored_by > 0)) AS same_favourite
@@ -1135,15 +1391,12 @@ def build_silver_nfl_view_checks(
                        AND coalesce(points_with_own_total <= points_with_opponents_total, true))
             """,
         ),
-        DataCheck(
-            name="core_fumble_recovery_tds_add_up_to_upstream",
-            severity="error",
-            description=(
-                f"For {STRICT_MIN_SEASON}+, every player's and every team's offensive plus defensive fumble-recovery "
-                "touchdowns, plus those scored on a kick after a fumble by the kicking team or by the player who "
-                "recovered the kicking team's fumble, equal upstream's fumble_recovery_tds"
-            ),
-            query=f"""
+        _check(
+            "core_fumble_recovery_tds_add_up_to_upstream",
+            f"For {STRICT_MIN_SEASON}+, every player's and every team's offensive plus defensive fumble-recovery "
+            "touchdowns, plus those scored on a kick after a fumble by the kicking team or by the player who "
+            "recovered the kicking team's fumble, equal upstream's fumble_recovery_tds",
+            f"""
                 WITH kick AS (
                     SELECT game_id, td_team, td_player_id, fumble_recovery_1_player_id, fumbled_1_team,
                            CASE play_type WHEN 'kickoff' THEN defteam ELSE posteam END AS kicking_team
@@ -1178,11 +1431,10 @@ def build_silver_nfl_view_checks(
                       + t.defensive_fumble_recovery_tds + coalesce(k.kick_fumble_recovery_tds, 0)
             """,
         ),
-        DataCheck(
-            name="core_points_allowed_excluding_offense_agrees_with_opponent_stats",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, the opponent defensive touchdowns and safeties that team_game takes off points_allowed equal the opponent's own def_tds + defensive_fumble_recovery_tds and def_safeties, and points_allowed_excluding_offense lies between 0 and points_allowed",
-            query=f"""
+        _check(
+            "core_points_allowed_excluding_offense_agrees_with_opponent_stats",
+            f"For {STRICT_MIN_SEASON}+, the opponent defensive touchdowns and safeties that team_game takes off points_allowed equal the opponent's own def_tds + defensive_fumble_recovery_tds and def_safeties, and points_allowed_excluding_offense lies between 0 and points_allowed",
+            f"""
                 SELECT t.game_id, t.team, t.points_allowed, t.points_allowed_excluding_offense,
                        t.opponent_defensive_td_points, o.def_tds, o.defensive_fumble_recovery_tds,
                        t.opponent_safety_points, o.def_safeties
@@ -1198,11 +1450,10 @@ def build_silver_nfl_view_checks(
                   )
             """,
         ),
-        DataCheck(
-            name="core_game_depth_chart_covers_played_games",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, every played team-game has game_depth_chart rows",
-            query=f"""
+        _check(
+            "core_game_depth_chart_covers_played_games",
+            f"For {STRICT_MIN_SEASON}+, every played team-game has game_depth_chart rows",
+            f"""
                 WITH played AS (
                     SELECT game_id, home_team AS team FROM silver_nfl.game
                     WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NOT NULL
@@ -1218,11 +1469,10 @@ def build_silver_nfl_view_checks(
                 )
             """,
         ),
-        DataCheck(
-            name="core_game_depth_chart_names_the_starting_quarterback",
-            severity="error",
-            description="For each kind of chart in game_depth_chart, the quarterback listed first (by depth_rank, then pos_slot, then gsis_id) is game.home_qb_id / away_qb_id in at least 75% of played team-games",
-            query="""
+        _check(
+            "core_game_depth_chart_names_the_starting_quarterback",
+            "For each kind of chart in game_depth_chart, the quarterback listed first (by depth_rank, then pos_slot, then gsis_id) is game.home_qb_id / away_qb_id in at least 75% of played team-games",
+            """
                 WITH first_quarterback AS (
                     SELECT game_id, team, source_kind, arg_min(gsis_id, (depth_rank, pos_slot, gsis_id)) AS chart_qb_id
                     FROM silver_nfl.game_depth_chart
@@ -1244,11 +1494,10 @@ def build_silver_nfl_view_checks(
                 HAVING count(*) >= 100 AND count(*) FILTER (WHERE c.chart_qb_id = s.qb_id) < 0.75 * count(*)
             """,
         ),
-        DataCheck(
-            name="core_anchor_games_exact",
-            severity="error",
-            description="Pinned real NFL anchor games match measured ground truth (team codes, UTC kickoffs, trades, OT, snaps, NGS, depth charts, starting quarterbacks)",
-            query=f"""
+        _check(
+            "core_anchor_games_exact",
+            "Pinned real NFL anchor games match measured ground truth (team codes, UTC kickoffs, trades, OT, snaps, NGS, depth charts, starting quarterbacks)",
+            f"""
                 WITH g AS (SELECT * FROM silver_nfl.game),
                      tg AS (SELECT * FROM silver_nfl.team_game),
                      pg AS (SELECT * FROM silver_nfl.player_game),
@@ -1312,11 +1561,10 @@ def build_silver_nfl_view_checks(
     def _weather_check(
         name: str, desc: str, col: str, regex: str, extra_filter: str, min_cov: float, tol: int, tol_label: str
     ) -> DataCheck:
-        return DataCheck(
-            name=name,
-            severity="error",
-            description=desc,
-            query=f"""
+        return _check(
+            name,
+            desc,
+            f"""
                 WITH both_sources AS (
                     SELECT s.{col} AS schedule_val,
                            TRY_CAST(regexp_extract(w.weather, '{regex}', 1) AS INTEGER) AS text_val
@@ -1362,11 +1610,10 @@ def build_silver_nfl_view_checks(
                 resolved_snaps_sql = raw_snaps_sql
         checks.extend(
             [
-                DataCheck(
-                    name="core_zero_join_fanout",
-                    severity="error",
-                    description="Core tables hold exactly the rows of their sources (zero fan-out or accidental row drops)",
-                    query=f"""
+                _check(
+                    "core_zero_join_fanout",
+                    "Core tables hold exactly the rows of their sources (zero fan-out or accidental row drops)",
+                    f"""
                         WITH row_counts AS (
 {fanout_unions}
                             UNION ALL
@@ -1404,11 +1651,10 @@ def build_silver_nfl_view_checks(
                     3,
                     "3_degrees",
                 ),
-                DataCheck(
-                    name="core_snap_join_coverage",
-                    severity="error",
-                    description=f"At least 99.5% of {STRICT_MIN_SEASON}+ skill-position snap_counts rows resolve to player.gsis_id",
-                    query=f"""
+                _check(
+                    "core_snap_join_coverage",
+                    f"At least 99.5% of {STRICT_MIN_SEASON}+ skill-position snap_counts rows resolve to player.gsis_id",
+                    f"""
                         WITH mapped AS (
                             SELECT game_id, pfr_id, player_id
                             FROM ({resolved_snaps_sql})
@@ -1428,11 +1674,10 @@ def build_silver_nfl_view_checks(
                         WHERE total_rows > 0 AND 1.0 * matched_rows / total_rows < 0.995
                     """,
                 ),
-                DataCheck(
-                    name="core_snap_teams_consistent_within_game",
-                    severity="error",
-                    description="Within a game, snap_counts lists every player who has a stat line for one team under one team",
-                    query=f"""
+                _check(
+                    "core_snap_teams_consistent_within_game",
+                    "Within a game, snap_counts lists every player who has a stat line for one team under one team",
+                    f"""
                         SELECT s.game_id, s.team, count(DISTINCT sn.team) AS snap_count_teams
                         FROM read_parquet('{clean_player_stats}') s
                         JOIN silver_nfl.player p ON p.gsis_id = s.player_id
@@ -1442,11 +1687,10 @@ def build_silver_nfl_view_checks(
                         HAVING count(DISTINCT sn.team) > 1
                     """,
                 ),
-                DataCheck(
-                    name="core_snap_11_player_physics",
-                    severity="error",
-                    description=f"For {STRICT_MIN_SEASON}+, sum(offense_snaps)/max(offense_snaps) per team-game stays within [10.0, 12.0]",
-                    query=f"""
+                _check(
+                    "core_snap_11_player_physics",
+                    f"For {STRICT_MIN_SEASON}+, sum(offense_snaps)/max(offense_snaps) per team-game stays within [10.0, 12.0]",
+                    f"""
                         SELECT game_id, team,
                                round(sum(offense_snaps) / NULLIF(max(offense_snaps), 0), 3) AS snap_ratio
                         FROM read_parquet('{clean_snaps}')
@@ -1456,23 +1700,22 @@ def build_silver_nfl_view_checks(
                            AND (sum(offense_snaps) / max(offense_snaps) < 10.0 OR sum(offense_snaps) / max(offense_snaps) > 12.0)
                     """,
                 ),
-                DataCheck(
-                    name="core_snap_pct_11_player_warn",
-                    severity="warn",
-                    description=f"For {STRICT_MIN_SEASON}+, sum(offense_pct) per team-game outside [10.5, 11.5] (e.g. PFR denominator quirks)",
-                    query=f"""
+                _check(
+                    "core_snap_pct_11_player_warn",
+                    f"For {STRICT_MIN_SEASON}+, sum(offense_pct) per team-game outside [10.5, 11.5] (e.g. PFR denominator quirks)",
+                    f"""
                         SELECT game_id, team, round(sum(coalesce(offense_pct, 0)), 3) AS offense_pct_sum
                         FROM read_parquet('{clean_snaps}')
                         WHERE season >= {STRICT_MIN_SEASON}
                         GROUP BY game_id, team
                         HAVING sum(coalesce(offense_pct, 0)) < 10.5 OR sum(coalesce(offense_pct, 0)) > 11.5
                     """,
+                    "warn",
                 ),
-                DataCheck(
-                    name="core_rest_days_agree_with_schedule",
-                    severity="error",
-                    description="In every season, home_rest and away_rest equal the schedule's own rest for at least 95% of team-games (the build recounts them, and the schedule is wrong only after Saturday and moved games)",
-                    query=f"""
+                _check(
+                    "core_rest_days_agree_with_schedule",
+                    "In every season, home_rest and away_rest equal the schedule's own rest for at least 95% of team-games (the build recounts them, and the schedule is wrong only after Saturday and moved games)",
+                    f"""
                         WITH team_games AS (
                             SELECT g.season, g.home_rest AS built_rest, s.home_rest AS listed_rest
                             FROM silver_nfl.game g JOIN read_parquet('{clean_schedules}') s USING (game_id)
@@ -1509,11 +1752,10 @@ def build_silver_nfl_view_checks(
         and (clean_dir / "ngs_receiving" / "ngs_receiving.parquet").exists()
     ):
         checks.append(
-            DataCheck(
-                name="core_ngs_weekly_join_complete",
-                severity="error",
-                description="All weekly NGS rows (after SB week 22->21 / 23->22 mapping) join into player_game with 0 misses",
-                query=f"""
+            _check(
+                "core_ngs_weekly_join_complete",
+                "All weekly NGS rows (after SB week 22->21 / 23->22 mapping) join into player_game with 0 misses",
+                f"""
                     WITH ngs_all AS (
                         SELECT 'passing' AS kind, season, {NGS_WEEK_AS_SCHEDULE_WEEK} AS week,
                                player_gsis_id AS gsis_id
@@ -1538,11 +1780,10 @@ def build_silver_nfl_view_checks(
         assert clean_dir is not None
         clean_expected_points = sql_path(clean_dir / "expected_fantasy_points_week" / "*.parquet")
         checks += [
-            DataCheck(
-                name="core_expected_points_rows_in_player_game",
-                severity="error",
-                description="Every expected_fantasy_points_week row has a player_game row of the same player, game and team",
-                query=f"""
+            _check(
+                "core_expected_points_rows_in_player_game",
+                "Every expected_fantasy_points_week row has a player_game row of the same player, game and team",
+                f"""
                     SELECT ep.game_id, ep.player_id AS gsis_id, ep.posteam, pg.team
                     FROM read_parquet('{clean_expected_points}', union_by_name=true) ep
                     LEFT JOIN silver_nfl.player_game pg
@@ -1550,11 +1791,10 @@ def build_silver_nfl_view_checks(
                     WHERE pg.gsis_id IS NULL OR {normalize_franchise_code_sql("ep.posteam")} IS DISTINCT FROM pg.team
                 """,
             ),
-            DataCheck(
-                name="core_expected_points_agree_on_receptions",
-                severity="error",
-                description="Per season, at least 99.5% of expected_fantasy_points_week rows have player_game's receptions",
-                query=f"""
+            _check(
+                "core_expected_points_agree_on_receptions",
+                "Per season, at least 99.5% of expected_fantasy_points_week rows have player_game's receptions",
+                f"""
                     SELECT pg.season, count(*) AS matched_rows,
                            count(*) FILTER (WHERE ep.receptions IS DISTINCT FROM pg.receptions) AS receptions_differ
                     FROM read_parquet('{clean_expected_points}', union_by_name=true) ep
@@ -1567,11 +1807,10 @@ def build_silver_nfl_view_checks(
         ]
     if has_expected_points:
         checks.append(
-            DataCheck(
-                name="core_expected_points_actual_agrees_with_ppr",
-                severity="error",
-                description="Per season, at least 95% of player_game rows with expected points have ffverse's actual points (expected plus over expected) within 0.1 of fantasy_points_ppr",
-                query="""
+            _check(
+                "core_expected_points_actual_agrees_with_ppr",
+                "Per season, at least 95% of player_game rows with expected points have ffverse's actual points (expected plus over expected) within 0.1 of fantasy_points_ppr",
+                """
                     SELECT season, count(*) AS rows_with_expected_points,
                            count(*) FILTER (WHERE agrees_with_ppr IS NOT TRUE) AS rows_off_ppr
                     FROM (
@@ -1593,11 +1832,10 @@ def build_silver_nfl_view_checks(
         if any(set_aside_player_stats_dir.glob("*.parquet")):
             set_aside_player_stats = sql_path(set_aside_player_stats_dir / "*.parquet")
             checks.append(
-                DataCheck(
-                    name="core_safeties_add_up_each_week",
-                    severity="warn",
-                    description="Each week, team_game's safeties equal player_game's plus those of the stat rows set aside for having no player",
-                    query=f"""
+                _check(
+                    "core_safeties_add_up_each_week",
+                    "Each week, team_game's safeties equal player_game's plus those of the stat rows set aside for having no player",
+                    f"""
                         WITH team_safeties AS (
                             SELECT season, week, sum(coalesce(def_safeties, 0)) AS safeties
                             FROM silver_nfl.team_game
@@ -1620,18 +1858,28 @@ def build_silver_nfl_view_checks(
                         LEFT JOIN set_aside_safeties s USING (season, week)
                         WHERE t.safeties != coalesce(p.safeties, 0) + coalesce(s.safeties, 0)
                     """,
+                    "warn",
                 )
             )
 
     if participation_seasons:
+        part_cols = (
+            ("offense_personnel", "with_off_personnel"),
+            ("defense_personnel", "with_def_personnel"),
+            ("offense_formation", "with_off_formation"),
+            ("defenders_in_box", "with_box"),
+            ("offense_players", "with_off_players"),
+            ("defense_players", "with_def_players"),
+            ("offense_rb_count", "with_off_rb_count"),
+            ("defense_db_count", "with_def_db_count"),
+        )
         # Upstream switched personnel strings from position groups to individual positions in 2023 (section 2.11 of docs/DATA_VERIFICATION.md).
         checks.extend(
             [
-                DataCheck(
-                    name="core_personnel_counts_steady_across_seasons",
-                    severity="error",
-                    description="In every season with participation, 1 RB and 1 TE are on 40-80% of pass and run plays, and defenses average 4.5-5.2 defensive backs",
-                    query=f"""
+                _check(
+                    "core_personnel_counts_steady_across_seasons",
+                    "In every season with participation, 1 RB and 1 TE are on 40-80% of pass and run plays, and defenses average 4.5-5.2 defensive backs",
+                    f"""
                         WITH season_summary AS (
                             SELECT season, count(*) AS plays,
                                    count(offense_rb_count) AS with_off_rb_count,
@@ -1658,11 +1906,10 @@ def build_silver_nfl_view_checks(
                            )
                     """,
                 ),
-                DataCheck(
-                    name="core_starting_qb_took_the_first_snap",
-                    severity="error",
-                    description="In seasons with participation, when one quarterback on the team's roster was on the field for its first pass, run, kneel or spike other than a two-point try and dropped back in the game, he is game.home_qb_id / away_qb_id",
-                    query=f"""
+                _check(
+                    "core_starting_qb_took_the_first_snap",
+                    "In seasons with participation, when one quarterback on the team's roster was on the field for its first pass, run, kneel or spike other than a two-point try and dropped back in the game, he is game.home_qb_id / away_qb_id",
+                    f"""
                         WITH first_snap AS (
                             SELECT game_id, posteam AS team, any_value(season) AS season, any_value(week) AS week,
                                    arg_min(offense_players, (order_sequence, play_id)) AS players
@@ -1704,46 +1951,16 @@ def build_silver_nfl_view_checks(
                         ORDER BY q.game_id, q.team
                     """,
                 ),
-                DataCheck(
-                    name="core_play_participation_coverage",
-                    severity="error",
-                    description="In seasons where pbp_participation is published, at least 98% of pass and run plays carry participation fields and derived counts",
-                    query=f"""
+                _check(
+                    "core_play_participation_coverage",
+                    "In seasons where pbp_participation is published, at least 98% of pass and run plays carry participation fields and derived counts",
+                    f"""
                         SELECT season, count(*) AS scrimmage_plays,
-                               {
-                        ", ".join(
-                            f"count({col}) AS {alias}"
-                            for col, alias in (
-                                ("offense_personnel", "with_off_personnel"),
-                                ("defense_personnel", "with_def_personnel"),
-                                ("offense_formation", "with_off_formation"),
-                                ("defenders_in_box", "with_box"),
-                                ("offense_players", "with_off_players"),
-                                ("defense_players", "with_def_players"),
-                                ("offense_rb_count", "with_off_rb_count"),
-                                ("defense_db_count", "with_def_db_count"),
-                            )
-                        )
-                    }
+                               {", ".join(f"count({col}) AS {alias}" for col, alias in part_cols)}
                         FROM silver_nfl.play
-                        WHERE season IN ({participation_seasons_sql})
-                          AND play_type IN ('pass', 'run')
+                        WHERE season IN ({participation_seasons_sql}) AND play_type IN ('pass', 'run')
                         GROUP BY season
-                        HAVING count(*) >= 1000
-                           AND ({
-                        _coverage_having(
-                            (
-                                ("offense_personnel", 0.98),
-                                ("defense_personnel", 0.98),
-                                ("offense_formation", 0.98),
-                                ("defenders_in_box", 0.98),
-                                ("offense_players", 0.98),
-                                ("defense_players", 0.98),
-                                ("offense_rb_count", 0.98),
-                                ("defense_db_count", 0.98),
-                            )
-                        )
-                    })
+                        HAVING count(*) >= 1000 AND ({_coverage_having([(col, 0.98) for col, _ in part_cols])})
                     """,
                 ),
             ]
@@ -1760,11 +1977,10 @@ def build_silver_nfl_view_checks(
             for col, alias in ftn_cols
         )
         checks.append(
-            DataCheck(
-                name="core_play_ftn_coverage_since_2023",
-                severity="error",
-                description="From 2023 onward, games in bronze/nflverse/clean/ftn_charting fill FTN play-action, hash, and QB location on every eligible play and read_thrown on every pass",
-                query=f"""
+            _check(
+                "core_play_ftn_coverage_since_2023",
+                "From 2023 onward, games in bronze/nflverse/clean/ftn_charting fill FTN play-action, hash, and QB location on every eligible play and read_thrown on every pass",
+                f"""
                     WITH charted_games AS (
                         SELECT DISTINCT nflverse_game_id AS game_id
                         FROM read_parquet('{clean_ftn}', union_by_name=true)
@@ -1784,43 +2000,9 @@ def build_silver_nfl_view_checks(
             )
         )
 
-    checks.append(
-        DataCheck(
-            name="core_play_tackle_with_assist_consistent",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, tackle_with_assist = 1 iff tackle_with_assist_1_player_id is non-null",
-            query=f"""
-                SELECT game_id, play_id, tackle_with_assist, tackle_with_assist_1_player_id
-                FROM silver_nfl.play
-                WHERE season >= {STRICT_MIN_SEASON}
-                  AND coalesce(tackle_with_assist = 1, false) IS DISTINCT FROM (tackle_with_assist_1_player_id IS NOT NULL)
-            """,
-        )
-    )
-
-    checks.append(
-        DataCheck(
-            name="core_fg_made_equals_its_distance_buckets",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, player_game.fg_made equals the sum of its six FG distance buckets",
-            query=f"""
-                SELECT game_id, gsis_id, fg_made,
-                       (coalesce(fg_made_0_19, 0) + coalesce(fg_made_20_29, 0) + coalesce(fg_made_30_39, 0)
-                        + coalesce(fg_made_40_49, 0) + coalesce(fg_made_50_59, 0)
-                        + coalesce(fg_made_60_, 0)) AS bucket_sum
-                FROM silver_nfl.player_game
-                WHERE season >= {STRICT_MIN_SEASON}
-                  AND coalesce(fg_made, 0) IS DISTINCT FROM (
-                      coalesce(fg_made_0_19, 0) + coalesce(fg_made_20_29, 0) + coalesce(fg_made_30_39, 0)
-                      + coalesce(fg_made_40_49, 0) + coalesce(fg_made_50_59, 0) + coalesce(fg_made_60_, 0)
-                  )
-            """,
-        )
-    )
-
     dk_rules = load_draftkings_rules()
     register_draftkings_macros(connection)
-    dk_offense_pg_sql = "dk_offense_points_row(pg)"
+    dk_offense_pg_sql, dk_dst_tg_sql = "dk_offense_points_row(pg)", "dk_dst_points_row(tg)"
     o = dk_rules.offense
     ppr_terms = [
         "CAST(pg.fantasy_points_ppr AS DOUBLE)",
@@ -1844,26 +2026,6 @@ def build_silver_nfl_view_checks(
         _ppr_delta(float(o.offensive_fumble_recovery_tds), "coalesce(pg.offensive_fumble_recovery_tds, 0)"),
     ]
     ppr_expected_dk_sql = f"({' + '.join(ppr_terms)})"
-    checks.append(
-        DataCheck(
-            name="dk_offense_reconciles_ppr",
-            severity="error",
-            description=f"For {STRICT_MIN_SEASON}+, DraftKings offensive points match fantasy_points_ppr plus documented rule deltas",
-            query=f"""
-                SELECT pg.game_id, pg.gsis_id, pg.fantasy_points_ppr,
-                       {dk_offense_pg_sql} AS dk_offense_points,
-                       {ppr_expected_dk_sql} AS expected_from_ppr
-                FROM silver_nfl.player_game pg
-                WHERE pg.season >= {STRICT_MIN_SEASON}
-                  AND (
-                      pg.fantasy_points_ppr IS NULL
-                      OR abs(({dk_offense_pg_sql}) - ({ppr_expected_dk_sql})) > 1e-6
-                  )
-            """,
-        )
-    )
-
-    dk_dst_tg_sql = "dk_dst_points_row(tg)"
     offense_anchor_values = ",\n                        ".join(
         f"('{label}', '{game_id}', '{gsis_id}', CAST({expected_ppr!r} AS DOUBLE), CAST({expected_dk!r} AS DOUBLE))"
         for label, game_id, gsis_id, expected_ppr, expected_dk in _DK_OFFENSE_ANCHORS
@@ -1872,55 +2034,75 @@ def build_silver_nfl_view_checks(
         f"('{label}', '{game_id}', '{team}', CAST({expected_dk!r} AS DOUBLE))"
         for label, game_id, team, expected_dk in _DK_DST_ANCHORS
     )
-    checks.append(
-        DataCheck(
-            name="dk_anchor_scores_exact",
-            severity="error",
-            description="Pinned Section 5 anchor games match exact PPR and DraftKings offense and DST scores",
-            query=f"""
+    checks += [
+        _check(
+            "core_play_tackle_with_assist_consistent",
+            f"For {STRICT_MIN_SEASON}+, tackle_with_assist = 1 iff tackle_with_assist_1_player_id is non-null",
+            f"""
+                SELECT game_id, play_id, tackle_with_assist, tackle_with_assist_1_player_id
+                FROM silver_nfl.play
+                WHERE season >= {STRICT_MIN_SEASON}
+                  AND coalesce(tackle_with_assist = 1, false) IS DISTINCT FROM (tackle_with_assist_1_player_id IS NOT NULL)
+            """,
+        ),
+        _check(
+            "core_fg_made_equals_its_distance_buckets",
+            f"For {STRICT_MIN_SEASON}+, player_game.fg_made equals the sum of its six FG distance buckets",
+            f"""
+                SELECT game_id, gsis_id, fg_made,
+                       (coalesce(fg_made_0_19, 0) + coalesce(fg_made_20_29, 0) + coalesce(fg_made_30_39, 0)
+                        + coalesce(fg_made_40_49, 0) + coalesce(fg_made_50_59, 0)
+                        + coalesce(fg_made_60_, 0)) AS bucket_sum
+                FROM silver_nfl.player_game
+                WHERE season >= {STRICT_MIN_SEASON}
+                  AND coalesce(fg_made, 0) IS DISTINCT FROM (
+                      coalesce(fg_made_0_19, 0) + coalesce(fg_made_20_29, 0) + coalesce(fg_made_30_39, 0)
+                      + coalesce(fg_made_40_49, 0) + coalesce(fg_made_50_59, 0) + coalesce(fg_made_60_, 0)
+                  )
+            """,
+        ),
+        _check(
+            "dk_offense_reconciles_ppr",
+            f"For {STRICT_MIN_SEASON}+, DraftKings offensive points match fantasy_points_ppr plus documented rule deltas",
+            f"""
+                SELECT pg.game_id, pg.gsis_id, pg.fantasy_points_ppr,
+                       {dk_offense_pg_sql} AS dk_offense_points, {ppr_expected_dk_sql} AS expected_from_ppr
+                FROM silver_nfl.player_game pg
+                WHERE pg.season >= {STRICT_MIN_SEASON}
+                  AND (pg.fantasy_points_ppr IS NULL OR abs(({dk_offense_pg_sql}) - ({ppr_expected_dk_sql})) > 1e-6)
+            """,
+        ),
+        _check(
+            "dk_anchor_scores_exact",
+            "Pinned Section 5 anchor games match exact PPR and DraftKings offense and DST scores",
+            f"""
                 WITH g AS (SELECT game_id FROM silver_nfl.game),
-                     offense_anchors(anchor, game_id, entity_id, expected_ppr, expected_dk) AS (
-                         VALUES {offense_anchor_values}
-                     ),
-                     dst_anchors(anchor, game_id, entity_id, expected_dk) AS (
-                         VALUES {dst_anchor_values}
-                     ),
+                     offense_anchors(anchor, game_id, entity_id, expected_ppr, expected_dk) AS (VALUES {offense_anchor_values}),
+                     dst_anchors(anchor, game_id, entity_id, expected_dk) AS (VALUES {dst_anchor_values}),
                      offense_eval AS (
-                         SELECT a.anchor, g.game_id, a.entity_id,
-                                pg.gsis_id AS matched_id,
-                                pg.fantasy_points_ppr AS actual_ppr,
-                                {dk_offense_pg_sql} AS actual_dk,
+                         SELECT a.anchor, g.game_id, a.entity_id, pg.gsis_id AS matched_id,
+                                pg.fantasy_points_ppr AS actual_ppr, {dk_offense_pg_sql} AS actual_dk,
                                 a.expected_ppr, a.expected_dk
                          FROM offense_anchors a
                          JOIN g ON g.game_id = a.game_id
-                         LEFT JOIN silver_nfl.player_game pg
-                           ON pg.game_id = g.game_id AND pg.gsis_id = a.entity_id
+                         LEFT JOIN silver_nfl.player_game pg ON pg.game_id = g.game_id AND pg.gsis_id = a.entity_id
                      ),
                      dst_eval AS (
-                         SELECT a.anchor, g.game_id, a.entity_id,
-                                tg.team AS matched_id,
-                                {dk_dst_tg_sql} AS actual_dk,
-                                a.expected_dk
+                         SELECT a.anchor, g.game_id, a.entity_id, tg.team AS matched_id,
+                                {dk_dst_tg_sql} AS actual_dk, a.expected_dk
                          FROM dst_anchors a
                          JOIN g ON g.game_id = a.game_id
-                         LEFT JOIN silver_nfl.team_game tg
-                           ON tg.game_id = g.game_id AND tg.team = a.entity_id
+                         LEFT JOIN silver_nfl.team_game tg ON tg.game_id = g.game_id AND tg.team = a.entity_id
                      )
-                SELECT anchor, game_id, entity_id, actual_ppr, actual_dk, expected_dk
-                FROM offense_eval
-                WHERE matched_id IS NULL
-                   OR actual_ppr IS NULL
-                   OR abs(CAST(actual_ppr AS DOUBLE) - expected_ppr) > 1e-6
-                   OR abs(actual_dk - expected_dk) > 1e-6
+                SELECT anchor, game_id, entity_id, actual_ppr, actual_dk, expected_dk FROM offense_eval
+                WHERE matched_id IS NULL OR actual_ppr IS NULL
+                   OR abs(CAST(actual_ppr AS DOUBLE) - expected_ppr) > 1e-6 OR abs(actual_dk - expected_dk) > 1e-6
                 UNION ALL
-                SELECT anchor, game_id, entity_id, CAST(NULL AS DOUBLE) AS actual_ppr, actual_dk, expected_dk
-                FROM dst_eval
-                WHERE matched_id IS NULL
-                   OR actual_dk IS NULL
-                   OR abs(actual_dk - expected_dk) > 1e-6
+                SELECT anchor, game_id, entity_id, CAST(NULL AS DOUBLE) AS actual_ppr, actual_dk, expected_dk FROM dst_eval
+                WHERE matched_id IS NULL OR actual_dk IS NULL OR abs(actual_dk - expected_dk) > 1e-6
             """,
-        )
-    )
+        ),
+    ]
 
     return checks
 

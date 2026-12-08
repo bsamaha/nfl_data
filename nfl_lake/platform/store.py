@@ -6,26 +6,38 @@
 <root>/bronze/markets/_spool/capture.sqlite                                    hot SQLite WAL spool for market streams
 <root>/bronze/markets/_spool/blobs/<sha[:2]>/<sha>.zst                         content-addressed Zstd payload blobs
 <root>/bronze/markets/<table>/source=<src>/dt=<YYYY-MM-DD>/hr=<HH>/part_*.parquet  compacted market stream tables
+<root>/bronze/stat_api/...                                                     stat/DFS vendor Parquet, JSON & CSV inputs
 <root>/silver/nfl/                                                             joined, normalized Silver NFL tables
 <root>/silver/markets/                                                         normalized Silver market tables
+<root>/silver/dfs/                                                             Silver DFS slates, contests & lines
 <root>/gold/features/                                                          pre-kickoff feature and target tables
 <root>/gold/projections/                                                       walk-forward pre-kickoff projections
+<root>/gold/market_signals/                                                    pre-kickoff market slate signals
 <root>/snapshots/<snapshot_id>/                                                frozen, immutable consumer snapshots
 <root>/manifest/ingest_manifest.json                                           what each clean file was built from
 <root>/manifest/core_state.json                                                published Silver NFL build record
 <root>/manifest/quality_report.json                                            checks and changes of Silver NFL build
+<root>/manifest/markets_silver_state.json                                      published Silver markets build record
+<root>/manifest/dfs_silver_state.json                                          published Silver DFS build record
+<root>/manifest/dfs_quality_report.json                                        checks and changes of Silver DFS build
 <root>/manifest/features_state.json                                            published Gold features build record
 <root>/manifest/features_quality_report.json                                   checks and changes of Gold features build
 <root>/manifest/projections_state.json                                         published Gold projections build record
 <root>/manifest/projections_quality_report.json                                checks and changes of Gold projections
+<root>/manifest/market_signals_state.json                                      published Gold market signals record
 <root>/manifest/listing_cache.json                                             cached GitHub release pages with ETags
 <root>/manifest/runs.jsonl                                                     one line per ingest run
 <root>/_locks/<resource>.lock                                                  per-resource PID lock
 <root>/_staging/<run_id>/                                                      per-run staging directory
 <root>/_silver_nfl_backup/                                                     previous Silver NFL tables during swap
+<root>/_silver_markets_backup/                                                 previous Silver markets during swap
+<root>/_silver_dfs_backup/                                                     previous Silver DFS tables during swap
 <root>/_gold_features_backup/                                                  previous Gold feature tables during swap
 <root>/_gold_projections_backup/                                               previous Gold projections during swap
+<root>/_gold_market_signals_backup/                                            previous Gold market signals during swap
 <root>/_quarantine/raw/...                                                     damaged raw snapshots moved aside
+
+Layer code fingerprints also track `catalog/draftkings.yml` and `catalog/draftkings_macros.sql` where used.
 """
 
 from __future__ import annotations
@@ -169,7 +181,7 @@ def GOLD_MARKET_SIGNALS_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Pa
 
 
 def hash_silver_nfl_code(package_dir: Path = _PACKAGE_DIR) -> str:
-    """SHA-256 over Silver NFL modules, shared platform runtime helpers, and `catalog/draftkings.yml`."""
+    """SHA-256 over Silver NFL modules, shared helpers, `catalog/draftkings.yml`, and `catalog/draftkings_macros.sql`."""
     return _hash_relative_files(package_dir, SILVER_NFL_CODE_PATHS(package_dir))
 
 
@@ -510,8 +522,6 @@ class LakeStore:
         self.gold_market_signals_dir = self.gold_dir / "market_signals"
         self.snapshots_dir = self.root_dir / "snapshots"
         self.manifest_dir = self.root_dir / "manifest"
-        self.dfs_silver_state_path = self.manifest_dir / "dfs_silver_state.json"
-        self.dfs_quality_report_path = self.manifest_dir / "dfs_quality_report.json"
         self.locks_dir = self.root_dir / "_locks"
         self.staging_dir = self.root_dir / "_staging"
         self.silver_nfl_backup_dir = self.root_dir / "_silver_nfl_backup"
@@ -847,13 +857,6 @@ def replace_with_retry(src: Path, dst: Path) -> None:
     os.replace(src, dst)
 
 
-@dataclass(frozen=True)
-class LayerPublishResult:
-    published: bool
-    backup_cleanup_warning: str | None = None
-    quality_report_warning: str | None = None
-
-
 def publish_layer(
     *,
     staged_dir: Path,
@@ -867,7 +870,7 @@ def publish_layer(
     make_error: Callable[[str], Exception] | None = None,
     post_publish: Callable[[], None] | None = None,
     replace_fn: Callable[[Path, Path], None] = replace_with_retry,
-) -> LayerPublishResult:
+) -> None:
     """Atomically swap `staged_dir` into `published_dir`, persist `save_state()`, and clean up `backup_dir`."""
     build_error = make_error or build_error_type
     if backup_dir.exists():
@@ -934,32 +937,26 @@ def publish_layer(
             f"manifest/{state_filename} could not be written ({reason}); close any program using it and try again"
         ) from exc
 
-    backup_cleanup_warning: str | None = None
     if backup_dir.exists():
         try:
             shutil.rmtree(backup_dir, ignore_errors=False)
         except OSError as error:
-            backup_cleanup_warning = f"backup directory {backup_dir} could not be removed ({error.strerror or error})"
-            logger.warning("%s", backup_cleanup_warning)
+            logger.warning("backup directory %s could not be removed (%s)", backup_dir, error.strerror or error)
 
-    quality_report_warning: str | None = None
     try:
         save_quality_report()
     except OSError as error:
-        quality_report_warning = f"the quality report of {layer_name}/ could not be written ({error.strerror or error})"
-        logger.warning("%s", quality_report_warning)
+        logger.warning(
+            "the quality report of %s/ could not be written (%s)",
+            layer_name,
+            error.strerror or error,
+        )
 
     if post_publish is not None:
         try:
             post_publish()
         except OSError as error:
             logger.warning("post-publish step for %s/ failed (%s)", layer_name, error.strerror or error)
-
-    return LayerPublishResult(
-        published=True,
-        backup_cleanup_warning=backup_cleanup_warning,
-        quality_report_warning=quality_report_warning,
-    )
 
 
 def _holds_recorded_tables(folder: Path, layer_rel_prefix: str, tables: dict[str, CoreTableRecord]) -> bool:

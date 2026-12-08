@@ -1,15 +1,17 @@
 # Local NFL Medallion Data Lake
 
-An NFL-only Bronze / Silver / Gold Medallion data lake: batch public nflverse and ffverse files (`bronze/nflverse`), pluggable live polling streams for NFL prediction and betting markets (`bronze/markets`), normalized Silver NFL and Silver Market tables (`silver/nfl`, `silver/markets`), point-in-time Gold feature and target tables (`gold/features`), walk-forward pre-kickoff Gold projection tables (`gold/projections`), and pre-kickoff Gold market consensus and steam signals (`gold/market_signals`), queried with DuckDB or polars.
+An NFL-only Bronze / Silver / Gold Medallion data lake: batch public nflverse and ffverse files (`bronze/nflverse`), offline Stat API DFS/odds/weather captures (`bronze/stat_api`), pluggable live polling streams for NFL prediction and betting markets (`bronze/markets`), normalized Silver NFL, Silver Market, and Silver DFS tables (`silver/nfl`, `silver/markets`, `silver/dfs`), point-in-time Gold feature and target tables (`gold/features`), walk-forward pre-kickoff Gold projection tables (`gold/projections`), and pre-kickoff Gold market consensus and steam signals (`gold/market_signals`), queried with DuckDB or polars.
 
 ## Medallion architecture
 
 - **Bronze (`data/bronze/`):**
   - `data/bronze/nflverse/{raw,clean,set_aside}/`: checked copies of upstream `nflverse` and `ffopportunity` Parquet files (`bronze_nflverse.*` and `bronze_nflverse_set_aside.*` in DuckDB), ingested via `python -m nfl_lake bronze ingest` against `catalog/datasets.yml`.
+  - `data/bronze/stat_api/`: archived Stat API DFS, game line, weather, and player prop captures consumed offline by `python -m nfl_lake silver build dfs`.
   - `data/bronze/markets/`: pluggable polling-stream landing zone for NFL markets (**Bovada** prematch NFL coupon, **Kalshi** `KXNFL*`, and **Polymarket** NFL order books and history) configured in `catalog/streams.yml` and `catalog/watchlist.yml`. Polls land in a SQLite WAL spool (`_spool/capture.sqlite`) + content-addressed Zstd payload blobs (`_spool/blobs/`) and compact atomically per closed UTC hour into Hive-partitioned Zstd Parquet tables (`bronze_markets.{observations,blobs,cycles,backfill,dlq,drift}`).
 - **Silver (`data/silver/`):**
   - `data/silver/nfl/`: joined, normalized NFL tables (`game`, `team_game`, `player`, `player_game`, `play/play_<season>.parquet`, `player_week_availability`, `depth_chart_snapshot`, `depth_chart_week`, `game_depth_chart`) built via `silver build nfl` behind publish-time checks (`docs/DATA_VERIFICATION.md`, exposed as `silver.*`).
   - `data/silver/markets/`: deterministic offline normalized market tables (`market_event`, `market_quote`, `market_orderbook`, `market_settlement`) built via `silver build markets` from `bronze/markets` and `silver/nfl` (`silver.market_*`).
+  - `data/silver/dfs/`: deterministic offline normalized DFS, vendor projection, pregame roster, consensus prop, game line, weather, and 2026 fill/rake tables (`13` `silver.dfs_*` tables documented in `nfl_lake/silver/dfs/README.md`) built via `silver build dfs` from `bronze/stat_api` and `silver/nfl`.
 - **Gold (`data/gold/`):**
   - `data/gold/features/`: point-in-time DraftKings Classic feature and target tables (`team_game_features`, `player_game_features`) built via `gold build features` (`gold.*`).
   - `data/gold/projections/`: strictly point-in-time walk-forward DraftKings Classic projection tables (`team_game_projections`, `player_game_projections`) built via `gold build projections` (`gold.*`).
@@ -56,17 +58,19 @@ For `bronze ingest`, the first run downloads every file in `catalog/datasets.yml
 | `silver build nfl` | Build the normalized Silver NFL tables into `data/silver/nfl/`, gated by publish-time checks, and show what changed against the tables published before |
 | `silver build nfl --dry-run` | Build and check the Silver NFL tables, show what would change, and publish nothing |
 | `silver build markets [--dry-run]` | Normalize compacted Bronze market captures into `data/silver/markets/` (`market_event`, `market_quote`, `market_orderbook`, `market_settlement`) with canonical NFL game/player resolution, Shin de-vigging, and settlement grading |
+| `silver build dfs [--dry-run]` | Normalize offline `data/bronze/stat_api/` captures into 13 `silver.dfs_*` Parquet tables under `data/silver/dfs/` with lock-time vendor projection reconstruction and 2026 contest rake summaries |
 | `gold build features` | Build the pre-kickoff Classic feature and target tables into `data/gold/features/`, gated by publish-time checks, and show what changed against the tables published before |
 | `gold build features --dry-run` | Build and check the feature tables, show what would change, and publish nothing |
 | `gold build projections` | Build the walk-forward pre-kickoff Classic projection tables into `data/gold/projections/`, gated by publish-time checks, and show what changed against the tables published before |
 | `gold build projections --dry-run` | Build and check the projection tables, show what would change, and publish nothing |
 | `gold build market-signals [--dry-run]` | Build strictly pre-kickoff (`captured_at_utc < kickoff_utc`) cross-source consensus probabilities and opening-to-latest line steam signals into `data/gold/market_signals/market_slate_signals.parquet` |
+| `gold compare-vendor` | Compare published Gold projections against `silver/dfs` vendor projections or an external CSV/Parquet file (`--vendor-path`, `--slates-path`, `--all-slates`, `--final-pre-kickoff`, `--json`) |
 | `markets refresh [--sources bovada] [--dry-run]` | Capture a fresh snapshot, compact including the current open UTC hour, and rebuild `silver/markets` and `gold/market_signals` for pre-lock freshness |
 | `sync` | Run `bronze ingest`, then `silver build nfl` when clean files changed or `data/silver/nfl/` is damaged or behind, then (once `data/gold/features/` has been built) `gold build features` when a Silver NFL table it is built from changed or `data/gold/features/` needs repair, and (once `data/gold/projections/` has been built) `gold build projections` when a feature table changed or `data/gold/projections/` needs repair. A dataset that fails does not stop the others or the downstream builds; its errors are printed at the end and the exit code is 1 |
 | `sync --skip weekly_rosters` | Leave datasets out of the `bronze ingest` step |
 | `sync --dry-run` | Show what `bronze ingest`, `silver build nfl`, `gold build features`, and `gold build projections` would do, and change nothing. When `bronze ingest` would publish nothing and Silver NFL would rebuild, it runs the clean-layer checks `silver build nfl` starts with, so it says when the Silver build would wait and exits as `sync` would; when `bronze ingest` would publish files, it says the Silver build may wait. It checks `gold/features` and `gold/projections` freshness and judges any layer whose backup folder holds its recorded files after an interrupted publish |
-| `status` | Report what is published per nflverse clean dataset (including refresh verification timestamps), Silver NFL table, Gold feature table, and Gold projection table, plus Bronze market stream spool backlogs, circuit breakers, Cloudflare 403 cooldowns, and job watermarks; show whether Silver or Gold tables are behind their inputs or were built by other code or DraftKings rules, whether any layer needs repair, and which checks reported failing rows |
-| `verify` | Re-check every published clean file and (when built, unless `--datasets` is given) Silver NFL, Gold feature, and Gold projection table against publish-time checks (`docs/DATA_VERIFICATION.md` Section 2.20), clean files and Silver NFL tables against their keys, compare checksums against state manifests, and report stale inputs or code/rule mismatches; or verify a frozen snapshot with `--snapshot <id>` (`medallion_lean` snapshots verify via recorded Bronze checksums and self-contained Silver/Gold checks; `legacy_full` snapshots also verify `bronze/nflverse/clean/`); `--deep` also re-hashes every clean, set-aside, raw snapshot, feature, and projection file |
+| `status` | Report what is published per nflverse clean dataset (including refresh verification timestamps), Silver (`nfl`, `markets`, `dfs`) and Gold (`features`, `projections`, `market_signals`) layer, Bronze market stream spool backlogs, circuit breakers, Cloudflare 403 cooldowns, job watermarks, and scheduled job heartbeats (`_logs/job_status.json`); show whether derived layers are behind their inputs or were built by other code or DraftKings rules, whether any layer needs repair, and which checks reported failing rows |
+| `verify` | Re-check every published clean file and (when built, unless `--datasets` is given) Silver (`nfl`, `markets`, `dfs`) and Gold (`features`, `projections`, `market_signals`) table against publish-time checks (`docs/DATA_VERIFICATION.md` Section 2.20), clean files and Silver NFL tables against their keys, compare checksums against state manifests, and report stale inputs or code/rule mismatches; or verify a frozen snapshot with `--snapshot <id>` (`medallion_lean` snapshots verify via recorded Bronze checksums and self-contained Silver/Gold checks; `legacy_full` snapshots also verify `bronze/nflverse/clean/`); `--deep` also re-hashes every clean, set-aside, raw snapshot, feature, and projection file |
 | `migrate [--dry-run]` | Convert a legacy `data/` layout (`raw/`, `clean/`, `set_aside/`, `core/`, `features/`, `projections/`) and its legacy snapshots in place to the Medallion layout with zero upstream re-downloads (`--dry-run` previews without moving files) |
 | `unlock [--resource <name> \| --all]` | Clear a specific per-resource lock (`data/_locks/<resource>.lock`) left by a killed process, or clear all locks (`--all` or bare `unlock`) |
 | `query <sql>` / `query --file <path>` | Run a single read-only SQL `SELECT` query against `silver`, `gold`, `bronze_nflverse`, `bronze_nflverse_set_aside`, and `bronze_markets` views in UTC DuckDB (`--format table\|csv\|json`, `--snapshot <id>`) |
@@ -86,6 +90,7 @@ Each lake operation acquires an exclusive PID lock in `data/_locks/<resource>.lo
 - `compact`: `bronze compact`
 - `silver_nfl`: `silver build nfl`
 - `silver_markets`: `silver build markets`
+- `silver_dfs`: `silver build dfs`
 - `gold_features`: `gold build features`
 - `gold_projections`: `gold build projections`
 - `gold_market_signals`: `gold build market-signals`
@@ -126,28 +131,35 @@ Everything is under `data/`, which git ignores. Set `NFL_LAKE_ROOT` to put it el
 | `data/bronze/nflverse/raw/<dataset>/<file stem>/` | Raw snapshots for `raw_history: all` datasets, named by upstream update time and checksum |
 | `data/bronze/nflverse/clean/<dataset>/<file name>` | The newest version of each upstream nflverse/ffopportunity file with its key contract applied |
 | `data/bronze/nflverse/set_aside/<dataset>/<file name>` | Rows set aside because their key was null, such as stat rows with no player |
+| `data/bronze/stat_api/` | Archived Stat API DFS, game line, weather, and player prop captures consumed by `silver build dfs` |
 | `data/bronze/markets/_spool/` | Hot SQLite WAL spool (`capture.sqlite`) and content-addressed Zstd blobs (`blobs/<sha[:2]>/<sha>.zst`) |
 | `data/bronze/markets/<table>/source=<src>/dt=<YYYY-MM-DD>/hr=<HH>/` | Compacted Hive-partitioned Zstd Parquet tables (`observations`, `blobs`, `cycles`, `backfill`, `dlq`, `drift`) |
 | `data/silver/nfl/` | Normalized, joined Silver NFL tables (`game`, `team_game`, `player`, `player_game`, `play/play_<season>.parquet`, `player_week_availability`, `depth_chart_snapshot`, `depth_chart_week`, `game_depth_chart`) |
-| `data/silver/markets/` | Reserved boundary for normalized Silver market tables |
+| `data/silver/markets/` | Normalized Silver market tables (`market_event`, `market_quote`, `market_orderbook`, `market_settlement`) |
+| `data/silver/dfs/` | Normalized Silver DFS, vendor projection, pregame roster, consensus prop, game line, weather, and 2026 rake summary tables (`13` `silver.dfs_*` tables; `nfl_lake/silver/dfs/README.md`) |
 | `data/gold/features/` | Point-in-time DraftKings Classic feature and target tables (`team_game_features`, `player_game_features`, `2016+` with `2015` lookback) |
 | `data/gold/projections/` | Strictly point-in-time walk-forward DraftKings Classic projection tables (`team_game_projections`, `player_game_projections`, `2018+` and unplayed next games using `2016–2017` warm-up) |
+| `data/gold/market_signals/` | Strictly pre-kickoff cross-source consensus probabilities and opening-to-latest line steam signals (`market_slate_signals`) |
 | `data/snapshots/<snapshot_id>/` | Frozen, immutable consumer snapshots (`medallion_lean` copies `silver/`, `gold/`, and an explicit manifest allowlist while pinning `bronze_clean_checksums`, `bronze_set_aside_checksums`, and `bronze_market_watermarks` in `snapshot.json`; migrated `legacy_full` snapshots also keep `bronze/nflverse/{clean,set_aside}/`), plus explicit per-layer code hashes |
 | `data/manifest/ingest_manifest.json` | Which upstream file, checksums, publish/refresh times, and contract rules each clean file was built from |
 | `data/manifest/core_state.json` | Published Silver NFL build: `run_id` (starting with build UTC time), `built_at`, row counts and SHA-256 checksums, `clean_inputs`, and `code_sha256` (`hash_silver_nfl_code`) |
 | `data/manifest/quality_report.json` | Written by each published Silver NFL build: checks, all-era (`null_rates`), 2016+ (`null_rates_since_2016`), and latest-season (`latest_season`, `null_rates_latest_season`) empty-value shares, and row-level `table_changes` |
+| `data/manifest/markets_silver_state.json`, `data/manifest/markets_quality_report.json` | Published Silver market build record (`hash_silver_markets_code`) and check/profile/change report |
+| `data/manifest/dfs_silver_state.json`, `data/manifest/dfs_quality_report.json` | Published Silver DFS build record (`hash_silver_dfs_code`) and check/profile/change report |
 | `data/manifest/features_state.json` | Published Gold feature build: row counts and SHA-256 checksums, `core_run_id`, `core_inputs` (the seven Silver NFL tables read), `draftkings_sha256`, `code_sha256` (`hash_features_code`), and `duckdb_version` |
 | `data/manifest/features_quality_report.json` | Written by each published Gold feature build: feature checks, `table_profiles`, and row-by-row `table_changes` |
 | `data/manifest/projections_state.json` | Published Gold projection build: row counts and SHA-256 checksums, `features_run_id`, `features_inputs`, `draftkings_sha256`, `model_id`, content-addressed `projection_run_id`, `code_sha256` (`hash_projections_code`), and `numpy_version` |
 | `data/manifest/projections_quality_report.json` | Written by each published Gold projection build: projection checks, `table_profiles`, and row-by-row `table_changes` |
+| `data/manifest/market_signals_state.json`, `data/manifest/market_signals_quality_report.json` | Published Gold market signals build record (`hash_gold_market_signals_code`) and check/profile/change report |
 | `data/manifest/listing_cache.json` | Cached GitHub release listings with ETags |
 | `data/manifest/runs.jsonl` | One line per `bronze ingest` run: status, scope, errors, counts, published/refreshed files, set-aside counts, and recovery notes |
-| `data/_locks/<resource>.lock` | Per-resource exclusive PID locks (`nflverse`, `bovada`, `kalshi`, `polymarket`, `compact`, `silver_nfl`, `gold_features`, `gold_projections`, `snapshot`, `migrate`) |
+| `data/_locks/<resource>.lock` | Per-resource exclusive PID locks (`nflverse`, `bovada`, `kalshi`, `polymarket`, `compact`, `silver_nfl`, `silver_markets`, `silver_dfs`, `gold_features`, `gold_projections`, `gold_market_signals`, `snapshot`, `migrate`) |
 | `data/_staging/<run_id>/` | Per-run staging directory; cleaned when that run ends |
-| `data/_silver_nfl_backup/`, `data/_gold_features_backup/`, `data/_gold_projections_backup/` | Previous layer tables while a build is publishing; removed once published |
+| `data/_silver_{nfl,markets,dfs}_backup/`, `data/_gold_{features,projections,market_signals}_backup/` | Previous layer tables while `publish_layer` swaps a build in; removed once state commits |
+| `data/_logs/` | Daily per-job logs and `job_status.json` written by `scripts/run_scheduled_job.ps1` |
 | `data/_quarantine/raw/` | Damaged raw snapshots moved aside by `bronze ingest` |
 
-Datasets marked `raw_history: all` in `catalog/datasets.yml` keep a raw snapshot of every upstream version whose rows differ from the one before; the rest keep only the clean file. Explicit per-layer code hashing in `nfl_lake/platform/store.py` ensures that edits under `nfl_lake/bronze/streams/`, `nfl_lake/bronze/batch/`, `nfl_lake/cli.py`, `nfl_lake/platform/{migrate,query,vocabulary}.py`, or non-DraftKings YAML catalogs never invalidate `silver/nfl`, `gold/features`, or `gold/projections`.
+Datasets marked `raw_history: all` in `catalog/datasets.yml` keep a raw snapshot of every upstream version whose rows differ from the one before; the rest keep only the clean file. Explicit per-layer code hashing in `nfl_lake/platform/store.py` (and `nfl_lake/silver/dfs/state.py` for `silver/dfs`) tracks `catalog/draftkings.yml`, `catalog/draftkings_macros.sql`, `nfl_lake/platform/clock.py`, and each layer's own modules, so edits under `nfl_lake/bronze/streams/`, `nfl_lake/bronze/batch/`, `nfl_lake/cli.py`, `nfl_lake/platform/{migrate,query,vocabulary}.py`, or non-DraftKings YAML catalogs never invalidate Silver or Gold layers.
 
 ### Migrating a legacy lake (`migrate`)
 
@@ -197,7 +209,7 @@ For every week `W`, models fit strictly on prior played games with `kickoff_utc`
 
 ## Querying
 
-Use `connect_lake(root_dir=None, *, snapshot=None)` from `nfl_lake.platform.query` to open a read-only UTC DuckDB connection with `silver`, `gold`, `bronze_nflverse`, `bronze_nflverse_set_aside`, and `bronze_markets` schemas pre-registered via `read_parquet(..., union_by_name=true)` across single-file and partitioned tables (with Hive partitioning and typed empty fallback views for `bronze_markets.*`). Pass `snapshot="<id>"` to pin queries to an immutable consumer snapshot. `nfl_lake/platform/draftkings.py` loads `catalog/draftkings.yml` and provides DuckDB SQL scoring helpers for Classic offense and DST:
+Use `connect_lake(root_dir=None, *, snapshot=None)` from `nfl_lake.platform.query` to open a read-only UTC DuckDB connection with `silver` (`silver/nfl`, `silver/markets`, `silver/dfs`), `gold` (`gold/features`, `gold/projections`, `gold/market_signals`), `bronze_nflverse`, `bronze_nflverse_set_aside`, and `bronze_markets` schemas pre-registered via `read_parquet(..., union_by_name=true)` across single-file and partitioned tables (with Hive partitioning and typed empty fallback views for `bronze_markets.*`). Pass `snapshot="<id>"` to pin queries to an immutable consumer snapshot. `nfl_lake/platform/draftkings.py` loads `catalog/draftkings.yml` and registers the compiled DuckDB SQL scoring macros from `catalog/draftkings_macros.sql` (`dk_offense_points`, `dk_offense_points_row`, `dk_dst_touchdowns`, `dk_dst_touchdowns_row`, `dk_dst_points`, `dk_dst_points_row`) for Classic offense and DST:
 
 ```python
 from nfl_lake.platform.query import connect_lake
@@ -243,24 +255,28 @@ Pass-through columns in `data/bronze/nflverse/clean/` and `data/silver/nfl/` kee
 | `NFL_LAKE_ROOT` | Folder for the lake. Default: `data` |
 | `GITHUB_TOKEN` | Optional. Avoids GitHub's 60 req/hr unauthenticated rate limit during `bronze ingest` |
 | `NFL_LAKE_SOURCE_DIR` | Read nflverse files from a local folder of `<release>/<file>` instead of GitHub |
+| `NFL_LAKE_MAX_THREADS` | Optional positive integer cap on Python worker thread pools (`ExecutionBudget.max_threads`) |
+| `NFL_LAKE_DUCKDB_THREADS` | Optional positive integer cap on DuckDB `threads` (`ExecutionBudget.duckdb_threads`) |
+| `NFL_LAKE_DUCKDB_MEMORY_LIMIT` | Optional DuckDB `memory_limit` string (e.g. `4GB`, `ExecutionBudget.duckdb_memory_limit`) |
 | `LOG_LEVEL` | Progress detail on stderr. Default: `INFO` |
 
 To keep these in a file, let uv read it: `uv run --env-file .env python -m nfl_lake sync`.
 
 ## Scheduling (Windows Task Scheduler)
 
-Idempotent PowerShell registration scripts manage unattended Windows Task Scheduler jobs from the repo root:
+Idempotent PowerShell registration scripts manage unattended Windows Task Scheduler jobs from the repo root (passing `-SkipHeartbeatTask` omits `NFLData_JobHeartbeat`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/install_tasks.ps1
 powershell -ExecutionPolicy Bypass -File scripts/uninstall_tasks.ps1
 ```
 
-Registered tasks (`-MultipleInstances IgnoreNew`, working directory resolved automatically from the script location):
+Registered tasks (`-MultipleInstances IgnoreNew`, working directory resolved automatically from the script location; the three data tasks run through `scripts/run_scheduled_job.ps1` and `scripts/_job_common.ps1`, writing daily logs and updating `data/_logs/job_status.json` for `status` and heartbeat monitoring):
 
 1. **`NFLData_BronzeCapture`** (every 10 minutes starting `:00`): `.venv\Scripts\python.exe -m nfl_lake bronze capture --auto`
-2. **`NFLData_BronzeCompact`** (hourly at `:05`): `.venv\Scripts\python.exe -m nfl_lake bronze compact`
+2. **`NFLData_BronzeCompact`** (hourly at `:05`): runs `.venv\Scripts\python.exe -m nfl_lake bronze compact`; when new closed-hour market data was compacted into `data/bronze/markets/observations/`, rebuilds `silver build markets` and `gold build market-signals`.
 3. **`NFLData_DailyBackfillAndSync`** (daily at `04:03`, staggered off `:00` capture and `:05` compact): runs `.venv\Scripts\python.exe -m nfl_lake bronze backfill`, then `.venv\Scripts\python.exe -m nfl_lake sync` (treating `sync` exit code `3` deferred Silver build as expected success).
+4. **`NFLData_JobHeartbeat`** (every 15 minutes starting `:02`): runs `scripts/check_job_heartbeat.ps1` to verify `NFLData_DailyBackfillAndSync` freshness (`<= 26h`) and, during active NFL game windows, `NFLData_BronzeCapture` freshness (`<= 30m`), logging Windows Event Log warnings on stale or missing runs.
 
 ## Data licence
 

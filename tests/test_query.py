@@ -491,14 +491,13 @@ def test_empty_bronze_markets_views_match_compaction_schemas(tmp_path: Path):
 
 
 def test_execution_budget_validation_scoping_env_and_duckdb_config(monkeypatch: pytest.MonkeyPatch):
-    budget = ExecutionBudget(max_processes=2, max_threads=4, duckdb_threads=1, duckdb_memory_limit=" 1GB ")
+    budget = ExecutionBudget(max_threads=4, duckdb_threads=1, duckdb_memory_limit=" 1GB ")
     assert budget.duckdb_memory_limit == "1GB"
-    assert ExecutionBudget.__slots__ == ("max_processes", "max_threads", "duckdb_threads", "duckdb_memory_limit")
+    assert ExecutionBudget.__slots__ == ("max_threads", "duckdb_threads", "duckdb_memory_limit")
     with pytest.raises(FrozenInstanceError):
         budget.max_threads = 8
 
     for bad_kwargs in (
-        {"max_processes": 0},
         {"max_threads": -1},
         {"duckdb_threads": 0},
         {"duckdb_threads": True},
@@ -533,26 +532,20 @@ def test_execution_budget_validation_scoping_env_and_duckdb_config(monkeypatch: 
     monkeypatch.delenv("NFL_LAKE_DUCKDB_MEMORY_LIMIT", raising=False)
     prev_configured = default_execution_budget()
     try:
-        configure_execution_budget(
-            ExecutionBudget(max_processes=4, max_threads=8, duckdb_threads=4, duckdb_memory_limit="4GB")
-        )
-        assert default_execution_budget() == ExecutionBudget(
-            max_processes=4, max_threads=8, duckdb_threads=4, duckdb_memory_limit="4GB"
-        )
+        configure_execution_budget(ExecutionBudget(max_threads=8, duckdb_threads=4, duckdb_memory_limit="4GB"))
+        assert default_execution_budget() == ExecutionBudget(max_threads=8, duckdb_threads=4, duckdb_memory_limit="4GB")
 
         monkeypatch.setenv("NFL_LAKE_MAX_THREADS", "6")
         monkeypatch.setenv("NFL_LAKE_DUCKDB_THREADS", "2")
         monkeypatch.setenv("NFL_LAKE_DUCKDB_MEMORY_LIMIT", "1536MB")
         assert default_execution_budget() == ExecutionBudget(
-            max_processes=4, max_threads=6, duckdb_threads=2, duckdb_memory_limit="1536MB"
+            max_threads=6, duckdb_threads=2, duckdb_memory_limit="1536MB"
         )
         assert resolve_max_threads(20, default_cap=16) == 6
         assert resolve_max_threads(20, ExecutionBudget(max_threads=24), default_cap=16) == 20
 
         with use_execution_budget(ExecutionBudget(max_threads=3)) as active_inherited:
-            assert active_inherited == ExecutionBudget(
-                max_processes=4, max_threads=3, duckdb_threads=2, duckdb_memory_limit="1536MB"
-            )
+            assert active_inherited == ExecutionBudget(max_threads=3, duckdb_threads=2, duckdb_memory_limit="1536MB")
             assert resolve_max_threads(20, default_cap=16) == 3
 
         with use_execution_budget(ExecutionBudget(max_threads=2), inherit=False) as isolated:

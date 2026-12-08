@@ -483,9 +483,6 @@ Measured on 1 Dec 2026 on the published lake's `silver/nfl/`, `gold/features/`, 
   | `DST` | `18` | `4.269` | `4.383` | `5.322` | `5.435` | `-0.092` | `-0.061` | `0.5179` | `0.4926` | `0.9748` |
   | `ALL` | `244` | `3.647` | `3.489` | `5.304` | `5.257` | `+0.182` | `+0.192` | `0.7245` | `0.7300` | `0.9696` |
 
-- **Planned downstream lineup check (Step 7):**
-  - **`lineup_legality` (`error`):** Salary `<= 50,000`, exact slot counts, unique players, players from `>= 2` NFL games. The salary cap, slot counts, and game minimum go into [draftkings.yml](../catalog/draftkings.yml) with the lineup step that reads them.
-
 ---
 
 ### 3.6 Historical Single-Check & Column Design Rationale

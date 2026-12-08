@@ -1,6 +1,6 @@
 # nfl_data: rules for coding agents
 
-An NFL-only Bronze / Silver / Gold Medallion data lake (`nflverse`, `ffopportunity`, and NFL market streams: Bovada, Kalshi, Polymarket). `README.md` is the manual; read it before changing anything. Claude Code reads this file through `CLAUDE.md`, and Antigravity (Gemini) loads it directly.
+An NFL-only Bronze / Silver / Gold Medallion data lake (`nflverse`, `ffopportunity`, archived Stat API DFS/odds captures, and NFL market streams: Bovada, Kalshi, Polymarket). `README.md` is the manual; read it before changing anything. Claude Code reads this file through `CLAUDE.md`, and Antigravity (Gemini) loads it directly.
 
 ## Before you change anything
 
@@ -10,42 +10,44 @@ An NFL-only Bronze / Silver / Gold Medallion data lake (`nflverse`, `ffopportuni
   - `nfl_data` is the single permanent checkout: it stays on clean `master` for merges and unattended Windows Task Scheduler jobs (`scripts/install_tasks.ps1`; the commit hook blocks direct commits on `master`).
   - Run `uv sync` inside the worktree when dependencies are needed (and only run `uv sync` in `nfl_data` after merging if `pyproject.toml` or `uv.lock` changed). A worktree's `data/` is empty, so set `NFL_LAKE_ROOT` to `nfl_data`'s `data` folder when reading the real lake.
 - All worktrees share one git history; your folder's files do not change when `master` does. Start each task on `gemini/<task>` or `claude/<task>` from the latest `master`, and run `git merge master` before continuing if `master` moved. Merge `master` before running `nfl_lake` against the real lake so state-file formats match.
-- No PRs: once a worktree branch passes formatting, lint, full `pytest`, vocabulary checks, and real-lake checks (when data or build code changed), merge directly into `master` in the main checkout without waiting for approval, delete the merged branch, and remove the ephemeral worktree (`git worktree remove`). Coordinate any `silver/nfl` or `gold/{features,projections}` path changes with `dfs_engine`. Pushing to a remote still needs the user's go-ahead.
+- No PRs: once a worktree branch passes formatting, lint, full `pytest`, vocabulary checks, and real-lake checks (when data or build code changed), merge directly into `master` in the main checkout without waiting for approval, delete the merged branch, and remove the ephemeral worktree (`git worktree remove`). Coordinate any `silver/{nfl,dfs,markets}`, `gold/{features,projections,market_signals}`, or `catalog/draftkings*` changes with `dfs_engine`. Pushing to a remote still needs the user's go-ahead.
 - Commit your own work before stopping or handing off, with a `Checked:` line naming what you ran and a `Co-Authored-By:` trailer naming the agent and model. Commit another agent's uncommitted work unchanged in a separate commit first if needed.
 
 ## Medallion layout & architecture
 
 - **Disk layout under `NFL_LAKE_ROOT` (default `data/`):**
   - `bronze/nflverse/{raw,clean,set_aside}/`: nflverse + ffopportunity batch files (`bronze_nflverse.*`, `bronze_nflverse_set_aside.*`).
+  - `bronze/stat_api/`: offline Stat API DFS, game line, weather, and player prop captures read by `silver build dfs`.
   - `bronze/markets/_spool/{capture.sqlite,blobs/}` and `bronze/markets/{observations,blobs,cycles,backfill,dlq,drift}/source=<src>/dt=<YYYY-MM-DD>/hr=<HH>/`: market stream SQLite WAL spool, content-addressed Zstd blobs, and compacted Hive-partitioned Zstd Parquet (`bronze_markets.*`).
-  - `silver/nfl/` (`silver.*`) and `silver/markets/` (`silver.market_{event,quote,orderbook,settlement}`).
+  - `silver/nfl/` (`silver.*`), `silver/markets/` (`silver.market_{event,quote,orderbook,settlement}`), and `silver/dfs/` (`silver.dfs_*`, 13 normalized DFS/odds/weather tables documented in `nfl_lake/silver/dfs/README.md`).
   - `gold/features/` (`gold.team_game_features`, `gold.player_game_features`), `gold/projections/` (`gold.team_game_projections`, `gold.player_game_projections`), and `gold/market_signals/` (`gold.market_slate_signals`).
-  - `manifest/`, `snapshots/<id>/` (`medallion_lean` copies `silver/`, `gold/`, and an explicit manifest allowlist while pinning Bronze checksums and market watermarks in `snapshot.json`; `legacy_full` covers migrated legacy snapshots), `_locks/<resource>.lock`, `_staging/<run_id>/`, `_{silver_nfl,silver_markets,gold_features,gold_projections,gold_market_signals}_backup/`, and `_quarantine/`.
+  - `manifest/`, `snapshots/<id>/` (`medallion_lean` copies `silver/`, `gold/`, and an explicit manifest allowlist while pinning Bronze checksums and market watermarks in `snapshot.json`; `legacy_full` covers migrated legacy snapshots), `_locks/<resource>.lock`, `_staging/<run_id>/`, `_{silver_nfl,silver_markets,silver_dfs,gold_features,gold_projections,gold_market_signals}_backup/`, `_logs/`, and `_quarantine/`.
 - **Package layout (`nfl_lake/`):**
   - `cli.py`, `__init__.py`, `__main__.py`: unified `python -m nfl_lake` entry point.
-  - `platform/{store,migrate,sql,changes,draftkings,vocabulary,query}.py`: lake paths, per-resource locks, explicit per-layer code hashes, snapshots, zero-redownload migration, UTC DuckDB helpers, DraftKings rules loader, domain vocabulary audit, and read-only query views.
+  - `platform/{store,migrate,sql,changes,clock,draftkings,vocabulary,query}.py`: lake paths, per-resource locks, `publish_layer` atomic layer swaps, explicit per-layer code hashes, snapshots, zero-redownload migration, UTC DuckDB helpers and `ExecutionBudget`, `DecisionClock` point-in-time cutoffs/predicates, DraftKings rules and DuckDB macro compilation, domain vocabulary audit, and read-only query views.
   - `bronze/batch/{catalog,contract,source,ingest}.py`: GitHub/local batch ingest and clean contracts.
   - `bronze/streams/{config,transport,drift,spool,compact,cadence,runner}.py` and `bronze/streams/sources/{base,bovada,kalshi,polymarket}.py`: pluggable NFL market stream polling, SQLite WAL spool, hourly compaction, and kickoff-aware cadence.
-  - `silver/nfl/{core,checks}.py` and `silver/markets/{entities,parsers,checks,builder}.py`: Silver NFL and Silver Market builders and DuckDB validation checks.
-  - `gold/features/builder.py`, `gold/projections/builder.py`, and `gold/market_signals/builder.py`: Gold feature, walk-forward projection, and pre-kickoff market signal builders and checks.
-  - `catalog/{datasets,draftkings,streams,watchlist,vocabulary}.yml`, `scripts/{install_tasks,uninstall_tasks}.ps1`, `docs/{SOURCE_INVENTORY,DATA_VERIFICATION}.md`.
+  - `silver/nfl/{core,checks}.py`, `silver/markets/{entities,parsers,checks,builder}.py`, and `silver/dfs/{builder,checks,docs,lineups,rake_analysis,state}.py`: Silver NFL, Silver Market, and Silver DFS builders and DuckDB/Polars validation checks.
+  - `gold/features/builder.py`, `gold/projections/{builder,comparison}.py`, and `gold/market_signals/builder.py`: Gold feature, walk-forward projection (plus vendor comparison), and pre-kickoff market signal builders and checks.
+  - `catalog/{datasets,draftkings,streams,watchlist,vocabulary}.yml`, `catalog/draftkings_macros.sql`, `scripts/{_job_common,check_job_heartbeat,install_tasks,run_scheduled_job,uninstall_tasks}.ps1`, `docs/{SOURCE_INVENTORY,DATA_VERIFICATION}.md`.
 - **Per-resource locks & concurrency safety (`nfl_lake/platform/store.py`):**
-  - Resources: `nflverse` (`bronze ingest`), `bovada` / `kalshi` / `polymarket` (`bronze capture`, `bronze backfill`), `compact` (`bronze compact`), `silver_nfl` (`silver build nfl`), `silver_markets` (`silver build markets`), `gold_features` (`gold build features`), `gold_projections` (`gold build projections`), `gold_market_signals` (`gold build market-signals`), `snapshot` (`snapshot create`), and `migrate` (`migrate`).
+  - Resources: `nflverse` (`bronze ingest`), `bovada` / `kalshi` / `polymarket` (`bronze capture`, `bronze backfill`), `compact` (`bronze compact`), `silver_nfl` (`silver build nfl`), `silver_markets` (`silver build markets`), `silver_dfs` (`silver build dfs`), `gold_features` (`gold build features`), `gold_projections` (`gold build projections`), `gold_market_signals` (`gold build market-signals`), `snapshot` (`snapshot create`), and `migrate` (`migrate`).
   - Commands must delete only their own `_staging/<run_id>/` subdir, never `staging_dir` globally.
-  - Each layer recovers only its own `_*_backup/` directory under its own lock; `bronze ingest` and `snapshot create` never mutate another layer's directory, and `snapshot create` refuses if any ingest/build lock is held or any `_*_backup/` exists.
-- **Explicit per-layer code hashing (`nfl_lake/platform/store.py`):**
-  - `hash_silver_nfl_code` hashes `silver/nfl/*.py`, `platform/{sql,store,changes,draftkings}.py`, and `catalog/draftkings.yml`.
-  - `hash_features_code` hashes the Silver `.py` files plus `gold/features/*.py`.
-  - `hash_projections_code` hashes the Features `.py` files plus `gold/projections/*.py`.
-  - `hash_silver_markets_code` hashes `silver/markets/*.py` and `platform/{sql,store,changes}.py`.
-  - `hash_gold_market_signals_code` hashes `gold/market_signals/*.py`, `silver/markets/checks.py`, and `platform/{sql,store,changes}.py`.
-  - Edits under `bronze/streams/`, `bronze/batch/`, `cli.py`, `platform/{migrate,query,vocabulary}.py`, or `catalog/{streams,watchlist,datasets,vocabulary}.yml` leave `silver/nfl`, `silver/markets`, `gold/features`, `gold/projections`, and `gold/market_signals` code hashes unchanged.
+  - Each layer publishes and recovers only its own `_*_backup/` directory under its own lock via `publish_layer`; `bronze ingest` and `snapshot create` never mutate another layer's directory, and `snapshot create` refuses if any ingest/build lock is held or any `_*_backup/` exists.
+- **Explicit per-layer code hashing (`nfl_lake/platform/store.py`, `nfl_lake/silver/dfs/state.py`):**
+  - `hash_silver_nfl_code` hashes `silver/nfl/*.py`, `platform/{sql,store,changes,clock,draftkings}.py`, `catalog/draftkings.yml`, and `catalog/draftkings_macros.sql`.
+  - `hash_features_code` hashes the Silver NFL `.py` files (`silver/nfl/*.py`, `platform/{sql,store,changes,clock,draftkings}.py`), `catalog/draftkings_macros.sql`, and `gold/features/*.py` (`catalog/draftkings.yml` is tracked separately in `FeaturesState.draftkings_sha256`).
+  - `hash_projections_code` hashes the Features code paths plus `gold/projections/*.py` (`catalog/draftkings.yml` is tracked separately in `ProjectionsState.draftkings_sha256`).
+  - `hash_silver_markets_code` hashes `silver/markets/*.py` and `platform/{sql,store,changes,clock}.py`.
+  - `hash_gold_market_signals_code` hashes `silver/markets/*.py`, `gold/market_signals/*.py`, and `platform/{sql,store,changes,clock}.py`.
+  - `hash_silver_dfs_code` (`nfl_lake/silver/dfs/state.py`) hashes `silver/dfs/*.py` and `platform/{sql,store,changes,clock}.py`.
+  - Edits under `bronze/streams/`, `bronze/batch/`, `cli.py`, `platform/{migrate,query,vocabulary}.py`, or `catalog/{streams,watchlist,datasets,vocabulary}.yml` leave `silver/nfl`, `silver/markets`, `silver/dfs`, `gold/features`, `gold/projections`, and `gold/market_signals` code hashes unchanged.
 
 ## Commands
 
 - `uv sync`, then `git config core.hooksPath .githooks` once per clone. The pre-commit hook runs `uv run ruff format --check`, `uv run ruff check`, and `uv run pytest -m "not slow" -q`.
 - Run the full suite before merging: `uv run pytest` (add `-n 0` for single-process `--pdb`), plus `uv run python -m nfl_lake.platform.vocabulary --code`. Every test runs offline.
-- Unified CLI (`uv run python -m nfl_lake ...`): `bronze ingest --dry-run`, `bronze capture (--auto | --job {catalog,snapshot,depth})`, `bronze compact`, `bronze backfill`, `silver build nfl --dry-run`, `silver build markets --dry-run`, `gold build features --dry-run`, `gold build projections --dry-run`, `gold build market-signals --dry-run`, `markets refresh [--sources bovada]`, `sync --dry-run`, `status`, `verify`, `query`, `profile`, `snapshot`, `migrate --dry-run`, `unlock [--resource <name> | --all]`.
+- Unified CLI (`uv run python -m nfl_lake ...`): `bronze ingest --dry-run`, `bronze capture (--auto | --job {catalog,snapshot,depth})`, `bronze compact`, `bronze backfill`, `silver build nfl --dry-run`, `silver build markets --dry-run`, `silver build dfs --dry-run`, `gold build features --dry-run`, `gold build projections --dry-run`, `gold build market-signals --dry-run`, `gold compare-vendor`, `markets refresh [--sources bovada]`, `sync --dry-run`, `status`, `verify`, `query`, `profile`, `snapshot`, `migrate --dry-run`, `unlock [--resource <name> | --all]`.
 
 ## Windows and sandboxes
 
@@ -61,7 +63,7 @@ An NFL-only Bronze / Silver / Gold Medallion data lake (`nflverse`, `ffopportuni
 - Measure before claiming, leave out stale numbers (test counts, run times, download sizes), and explain results in plain words (defining technical terms on first use).
 - Tests assert real outcomes (files on disk, counts, exit codes), never wording, logs, mocks, `monkeypatch`, or private names (`tests/test_rules_for_tests.py`). Pass collaborators in (`open_url`, `clock`, `utc_clock`, `sleep_fn`) and put pure-compute properties in `tests/test_properties.py`.
 - Any commit that deletes a test must name the test and explain why in the commit message.
-- Keep Silver NFL checks in `nfl_lake/silver/nfl/checks.py`, Gold feature checks in `nfl_lake/gold/features/builder.py`, and Gold projection checks in `nfl_lake/gold/projections/builder.py`. Fail loudly on missing input columns.
+- Keep Silver NFL checks in `nfl_lake/silver/nfl/checks.py`, Silver Market checks in `nfl_lake/silver/markets/checks.py`, Silver DFS checks in `nfl_lake/silver/dfs/checks.py`, Gold feature checks in `nfl_lake/gold/features/builder.py`, and Gold projection checks in `nfl_lake/gold/projections/builder.py`. Fail loudly on missing input columns.
 - `gold/features/builder.py` reads Silver NFL tables only through `_CORE_TABLES_READ` (which creates internal `core.*` views over `silver/nfl/` and records `core_inputs` in `features_state.json`); add any new Silver table read there to `_CORE_TABLES_READ`.
 - Check ingest changes on real files (`NFL_LAKE_ROOT` scratch + `bronze ingest --datasets injuries --seasons 2026`), Silver changes with `silver build nfl --dry-run`, and update `README.md`, `catalog/datasets.yml` header, and `docs/SOURCE_INVENTORY.md` when behavior changes. Never commit `data/` or `*.parquet`.
 

@@ -39,9 +39,7 @@ from nfl_lake.silver.nfl.checks import CheckOutcome, CheckReport
 from nfl_lake.silver.nfl.core import BuildSummary, build_silver_nfl_tables
 
 if os.environ.get("PYTEST_XDIST_WORKER"):
-    configure_execution_budget(
-        ExecutionBudget(max_processes=1, max_threads=1, duckdb_threads=1, duckdb_memory_limit="2GB")
-    )
+    configure_execution_budget(ExecutionBudget(max_threads=1, duckdb_threads=1, duckdb_memory_limit="2GB"))
 
 settings.register_profile("nfl_lake", deadline=None)
 settings.load_profile("nfl_lake")

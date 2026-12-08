@@ -71,13 +71,12 @@ def clean_text_sql(column_expr: str) -> str:
 class ExecutionBudget:
     """Concurrency and DuckDB resource caps for `nfl_lake` builds and queries."""
 
-    max_processes: int | None = None
     max_threads: int | None = None
     duckdb_threads: int | None = None
     duckdb_memory_limit: str | None = None
 
     def __post_init__(self) -> None:
-        for field_name in ("max_processes", "max_threads", "duckdb_threads"):
+        for field_name in ("max_threads", "duckdb_threads"):
             value = getattr(self, field_name)
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
                 raise ValueError(f"{field_name} must be a positive integer, got {value!r}")
@@ -117,7 +116,6 @@ def _env_execution_budget() -> ExecutionBudget:
 
 def _merge_execution_budgets(primary: ExecutionBudget, fallback: ExecutionBudget) -> ExecutionBudget:
     return ExecutionBudget(
-        max_processes=primary.max_processes if primary.max_processes is not None else fallback.max_processes,
         max_threads=primary.max_threads if primary.max_threads is not None else fallback.max_threads,
         duckdb_threads=primary.duckdb_threads if primary.duckdb_threads is not None else fallback.duckdb_threads,
         duckdb_memory_limit=(

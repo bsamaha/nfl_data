@@ -1,5 +1,5 @@
 # DraftKings NFL Classic scoring.
-# Read by `nfl_lake/draftkings.py` as the single source of DraftKings scoring weights.
+# Read by `nfl_lake/platform/draftkings.py` (and compiled into `catalog/draftkings_macros.sql`) as the single source of DraftKings scoring weights.
 # The offense and dst entries agree with the text of the NFL Classic rules page (25 Nov 2026), and
 # lake edge cases are verified in `docs/DATA_VERIFICATION.md` Section 4.
 

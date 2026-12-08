@@ -1,6 +1,6 @@
 # Source contracts for the nflverse and ffverse files this lake ingests.
 # Keys and season ranges come from docs/SOURCE_INVENTORY.md; ingest enforces each key on every run.
-# Ingested datasets are exposed as `clean.<dataset>` and `set_aside.<dataset>` views (alongside `core` and `features`) in `connect_lake`, `query`, and `profile`, and are included in frozen consumer snapshots (`snapshot create`).
+# Ingested datasets are exposed as `bronze_nflverse.<dataset>` and `bronze_nflverse_set_aside.<dataset>` views (alongside `silver`, `gold`, and `bronze_markets`) in `connect_lake`, `query`, and `profile`; consumer snapshots (`snapshot create`) pin their checksums in `snapshot.json` while copying `silver/` and `gold/`.
 # Unknown settings are refused when the catalog loads.
 #
 # Per dataset:
