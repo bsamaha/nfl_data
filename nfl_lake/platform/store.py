@@ -294,6 +294,17 @@ class MarketSignalsState(_CoreRecord):
     code_sha256: Sha256Hex = ""
 
 
+class DfsSilverState(_CoreRecord):
+    """What `manifest/dfs_silver_state.json` holds: one Silver DFS build, its Bronze/Silver NFL inputs, and tables."""
+
+    run_id: str
+    built_at: str
+    bronze_stat_api_inputs: dict[LakeRelativePath, Sha256Hex]
+    silver_nfl_inputs: dict[LakeRelativePath, Sha256Hex]
+    tables: dict[str, CoreTableRecord]
+    code_sha256: Sha256Hex = ""
+
+
 class CheckResultRecord(_CoreRecord):
     """One check of a published build. Only a `warn` check can have failing rows: a failing `error` check stops
     the build before anything is recorded."""
@@ -490,16 +501,20 @@ class LakeStore:
         self.silver_dir = self.root_dir / "silver"
         self.silver_nfl_dir = self.silver_dir / "nfl"
         self.silver_markets_dir = self.silver_dir / "markets"
+        self.silver_dfs_dir = self.silver_dir / "dfs"
         self.gold_dir = self.root_dir / "gold"
         self.gold_features_dir = self.gold_dir / "features"
         self.gold_projections_dir = self.gold_dir / "projections"
         self.gold_market_signals_dir = self.gold_dir / "market_signals"
         self.snapshots_dir = self.root_dir / "snapshots"
         self.manifest_dir = self.root_dir / "manifest"
+        self.dfs_silver_state_path = self.manifest_dir / "dfs_silver_state.json"
+        self.dfs_quality_report_path = self.manifest_dir / "dfs_quality_report.json"
         self.locks_dir = self.root_dir / "_locks"
         self.staging_dir = self.root_dir / "_staging"
         self.silver_nfl_backup_dir = self.root_dir / "_silver_nfl_backup"
         self.silver_markets_backup_dir = self.root_dir / "_silver_markets_backup"
+        self.silver_dfs_backup_dir = self.root_dir / "_silver_dfs_backup"
         self.gold_features_backup_dir = self.root_dir / "_gold_features_backup"
         self.gold_projections_backup_dir = self.root_dir / "_gold_projections_backup"
         self.gold_market_signals_backup_dir = self.root_dir / "_gold_market_signals_backup"
@@ -706,6 +721,20 @@ class LakeStore:
     def save_market_signals_quality_report(self, quality_report: QualityReport) -> None:
         self._save_manifest_model("market_signals_quality_report.json", quality_report)
 
+    def load_dfs_silver_state(self) -> DfsSilverState | None:
+        """The record of the published Silver DFS build, or None when Silver DFS has not been built."""
+        return self._load_state("dfs_silver_state.json", DfsSilverState, "silver build dfs")
+
+    def save_dfs_silver_state(self, state: DfsSilverState) -> None:
+        self._save_manifest_model("dfs_silver_state.json", state)
+
+    def load_dfs_quality_report(self) -> QualityReport | None:
+        """The quality report of the published Silver DFS build, or None when absent."""
+        return self._load_quality_report("dfs_quality_report.json", "silver build dfs")
+
+    def save_dfs_quality_report(self, quality_report: QualityReport) -> None:
+        self._save_manifest_model("dfs_quality_report.json", quality_report)
+
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
         write_json_atomic(self.manifest_dir / filename, payload)
 
@@ -816,6 +845,110 @@ def replace_with_retry(src: Path, dst: Path) -> None:
     os.replace(src, dst)
 
 
+@dataclass(frozen=True)
+class LayerPublishResult:
+    published: bool
+    backup_cleanup_warning: str | None = None
+    quality_report_warning: str | None = None
+
+
+def publish_layer(
+    *,
+    staged_dir: Path,
+    published_dir: Path,
+    backup_dir: Path,
+    save_state: Callable[[], None],
+    save_quality_report: Callable[[], None],
+    build_error_type: type[Exception],
+    layer_name: str,
+    state_filename: str,
+    make_error: Callable[[str], Exception] | None = None,
+    post_publish: Callable[[], None] | None = None,
+    replace_fn: Callable[[Path, Path], None] = replace_with_retry,
+) -> LayerPublishResult:
+    """Atomically swap `staged_dir` into `published_dir`, persist `save_state()`, and clean up `backup_dir`."""
+    build_error = make_error or build_error_type
+    if backup_dir.exists():
+        try:
+            shutil.rmtree(backup_dir, ignore_errors=False)
+        except OSError as error:
+            reason = error.strerror or error
+            raise build_error(
+                f"{published_dir} could not be replaced ({reason}); close any program using a file in it and try again"
+            ) from error
+    moved_old = False
+    try:
+        published_dir.parent.mkdir(parents=True, exist_ok=True)
+        if published_dir.exists():
+            replace_fn(published_dir, backup_dir)
+            moved_old = True
+        try:
+            replace_fn(staged_dir, published_dir)
+        except OSError:
+            if moved_old and backup_dir.exists():
+                replace_fn(backup_dir, published_dir)
+            raise
+    except OSError as error:
+        reason = error.strerror or error
+        raise build_error(
+            f"{published_dir} could not be replaced ({reason}); close any program using a file in it and try again"
+        ) from error
+
+    def _restore_after_state_failure() -> None:
+        if published_dir.exists():
+            replace_fn(published_dir, staged_dir)
+        if moved_old and backup_dir.exists():
+            replace_fn(backup_dir, published_dir)
+
+    try:
+        save_state()
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            try:
+                _restore_after_state_failure()
+            except OSError as rollback_error:
+                logger.warning("rollback after interrupt failed (%s)", rollback_error.strerror or rollback_error)
+            raise
+        try:
+            _restore_after_state_failure()
+        except OSError as rollback_error:
+            reason = rollback_error.strerror or rollback_error
+            raise build_error(
+                f"manifest/{state_filename} could not be written ({exc}) and rollback failed ({reason}); "
+                f"backup remains in {backup_dir}"
+            ) from exc
+        if isinstance(exc, build_error_type):
+            raise
+        reason = exc.strerror or exc if isinstance(exc, OSError) else exc
+        raise build_error(
+            f"manifest/{state_filename} could not be written ({reason}); close any program using it and try again"
+        ) from exc
+
+    quality_report_warning: str | None = None
+    try:
+        save_quality_report()
+    except OSError as error:
+        quality_report_warning = f"the quality report of {layer_name}/ could not be written ({error.strerror or error})"
+        logger.warning("%s", quality_report_warning)
+
+    if post_publish is not None:
+        post_publish()
+
+    backup_cleanup_warning: str | None = None
+    if backup_dir.exists():
+        try:
+            shutil.rmtree(backup_dir, ignore_errors=False)
+        except OSError as error:
+            backup_cleanup_warning = f"backup directory {backup_dir} could not be removed ({error.strerror or error})"
+            logger.warning("%s", backup_cleanup_warning)
+
+    return LayerPublishResult(
+        published=True,
+        backup_cleanup_warning=backup_cleanup_warning,
+        quality_report_warning=quality_report_warning,
+    )
+
+
 def _holds_recorded_tables(folder: Path, layer_rel_prefix: str, tables: dict[str, CoreTableRecord]) -> bool:
     for table_record in tables.values():
         for rel_path, recorded_sha256 in table_record.files.items():
@@ -828,7 +961,9 @@ def _holds_recorded_tables(folder: Path, layer_rel_prefix: str, tables: dict[str
     return True
 
 
-type _PublishedLayerState = CoreState | FeaturesState | ProjectionsState | MarketsSilverState | MarketSignalsState
+type _PublishedLayerState = (
+    CoreState | FeaturesState | ProjectionsState | MarketsSilverState | MarketSignalsState | DfsSilverState
+)
 
 
 @dataclass(frozen=True)
@@ -893,6 +1028,16 @@ _LAYER_SPECS: dict[str, _LayerSpec] = {
         "gold_market_signals",
         lambda lake: lake.load_market_signals_state(),
         lambda lake: lake.load_market_signals_quality_report(),
+    ),
+    "dfs_silver": _LayerSpec(
+        "silver/dfs",
+        "_silver_dfs_backup",
+        "dfs_silver_state.json",
+        "dfs_quality_report.json",
+        "silver build dfs",
+        "silver_dfs",
+        lambda lake: lake.load_dfs_silver_state(),
+        lambda lake: lake.load_dfs_quality_report(),
     ),
 }
 

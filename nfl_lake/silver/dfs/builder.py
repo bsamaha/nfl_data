@@ -643,7 +643,7 @@ def build_silver_dfs_tables(lake: store.LakeStore, *, dry_run: bool = False) -> 
     staged_dir, output_dir = lake.staging_dir / run_id, dfs_state.silver_dfs_dir(lake)
 
     with lake.acquire_lock(dfs_state.SILVER_DFS_LOCK_RESOURCE):
-        recovery_note = dfs_state.recover_interrupted_silver_dfs_publish(lake)
+        recovery_note = None if dry_run else dfs_state.recover_interrupted_silver_dfs_publish(lake)
         bronze_inputs, lineups_by_cid = _scan_bronze_stat_api(lake)
         silver_nfl_inputs = dfs_state.collect_silver_nfl_inputs(lake)
         frames = _build_core_tables(lake, lineups_by_cid)
@@ -681,46 +681,39 @@ def build_silver_dfs_tables(lake: store.LakeStore, *, dry_run: bool = False) -> 
                 raise dfs_state.DfsSilverBuildFailed(f"silver build dfs failed hard check(s): {bad}")
 
             if not dry_run:
-                output_dir.parent.mkdir(parents=True, exist_ok=True)
-                backup_dir = dfs_state.silver_dfs_backup_dir(lake)
-                shutil.rmtree(backup_dir, ignore_errors=True)
-                if moved_old := output_dir.exists():
-                    store.replace_with_retry(output_dir, backup_dir)
-                try:
-                    store.replace_with_retry(staged_dir, output_dir)
-                    st_obj = dfs_state.DfsSilverState(
-                        run_id=run_id,
-                        built_at=store.format_utc_iso(store.utc_now()),
-                        bronze_stat_api_inputs=bronze_inputs,
-                        silver_nfl_inputs=silver_nfl_inputs,
-                        tables=table_records,
-                        code_sha256=dfs_state.hash_silver_dfs_code(),
+                st_obj = dfs_state.DfsSilverState(
+                    run_id=run_id,
+                    built_at=store.format_utc_iso(store.utc_now()),
+                    bronze_stat_api_inputs=bronze_inputs,
+                    silver_nfl_inputs=silver_nfl_inputs,
+                    tables=table_records,
+                    code_sha256=dfs_state.hash_silver_dfs_code(),
+                )
+                checks_rec = [
+                    store.CheckResultRecord(
+                        name=o.name,
+                        severity=o.severity,
+                        description=o.description,
+                        failure_count=o.failure_count,
+                        sample_rows=[{k: _cell(v) for k, v in zip(o.columns, r, strict=True)} for r in o.sample_rows],
                     )
-                    dfs_state.save_dfs_silver_state(lake, st_obj)
-                    checks_rec = [
-                        store.CheckResultRecord(
-                            name=o.name,
-                            severity=o.severity,
-                            description=o.description,
-                            failure_count=o.failure_count,
-                            sample_rows=[
-                                {k: _cell(v) for k, v in zip(o.columns, r, strict=True)} for r in o.sample_rows
-                            ],
-                        )
-                        for o in check_report.outcomes
-                    ]
-                    ch_rec = {
-                        n: store.TableChangeRecord(**{k: v for k, v in asdict(tc).items() if k != "table_name"})
-                        for n, tc in table_changes.items()
-                    }
-                    qr = store.QualityReport(run_id=run_id, checks=checks_rec, table_profiles={}, table_changes=ch_rec)
-                    dfs_state.save_dfs_quality_report(lake, qr)
-                except BaseException:
-                    if moved_old and backup_dir.exists() and not output_dir.exists():
-                        store.replace_with_retry(backup_dir, output_dir)
-                    raise
-                finally:
-                    shutil.rmtree(backup_dir, ignore_errors=True)
+                    for o in check_report.outcomes
+                ]
+                ch_rec = {
+                    n: store.TableChangeRecord(**{k: v for k, v in asdict(tc).items() if k != "table_name"})
+                    for n, tc in table_changes.items()
+                }
+                qr = store.QualityReport(run_id=run_id, checks=checks_rec, table_profiles={}, table_changes=ch_rec)
+                store.publish_layer(
+                    staged_dir=staged_dir,
+                    published_dir=output_dir,
+                    backup_dir=dfs_state.silver_dfs_backup_dir(lake),
+                    save_state=lambda: dfs_state.save_dfs_silver_state(lake, st_obj),
+                    save_quality_report=lambda: dfs_state.save_dfs_quality_report(lake, qr),
+                    build_error_type=dfs_state.DfsSilverBuildFailed,
+                    layer_name="silver/dfs",
+                    state_filename=dfs_state.DFS_STATE_FILENAME,
+                )
 
             return dfs_state.DfsSilverBuildSummary(
                 run_id, not dry_run, dry_run, table_rows, check_report, table_changes, recovery_note
@@ -735,18 +728,25 @@ def verify_silver_dfs_tables(
     """Verify published `silver/dfs/` files and DuckDB checks against `manifest/dfs_silver_state.json`."""
     output_dir, state = dfs_state.silver_dfs_dir(lake), dfs_state.load_dfs_silver_state(lake)
     if state is None:
-        orphan = not snapshot and output_dir.exists() and any(output_dir.glob("*.parquet"))
+        orphan = not snapshot and output_dir.exists() and any(output_dir.rglob("*.parquet"))
         return (0, ["silver/dfs/ has parquet files without manifest/dfs_silver_state.json"]) if orphan else (0, [])
-    errors, present = [], []
+    errors: list[str] = []
+    present: list[tuple[str, Path, str]] = []
+    recorded_files: set[str] = set()
     for name in dfs_state.SILVER_DFS_TABLE_NAMES:
-        if (rec := state.tables.get(name)) is None:
+        if (rec := state.tables.get(name)) is None or not rec.files:
             errors.append(f"silver/dfs: missing state record for {name}")
             continue
+        recorded_files.update(rec.files)
         for rel, exp_sha in rec.files.items():
             if (target := lake.root_dir / rel).is_file():
                 present.append((rel, target, exp_sha))
             else:
                 errors.append(f"silver/dfs: missing file {rel}")
+    if output_dir.exists():
+        for pq in sorted(output_dir.rglob("*.parquet")):
+            if (rel := lake.relative_posix_path(pq)) not in recorded_files:
+                errors.append(f"{rel}: untracked file on disk; run silver build dfs to clean up")
     if deep and present:
         with ThreadPoolExecutor(max_workers=min(16, len(present))) as pool:
             digests = list(pool.map(store.compute_file_sha256, [x[1] for x in present]))
@@ -756,9 +756,22 @@ def verify_silver_dfs_tables(
     if not errors:
         con = open_utc_duckdb()
         try:
-            _register_dfs_views(con, output_dir)
-            report = run_silver_dfs_checks(con, lake, include_bronze_reconciliation=not snapshot)
-            errors.extend(f"silver/dfs check {o.name} failed ({o.failure_count} rows)" for o in report.errors)
+            for name in dfs_state.SILVER_DFS_TABLE_NAMES:
+                recorded_rows = state.tables[name].rows
+                pq = sql_path(output_dir / f"{name}.parquet")
+                try:
+                    actual_rows = int(con.execute(f"SELECT count(*) FROM read_parquet('{pq}')").fetchall()[0][0])
+                except duckdb.Error as error:
+                    errors.append(f"silver/dfs/{name}: cannot be read ({error}); run silver build dfs")
+                    continue
+                if actual_rows != recorded_rows:
+                    errors.append(
+                        f"silver/dfs/{name}: has {actual_rows} rows, recorded {recorded_rows}; run silver build dfs"
+                    )
+            if not errors:
+                _register_dfs_views(con, output_dir)
+                report = run_silver_dfs_checks(con, lake, include_bronze_reconciliation=not snapshot)
+                errors.extend(f"silver/dfs check {o.name} failed ({o.failure_count} rows)" for o in report.errors)
         finally:
             con.close()
     return len(present), errors

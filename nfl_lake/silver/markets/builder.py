@@ -554,15 +554,6 @@ def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False)
             parsed_obs_count = sum(1 for k in bronze_inputs if k.startswith("bronze/markets/observations/"))
 
         def _make_state(run_id: str, built_at: str, tables: dict[str, Any]) -> store.MarketsSilverState:
-            store.write_json_atomic(
-                _poly_token_index_path(lake),
-                {
-                    "run_id": run_id,
-                    "build_mode": build_mode,
-                    "parsed_observation_files": parsed_obs_count,
-                    "tokens": _convert_token_index(poly_token_index, serialize=True),
-                },
-            )
             return store.MarketsSilverState(
                 run_id=run_id,
                 built_at=built_at,
@@ -572,7 +563,18 @@ def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False)
                 code_sha256=store.hash_silver_markets_code(),
             )
 
-        return frames, _make_state
+        def _post_publish(run_id: str) -> None:
+            store.write_json_atomic(
+                _poly_token_index_path(lake),
+                {
+                    "run_id": run_id,
+                    "build_mode": build_mode,
+                    "parsed_observation_files": parsed_obs_count,
+                    "tokens": _convert_token_index(poly_token_index, serialize=True),
+                },
+            )
+
+        return frames, _make_state, _post_publish
 
     return checks.publish_market_layer(lake, _LAYER_SPEC, _build, dry_run=dry_run)
 
