@@ -222,11 +222,9 @@ class InMemoryMarketRouter:
         if rec.host == "gamma-api.polymarket.com" and rec.path == "/events":
             closed = rec.query.get("closed", ["false"])[0] == "true"
             offset = int(rec.query.get("offset", ["0"])[0])
-            if offset > 0:
-                return json_response([], headers=headers)
-            return json_response(
-                self.polymarket_closed_events if closed else self.polymarket_open_events, headers=headers
-            )
+            limit = int(rec.query.get("limit", ["100"])[0])
+            source_events = self.polymarket_closed_events if closed else self.polymarket_open_events
+            return json_response(source_events[offset : offset + limit], headers=headers)
         if rec.host == "clob.polymarket.com" and rec.path == "/books":
             assert rec.method == "POST"
             if self.polymarket_fail_on_if_none_match_post:
@@ -969,3 +967,185 @@ def test_backfill_tracker_deduplicates_and_caps_detail_notes(lake: LakeStore) ->
     assert parts[-1] == "+6 more"
     assert len(parts) == 21
     assert len(final_result.detail) < 400
+
+
+def test_polymarket_gamma_page_limit_default_and_override_pagination(lake: LakeStore, tmp_path: Path) -> None:
+    assert load_watchlist_catalog().polymarket.gamma_page_limit == 100
+
+    router = InMemoryMarketRouter()
+    clock = FakeClock()
+    default_summary = capture(lake, router, clock, job="catalog", sources=["polymarket"])
+    assert not default_summary.has_errors
+
+    gamma_reqs = [r for r in router.requests if r.host == "gamma-api.polymarket.com" and r.path == "/events"]
+    assert len(gamma_reqs) == 1
+    assert gamma_reqs[0].query.get("limit") == ["100"]
+    assert gamma_reqs[0].query.get("offset") == ["0"]
+
+    default_spool = StreamSpool(lake)
+    assert default_spool.get_endpoint_state("polymarket", "events", "catalog") is not None
+    assert default_spool.get_endpoint_state("polymarket", "events", "snapshot_cache") is None
+
+    paged_lake = LakeStore(tmp_path / "paged_lake")
+    paged_router = InMemoryMarketRouter()
+    paged_router.polymarket_open_events = [
+        {
+            "id": f"poly_evt_{idx}",
+            "active": True,
+            "closed": False,
+            "markets": [
+                {
+                    "conditionId": f"cond_{idx}",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "clobTokenIds": [f"tok_{idx}"],
+                }
+            ],
+        }
+        for idx in range(5)
+    ]
+    paged_router.polymarket_closed_events = [
+        {
+            "id": f"poly_closed_{idx}",
+            "active": False,
+            "closed": True,
+            "markets": [
+                {
+                    "conditionId": f"cond_closed_{idx}",
+                    "active": False,
+                    "closed": True,
+                    "enableOrderBook": True,
+                    "clobTokenIds": [f"tok_closed_{idx}"],
+                }
+            ],
+        }
+        for idx in range(3)
+    ]
+    paged_watchlist = write_watchlist(tmp_path, "wl_gamma_page_2.yml", polymarket={"gamma_page_limit": 2})
+
+    paged_summary = capture(
+        paged_lake, paged_router, clock, job="catalog", sources=["polymarket"], watchlist_path=paged_watchlist
+    )
+    assert not paged_summary.has_errors
+    open_reqs = [
+        r
+        for r in paged_router.requests
+        if r.host == "gamma-api.polymarket.com" and r.path == "/events" and r.query.get("closed") == ["false"]
+    ]
+    assert [r.query.get("limit") for r in open_reqs] == [["2"], ["2"], ["2"]]
+    assert [r.query.get("offset") for r in open_reqs] == [["0"], ["2"], ["4"]]
+
+    paged_spool = StreamSpool(paged_lake)
+    catalog_state = paged_spool.get_endpoint_state("polymarket", "events", "catalog")
+    assert catalog_state is not None and catalog_state.last_cursor is not None
+    cached = json.loads(catalog_state.last_cursor)
+    assert cached["event_ids"] == [f"poly_evt_{idx}" for idx in range(5)]
+    assert cached["token_ids"] == [f"tok_{idx}" for idx in range(5)]
+
+    clock.advance(60.0)
+    bf_summary = backfill(paged_lake, paged_router, clock, sources=["polymarket"], watchlist_path=paged_watchlist)
+    assert not bf_summary.has_errors
+    closed_reqs = [
+        r
+        for r in paged_router.requests
+        if r.host == "gamma-api.polymarket.com" and r.path == "/events" and r.query.get("closed") == ["true"]
+    ]
+    assert [r.query.get("limit") for r in closed_reqs] == [["2"], ["2"]]
+    assert [r.query.get("offset") for r in closed_reqs] == [["0"], ["2"]]
+
+    invalid_wl = write_watchlist(tmp_path, "wl_gamma_page_invalid.yml", polymarket={"gamma_page_limit": 0})
+    with pytest.raises(ValueError):
+        load_watchlist_catalog(invalid_wl)
+
+
+def test_polymarket_shared_events_sweep_for_catalog_snapshot_and_auto_depth(lake: LakeStore, tmp_path: Path) -> None:
+    router = InMemoryMarketRouter()
+    clock = FakeClock()
+
+    auto_summary = capture(lake, router, clock, auto=True, sources=["polymarket"])
+    assert not auto_summary.has_errors
+    outcome = auto_summary.outcomes[0]
+    assert outcome.capture_status == "ok"
+    assert outcome.completeness_status == "complete"
+    assert outcome.job_names == ("catalog", "snapshot", "depth")
+
+    gamma_reqs = [r for r in router.requests if r.host == "gamma-api.polymarket.com" and r.path == "/events"]
+    books_reqs = [r for r in router.requests if r.host == "clob.polymarket.com" and r.path == "/books"]
+    assert len(gamma_reqs) == 1
+    assert gamma_reqs[0].query.get("limit") == ["100"]
+    assert len(books_reqs) == 1
+    assert outcome.request_count == 2
+
+    spool = StreamSpool(lake)
+    catalog_state = spool.get_endpoint_state("polymarket", "events", "catalog")
+    snapshot_state = spool.get_endpoint_state("polymarket", "events", "snapshot_cache")
+    assert catalog_state is not None and catalog_state.last_cursor is not None
+    assert snapshot_state is not None and snapshot_state.last_cursor is not None
+    assert json.loads(catalog_state.last_cursor) == json.loads(snapshot_state.last_cursor)
+
+    for job_name in ("catalog", "snapshot", "depth"):
+        wm = spool.get_job_watermark("polymarket", job_name)
+        assert wm is not None
+        assert wm.last_run_at_utc is not None
+        assert wm.last_success_at_utc is not None
+        assert wm.last_completeness_status == "complete"
+
+    conn = sqlite3.connect(lake.markets_spool_db_path)
+    try:
+        cycles = {
+            str(job): (int(reqs), int(wire_bytes), str(status), str(completeness), str(detail))
+            for job, reqs, wire_bytes, status, completeness, detail in conn.execute(
+                """
+                SELECT job_name, request_count, total_wire_bytes, cycle_status, completeness_status, detail
+                FROM spooled_cycles
+                WHERE source_name = 'polymarket'
+                """
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+    assert cycles["catalog"] == (0, 0, "ok", "complete", "shared_events_sweep_with:snapshot")
+    assert cycles["snapshot"][0] == 1
+    assert cycles["depth"][0] == 1
+
+    clock.advance(60.0)
+    before_second = len(router.requests)
+    second_auto = capture(lake, router, clock, auto=True, sources=["polymarket"])
+    assert len(router.requests) == before_second
+    assert second_auto.outcomes[0].capture_status == "not_due"
+
+    snap_lake = LakeStore(tmp_path / "snap_only_lake")
+    snap_router = InMemoryMarketRouter()
+    snap_summary = capture(snap_lake, snap_router, clock, job="snapshot", sources=["polymarket"])
+    assert not snap_summary.has_errors
+    snap_gamma_reqs = [r for r in snap_router.requests if r.host == "gamma-api.polymarket.com" and r.path == "/events"]
+    assert len(snap_gamma_reqs) == 1
+    snap_spool = StreamSpool(snap_lake)
+    assert snap_spool.get_endpoint_state("polymarket", "events", "catalog") is not None
+    assert snap_spool.get_endpoint_state("polymarket", "events", "snapshot_cache") is not None
+    assert snap_spool.get_job_watermark("polymarket", "snapshot") is not None
+    assert snap_spool.get_job_watermark("polymarket", "catalog") is None
+
+    cd_lake = LakeStore(tmp_path / "cd_shared_lake")
+    cd_router = InMemoryMarketRouter()
+    cd_router.polymarket_status_by_path = {"/events": 403}
+    cd_summary = capture(cd_lake, cd_router, clock, auto=True, sources=["polymarket"])
+    assert cd_summary.outcomes[0].capture_status == "cooldown"
+    assert len([r for r in cd_router.requests if r.path == "/events"]) == 1
+    assert [r for r in cd_router.requests if r.path == "/books"] == []
+    cd_spool = StreamSpool(cd_lake)
+    assert cd_spool.get_job_watermark("polymarket", "catalog") is None
+    assert cd_spool.get_job_watermark("polymarket", "snapshot") is None
+    cd_conn = sqlite3.connect(cd_lake.markets_spool_db_path)
+    try:
+        cd_catalog_row = cd_conn.execute(
+            """
+            SELECT request_count, cycle_status, detail
+            FROM spooled_cycles
+            WHERE source_name = 'polymarket' AND job_name = 'catalog'
+            """
+        ).fetchone()
+    finally:
+        cd_conn.close()
+    assert cd_catalog_row == (0, "cooldown", "shared_events_sweep_with:snapshot")
