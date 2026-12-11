@@ -1298,6 +1298,7 @@ class TableSpec:
     build: Callable[[duckdb.DuckDBPyConnection, Path, Path], int]
     null_rate_columns: tuple[str, ...]
     partitioned: bool = False
+    ignore_columns: tuple[str, ...] = ()
 
     def parquet_glob(self, layer_dir: Path) -> Path:
         return layer_dir / self.name / "*.parquet" if self.partitioned else layer_dir / f"{self.name}.parquet"
@@ -1645,6 +1646,7 @@ def compare_with_published(
                 spec.list_files(published_dir),
                 spec.list_files(staged_dir),
                 float_tolerance=float_tolerance,
+                ignore_columns=spec.ignore_columns,
             )
         except duckdb.Error as error:
             table_change = TableChange(spec.name, not_compared=str(error).partition("\n")[0])

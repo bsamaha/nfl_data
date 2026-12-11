@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ from conftest import GAME_1, populate_valid_clean_lake, relative_checksums_under
 from nfl_lake.bronze.streams.compact import compact_market_spool
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.gold.market_signals.builder import MarketSignalsBuildFailed, build_market_signals_tables
+from nfl_lake.platform.changes import compare_table
 from nfl_lake.platform.sql import open_utc_duckdb
 from nfl_lake.platform.store import (
     CoreState,
@@ -21,10 +23,13 @@ from nfl_lake.platform.store import (
     LakeStore,
     MarketSignalsState,
     MarketsSilverState,
+    ProjectionsState,
     compute_file_sha256,
     create_snapshot,
     publish_layer,
     replace_with_retry,
+    snapshot_store,
+    verify_snapshot,
 )
 from nfl_lake.silver.dfs.builder import build_silver_dfs_tables, verify_silver_dfs_tables
 from nfl_lake.silver.dfs.state import (
@@ -709,8 +714,91 @@ def test_silver_dfs_rollback_sha256_recovery_damage_and_snapshot_guard(tmp_path:
 
     snap = create_snapshot(snap_lake, name="snap_with_dfs_present")
     snap_paths = {entry.relative_path for entry in snap.files}
-    assert not any(path.startswith("silver/dfs/") for path in snap_paths)
-    assert not (snap_lake.snapshot_dir("snap_with_dfs_present") / "silver" / "dfs").exists()
+    assert any(path.startswith("silver/dfs/") for path in snap_paths)
+    assert (snap_lake.snapshot_dir("snap_with_dfs_present") / "silver" / "dfs").is_dir()
+    assert verify_snapshot(snap_lake, "snap_with_dfs_present").valid
+    snap_store_ro = snapshot_store(snap_lake, "snap_with_dfs_present")
+    assert verify_silver_dfs_tables(snap_store_ro, snapshot=True)[1] == []
+
+    contest_pq = snap_store_ro.silver_dfs_dir / "dfs_contest.parquet"
+    pl.read_parquet(contest_pq).with_columns(
+        pl.lit(True).alias("has_lineups"),
+        pl.lit("bronze/stat_api/dfs/contest_lineups_dk/missing.csv.zst").alias("lineup_file_relative_path"),
+        pl.col("entry_count").alias("lineup_entry_count"),
+    ).write_parquet(contest_pq)
+    assert verify_silver_dfs_tables(snap_store_ro, snapshot=True)[1] == []
+    assert verify_silver_dfs_tables(snap_store_ro, snapshot=False)[1]
+
+
+def test_compare_table_ignore_columns_and_projections_extra_inputs_snapshot(tmp_path: Path) -> None:
+    old_dir = tmp_path / "old"
+    new_dir = tmp_path / "new"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    old_pq = old_dir / "tbl.parquet"
+    new_pq = new_dir / "tbl.parquet"
+    pl.DataFrame(
+        {
+            "game_id": ["g1", "g2"],
+            "projection_run_id": ["run_a", "run_a"],
+            "value": [10.0, 20.0],
+        }
+    ).write_parquet(old_pq)
+    pl.DataFrame(
+        {
+            "game_id": ["g1", "g2"],
+            "projection_run_id": ["run_b", "run_b"],
+            "value": [10.0, 20.0],
+        }
+    ).write_parquet(new_pq)
+
+    conn = open_utc_duckdb()
+    try:
+        with_run_id = compare_table(conn, "tbl", ("game_id",), [old_pq], [new_pq])
+        assert not with_run_id.unchanged
+        assert with_run_id.changed_rows == 2
+        assert with_run_id.changed_columns == {"projection_run_id": 2}
+
+        ignored_only = compare_table(
+            conn, "tbl", ("game_id",), [old_pq], [new_pq], ignore_columns=("projection_run_id",)
+        )
+        assert ignored_only.unchanged
+        assert ignored_only.changed_rows == 0
+        assert ignored_only.changed_columns == {}
+
+        pl.DataFrame(
+            {
+                "game_id": ["g1", "g2"],
+                "projection_run_id": ["run_b", "run_b"],
+                "value": [10.0, 25.0],
+                "ignored_float": [1.0, 2.0],
+            }
+        ).write_parquet(new_pq)
+        partial_diff = compare_table(
+            conn, "tbl", ("game_id",), [old_pq], [new_pq], ignore_columns=("projection_run_id", "ignored_float")
+        )
+        assert not partial_diff.unchanged
+        assert partial_diff.changed_rows == 1
+        assert partial_diff.changed_columns == {"value": 1}
+        assert partial_diff.added_columns == []
+    finally:
+        conn.close()
+
+    legacy_proj = ProjectionsState.model_validate_json(
+        json.dumps(
+            {
+                "run_id": "proj_legacy",
+                "built_at": "2026-01-01T00:00:00Z",
+                "features_run_id": "feat_1",
+                "features_inputs": {},
+                "draftkings_sha256": "0" * 64,
+                "model_id": "m",
+                "projection_run_id": "p",
+                "tables": {},
+            }
+        )
+    )
+    assert legacy_proj.extra_inputs == {}
 
 
 def _create_synthetic_silver_nfl_views(conn) -> None:

@@ -99,13 +99,16 @@ def compare_table(
     staged_files: Sequence[Path],
     *,
     float_tolerance: float = SAME_FLOAT_TOLERANCE,
+    ignore_columns: Sequence[str] = (),
 ) -> TableChange:
     """Compare a table file by file; a table in several files pairs them by name.
 
     A floating-point value has changed when it moved by more than `float_tolerance` times the larger of 1 and its
-    size, so a tolerance of 0 counts every difference, a zero's sign too.
+    size, so a tolerance of 0 counts every difference, a zero's sign too. Columns listed in `ignore_columns`
+    are excluded from schema diffs, row hashing, and per-column change counts.
     """
     change = TableChange(table_name)
+    ignored = frozenset(ignore_columns)
     published_by_name = {path.name: path for path in published_files}
     staged_by_name = {path.name: path for path in staged_files}
     key_list = ", ".join(f'"{column_name}"' for column_name in key_columns)
@@ -133,10 +136,17 @@ def compare_table(
             _column_types(connection, published_path),
             _column_types(connection, staged_path),
         )
-        shared_columns = [col for col in staged_types if col in published_types]
+        shared_columns = [
+            col for col in staged_types if col in published_types and (col in key_columns or col not in ignored)
+        ]
         retyped_columns = [col for col in shared_columns if published_types[col] != staged_types[col]]
-        _add_new(change.added_columns, (name for name in staged_types if name not in published_types))
-        _add_new(change.removed_columns, (name for name in published_types if name not in staged_types))
+        _add_new(
+            change.added_columns, (name for name in staged_types if name not in published_types and name not in ignored)
+        )
+        _add_new(
+            change.removed_columns,
+            (name for name in published_types if name not in staged_types and name not in ignored),
+        )
         _add_new(change.retyped_columns, (f"{n} {published_types[n]} -> {staged_types[n]}" for n in retyped_columns))
         # A column whose type changed is read in its new type on both sides. The same value in another type has
         # another hash, and a value the new type cannot hold reads as empty, which counts as a change.
@@ -148,22 +158,23 @@ def compare_table(
         staged_rows = f"read_parquet('{sql_path(staged_path)}')"
         value_columns = [col for col in shared_columns if col not in key_columns]
         float_columns = [col for col in value_columns if staged_types[col] in _FLOAT_TYPES]
-        hashed_list = ", ".join(f'"{col}"' for col in shared_columns if col not in float_columns)
+        hashed_columns = [col for col in shared_columns if col not in float_columns]
+        hashed_list = ", ".join(f'"{col}"' for col in hashed_columns)
+        hash_expr = f"hash({hashed_list})" if hashed_columns else "0"
         float_list = "".join(f', "{col}"' for col in float_columns)
         row_hashes = f"""
             WITH published AS (
-                SELECT {key_list}, hash({hashed_list}) AS row_hash{float_list}, true AS present FROM {published_rows}
+                SELECT {key_list}, {hash_expr} AS row_hash{float_list}, true AS present FROM {published_rows}
             ),
             staged AS (
-                SELECT {key_list}, hash({hashed_list}) AS row_hash{float_list}, true AS present FROM {staged_rows}
+                SELECT {key_list}, {hash_expr} AS row_hash{float_list}, true AS present FROM {staged_rows}
             )
         """
-        row_differs = " OR ".join(
-            [
-                "published.row_hash != staged.row_hash",
-                *(floats_differ_sql(f'published."{col}"', f'staged."{col}"', float_tolerance) for col in float_columns),
-            ]
-        )
+        diff_terms = [
+            *(["published.row_hash != staged.row_hash"] if hashed_columns else []),
+            *(floats_differ_sql(f'published."{col}"', f'staged."{col}"', float_tolerance) for col in float_columns),
+        ]
+        row_differs = " OR ".join(diff_terms) if diff_terms else "false"
         rows_before, rows_after, added_rows, removed_rows, changed_rows = connection.sql(
             f"""{row_hashes}
             SELECT count(published.present), count(staged.present),
