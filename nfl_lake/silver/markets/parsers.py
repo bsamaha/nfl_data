@@ -22,7 +22,7 @@ from nfl_lake.silver.markets.entities import (
 
 _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 _MONTH_MAP = {month: idx for idx, month in enumerate(_MONTHS, start=1)}
-_TD_LINES = {"anytime_td": 0.5, "first_td": 0.5, "two_plus_tds": 1.5, "three_plus_tds": 2.5}
+_TD_LINES = {"anytime_td": 0.5, "first_td": 0.5, "last_td": 0.5, "two_plus_tds": 1.5, "three_plus_tds": 2.5}
 _BOVADA_EXACT_MARKETS: dict[str, tuple[str, str | None, bool | None]] = {
     "moneyline": ("moneyline", None, None),
     "point spread": ("spread", None, None),
@@ -31,6 +31,7 @@ _BOVADA_EXACT_MARKETS: dict[str, tuple[str, str | None, bool | None]] = {
     "total points": ("total", None, None),
     "anytime touchdown scorer": ("player_prop", "anytime_td", False),
     "first touchdown scorer": ("player_prop", "first_td", False),
+    "last touchdown scorer": ("player_prop", "last_td", False),
 }
 _BOVADA_PROPS_TEXT = """
 passing_yards:passing yards:passing yards; passing_tds:passing touchdowns:passing touchdowns;
@@ -87,6 +88,7 @@ _SETTLEMENT_KEYS_TEXT = (
 _SETTLEMENT_KEYS = tuple(_SETTLEMENT_KEYS_TEXT.split())
 
 _BOVADA_MULTI_TD_RE = re.compile(r"^(?:(?:player )?to score ([23]) or more|(?:to score )?([23])\+) touchdowns$")
+_TO_SCORE_PREFIX_RE = re.compile(r"^to\s+score\s+(?:first|last|anytime)\s+(?:goal|touchdown)\s+", re.IGNORECASE)
 _MILESTONE_PLUS_RE = re.compile(r"(?:to record\s+)?(\d+(?:\.\d+)?)\+\s*", re.IGNORECASE)
 _PERIOD_SUFFIX_RE = re.compile(r"\s*-\s*(1h|2h|1q|2q|3q|4q)\s*$", re.IGNORECASE)
 _DEFENSE_SUFFIX_RE = re.compile(r"\s+(?:defense/st|defense|d/st)$", re.IGNORECASE)
@@ -361,6 +363,8 @@ def _bovada_game_period(period_obj: object, market_desc: str, outcome_desc: str 
     for text in (market_desc, outcome_desc):
         if match := _PERIOD_SUFFIX_RE.search(text.strip()):
             return _BOVADA_SUFFIX_PERIODS.get(match.group(1).lower(), "other")
+    if " -" in market_desc and (tail := market_desc.partition(" -")[2].strip().lower()) in _BOVADA_PERIODS:
+        return _BOVADA_PERIODS[tail]
     return "game"
 
 
@@ -368,7 +372,9 @@ def _bovada_game_period(period_obj: object, market_desc: str, outcome_desc: str 
 def _classify_bovada_market(
     dg_lower: str, market_desc: str
 ) -> tuple[str, str | None, bool, str | None, str | None] | None:
-    is_alt_group, market_lower = "alternate" in dg_lower, market_desc.lower()
+    is_alt_group = "alternate" in dg_lower
+    base_desc = _PERIOD_SUFFIX_RE.sub("", market_desc).strip()
+    market_lower = base_desc.lower()
     if exact := _BOVADA_EXACT_MARKETS.get(market_lower):
         mtype, stat, alt_override = exact
         return mtype, stat, (is_alt_group if alt_override is None else alt_override), None, None
@@ -376,8 +382,11 @@ def _classify_bovada_market(
         td_stat = "two_plus_tds" if (td_match.group(1) or td_match.group(2)) == "2" else "three_plus_tds"
         return "player_prop", td_stat, True, None, None
     if " -" in market_lower:
-        head, _, tail = market_desc.partition(" -")
+        head, _, tail = base_desc.partition(" -")
         head_lower, tail = head.lower(), tail.strip()
+        if (exact := _BOVADA_EXACT_MARKETS.get(head_lower)) and tail.lower() in _BOVADA_PERIODS:
+            mtype, stat, alt_override = exact
+            return mtype, stat, (is_alt_group if alt_override is None else alt_override), None, None
         if head_lower == "total points" and (team_code := normalize_team_code(tail)):
             return "team_prop", "team_total", is_alt_group, None, team_code
         if prop_entry := _BOVADA_PROP_HEADS.get(head_lower):
@@ -453,7 +462,8 @@ def _parse_bovada_market(
                 side = _ou_side(out_type, out_desc)
             sel_key = side if line_val is None else f"{side}:{line_val:g}"
         elif prop_stat in _TD_LINES:
-            player_name, parsed_team = extract_player_and_team(_PERIOD_SUFFIX_RE.sub("", out_desc).strip())
+            cleaned_desc = _TO_SCORE_PREFIX_RE.sub("", _PERIOD_SUFFIX_RE.sub("", out_desc).strip()).strip()
+            player_name, parsed_team = extract_player_and_team(cleaned_desc)
             team_code, side, line_val = parsed_team or team_code, "yes", _TD_LINES[prop_stat]
             sel_key = _text(out, "id") or f"{player_name}:{prop_stat}"
             lower_player = (player_name or "").strip().lower()

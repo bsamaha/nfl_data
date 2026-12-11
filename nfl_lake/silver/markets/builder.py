@@ -103,7 +103,7 @@ _LAYER_SPEC = checks.MarketLayerSpec(
 def _collect_bronze_market_inputs(lake: store.LakeStore) -> dict[str, str]:
     return {
         lake.relative_posix_path(pq): store.compute_file_sha256(pq)
-        for subdir in ("observations", "blobs", "backfill")
+        for subdir in ("observations", "blobs")
         if (root := lake.markets_dir / subdir).is_dir()
         for pq in sorted(root.rglob("*.parquet"))
         if pq.is_file()
@@ -452,8 +452,6 @@ def _try_load_incremental_baseline(
         ):
             return None
         new_obs = sorted(k for k in bronze_inputs if k.startswith(obs_pfx) and k not in prior_ob)
-        if not new_obs and any(k.startswith(blob_pfx) and k not in prior_ob for k in bronze_inputs):
-            return None
         sidecar = json.loads(_poly_token_index_path(lake).read_text(encoding="utf-8"))
         if (
             not isinstance(sidecar, Mapping)
@@ -592,15 +590,18 @@ def silver_markets_was_built_by_this_code(state: store.MarketsSilverState) -> bo
     return state.code_sha256 == store.hash_silver_markets_code()
 
 
+_INPUT_SOURCES = (
+    ("bronze/markets", _collect_bronze_market_inputs, lambda s: s.bronze_market_inputs),
+    ("silver/nfl", _collect_silver_nfl_inputs, lambda s: s.silver_nfl_inputs),
+)
+
+
 def silver_markets_needs_rebuild(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a rebuild reason string when Bronze/Silver inputs, code hash, or published files differ from state."""
     return checks.market_layer_needs_rebuild(
         lake,
         _LAYER_SPEC,
-        (
-            ("bronze/markets", _collect_bronze_market_inputs, lambda s: s.bronze_market_inputs),
-            ("silver/nfl", _collect_silver_nfl_inputs, lambda s: s.silver_nfl_inputs),
-        ),
+        _INPUT_SOURCES,
         after_recovery=after_recovery,
         only_if_primary_inputs_exist=True,
     )
@@ -610,4 +611,4 @@ def verify_silver_markets_tables(
     lake: store.LakeStore, *, deep: bool = False, snapshot: bool = False
 ) -> tuple[int, list[str]]:
     """Verify published `silver/markets/` files and DuckDB checks against `manifest/markets_silver_state.json`."""
-    return checks.verify_market_layer_tables(lake, _LAYER_SPEC, deep=deep, snapshot=snapshot)
+    return checks.verify_market_layer_tables(lake, _LAYER_SPEC, _INPUT_SOURCES, deep=deep, snapshot=snapshot)

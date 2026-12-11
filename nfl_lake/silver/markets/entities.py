@@ -48,6 +48,35 @@ _SUFFIX_RE = re.compile(r"\b(jr|sr|ii|iii|iv|v)\b", re.IGNORECASE)
 _NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9\s]")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _TEAM_PAREN_RE = re.compile(r"\(([A-Za-z]{2,3})\)\s*$")
+_FIRST_NAME_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("andrew", "drew"),
+    ("anthony", "tony"),
+    ("benjamin", "ben"),
+    ("cameron", "cam"),
+    ("chigoziem", "chig"),
+    ("christopher", "chris"),
+    ("daniel", "dan", "danny"),
+    ("david", "dave"),
+    ("edward", "ed", "eddie"),
+    ("gabriel", "gabe"),
+    ("james", "jim", "jimmy"),
+    ("jonathan", "jon"),
+    ("joseph", "joe", "joey"),
+    ("joshua", "josh"),
+    ("kenneth", "ken", "kenny"),
+    ("matthew", "matt"),
+    ("michael", "mike"),
+    ("nicholas", "nick"),
+    ("patrick", "pat"),
+    ("robert", "rob", "bobby"),
+    ("samuel", "sam"),
+    ("thomas", "tom", "tommy"),
+    ("william", "will", "bill", "billy"),
+    ("zachary", "zach", "zack"),
+)
+_FIRST_NAME_ALTERNATIVES: dict[str, tuple[str, ...]] = {
+    name: tuple(other for other in group if other != name) for group in _FIRST_NAME_GROUPS for name in group
+}
 
 
 @lru_cache(maxsize=4096)
@@ -248,6 +277,21 @@ class EntityResolver:
             for cand in teams:
                 if gid := table.get((norm, cand, *sfx)):
                     return gid, cand, state
+        if teams and " " in norm:
+            first, _, rest = norm.partition(" ")
+            if alt_firsts := _FIRST_NAME_ALTERNATIVES.get(first):
+                alt_norms = tuple(f"{alt} {rest}" for alt in alt_firsts)
+                for table, sfx, state in tables:
+                    matches: set[tuple[str, str]] = set()
+                    for cand in teams:
+                        for alt_norm in alt_norms:
+                            if gid := table.get((alt_norm, cand, *sfx)):
+                                matches.add((gid, cand))
+                    if len(matches) == 1:
+                        gid, cand = next(iter(matches))
+                        return gid, cand, state
+                    if matches:
+                        return None, c_team, "unresolved"
         if gid := self._player_by_unique_name.get(norm):
             return gid, c_team, "matched_player_catalog"
         return None, c_team, "unresolved"
