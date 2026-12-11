@@ -35,6 +35,7 @@ from nfl_lake.bronze.streams.drift import (
     is_empty_payload,
     schema_fingerprint,
 )
+from nfl_lake.bronze.streams.sources.base import is_cooldown_error
 from nfl_lake.bronze.streams.transport import (
     HttpTransport,
     InMemoryTransportStateStore,
@@ -145,6 +146,7 @@ def test_repo_streams_and_watchlist_catalogs_validate_and_resolve_urls(tmp_path:
     assert watchlist.kalshi.exclude_prefixes == ("KXMVE",)
     assert watchlist.polymarket.books_batch_size == 200
     assert watchlist.polymarket.depth_yes_token_only is True
+    assert watchlist.polymarket.enable_prices_history_backfill is False
     assert watchlist.kalshi.max_depth_markets == 50
 
     kalshi = streams.get_source("kalshi")
@@ -153,6 +155,11 @@ def test_repo_streams_and_watchlist_catalogs_validate_and_resolve_urls(tmp_path:
 
     polymarket = streams.get_source("polymarket")
     assert polymarket.base_url_for_endpoint("books") == "https://clob.polymarket.com"
+    assert polymarket.base_url_for_endpoint("prices_history") == "https://data-api.polymarket.com"
+    assert (
+        polymarket.resolve_endpoint_url("prices_history", query_params={"token_id": "t1", "startTs": 100, "endTs": 200})
+        == "https://data-api.polymarket.com/v2/prices-history?token_id=t1&startTs=100&endTs=200"
+    )
     events_url = polymarket.resolve_endpoint_url(
         "events", query_params={"active": True, "closed": False, "tag_slug": "nfl"}
     )
@@ -463,7 +470,7 @@ def test_429_retry_after_and_5xx_exponential_backoff_and_non_retry_4xx() -> None
     assert len(net_requests) == 3
     assert net_clock.sleeps == [1.0, 2.0]
 
-    for status_code in (400, 401, 404):
+    for status_code in (400, 401, 404, 410):
         err_store = InMemoryTransportStateStore()
         err_clock = FakeClock()
         err_open, err_reqs = make_opener(
@@ -473,10 +480,13 @@ def test_429_retry_after_and_5xx_exponential_backoff_and_non_retry_4xx() -> None
         with pytest.raises(TransportError) as exc_info:
             err_transport.request("alpha", "items")
         assert exc_info.value.http_status == status_code
+        assert exc_info.value.error_kind == ("http_gone" if status_code == 410 else "http_client_error")
+        assert is_cooldown_error(exc_info.value.error_kind) is False
         assert exc_info.value.retryable is False
         assert len(err_reqs) == 1
         assert err_clock.sleeps == []
         assert len(err_store.dlq_entries) == 1
+        assert err_store.dlq_entries[0].error_kind == exc_info.value.error_kind
         assert err_store.get_circuit_breaker("alpha", "items") is None
 
 

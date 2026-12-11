@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import urllib.parse
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -800,6 +801,21 @@ def run_ordered_source_jobs(
     )
 
 
+_MAX_BACKFILL_DETAIL_NOTES = 20
+
+
+def _summarize_detail_notes(notes: Sequence[str], *, max_distinct: int = _MAX_BACKFILL_DETAIL_NOTES) -> str:
+    counts = Counter(note for note in notes if note)
+    if not counts:
+        return ""
+    items = list(counts.items())
+    parts = [f"{note} (x{count})" if count > 1 else note for note, count in items[:max_distinct]]
+    remaining = len(items) - max_distinct
+    if remaining > 0:
+        parts.append(f"+{remaining} more")
+    return "; ".join(parts)
+
+
 class BackfillTracker:
     """Mutable accumulator for incremental backfill requests, spool writes, and final summary."""
 
@@ -925,7 +941,9 @@ class BackfillTracker:
             "partial" if self.completeness == "partial" or self.error_count > 0 else "complete"
         )
         detail_text = (
-            "; ".join(self.detail_notes) if self.detail_notes else f"backfill_rows={self.written_backfill_rows}"
+            _summarize_detail_notes(self.detail_notes)
+            if self.detail_notes
+            else f"backfill_rows={self.written_backfill_rows}"
         )
 
         record_cycle_and_watermark(
