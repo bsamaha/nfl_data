@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import shutil
 import uuid
@@ -158,6 +159,15 @@ def _stage_partition_parquet(
     return staged_path, rel_path
 
 
+def _prune_empty_blob_shards(blobs_dir: Path) -> None:
+    if not blobs_dir.is_dir():
+        return
+    for shard in blobs_dir.iterdir():
+        if shard.is_dir():
+            with contextlib.suppress(OSError):
+                shard.rmdir()
+
+
 def compact_market_spool(
     lake: LakeStore,
     *,
@@ -183,6 +193,7 @@ def compact_market_spool(
             batch = spool.load_uncompacted_batch(cutoff_hour, include_open_hour=include_open_hour)
             if batch.is_empty:
                 spool.prune_ephemeral_endpoint_state(current_utc - _EPHEMERAL_STATE_RETENTION)
+                _prune_empty_blob_shards(spool.blobs_dir)
                 return _empty_summary()
 
             run_staging_dir = lake.staging_dir / run_id
@@ -258,6 +269,9 @@ def compact_market_spool(
                             cleared = True
                     if cleared:
                         unlinked_blobs += 1
+
+                if has_legacy_blob_files:
+                    _prune_empty_blob_shards(spool.blobs_dir)
 
                 return CompactionSummary(
                     run_id=run_id,

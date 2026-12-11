@@ -391,7 +391,11 @@ class PolymarketSource:
         detail_notes.extend(extra_notes)
 
         finished_at_utc = context.now_utc()
-        if not blocked and any(r.succeeded for r in endpoint_results):
+        if (
+            not blocked
+            and any(r.succeeded for r in endpoint_results)
+            and (not used_not_modified or previous_cache is not None)
+        ):
             cache_payload = {
                 "event_ids": sorted(event_ids),
                 "token_ids": sorted(token_ids),

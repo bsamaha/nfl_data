@@ -1512,3 +1512,96 @@ def test_unchanged_sha_drift_skip_and_zero_endpoint_state_row_bloat(lake: LakeSt
         for k, schema_json in ep_map.items():
             if k != ep:
                 assert schema_json is None
+
+
+def test_kalshi_multipage_settled_backfill_preserves_cursor_on_page2_error_and_advances_on_recovery(
+    lake: LakeStore, tmp_path: Path
+) -> None:
+    clock = FakeClock(datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC))
+    fail_page2 = True
+    settled_queries: list[dict[str, list[str]]] = []
+
+    def open_url(request: Any, timeout: float) -> FakeHttpResponse:
+        rec = RecordedRequest(request)
+        if rec.path.endswith("/series"):
+            return json_response({"series": [{"ticker": "KXNFLGAME", "category": "Sports"}]})
+        if rec.path.endswith("/markets") and rec.query.get("status") == ["settled"]:
+            settled_queries.append(rec.query)
+            cursor = rec.query.get("cursor", [None])[0]
+            if cursor is None:
+                return json_response(
+                    {"markets": [{"ticker": "KXNFLGAME-S1"}], "cursor": "page2"},
+                    headers={"ETag": '"settled-p0"'},
+                )
+            if fail_page2:
+                raise make_http_error(rec.url, 500, b"page2 server error")
+            return json_response({"markets": [{"ticker": "KXNFLGAME-S2"}], "cursor": ""})
+        if rec.path.endswith("/candlesticks"):
+            return json_response({"candlesticks": [{"end_period_ts": 1796390400, "price": {"close": 52}}]})
+        raise make_http_error(rec.url, 404, b"unexpected")
+
+    watchlist_path = write_watchlist(tmp_path, "wl_mp_kalshi.yml", kalshi={"backfill_lookback_days": 7})
+    expected_initial_min_ts = str(int((clock.utc - timedelta(days=7)).timestamp()))
+
+    failed_bf = run_backfill(
+        lake,
+        sources=["kalshi"],
+        watchlist_path=watchlist_path,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+    assert failed_bf.has_errors
+    assert failed_bf.outcomes[0].backfill_status == "partial"
+    with StreamSpool(lake) as spool:
+        state_after_fail = spool.get_endpoint_state("kalshi", "markets", "backfill:settled:KXNFLGAME")
+        assert state_after_fail is not None
+        assert state_after_fail.last_cursor is None
+        assert state_after_fail.etag == '"settled-p0"'
+
+    fail_page2 = False
+    clock.advance(60.0)
+    t2_ts = int(clock.utc.timestamp())
+    recovered_bf = run_backfill(
+        lake,
+        sources=["kalshi"],
+        watchlist_path=watchlist_path,
+        open_url=open_url,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+        sleep_fn=clock.sleep,
+    )
+    assert not recovered_bf.has_errors
+    assert recovered_bf.outcomes[0].backfill_status == "ok"
+    assert settled_queries[0].get("min_settled_ts") == [expected_initial_min_ts]
+    assert settled_queries[-2].get("min_settled_ts") == [str(int((clock.utc - timedelta(days=7)).timestamp()))]
+    with StreamSpool(lake) as spool:
+        state_after_ok = spool.get_endpoint_state("kalshi", "markets", "backfill:settled:KXNFLGAME")
+        assert state_after_ok is not None
+        assert state_after_ok.last_cursor == str(t2_ts)
+        assert state_after_ok.etag == '"settled-p0"'
+
+    pm_lake = LakeStore(tmp_path / "pm_304_empty_cache")
+    pm_router = InMemoryMarketRouter()
+    pm_router.enable_conditional_304 = True
+    assert not capture(pm_lake, pm_router, clock, job="catalog", sources=["polymarket"]).has_errors
+    with StreamSpool(pm_lake) as pm_spool:
+        pm_catalog_before = pm_spool.get_endpoint_state("polymarket", "events", "catalog")
+        assert pm_catalog_before is not None and pm_catalog_before.last_cursor is not None
+        pm_spool.upsert_endpoint_state(
+            source_name="polymarket",
+            endpoint_name="events",
+            request_key="snapshot_cache",
+            etag='"etag-v1"',
+            last_captured_at_utc=clock.utc,
+            last_cursor=None,
+        )
+    clock.advance(60.0)
+    pm_304 = capture(pm_lake, pm_router, clock, job="snapshot", sources=["polymarket"])
+    assert not pm_304.has_errors
+    with StreamSpool(pm_lake) as pm_spool:
+        pm_catalog_after = pm_spool.get_endpoint_state("polymarket", "events", "catalog")
+        assert pm_catalog_after is not None and pm_catalog_after.last_cursor == pm_catalog_before.last_cursor
+        snap_state = pm_spool.get_endpoint_state("polymarket", "events", "snapshot_cache")
+        assert snap_state is not None and snap_state.last_cursor is None

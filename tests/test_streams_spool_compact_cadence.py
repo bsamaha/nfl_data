@@ -757,6 +757,7 @@ def test_legacy_disk_blob_migration_read_compact_and_unlink(lake: LakeStore) -> 
     assert summary.table_row_counts == {"blobs": 1}
     assert summary.unlinked_blobs == 1
     assert not (lake.markets_spool_blobs_dir / legacy_sha[:2] / f"{legacy_sha}.zst").exists()
+    assert not (lake.markets_spool_blobs_dir / legacy_sha[:2]).exists()
 
     blobs_frame = pl.read_parquet(next((lake.markets_dir / "blobs").rglob("*.parquet")))
     assert blobs_frame["payload_sha256"][0] == legacy_sha
@@ -951,6 +952,8 @@ def test_multithreaded_pooled_spool_writes_and_close(lake: LakeStore) -> None:
         obs_ids: list[str] = []
         for item_idx in range(writes_per_worker):
             payload = json.dumps({"worker": worker_idx, "item": item_idx}).encode("utf-8")
+            schema_fp = f"fp_mt_{worker_idx}_{item_idx}"
+            schema_dict = {"$": ["object"], f"$.w_{worker_idx}_{item_idx}": ["number"]}
             result = spool.record_capture_batch(
                 cycle_id=f"cyc_mt_{worker_idx}",
                 source_name="kalshi",
@@ -966,13 +969,25 @@ def test_multithreaded_pooled_spool_writes_and_close(lake: LakeStore) -> None:
                 elapsed_ms=1.5,
                 completeness_status="complete",
                 item_count=1,
+                schema_fingerprint=schema_fp,
+                state_schema_fingerprint=schema_fp,
+                state_schema_json=json.dumps(schema_dict, sort_keys=True, separators=(",", ":")),
+                state_schema_parsed=schema_dict,
+                schema_scope_key="markets",
             )
+            spool.get_schema_baseline("kalshi", "markets", "markets")
             obs_ids.append(result.observation_id)
         return obs_ids
 
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         all_ids = [obs_id for batch_ids in executor.map(_worker, range(worker_count)) for obs_id in batch_ids]
 
+    cached_fp, cached_json, cached_parsed = spool.get_schema_baseline("kalshi", "markets", "markets")
+    db_state = spool.get_endpoint_state("kalshi", "markets", "markets")
+    assert db_state is not None
+    assert cached_fp == db_state.last_schema_fingerprint
+    assert cached_json == db_state.last_schema_json
+    assert cached_parsed == json.loads(db_state.last_schema_json or "{}")
     spool.close()
     assert len(set(all_ids)) == worker_count * writes_per_worker
 

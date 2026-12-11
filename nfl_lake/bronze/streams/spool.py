@@ -409,6 +409,7 @@ class StreamSpool:
         self._pool_generation = 0
         self._known_blobs: dict[str, tuple[int, int]] = {}
         self._schema_cache: dict[tuple[str, str, str], tuple[str | None, str | None, dict[str, Any] | None]] = {}
+        self._schema_version = 0
 
     def __enter__(self) -> Self:
         return self
@@ -460,6 +461,7 @@ class StreamSpool:
         with self._cache_lock:
             self._known_blobs.clear()
             self._schema_cache.clear()
+            self._schema_version += 1
         self._local.connection = None
         for connection in connections:
             with contextlib.suppress(sqlite3.Error):
@@ -621,12 +623,13 @@ class StreamSpool:
             return existing
         compressed = zstd.compress(payload_bytes)
         seen_at = ensure_utc(first_seen_utc or utc_now())
-        with self._write_transaction() as connection:
-            result = self._insert_known_blob_in_tx(
-                connection, effective_sha, len(payload_bytes), compressed, source_name, endpoint_name, seen_at
-            )
-        with self._cache_lock:
-            self._known_blobs[result.payload_sha256] = (result.raw_byte_length, result.zstd_byte_length)
+        with self._write_lock:
+            with self._write_transaction() as connection:
+                result = self._insert_known_blob_in_tx(
+                    connection, effective_sha, len(payload_bytes), compressed, source_name, endpoint_name, seen_at
+                )
+            with self._cache_lock:
+                self._known_blobs[result.payload_sha256] = (result.raw_byte_length, result.zstd_byte_length)
         return result
 
     def get_source_cooldown_until(self, source_name: str) -> datetime | None:
@@ -714,9 +717,9 @@ class StreamSpool:
         """Return cached `(fingerprint, schema_json, parsed_signature)` for `(source_name, endpoint_name, scope_key)`."""
         cache_key = (source_name, endpoint_name, scope_key)
         with self._cache_lock:
-            cached = self._schema_cache.get(cache_key)
-        if cached is not None:
-            return cached
+            if (cached := self._schema_cache.get(cache_key)) is not None:
+                return cached
+            seen_version = self._schema_version
         row = self._fetch_one(
             """SELECT last_schema_fingerprint, last_schema_json FROM endpoint_state
                WHERE source_name = ? AND endpoint_name = ? AND request_key = ?""",
@@ -735,7 +738,8 @@ class StreamSpool:
                 parsed = None
         entry = (fp, raw_json, parsed)
         with self._cache_lock:
-            self._schema_cache[cache_key] = entry
+            if self._schema_version == seen_version:
+                self._schema_cache[cache_key] = entry
         return entry
 
     @staticmethod
@@ -994,10 +998,12 @@ class StreamSpool:
             _format_optional_sqlite_utc(last_captured_at_utc),
             last_cursor,
         )
-        with self._write_transaction() as connection:
-            self._upsert_endpoint_state_in_tx(connection, params)
-        with self._cache_lock:
-            self._schema_cache.pop((source_name, endpoint_name, request_key), None)
+        with self._write_lock:
+            with self._write_transaction() as connection:
+                self._upsert_endpoint_state_in_tx(connection, params)
+            with self._cache_lock:
+                self._schema_cache.pop((source_name, endpoint_name, request_key), None)
+                self._schema_version += 1
 
     def record_capture_batch(
         self,
@@ -1063,110 +1069,115 @@ class StreamSpool:
             and (state_schema_fingerprint is not None or state_schema_json is not None)
         )
 
-        with self._write_transaction() as connection:
-            if payload_bytes is not None and compressed_payload is not None and effective_sha is not None:
-                blob_result = self._insert_known_blob_in_tx(
-                    connection,
-                    effective_sha,
-                    len(payload_bytes),
-                    compressed_payload,
-                    source_name,
-                    endpoint_name,
-                    captured_utc,
-                )
-            self._insert_spooled_in_tx(
-                connection,
-                "spooled_observations",
-                {
-                    "observation_id": obs_id,
-                    "cycle_id": cycle_id,
-                    "source_name": source_name,
-                    "endpoint_name": endpoint_name,
-                    "job_name": job_name,
-                    "request_url": request_url,
-                    "request_key": request_key,
-                    "captured_at_utc": captured_iso,
-                    "utc_hour": utc_hour,
-                    "http_status": http_status,
-                    "not_modified": 1 if not_modified else 0,
-                    "payload_sha256": effective_sha,
-                    "previous_sha256": previous_sha256,
-                    "wire_bytes": wire_bytes,
-                    "raw_byte_length": effective_raw_bytes,
-                    "elapsed_ms": elapsed_ms,
-                    "completeness_status": completeness_status,
-                    "completeness_detail": completeness_detail,
-                    "item_count": item_count,
-                    "schema_fingerprint": schema_fingerprint,
-                    "etag": etag,
-                    "last_modified": last_modified,
-                },
-            )
-            if drift is not None and drift_id is not None:
+        with self._write_lock:
+            with self._write_transaction() as connection:
+                if payload_bytes is not None and compressed_payload is not None and effective_sha is not None:
+                    blob_result = self._insert_known_blob_in_tx(
+                        connection,
+                        effective_sha,
+                        len(payload_bytes),
+                        compressed_payload,
+                        source_name,
+                        endpoint_name,
+                        captured_utc,
+                    )
                 self._insert_spooled_in_tx(
                     connection,
-                    "spooled_drift",
-                    _drift_row_values(drift_id, cycle_id, source_name, endpoint_name, captured_iso, utc_hour, drift),
+                    "spooled_observations",
+                    {
+                        "observation_id": obs_id,
+                        "cycle_id": cycle_id,
+                        "source_name": source_name,
+                        "endpoint_name": endpoint_name,
+                        "job_name": job_name,
+                        "request_url": request_url,
+                        "request_key": request_key,
+                        "captured_at_utc": captured_iso,
+                        "utc_hour": utc_hour,
+                        "http_status": http_status,
+                        "not_modified": 1 if not_modified else 0,
+                        "payload_sha256": effective_sha,
+                        "previous_sha256": previous_sha256,
+                        "wire_bytes": wire_bytes,
+                        "raw_byte_length": effective_raw_bytes,
+                        "elapsed_ms": elapsed_ms,
+                        "completeness_status": completeness_status,
+                        "completeness_detail": completeness_detail,
+                        "item_count": item_count,
+                        "schema_fingerprint": schema_fingerprint,
+                        "etag": etag,
+                        "last_modified": last_modified,
+                    },
                 )
-            if persist_endpoint_state:
-                self._upsert_endpoint_state_in_tx(
-                    connection,
-                    (
-                        source_name,
-                        endpoint_name,
-                        request_key,
-                        effective_sha,
-                        etag,
-                        last_modified,
-                        None if has_separate_schema_scope else state_schema_fingerprint,
-                        None if has_separate_schema_scope else state_schema_json,
-                        captured_iso,
-                        last_cursor,
-                    ),
-                )
-            if write_shared_schema and schema_scope_key is not None:
-                connection.execute(
-                    """INSERT INTO endpoint_state (
-                        source_name, endpoint_name, request_key, last_payload_sha256, etag,
-                        last_modified, last_schema_fingerprint, last_schema_json, last_captured_at_utc, last_cursor
-                    ) VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL)
-                    ON CONFLICT(source_name, endpoint_name, request_key) DO UPDATE SET
-                        last_schema_fingerprint = excluded.last_schema_fingerprint,
-                        last_schema_json = excluded.last_schema_json,
-                        last_captured_at_utc = excluded.last_captured_at_utc""",
-                    (
-                        source_name,
-                        endpoint_name,
-                        schema_scope_key,
-                        state_schema_fingerprint,
-                        state_schema_json,
-                        captured_iso,
-                    ),
-                )
-
-        with self._cache_lock:
-            if blob_result is not None:
-                self._known_blobs[blob_result.payload_sha256] = (
-                    blob_result.raw_byte_length,
-                    blob_result.zstd_byte_length,
-                )
-            schema_target = (
-                schema_scope_key
-                if write_shared_schema
-                else (request_key if persist_endpoint_state and not has_separate_schema_scope else None)
-            )
-            if schema_target is not None:
-                cache_key = (source_name, endpoint_name, schema_target)
-                if state_schema_parsed is not None:
-                    self._schema_cache[cache_key] = (
-                        state_schema_fingerprint,
-                        state_schema_json,
-                        state_schema_parsed,
+                if drift is not None and drift_id is not None:
+                    self._insert_spooled_in_tx(
+                        connection,
+                        "spooled_drift",
+                        _drift_row_values(
+                            drift_id, cycle_id, source_name, endpoint_name, captured_iso, utc_hour, drift
+                        ),
                     )
-                else:
-                    self._schema_cache.pop(cache_key, None)
-            if persist_endpoint_state and has_separate_schema_scope:
-                self._schema_cache.pop((source_name, endpoint_name, request_key), None)
+                if persist_endpoint_state:
+                    self._upsert_endpoint_state_in_tx(
+                        connection,
+                        (
+                            source_name,
+                            endpoint_name,
+                            request_key,
+                            effective_sha,
+                            etag,
+                            last_modified,
+                            None if has_separate_schema_scope else state_schema_fingerprint,
+                            None if has_separate_schema_scope else state_schema_json,
+                            captured_iso,
+                            last_cursor,
+                        ),
+                    )
+                if write_shared_schema and schema_scope_key is not None:
+                    connection.execute(
+                        """INSERT INTO endpoint_state (
+                            source_name, endpoint_name, request_key, last_payload_sha256, etag,
+                            last_modified, last_schema_fingerprint, last_schema_json, last_captured_at_utc, last_cursor
+                        ) VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL)
+                        ON CONFLICT(source_name, endpoint_name, request_key) DO UPDATE SET
+                            last_schema_fingerprint = excluded.last_schema_fingerprint,
+                            last_schema_json = excluded.last_schema_json,
+                            last_captured_at_utc = excluded.last_captured_at_utc""",
+                        (
+                            source_name,
+                            endpoint_name,
+                            schema_scope_key,
+                            state_schema_fingerprint,
+                            state_schema_json,
+                            captured_iso,
+                        ),
+                    )
+
+            with self._cache_lock:
+                if blob_result is not None:
+                    self._known_blobs[blob_result.payload_sha256] = (
+                        blob_result.raw_byte_length,
+                        blob_result.zstd_byte_length,
+                    )
+                schema_target = (
+                    schema_scope_key
+                    if write_shared_schema
+                    else (request_key if persist_endpoint_state and not has_separate_schema_scope else None)
+                )
+                if schema_target is not None:
+                    cache_key = (source_name, endpoint_name, schema_target)
+                    if state_schema_parsed is not None:
+                        self._schema_cache[cache_key] = (
+                            state_schema_fingerprint,
+                            state_schema_json,
+                            state_schema_parsed,
+                        )
+                    else:
+                        self._schema_cache.pop(cache_key, None)
+                    self._schema_version += 1
+                if persist_endpoint_state and has_separate_schema_scope:
+                    self._schema_cache.pop((source_name, endpoint_name, request_key), None)
+                    self._schema_version += 1
         return CaptureBatchResult(observation_id=obs_id, blob_result=blob_result, drift_id=drift_id)
 
     def prune_ephemeral_endpoint_state(self, older_than_utc: datetime) -> int:
@@ -1174,16 +1185,18 @@ class StreamSpool:
         self._require_writable()
         if not self.db_path.is_file():
             return 0
-        with self._write_transaction() as connection:
-            cursor = connection.execute(
-                """DELETE FROM endpoint_state
-                   WHERE last_captured_at_utc IS NOT NULL AND last_captured_at_utc < ?
-                     AND (request_key LIKE 'books:%' OR request_key LIKE '%:cursor:%' OR request_key LIKE '%:offset:%')""",
-                (_format_sqlite_utc(older_than_utc),),
-            )
-            deleted = max(0, int(cursor.rowcount))
-        with self._cache_lock:
-            self._schema_cache.clear()
+        with self._write_lock:
+            with self._write_transaction() as connection:
+                cursor = connection.execute(
+                    """DELETE FROM endpoint_state
+                       WHERE last_captured_at_utc IS NOT NULL AND last_captured_at_utc < ?
+                         AND (request_key LIKE 'books:%' OR request_key LIKE '%:cursor:%' OR request_key LIKE '%:offset:%')""",
+                    (_format_sqlite_utc(older_than_utc),),
+                )
+                deleted = max(0, int(cursor.rowcount))
+            with self._cache_lock:
+                self._schema_cache.clear()
+                self._schema_version += 1
         return deleted
 
     def get_job_watermark(self, source_name: str, job_name: str) -> JobWatermarkRecord | None:

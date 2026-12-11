@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from nfl_lake.bronze.streams.config import KalshiWatchlistConfig
+from nfl_lake.bronze.streams.spool import EndpointStateRecord
 
 from .base import (
     BackfillTracker,
@@ -178,6 +179,12 @@ def _paginate_endpoint(
     if stop_event is not None and stop_event.is_set():
         return results, notes, True
 
+    def _page0_cursor(payload: object, existing: EndpointStateRecord | None) -> str | None:
+        raw_next = payload.get("cursor") if isinstance(payload, Mapping) else None
+        if isinstance(raw_next, str) and raw_next.strip():
+            return existing.last_cursor if existing is not None else None
+        return first_page_cursor
+
     for page_index in range(_MAX_PAGINATION_PAGES):
         if stop_event is not None and stop_event.is_set():
             return results, notes, True
@@ -195,7 +202,7 @@ def _paginate_endpoint(
             request_key=request_key,
             assess_payload=assess_payload,
             is_empty_valid=False,
-            next_cursor=first_page_cursor if page_index == 0 else None,
+            compute_cursor=_page0_cursor if first_page_cursor is not None and page_index == 0 else None,
             schema_scope_key=schema_scope_key,
             persist_endpoint_state=page_index == 0,
         )
@@ -212,6 +219,21 @@ def _paginate_endpoint(
         if repeated:
             return results, notes, True
         if cursor is None:
+            if first_page_cursor is not None and page_index > 0:
+                existing_base = context.spool.get_endpoint_state(source_name, endpoint_name, base_request_key)
+                if existing_base is not None:
+                    context.spool.upsert_endpoint_state(
+                        source_name=source_name,
+                        endpoint_name=endpoint_name,
+                        request_key=base_request_key,
+                        last_payload_sha256=existing_base.last_payload_sha256,
+                        etag=existing_base.etag,
+                        last_modified=existing_base.last_modified,
+                        last_schema_fingerprint=existing_base.last_schema_fingerprint,
+                        last_schema_json=existing_base.last_schema_json,
+                        last_captured_at_utc=existing_base.last_captured_at_utc,
+                        last_cursor=first_page_cursor,
+                    )
             return results, notes, False
 
     notes.append(truncated_note)
