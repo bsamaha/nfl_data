@@ -419,9 +419,14 @@ def market_layer_needs_rebuild(
 
 
 def verify_market_layer_tables(
-    lake: LakeStore, spec: MarketLayerSpec[Any], *, deep: bool = False, snapshot: bool = False
+    lake: LakeStore,
+    spec: MarketLayerSpec[Any],
+    input_sources: Sequence[tuple[str, Callable[[LakeStore], dict[str, str]], Callable[[Any], Mapping[str, str]]]] = (),
+    *,
+    deep: bool = False,
+    snapshot: bool = False,
 ) -> tuple[int, list[str]]:
-    """Verify published market layer Parquet files, row counts, and DuckDB checks against state."""
+    """Verify published market layer Parquet files, row counts, code/input freshness, and DuckDB checks against state."""
     output_dir, state = spec.output_dir(lake), spec.load_state_fn(lake)
     if state is None:
         if not snapshot and output_dir.exists() and any(output_dir.rglob("*.parquet")):
@@ -463,6 +468,20 @@ def verify_market_layer_tables(
                     errors.append(
                         f"{spec.layer_name}/{name}: has {actual_rows} rows, recorded {recorded_rows}; run {spec.build_command}"
                     )
+            if not errors:
+                if not snapshot and state.code_sha256 != spec.code_hash_fn():
+                    errors.append(
+                        f"{spec.layer_name} was built at {state.built_at} by other nfl_lake code than this checkout's; "
+                        f"run {spec.build_command}"
+                    )
+                for source_name, current_fn, recorded_fn in input_sources:
+                    if snapshot and source_name == "bronze/markets" and not lake.markets_dir.exists():
+                        continue
+                    if changed := list_changed_files(current_fn(lake), recorded_fn(state)):
+                        errors.append(
+                            f"{spec.layer_name} was built at {state.built_at} from earlier {source_name} inputs "
+                            f"({len(changed)} file(s) changed, such as {changed[0]}); run {spec.build_command}"
+                        )
             if not errors:
                 _register_layer_views(con, spec, output_dir)
                 report = run_checks(con, spec.checks_fn())

@@ -337,3 +337,34 @@ def test_market_signals_detects_untracked_parquet_and_row_count_tampering(tmp_pa
     checked, errors = market_signals.verify_market_signals_tables(lake, deep=False)
     assert checked == len(market_signals.GOLD_MARKET_SIGNAL_TABLE_NAMES)
     assert len(errors) == 1
+
+
+def test_market_signals_tracks_only_market_quote_and_verifies_code_and_upstream_freshness(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    _seed_two_timestamp_lake(lake)
+    assert build_silver_markets_tables(lake, dry_run=False).published
+    assert market_signals.build_market_signals_tables(lake, dry_run=False).published
+
+    state = lake.load_market_signals_state()
+    assert state is not None
+    assert set(state.markets_silver_inputs) == {"silver/markets/market_quote.parquet"}
+
+    for unused_name in ("market_event.parquet", "market_orderbook.parquet"):
+        unused_path = lake.silver_markets_dir / unused_name
+        pl.read_parquet(unused_path).write_parquet(unused_path, compression="uncompressed")
+    assert market_signals.market_signals_needs_rebuild(lake) is None
+    assert market_signals.verify_market_signals_tables(lake, deep=False) == (1, [])
+
+    lake.save_market_signals_state(state.model_copy(update={"code_sha256": "0" * 64}))
+    checked_code, errors_code = market_signals.verify_market_signals_tables(lake, deep=False)
+    assert checked_code == 1 and len(errors_code) == 1
+    assert market_signals.verify_market_signals_tables(lake, deep=False, snapshot=True) == (1, [])
+    lake.save_market_signals_state(state)
+
+    q_path = lake.silver_markets_dir / "market_quote.parquet"
+    pl.read_parquet(q_path).write_parquet(q_path, compression="uncompressed")
+    assert market_signals.market_signals_needs_rebuild(lake) is not None
+    checked_q, errors_q = market_signals.verify_market_signals_tables(lake, deep=False)
+    assert checked_q == 1 and len(errors_q) == 1
+    checked_q_snap, errors_q_snap = market_signals.verify_market_signals_tables(lake, deep=False, snapshot=True)
+    assert checked_q_snap == 1 and len(errors_q_snap) == 1
