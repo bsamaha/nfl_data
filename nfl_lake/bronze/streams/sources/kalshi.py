@@ -145,6 +145,15 @@ class KalshiSource:
 
     source_name = "kalshi"
 
+    def __init__(self, *, max_workers: int | None = None) -> None:
+        self._max_workers = max_workers
+
+    def _resolve_worker_count(self, context: StreamRunContext) -> int:
+        if self._max_workers is not None:
+            return max(1, self._max_workers)
+        source_cfg = context.streams_catalog.get_source(self.source_name)
+        return source_cfg.max_workers if context.transport.uses_live_pool else 1
+
     def run_jobs(self, context: StreamRunContext, job_names: Sequence[str]) -> SourceJobResult:
         """Execute one or more due capture jobs in dependency order (`catalog` -> `snapshot` -> `depth`)."""
         return run_ordered_source_jobs(
@@ -296,8 +305,7 @@ class KalshiSource:
                         previous_by_series.setdefault(s_ticker, []).append(dict(entry))
 
         stop_event = threading.Event()
-        source_cfg = context.streams_catalog.get_source(self.source_name)
-        max_workers = source_cfg.max_workers if context.transport.uses_live_pool else 1
+        max_workers = self._resolve_worker_count(context)
 
         def _fetch_one_series(
             series_ticker: str,
@@ -516,8 +524,7 @@ class KalshiSource:
         target_tickers = (pinned_tickers + [item[2] for item in ranked_candidates])[: wl.max_depth_markets]
 
         stop_event = threading.Event()
-        source_cfg = context.streams_catalog.get_source(self.source_name)
-        max_workers = source_cfg.max_workers if context.transport.uses_live_pool else 1
+        max_workers = self._resolve_worker_count(context)
 
         def _fetch_one_book(ticker: str) -> CapturedEndpointResult | None:
             if stop_event.is_set():
@@ -678,7 +685,7 @@ class KalshiSource:
                     seen_ordered.add(pair)
                     ordered_markets.append(pair)
 
-            attempted_candlesticks = 0
+            candle_targets: list[tuple[str, str, str, int, datetime]] = []
             for series_ticker, market_ticker in ordered_markets:
                 candle_key = f"candlesticks:{series_ticker}:{market_ticker}"
                 candle_state = context.spool.get_endpoint_state(self.source_name, "candlesticks", candle_key)
@@ -686,11 +693,21 @@ class KalshiSource:
                 start_ts = max(default_start_ts, prev_end_ts) if prev_end_ts is not None else default_start_ts
                 if start_ts >= end_ts:
                     continue
-                if attempted_candlesticks >= _MAX_BACKFILL_CANDLESTICKS:
+                candle_targets.append(
+                    (series_ticker, market_ticker, candle_key, start_ts, datetime.fromtimestamp(start_ts, tz=UTC))
+                )
+                if len(candle_targets) >= _MAX_BACKFILL_CANDLESTICKS:
                     break
-                attempted_candlesticks += 1
-                entity_start_utc = datetime.fromtimestamp(start_ts, tz=UTC)
 
+            stop_event = threading.Event()
+            max_workers = self._resolve_worker_count(context)
+
+            def _fetch_one_candlestick(
+                target: tuple[str, str, str, int, datetime],
+            ) -> tuple[str, str, datetime, CapturedEndpointResult] | None:
+                if stop_event.is_set():
+                    return None
+                series_ticker, market_ticker, candle_key, start_ts, entity_start_utc = target
                 result = capture_endpoint_json(
                     context,
                     source_name=self.source_name,
@@ -707,9 +724,21 @@ class KalshiSource:
                     is_empty_valid=False,
                     next_cursor=str(end_ts),
                 )
+                if not result.succeeded and is_cooldown_error(result.error_kind):
+                    stop_event.set()
+                return series_ticker, market_ticker, entity_start_utc, result
+
+            for item_output in run_workers(candle_targets, _fetch_one_candlestick, max_workers, stop_event):
+                if item_output is None:
+                    continue
+                series_ticker, market_ticker, entity_start_utc, result = item_output
                 if (
                     not tracker.record_step(
-                        "candlesticks", f"{series_ticker}:{market_ticker}", entity_start_utc, result, str(end_ts)
+                        "candlesticks",
+                        f"{series_ticker}:{market_ticker}",
+                        entity_start_utc,
+                        result,
+                        str(end_ts),
                     )
                     and tracker.blocked
                 ):

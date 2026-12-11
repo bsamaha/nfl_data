@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,6 +24,7 @@ from nfl_lake.bronze.streams.runner import (
     run_compact,
 )
 from nfl_lake.bronze.streams.sources.base import BackfillTracker, CapturedEndpointResult, StreamRunContext
+from nfl_lake.bronze.streams.sources.kalshi import KalshiSource
 from nfl_lake.bronze.streams.sources.polymarket import (
     compute_books_batch_request_key,
     parse_clob_token_ids,
@@ -30,6 +32,7 @@ from nfl_lake.bronze.streams.sources.polymarket import (
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.bronze.streams.transport import HttpTransport
 from nfl_lake.platform.query import connect_lake, run_read_only_query
+from nfl_lake.platform.sql import ExecutionBudget, use_execution_budget
 from nfl_lake.platform.store import LakeStore
 
 
@@ -969,3 +972,209 @@ def test_backfill_tracker_deduplicates_and_caps_detail_notes(lake: LakeStore) ->
     assert parts[-1] == "+6 more"
     assert len(parts) == 21
     assert len(final_result.detail) < 400
+
+
+def test_kalshi_parallel_candlestick_backfill_parity_rate_limit_and_cooldown(tmp_path: Path) -> None:
+    class ThreadSafeClock:
+        def __init__(self, start_utc: datetime) -> None:
+            self.lock = threading.Lock()
+            self.utc = start_utc
+            self.mono = 1000.0
+            self.sleeps: list[float] = []
+
+        def monotonic(self) -> float:
+            with self.lock:
+                return self.mono
+
+        def utc_now(self) -> datetime:
+            with self.lock:
+                return self.utc
+
+        def sleep(self, seconds: float) -> None:
+            with self.lock:
+                self.sleeps.append(seconds)
+                self.mono += seconds
+                self.utc = self.utc + timedelta(seconds=seconds)
+
+    def _build_router() -> InMemoryMarketRouter:
+        router = InMemoryMarketRouter()
+        router.kalshi_series = [
+            {"ticker": "KXNFLGAME", "category": "Sports"},
+            {"ticker": "KXNFLSPREAD", "category": "Sports"},
+        ]
+        router.kalshi_settled_markets = {
+            "KXNFLGAME": [{"ticker": f"KXNFLGAME-26NOV30-M{idx:02d}"} for idx in range(6)],
+            "KXNFLSPREAD": [{"ticker": f"KXNFLSPREAD-26NOV30-M{idx:02d}"} for idx in range(6)],
+        }
+        router.kalshi_candlesticks = {
+            f"KXNFLGAME-26NOV30-M{idx:02d}": [{"end_period_ts": 1796390400 + idx, "price": {"close": 50 + idx}}]
+            for idx in range(6)
+        } | {
+            f"KXNFLSPREAD-26NOV30-M{idx:02d}": [{"end_period_ts": 1796391400 + idx, "price": {"close": 40 + idx}}]
+            for idx in range(6)
+        }
+        return router
+
+    def _snapshot_db(db_path: Path) -> dict[str, list[tuple[Any, ...]]]:
+        conn = sqlite3.connect(db_path)
+        try:
+            return {
+                "backfill": conn.execute(
+                    """
+                    SELECT source_name, entity_key, endpoint_name, payload_sha256,
+                           completeness_status, item_count, cursor_value
+                    FROM spooled_backfill
+                    ORDER BY entity_key, endpoint_name
+                    """
+                ).fetchall(),
+                "observations": conn.execute(
+                    """
+                    SELECT source_name, endpoint_name, request_key, http_status,
+                           payload_sha256, item_count
+                    FROM spooled_observations
+                    ORDER BY request_key
+                    """
+                ).fetchall(),
+                "endpoint_state": conn.execute(
+                    """
+                    SELECT source_name, endpoint_name, request_key, last_payload_sha256, last_cursor
+                    FROM endpoint_state
+                    ORDER BY endpoint_name, request_key
+                    """
+                ).fetchall(),
+                "blobs": conn.execute(
+                    """
+                    SELECT payload_sha256, raw_byte_length, zstd_byte_length, source_name, endpoint_name
+                    FROM known_blobs
+                    ORDER BY payload_sha256
+                    """
+                ).fetchall(),
+            }
+        finally:
+            conn.close()
+
+    start_utc = datetime(2026, 12, 4, 15, 0, 0, tzinfo=UTC)
+    wl_path = write_watchlist(tmp_path, "wl_kalshi_par.yml", kalshi={"pinned_market_tickers": []})
+
+    seq_lake = LakeStore(tmp_path / "seq_lake")
+    seq_router = _build_router()
+    seq_clock = ThreadSafeClock(start_utc)
+    seq_summary = run_backfill(
+        seq_lake,
+        sources=["kalshi"],
+        watchlist_path=wl_path,
+        open_url=seq_router.open_url,
+        clock=seq_clock.monotonic,
+        utc_clock=seq_clock.utc_now,
+        sleep_fn=seq_clock.sleep,
+        now_utc=start_utc,
+        plugins={"kalshi": KalshiSource(max_workers=1)},
+    )
+    assert not seq_summary.has_errors
+
+    par_lake = LakeStore(tmp_path / "par_lake")
+    par_router = _build_router()
+    par_clock = ThreadSafeClock(start_utc)
+    state_lock = threading.Lock()
+    candle_barrier = threading.Barrier(2, timeout=2.0)
+    candle_calls = 0
+    in_flight = 0
+    max_in_flight = 0
+    worker_threads: set[int] = set()
+
+    def parallel_open_url(request: Any, timeout: float) -> Any:
+        nonlocal candle_calls, in_flight, max_in_flight
+        url = request.full_url
+        is_candle = urllib.parse.urlsplit(url).path.endswith("/candlesticks")
+        if is_candle:
+            with state_lock:
+                candle_calls += 1
+                seq = candle_calls
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                worker_threads.add(threading.get_ident())
+            try:
+                if seq <= 2:
+                    try:
+                        candle_barrier.wait()
+                    except threading.BrokenBarrierError:
+                        pass
+                with state_lock:
+                    return par_router.open_url(request, timeout)
+            finally:
+                with state_lock:
+                    in_flight -= 1
+        with state_lock:
+            return par_router.open_url(request, timeout)
+
+    with use_execution_budget(ExecutionBudget(max_threads=4), inherit=False):
+        par_summary = run_backfill(
+            par_lake,
+            sources=["kalshi"],
+            watchlist_path=wl_path,
+            open_url=parallel_open_url,
+            clock=par_clock.monotonic,
+            utc_clock=par_clock.utc_now,
+            sleep_fn=par_clock.sleep,
+            now_utc=start_utc,
+            plugins={"kalshi": KalshiSource(max_workers=4)},
+        )
+    assert not par_summary.has_errors
+    assert max_in_flight >= 2
+    assert len(worker_threads) >= 2
+    assert any(s > 0.0 for s in par_clock.sleeps)
+    assert len(par_clock.sleeps) >= 6
+
+    seq_outcome = seq_summary.outcomes[0]
+    par_outcome = par_summary.outcomes[0]
+    assert par_outcome.backfill_status == seq_outcome.backfill_status == "ok"
+    assert par_outcome.request_count == seq_outcome.request_count == 15
+    assert par_outcome.ok_count == seq_outcome.ok_count == 15
+    assert par_outcome.error_count == seq_outcome.error_count == 0
+    assert par_outcome.total_wire_bytes == seq_outcome.total_wire_bytes
+    assert par_outcome.written_backfill_rows == seq_outcome.written_backfill_rows == 14
+    assert par_outcome.item_count == seq_outcome.item_count == 24
+    assert _snapshot_db(par_lake.markets_spool_db_path) == _snapshot_db(seq_lake.markets_spool_db_path)
+
+    before_repeat = len(par_router.requests)
+    repeat_summary = run_backfill(
+        par_lake,
+        sources=["kalshi"],
+        watchlist_path=wl_path,
+        open_url=par_router.open_url,
+        clock=par_clock.monotonic,
+        utc_clock=par_clock.utc_now,
+        sleep_fn=par_clock.sleep,
+        now_utc=start_utc,
+        plugins={"kalshi": KalshiSource(max_workers=4)},
+    )
+    assert not repeat_summary.has_errors
+    assert [r for r in par_router.requests[before_repeat:] if r.path.endswith("/candlesticks")] == []
+
+    cd_lake = LakeStore(tmp_path / "cd_lake")
+    cd_router = _build_router()
+    cd_router.kalshi_status_by_path = {"/candlesticks": 403}
+    cd_clock = ThreadSafeClock(start_utc)
+    cd_lock = threading.Lock()
+
+    def cd_open_url(request: Any, timeout: float) -> Any:
+        with cd_lock:
+            return cd_router.open_url(request, timeout)
+
+    with use_execution_budget(ExecutionBudget(max_threads=4), inherit=False):
+        cd_summary = run_backfill(
+            cd_lake,
+            sources=["kalshi"],
+            watchlist_path=wl_path,
+            open_url=cd_open_url,
+            clock=cd_clock.monotonic,
+            utc_clock=cd_clock.utc_now,
+            sleep_fn=cd_clock.sleep,
+            now_utc=start_utc,
+            plugins={"kalshi": KalshiSource(max_workers=4)},
+        )
+    cd_outcome = cd_summary.outcomes[0]
+    assert cd_outcome.backfill_status == "cooldown"
+    assert cd_outcome.cooldown_until_utc is not None
+    candle_reqs_on_cd = [r for r in cd_router.requests if r.path.endswith("/candlesticks")]
+    assert 1 <= len(candle_reqs_on_cd) < 12

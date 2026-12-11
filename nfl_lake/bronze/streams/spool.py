@@ -10,12 +10,13 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+import weakref
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from compression import zstd
 from dataclasses import dataclass, fields
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from nfl_lake.bronze.streams.config import ensure_utc
 from nfl_lake.bronze.streams.transport import CircuitBreakerState, DlqWriteRecord, EndpointValidators
@@ -455,41 +456,85 @@ class SpoolStatusSummary:
     circuit_breakers: tuple[CircuitBreakerState, ...]
 
 
+def _close_connection_holder(holder: list[sqlite3.Connection | None]) -> None:
+    connection = holder[0]
+    if connection is not None:
+        holder[0] = None
+        with contextlib.suppress(sqlite3.Error):
+            connection.close()
+
+
 class StreamSpool:
     """SQLite WAL spool and content-addressed Zstd blob store for Bronze market streams."""
 
-    def __init__(self, lake: LakeStore) -> None:
+    def __init__(
+        self,
+        lake: LakeStore,
+        *,
+        connect_fn: Callable[[Path], sqlite3.Connection] | None = None,
+    ) -> None:
         self.lake = lake
         self.db_path: Path = lake.markets_spool_db_path
         self.blobs_dir: Path = lake.markets_spool_blobs_dir
         self._schema_ready = False
-        self._write_lock = threading.RLock()
+        self._lock = threading.RLock()
+        self._connect_fn = connect_fn
+        self._conn_holder: list[sqlite3.Connection | None] = [None]
+        self._finalizer = weakref.finalize(self, _close_connection_holder, self._conn_holder)
+
+    def close(self) -> None:
+        """Close the cached SQLite connection if open."""
+        with self._lock:
+            _close_connection_holder(self._conn_holder)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
     def _require_writable(self) -> None:
         if self.lake.read_only:
             raise PermissionError(f"{self.lake.root_dir} is a read-only snapshot store")
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
+        if self._connect_fn is not None:
+            connection = self._connect_fn(self.db_path)
+        else:
+            connection = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None, check_same_thread=False)
         connection.execute("PRAGMA busy_timeout=15000")
         connection.execute("PRAGMA synchronous=NORMAL")
         return connection
 
+    def _get_or_open_connection(self) -> sqlite3.Connection:
+        connection = self._conn_holder[0]
+        if connection is None:
+            connection = self._connect()
+            self._conn_holder[0] = connection
+        return connection
+
     def ensure_schema(self) -> None:
         """Create the spool database, enable WAL mode, and ensure all 9 tables exist."""
-        with self._write_lock:
+        with self._lock:
             if self._schema_ready and self.db_path.is_file():
                 return
             self._require_writable()
+            if self._conn_holder[0] is not None and not self.db_path.is_file():
+                _close_connection_holder(self._conn_holder)
             _mkdir_concurrent_safe(self.db_path.parent)
             _mkdir_concurrent_safe(self.blobs_dir)
             deadline = time.monotonic() + 15.0
             backoff = 0.01
             while True:
                 connection: sqlite3.Connection | None = None
+                opened_here = False
                 committed = False
                 try:
-                    connection = self._connect()
+                    if self._conn_holder[0] is not None:
+                        connection = self._conn_holder[0]
+                    else:
+                        connection = self._connect()
+                        opened_here = True
                     mode_row = connection.execute("PRAGMA journal_mode").fetchone()
                     current_mode = str(mode_row[0]).lower() if mode_row is not None else ""
                     if current_mode != "wal":
@@ -499,26 +544,39 @@ class StreamSpool:
                         connection.execute(ddl)
                     connection.execute("COMMIT")
                     committed = True
+                    self._conn_holder[0] = connection
                     self._schema_ready = True
                     return
                 except sqlite3.OperationalError as error:
+                    if connection is not None and not committed:
+                        with contextlib.suppress(sqlite3.Error):
+                            connection.execute("ROLLBACK")
+                    if opened_here and connection is not None:
+                        with contextlib.suppress(sqlite3.Error):
+                            connection.close()
+                        if self._conn_holder[0] is connection:
+                            self._conn_holder[0] = None
                     message = str(error).lower()
                     if ("locked" not in message and "busy" not in message) or time.monotonic() >= deadline:
                         raise
-                finally:
-                    if connection is not None:
-                        if not committed:
-                            with contextlib.suppress(sqlite3.Error):
-                                connection.execute("ROLLBACK")
-                        connection.close()
+                except BaseException:
+                    if connection is not None and not committed:
+                        with contextlib.suppress(sqlite3.Error):
+                            connection.execute("ROLLBACK")
+                    if opened_here and connection is not None:
+                        with contextlib.suppress(sqlite3.Error):
+                            connection.close()
+                        if self._conn_holder[0] is connection:
+                            self._conn_holder[0] = None
+                    raise
                 time.sleep(backoff + random.uniform(0.0, 0.015))
                 backoff = min(0.1, backoff * 1.5)
 
     @contextlib.contextmanager
     def _write_transaction(self) -> Iterator[sqlite3.Connection]:
-        with self._write_lock:
+        with self._lock:
             self.ensure_schema()
-            connection = self._connect()
+            connection = self._get_or_open_connection()
             committed = False
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -529,20 +587,16 @@ class StreamSpool:
                 if not committed:
                     with contextlib.suppress(sqlite3.Error):
                         connection.execute("ROLLBACK")
-                connection.close()
 
     @contextlib.contextmanager
     def _read_connection(self) -> Iterator[sqlite3.Connection | None]:
-        if not self.db_path.is_file():
-            yield None
-            return
-        if not self.lake.read_only and not self._schema_ready:
-            self.ensure_schema()
-        connection = self._connect()
-        try:
-            yield connection
-        finally:
-            connection.close()
+        with self._lock:
+            if not self.db_path.is_file():
+                yield None
+                return
+            if not self.lake.read_only and not self._schema_ready:
+                self.ensure_schema()
+            yield self._get_or_open_connection()
 
     def blob_file_path(self, payload_sha256: str) -> Path:
         """Return the `_spool/blobs/<sha[:2]>/<sha>.zst` path for a SHA-256 hex digest."""
@@ -589,8 +643,6 @@ class StreamSpool:
             try:
                 with open(temp_path, "wb") as file_handle:
                     file_handle.write(compressed)
-                    file_handle.flush()
-                    os.fsync(file_handle.fileno())
                 replace_with_retry(temp_path, blob_path)
             finally:
                 temp_path.unlink(missing_ok=True)

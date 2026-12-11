@@ -6,7 +6,9 @@ import hashlib
 import json
 import multiprocessing
 import sqlite3
+import threading
 from compression import zstd
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -668,3 +670,160 @@ def test_concurrent_multiprocess_spool_initialization_and_blob_dedupe(tmp_path: 
     assert summary.uncompacted_blobs == 1 + worker_count
     assert len(list(spool.blobs_dir.rglob("*.zst"))) == 1 + worker_count
     assert _read_sqlite_journal_mode(spool.db_path) == "wal"
+
+
+def test_stream_spool_reuses_persistent_connection_is_thread_safe_and_closes_cleanly(lake: LakeStore) -> None:
+    open_count = 0
+    close_count = 0
+    count_lock = threading.Lock()
+
+    class TrackingConnection(sqlite3.Connection):
+        def close(self) -> None:
+            nonlocal close_count
+            with count_lock:
+                close_count += 1
+            super().close()
+
+    def connect_tracker(db_path: Path) -> sqlite3.Connection:
+        nonlocal open_count
+        with count_lock:
+            open_count += 1
+        return sqlite3.connect(
+            db_path,
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+            factory=TrackingConnection,
+        )
+
+    t0 = datetime(2026, 12, 5, 14, 15, 0, tzinfo=UTC)
+    with StreamSpool(lake, connect_fn=connect_tracker) as spool:
+        spool.ensure_schema()
+        spool.ensure_schema()
+        first = spool.write_blob_if_new(b'{"a":1}', source_name="kalshi", endpoint_name="markets", first_seen_utc=t0)
+        dup = spool.write_blob_if_new(b'{"a":1}', source_name="kalshi", endpoint_name="markets", first_seen_utc=t0)
+        assert first.was_new is True
+        assert dup.was_new is False
+        assert spool.read_blob_bytes(first.payload_sha256) == b'{"a":1}'
+        assert list(spool.blobs_dir.rglob("*.tmp")) == []
+
+        spool.record_observation(
+            cycle_id="cyc_reuse",
+            source_name="kalshi",
+            endpoint_name="markets",
+            job_name="snapshot",
+            request_url="https://api.elections.kalshi.com/trade-api/v2/markets",
+            request_key="markets:open:KXNFL",
+            captured_at_utc=t0,
+            http_status=200,
+            not_modified=False,
+            payload_sha256=first.payload_sha256,
+            previous_sha256=None,
+            wire_bytes=7,
+            raw_byte_length=7,
+            elapsed_ms=1.5,
+            completeness_status="complete",
+            item_count=1,
+        )
+        spool.upsert_endpoint_state(
+            source_name="kalshi",
+            endpoint_name="markets",
+            request_key="markets:open:KXNFL",
+            last_payload_sha256=first.payload_sha256,
+            last_captured_at_utc=t0,
+            last_cursor="cur_1",
+        )
+        state = spool.get_endpoint_state("kalshi", "markets", "markets:open:KXNFL")
+        assert state is not None and state.last_cursor == "cur_1"
+        summary = spool.get_status_summary()
+        assert summary.total_known_blobs == 1
+        assert summary.uncompacted_observations == 1
+        batch = spool.load_uncompacted_batch("2026-12-05T14", include_open_hour=True)
+        assert len(batch.observations) == 1
+        assert open_count == 1
+        assert close_count == 0
+
+    assert open_count == 1
+    assert close_count == 1
+    spool.close()
+    assert close_count == 1
+    lake.markets_spool_db_path.unlink()
+    assert not lake.markets_spool_db_path.exists()
+
+    threaded_lake = LakeStore(lake.root_dir / "threaded")
+    thread_open_count = 0
+    thread_close_count = 0
+
+    class ThreadTrackingConnection(sqlite3.Connection):
+        def close(self) -> None:
+            nonlocal thread_close_count
+            with count_lock:
+                thread_close_count += 1
+            super().close()
+
+    def thread_connect(db_path: Path) -> sqlite3.Connection:
+        nonlocal thread_open_count
+        with count_lock:
+            thread_open_count += 1
+        return sqlite3.connect(
+            db_path,
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+            factory=ThreadTrackingConnection,
+        )
+
+    with StreamSpool(threaded_lake, connect_fn=thread_connect) as shared_spool:
+        shared_spool.ensure_schema()
+
+        def _worker(idx: int) -> str:
+            payload = json.dumps({"worker": idx}).encode("utf-8")
+            blob = shared_spool.write_blob_if_new(
+                payload,
+                source_name="kalshi",
+                endpoint_name="candlesticks",
+                first_seen_utc=t0,
+            )
+            req_key = f"candlesticks:KXNFLGAME:M-{idx}"
+            shared_spool.record_observation(
+                cycle_id=f"cyc_thr_{idx}",
+                source_name="kalshi",
+                endpoint_name="candlesticks",
+                job_name="backfill",
+                request_url=f"https://api.elections.kalshi.com/trade-api/v2/series/KXNFLGAME/markets/M-{idx}/candlesticks",
+                request_key=req_key,
+                captured_at_utc=t0,
+                http_status=200,
+                not_modified=False,
+                payload_sha256=blob.payload_sha256,
+                previous_sha256=None,
+                wire_bytes=len(payload),
+                raw_byte_length=len(payload),
+                elapsed_ms=1.0,
+                completeness_status="complete",
+                item_count=1,
+            )
+            shared_spool.upsert_endpoint_state(
+                source_name="kalshi",
+                endpoint_name="candlesticks",
+                request_key=req_key,
+                last_payload_sha256=blob.payload_sha256,
+                last_captured_at_utc=t0,
+                last_cursor=str(idx),
+            )
+            loaded = shared_spool.get_endpoint_state("kalshi", "candlesticks", req_key)
+            assert loaded is not None and loaded.last_cursor == str(idx)
+            return blob.payload_sha256
+
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            shas = list(executor.map(_worker, range(18)))
+
+        assert len(set(shas)) == 18
+        status = shared_spool.get_status_summary()
+        assert status.total_known_blobs == 18
+        assert status.uncompacted_observations == 18
+        assert thread_open_count == 1
+        assert thread_close_count == 0
+
+    assert thread_close_count == 1
+    threaded_lake.markets_spool_db_path.unlink()
