@@ -227,6 +227,7 @@ class PolymarketWatchlistConfig(_StrictModel):
     depth_lookahead_days: int | None = Field(default=None, ge=1)
     pinned_event_ids: tuple[str, ...] = ()
     pinned_token_ids: tuple[str, ...] = ()
+    enable_prices_history_backfill: bool = False
     prices_history_interval: str = "1h"
     prices_history_fidelity: int = Field(60, ge=1)
     backfill_lookback_days: int = Field(7, ge=1)

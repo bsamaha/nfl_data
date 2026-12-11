@@ -39,6 +39,7 @@ _MAX_GAMMA_PAGES = 250
 _MAX_BACKFILL_CLOSED_PAGES = 25
 _MAX_BACKFILL_TOKENS = 200
 _MAX_BACKFILL_DATA_API_MARKETS = 10
+_MAX_CONSECUTIVE_HTTP_GONE = 3
 _EVENTS_CATALOG_KEY = "catalog"
 _EVENTS_SNAPSHOT_CACHE_KEY = "snapshot_cache"
 
@@ -103,8 +104,13 @@ def _assess_books_payload(payload: object) -> CompletenessAssessment:
 def _assess_prices_history_payload(payload: object) -> CompletenessAssessment:
     if is_empty_payload(payload):
         return CompletenessAssessment("complete", 0, "empty_prices_history")
-    if isinstance(payload, Mapping) and isinstance(payload.get("history"), list):
-        return CompletenessAssessment("complete", len(payload["history"]), f"history={len(payload['history'])}")
+    if isinstance(payload, list):
+        return CompletenessAssessment("complete", len(payload), f"history={len(payload)}")
+    if isinstance(payload, Mapping):
+        for key in ("history", "data"):
+            items = payload.get(key)
+            if isinstance(items, list):
+                return CompletenessAssessment("complete", len(items), f"{key}={len(items)}")
     return CompletenessAssessment("partial", 0, "missing_history_list")
 
 
@@ -120,6 +126,41 @@ def _assess_data_api_payload(payload: object) -> CompletenessAssessment:
                 return CompletenessAssessment("complete", len(items), f"{key}={len(items)}")
         return CompletenessAssessment("complete", 1, "single_object")
     return CompletenessAssessment("partial", 0, f"unexpected_data_api_payload:{type(payload).__name__}")
+
+
+def _parse_closed_ts(market: Mapping[str, object], event: Mapping[str, object]) -> int | None:
+    market_closed = market.get("closed")
+    is_closed = bool(market_closed) if market_closed is not None else bool(event.get("closed", False))
+    if not is_closed:
+        return None
+    for source in (market, event):
+        for key in ("closedTime", "closed_at", "endDate", "end_date_iso"):
+            raw = source.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                val = float(raw)
+                return int(val / 1000.0 if abs(val) > 1e11 else val)
+            if (parsed := parse_utc_iso(raw)) is not None:
+                return int(parsed.timestamp())
+    return None
+
+
+def _extract_closed_token_timestamps(events: Sequence[Mapping[str, object]]) -> dict[str, int]:
+    closed_ts_by_token: dict[str, int] = {}
+    for event in events:
+        markets = event.get("markets")
+        if not isinstance(markets, list):
+            continue
+        for market in markets:
+            if not isinstance(market, Mapping):
+                continue
+            closed_ts = _parse_closed_ts(market, event)
+            if closed_ts is None:
+                continue
+            for token_id in parse_clob_token_ids(market.get("clobTokenIds")):
+                prev = closed_ts_by_token.get(token_id)
+                if prev is None or closed_ts > prev:
+                    closed_ts_by_token[token_id] = closed_ts
+    return closed_ts_by_token
 
 
 def _parse_event_utc(event: Mapping[str, object]) -> datetime | None:
@@ -515,7 +556,7 @@ class PolymarketSource:
         )
 
     def run_backfill(self, context: StreamRunContext) -> SourceBackfillResult:
-        """Incrementally backfill closed Gamma NFL events, CLOB `prices-history`, and `data-api/v2`."""
+        """Incrementally backfill closed Gamma NFL events, Data API `prices-history`, and `data-api/v2`."""
         started_at_utc = context.now_utc()
         wl = context.watchlist.polymarket
         window_end_utc = started_at_utc
@@ -527,6 +568,7 @@ class PolymarketSource:
 
         discovered_tokens: set[str] = set(wl.pinned_token_ids)
         discovered_conditions: set[str] = set()
+        token_closed_ts: dict[str, int] = {}
         for cache_key in (_EVENTS_SNAPSHOT_CACHE_KEY, _EVENTS_CATALOG_KEY):
             cached = load_cached_json_cursor(context.spool, self.source_name, "events", cache_key)
             if cached is not None:
@@ -563,18 +605,32 @@ class PolymarketSource:
             _, closed_tokens, closed_conditions, _ = _filter_gamma_events(page_events, wl, allow_closed=True)
             discovered_tokens.update(closed_tokens)
             discovered_conditions.update(closed_conditions)
+            for token_id, closed_ts in _extract_closed_token_timestamps(page_events).items():
+                prev = token_closed_ts.get(token_id)
+                if prev is None or closed_ts > prev:
+                    token_closed_ts[token_id] = closed_ts
             if len(page_events) < _GAMMA_PAGE_LIMIT:
                 break
 
-        if not tracker.blocked:
+        if not tracker.blocked and wl.enable_prices_history_backfill:
+            pinned_tokens = {t.strip() for t in wl.pinned_token_ids if t.strip()}
             ordered_tokens = list(
                 dict.fromkeys([*(t.strip() for t in wl.pinned_token_ids if t.strip()), *sorted(discovered_tokens)])
             )
             attempted_tokens = 0
+            consecutive_gone = 0
             for token_id in ordered_tokens:
                 history_key = f"prices_history:{token_id}"
                 history_state = context.spool.get_endpoint_state(self.source_name, "prices_history", history_key)
                 prev_end_ts = parse_int_cursor(history_state.last_cursor if history_state is not None else None)
+                closed_ts = token_closed_ts.get(token_id)
+                if (
+                    token_id not in pinned_tokens
+                    and prev_end_ts is not None
+                    and closed_ts is not None
+                    and closed_ts < prev_end_ts
+                ):
+                    continue
                 start_ts = max(default_start_ts, prev_end_ts) if prev_end_ts is not None else default_start_ts
                 if start_ts >= end_ts:
                     continue
@@ -588,10 +644,9 @@ class PolymarketSource:
                     endpoint_name="prices_history",
                     job_name="backfill",
                     query_params={
-                        "market": token_id,
+                        "token_id": token_id,
                         "startTs": start_ts,
                         "endTs": end_ts,
-                        "interval": wl.prices_history_interval,
                         "fidelity": wl.prices_history_fidelity,
                     },
                     request_key=history_key,
@@ -599,10 +654,14 @@ class PolymarketSource:
                     is_empty_valid=True,
                     next_cursor=str(end_ts),
                 )
+                consecutive_gone = consecutive_gone + 1 if result.error_kind == "http_gone" else 0
                 if (
                     not tracker.record_step("prices_history", token_id, token_start_utc, result, str(end_ts))
                     and tracker.blocked
                 ):
+                    break
+                if consecutive_gone >= _MAX_CONSECUTIVE_HTTP_GONE:
+                    tracker.detail_notes.append("prices_history_short_circuit:http_gone")
                     break
 
         if not tracker.blocked:

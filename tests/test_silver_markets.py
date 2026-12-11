@@ -869,3 +869,213 @@ def test_market_layers_handle_corrupt_state_json_and_after_recovery(tmp_path: Pa
     checked_no_state, errors_no_state = markets.verify_silver_markets_tables(lake, deep=False)
     assert checked_no_state == 0 and len(errors_no_state) == 1
     assert markets.verify_silver_markets_tables(lake, deep=False, snapshot=True) == (0, [])
+
+
+def test_bovada_to_score_prefix_and_last_td_parsing(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake)
+    g_path = lake.silver_nfl_dir / "game.parquet"
+    g_extra = pl.DataFrame(
+        [("2026_13_IND_HOU", 2026, 13, "IND", "HOU", None, None, BUF_NE_KICKOFF)],
+        schema=pl.read_parquet_schema(g_path),
+        orient="row",
+    )
+    pl.concat([pl.read_parquet(g_path), g_extra], how="vertical").write_parquet(g_path)
+
+    p_path = lake.silver_nfl_dir / "player.parquet"
+    p_extra = pl.DataFrame(
+        [
+            ("00-0040049", "Josh Kelly", "Josh", "Josh", "Kelly", "HOU", 2026),
+            ("00-0037292", "Andrew Ogletree", "Andrew", "Andrew", "Ogletree", "IND", 2026),
+        ],
+        schema=pl.read_parquet_schema(p_path),
+        orient="row",
+    )
+    pl.concat([pl.read_parquet(p_path), p_extra], how="vertical").write_parquet(p_path)
+
+    a_path = lake.silver_nfl_dir / "player_week_availability.parquet"
+    a_extra = pl.DataFrame(
+        [
+            (2026, 13, "HOU", "00-0040049", "Josh Kelly"),
+            (2026, 13, "IND", "00-0037292", "Andrew Ogletree"),
+        ],
+        schema=pl.read_parquet_schema(a_path),
+        orient="row",
+    )
+    pl.concat([pl.read_parquet(a_path), a_extra], how="vertical").write_parquet(a_path)
+
+    resolver = entities.EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+    ts = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)
+    payload = [
+        {
+            "events": [
+                bovada_event(
+                    "bov_ind_hou",
+                    "Indianapolis Colts @ Houston Texans",
+                    BUF_NE_KICKOFF,
+                    "Indianapolis Colts",
+                    "Houston Texans",
+                    [
+                        (
+                            "TD Scorer Props",
+                            bovada_market(
+                                "m_atd",
+                                "Anytime Touchdown Scorer",
+                                [
+                                    ("o_jk", "To Score Last Goal Josh Kelly", "+450"),
+                                    ("o_do", "Drew Ogletree", "+380"),
+                                    ("o_def", "Houston Texas Defense", "+650"),
+                                    ("o_notd", "No Touchdown Scorer", "+4000"),
+                                ],
+                            ),
+                        ),
+                        (
+                            "TD Scorer Props",
+                            bovada_market(
+                                "m_ftd_1h",
+                                "First Touchdown Scorer - 1st Half",
+                                [("o_ftd", "To Score First Touchdown Drew Ogletree (IND)", "+1200")],
+                                period="First Half",
+                            ),
+                        ),
+                        (
+                            "TD Scorer Props",
+                            bovada_market(
+                                "m_ltd",
+                                "Last Touchdown Scorer - 1H",
+                                [("o_ltd", "To Score Anytime Goal Josh Kelly", "+900")],
+                            ),
+                        ),
+                    ],
+                )
+            ]
+        }
+    ]
+    _, quotes = parsers.parse_bovada_coupon(payload, captured_at_utc=ts, resolver=resolver)
+    by_sel = {r["selection_key"]: r for r in quotes}
+    assert by_sel["o_jk"]["market_type"] == "player_prop"
+    assert by_sel["o_jk"]["prop_stat"] == "anytime_td"
+    assert by_sel["o_jk"]["player_name"] == "Josh Kelly"
+    assert by_sel["o_jk"]["gsis_id"] == "00-0040049"
+    assert by_sel["o_jk"]["team"] == "HOU"
+    assert by_sel["o_do"]["gsis_id"] == "00-0037292"
+    assert by_sel["o_do"]["team"] == "IND"
+    assert by_sel["o_def"]["market_type"] == "team_prop" and by_sel["o_def"]["team"] == "HOU"
+    assert by_sel["o_notd"]["market_type"] == "game_prop" and by_sel["o_notd"]["player_name"] is None
+    assert by_sel["o_ftd"]["prop_stat"] == "first_td"
+    assert by_sel["o_ftd"]["game_period"] == "first_half"
+    assert by_sel["o_ftd"]["gsis_id"] == "00-0037292"
+    assert by_sel["o_ltd"]["prop_stat"] == "last_td"
+    assert by_sel["o_ltd"]["game_period"] == "first_half"
+    assert by_sel["o_ltd"]["gsis_id"] == "00-0040049"
+
+
+def test_team_scoped_nickname_fallback_and_ambiguity_guards(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    lake.silver_nfl_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        [
+            ("2026_13_IND_BUF", 2026, 13, "IND", "BUF", None, None, BUF_NE_KICKOFF),
+            ("2026_13_NE_SEA", 2026, 13, "NE", "SEA", None, None, BUF_NE_KICKOFF),
+            ("2026_13_BUF_NE", 2026, 13, "BUF", "NE", None, None, BUF_NE_KICKOFF),
+        ],
+        schema={
+            "game_id": pl.String,
+            "season": pl.Int32,
+            "week": pl.Int32,
+            "away_team": pl.String,
+            "home_team": pl.String,
+            "away_score": pl.Int32,
+            "home_score": pl.Int32,
+            "kickoff_utc": pl.Datetime("us", "UTC"),
+        },
+        orient="row",
+    ).write_parquet(lake.silver_nfl_dir / "game.parquet")
+
+    players = [
+        ("00-0037292", "Andrew Ogletree", "Andrew", "Andrew", "Ogletree", "IND", 2026),
+        ("00-0036900", "Gabriel Davis", "Gabriel", "Gabriel", "Davis", "BUF", 2026),
+        ("00-0038123", "Kenneth Walker", "Kenneth", "Kenneth", "Walker", "SEA", 2026),
+        ("00-0090001", "William Smith", "William", "William", "Smith", "NE", 2026),
+        ("00-0090002", "Bill Smith", "Bill", "Bill", "Smith", "NE", 2026),
+        ("00-0090003", "Michael Brown", "Michael", "Michael", "Brown", "BUF", 2026),
+        ("00-0090004", "Michael Brown", "Michael", "Michael", "Brown", "NE", 2026),
+    ]
+    pl.DataFrame(
+        players,
+        schema=["gsis_id", "full_name", "football_name", "first_name", "last_name", "latest_team", "last_season"],
+        orient="row",
+    ).write_parquet(lake.silver_nfl_dir / "player.parquet")
+    pl.DataFrame(
+        [(2026, 13, p[5], p[0], p[1]) for p in players],
+        schema=["season", "week", "team", "gsis_id", "full_name"],
+        orient="row",
+    ).write_parquet(lake.silver_nfl_dir / "player_week_availability.parquet")
+
+    resolver = entities.EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+    ind_buf = resolver.resolve_game("IND", "BUF", BUF_NE_KICKOFF)
+    ne_sea = resolver.resolve_game("NE", "SEA", BUF_NE_KICKOFF)
+    buf_ne = resolver.resolve_game("BUF", "NE", BUF_NE_KICKOFF)
+    assert ind_buf is not None and ne_sea is not None and buf_ne is not None
+
+    assert resolver.resolve_player("Drew Ogletree", team="IND", game=ind_buf)[:2] == ("00-0037292", "IND")
+    assert resolver.resolve_player("Drew Ogletree", game=ind_buf)[:2] == ("00-0037292", "IND")
+    assert resolver.resolve_player("Gabe Davis", team="BUF", game=ind_buf)[:2] == ("00-0036900", "BUF")
+    assert resolver.resolve_player("Ken Walker", team="SEA", game=ne_sea)[:2] == ("00-0038123", "SEA")
+    assert resolver.resolve_player("Drew Ogletree") == (None, None, "unresolved")
+    assert resolver.resolve_player("Will Smith", team="NE", game=buf_ne) == (None, "NE", "unresolved")
+    assert resolver.resolve_player("Mike Brown", game=buf_ne) == (None, None, "unresolved")
+    assert resolver.resolve_player("Mike Brown", team="BUF", game=buf_ne)[:2] == ("00-0090003", "BUF")
+
+
+def test_silver_markets_ignores_backfill_reuses_baseline_without_new_obs_and_verifies_freshness(
+    tmp_path: Path,
+) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake)
+    t_pre = datetime(2026, 12, 3, 20, 15, tzinfo=UTC)
+    spool = StreamSpool(lake)
+    spool_observation(spool, "c1", "bovada", "coupon", _sample_bovada_payload(), t_pre, items=2)
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_pre + timedelta(minutes=30))
+    assert markets.build_silver_markets_tables(lake).published
+
+    backfill_pq = lake.markets_dir / "backfill" / "source=polymarket" / "dt=2026-12-03" / "hr=20" / "part-00000.parquet"
+    backfill_pq.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"source_name": ["polymarket"], "value": [1]}).write_parquet(backfill_pq)
+    assert markets.silver_markets_needs_rebuild(lake) is None
+    assert markets.verify_silver_markets_tables(lake, deep=False) == (4, [])
+    state = lake.load_markets_silver_state()
+    assert state is not None
+    assert all("/backfill/" not in rel for rel in state.bronze_market_inputs)
+
+    extra_blob = lake.markets_dir / "blobs" / "source=kalshi" / "dt=2026-12-03" / "hr=21" / "part-extra.parquet"
+    extra_blob.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "source_name": ["kalshi"],
+            "payload_sha256": ["deadbeef" * 8],
+            "first_seen_utc": [t_pre],
+            "payload_zstd": [zstd.compress(b"{}")],
+        }
+    ).write_parquet(extra_blob)
+    assert markets.silver_markets_needs_rebuild(lake) is not None
+    assert len(markets.verify_silver_markets_tables(lake, deep=False)[1]) == 1
+
+    assert markets.build_silver_markets_tables(lake).published
+    sidecar = json.loads((lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.json").read_text("utf-8"))
+    assert sidecar["build_mode"] == "incremental"
+    assert sidecar["parsed_observation_files"] == 0
+    assert markets.verify_silver_markets_tables(lake, deep=False) == (4, [])
+
+    state_after = lake.load_markets_silver_state()
+    assert state_after is not None
+    lake.save_markets_silver_state(state_after.model_copy(update={"code_sha256": "0" * 64}))
+    checked_code, errors_code = markets.verify_silver_markets_tables(lake, deep=False)
+    assert checked_code == 4 and len(errors_code) == 1
+    assert markets.verify_silver_markets_tables(lake, deep=False, snapshot=True) == (4, [])
+    lake.save_markets_silver_state(state_after)
+
+    g_path = lake.silver_nfl_dir / "game.parquet"
+    pl.read_parquet(g_path).write_parquet(g_path, compression="uncompressed")
+    checked_nfl, errors_nfl = markets.verify_silver_markets_tables(lake, deep=False)
+    assert checked_nfl == 4 and len(errors_nfl) == 1

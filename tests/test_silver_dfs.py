@@ -12,11 +12,19 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
+import yaml
 
 from nfl_lake import cli
 from nfl_lake.platform.query import connect_lake, run_read_only_query
 from nfl_lake.platform.sql import open_utc_duckdb, sql_path
-from nfl_lake.platform.store import LakeStore
+from nfl_lake.platform.store import (
+    CoreState,
+    CoreTableRecord,
+    LakeStore,
+    compute_file_sha256,
+    create_snapshot,
+    verify_snapshot,
+)
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary, audit_python_models
 from nfl_lake.silver.dfs import (
     SILVER_DFS_TABLE_NAMES,
@@ -571,3 +579,60 @@ def test_unit_range_checks_on_weather_precipitation_and_ownership(tmp_path: Path
         pl.read_parquet(vp_p).with_columns(pl.lit(15.0).alias(col)).write_parquet(vp_p)
         assert "dfs_vendor_projection_ownership_range" in _run_published_checks(lake)[0]
     vp_p.write_bytes(vp_orig)
+
+
+def test_snapshot_includes_silver_dfs_and_status_reports_stale_inputs_with_code_mismatch(
+    tmp_path: Path, run_cli
+) -> None:
+    lake = _seed_and_build(tmp_path)
+    core_tables = {
+        name: CoreTableRecord(
+            rows=pl.read_parquet(lake.silver_nfl_dir / f"{name}.parquet").height,
+            files={f"silver/nfl/{name}.parquet": compute_file_sha256(lake.silver_nfl_dir / f"{name}.parquet")},
+        )
+        for name in ("game", "player")
+    }
+    lake.save_core_state(
+        CoreState(
+            run_id="core_20260913T120000Z_0001",
+            built_at="2026-09-13T12:00:00Z",
+            clean_inputs={},
+            tables=core_tables,
+        )
+    )
+    lake.save_ingest_manifest({})
+
+    snap = create_snapshot(lake, name="dfs_included")
+    snap_paths = {entry.relative_path for entry in snap.files}
+    expected_dfs_paths = {f"silver/dfs/{name}.parquet" for name in SILVER_DFS_TABLE_NAMES} | {
+        "manifest/dfs_silver_state.json",
+        "manifest/dfs_quality_report.json",
+    }
+    assert expected_dfs_paths <= snap_paths
+    assert verify_snapshot(lake, "dfs_included").valid
+    snap_dir = lake.snapshot_dir("dfs_included")
+    for rel_path in expected_dfs_paths:
+        assert (snap_dir / rel_path).is_file()
+    with connect_lake(lake.root_dir, snapshot="dfs_included") as conn:
+        assert run_read_only_query(conn, "SELECT count(*) FROM silver.dfs_contest").rows == ((3,),)
+
+    dfs_state_path = lake.manifest_dir / "dfs_silver_state.json"
+    saved_state_bytes = dfs_state_path.read_bytes()
+    dfs_state_path.unlink()
+    with pytest.raises(ValueError):
+        create_snapshot(lake, name="untracked_dfs")
+    dfs_state_path.write_bytes(saved_state_bytes)
+
+    state = load_dfs_silver_state(lake)
+    assert state is not None
+    save_dfs_silver_state(lake, state.model_copy(update={"code_sha256": "0" * 64}))
+    teams_path = lake.bronze_dir / "stat_api" / "nfl" / "teams.parquet"
+    teams_path.write_bytes(teams_path.read_bytes() + b" ")
+
+    catalog_path = tmp_path / "datasets.yml"
+    catalog_path.write_text(yaml.safe_dump({"default_repo": "example/repo", "datasets": {}}), encoding="utf-8")
+    status = run_cli(lake.root_dir, "status", "--catalog", str(catalog_path))
+    assert status.exit_code == 0
+    dfs_lines = [line for line in status.stdout.splitlines() if "silver/dfs" in line]
+    assert any("bronze/stat_api/nfl/teams.parquet" in line for line in dfs_lines)
+    assert any("--dry-run" in line for line in dfs_lines)

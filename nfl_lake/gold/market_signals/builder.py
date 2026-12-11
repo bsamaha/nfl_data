@@ -16,10 +16,10 @@ from nfl_lake.silver.markets import checks
 
 GOLD_MARKET_SIGNAL_TABLE_NAMES: tuple[str, ...] = ("market_slate_signals",)
 _TABLE_KEYS = {"market_slate_signals": ("game_id", "entity_scope", "entity_key", "prop_stat")}
-_SILVER_MARKETS_INPUT_TABLES = ("market_event.parquet", "market_quote.parquet", "market_orderbook.parquet")
+_SILVER_MARKETS_INPUT_TABLES = ("market_quote.parquet",)
 _MAX_LIQUID_EXCHANGE_SPREAD = 0.08
 _BINARY_PROP_STATS = frozenset(
-    {"anytime_td", "two_plus_tds", "three_plus_tds", "four_plus_tds", "first_td", "team_first_td"}
+    {"anytime_td", "two_plus_tds", "three_plus_tds", "four_plus_tds", "first_td", "last_td", "team_first_td"}
 )
 _QUOTE_SCAN_TEXT = (
     "game_id season week kickoff_utc captured_at_utc is_pre_kickoff game_period source_name market_type prop_stat "
@@ -407,12 +407,20 @@ def market_signals_was_built_by_this_code(state: store.MarketSignalsState) -> bo
     return state.code_sha256 == store.hash_gold_market_signals_code()
 
 
+_INPUT_SOURCES = (("silver/markets", _collect_silver_markets_inputs, lambda s: s.markets_silver_inputs),)
+
+
+def list_changed_market_signals_inputs(lake: store.LakeStore, state: store.MarketSignalsState) -> list[str]:
+    """Return sorted `silver/markets` input paths whose disk SHA-256 differs from `state`."""
+    return checks.list_changed_market_layer_inputs(lake, state, _INPUT_SOURCES)
+
+
 def market_signals_needs_rebuild(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a rebuild reason string if `gold/market_signals/` is missing, damaged, or stale."""
     return checks.market_layer_needs_rebuild(
         lake,
         _LAYER_SPEC,
-        (("silver/markets", _collect_silver_markets_inputs, lambda s: s.markets_silver_inputs),),
+        _INPUT_SOURCES,
         after_recovery=after_recovery,
     )
 
@@ -421,4 +429,4 @@ def verify_market_signals_tables(
     lake: store.LakeStore, *, deep: bool = False, snapshot: bool = False
 ) -> tuple[int, list[str]]:
     """Verify published `gold/market_signals/` files against `manifest/market_signals_state.json`."""
-    return checks.verify_market_layer_tables(lake, _LAYER_SPEC, deep=deep, snapshot=snapshot)
+    return checks.verify_market_layer_tables(lake, _LAYER_SPEC, _INPUT_SOURCES, deep=deep, snapshot=snapshot)

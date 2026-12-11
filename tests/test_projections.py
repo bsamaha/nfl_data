@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import itertools
+import json
 import shutil
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -33,8 +34,17 @@ from nfl_lake.gold.projections.comparison import (
 )
 from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
 from nfl_lake.platform.sql import ExecutionBudget
-from nfl_lake.platform.store import LakeStore, compute_file_sha256, recover_interrupted_projections_publish
+from nfl_lake.platform.store import (
+    CoreTableRecord,
+    DfsSilverState,
+    LakeStore,
+    ProjectionsState,
+    compute_file_sha256,
+    create_snapshot,
+    recover_interrupted_projections_publish,
+)
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
+from nfl_lake.silver.dfs import hash_silver_dfs_code
 
 
 @pytest.fixture(scope="module")
@@ -630,10 +640,10 @@ def test_snapshot_regime_adapts_backup_qb_projections_without_lookahead(league_b
         ),
     )
 
-    summary = build_projection_tables(lake)
-    assert summary.published and summary.report.passed
+    out_dir = tmp_path / "snap_out"
+    run_walk_forward_projection_model(lake.features_dir, out_dir, "run_snap")
 
-    backup_qbs = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet").filter(
+    backup_qbs = pl.read_parquet(out_dir / "player_game_projections.parquet").filter(
         (pl.col("season") == target_season) & is_backup_qb
     )
     weekly_mean = float(
@@ -855,21 +865,129 @@ def test_pregame_roster_inactives_and_activations_respect_main_lock(league_build
     assert summary.published
 
 
-def test_upgraded_publish_gates_are_warn_only_and_flag_bucket_mis_calibration(
+def test_upgraded_publish_gates_are_blocking_and_reject_degraded_quantiles_and_scaling(
     league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path
 ):
     quality = baseline_projections_lake.load_projections_quality_report()
     assert quality is not None
     checks = {c.name: c for c in quality.checks}
-    assert checks["projections_walk_forward_upgraded_gate"].severity == "warn"
-    assert checks["projections_quantile_bucket_coverage_gate"].severity == "warn"
-
-    lake2 = league_build.copy_to(tmp_path / "degraded").lake
+    assert checks["projections_walk_forward_upgraded_gate"].severity == "error"
+    assert checks["projections_quantile_bucket_coverage_gate"].severity == "error"
+    assert checks["projections_walk_forward_latest_season_monitor"].severity == "warn"
 
     base_runner = _copy_baseline_projections_runner(baseline_projections_lake)
 
+    lake2 = league_build.copy_to(tmp_path / "degraded").lake
+    base_pp = pl.read_parquet(baseline_projections_lake.gold_projections_dir / "player_game_projections.parquet")
+    base_pf = pl.read_parquet(lake2.features_dir / "player_game_features.parquet")
+    base_tf = pl.read_parquet(lake2.features_dir / "team_game_features.parquet")
+    played_pf = base_pf.filter(pl.col("is_played") & (pl.col("season") >= PROJECTION_MIN_SEASON)).join(
+        base_pp.select(
+            [
+                "game_id",
+                "gsis_id",
+                pl.col("projected_draftkings_offense_points").alias("_yhat"),
+                *[
+                    pl.col(f"projected_draftkings_offense_points_p{q}").alias(f"_p{q}")
+                    for q in (10, 25, 50, 75, 90, 95)
+                ],
+            ]
+        ),
+        on=["game_id", "gsis_id"],
+    )
+    is_elig_cal = pl.col("on_active_roster") & (pl.col("report_status").fill_null("") != "Out")
+    cal_pf = (
+        played_pf.with_row_index("_ri")
+        .with_columns(
+            pl.when(is_elig_cal)
+            .then(
+                pl.when((pl.col("_ri") % 20) < 2)
+                .then(pl.col("_p10") * 0.5)
+                .when((pl.col("_ri") % 20) < 5)
+                .then((pl.col("_p10") + pl.col("_p25")) * 0.5)
+                .when((pl.col("_ri") % 20) < 10)
+                .then((pl.col("_p25") + pl.col("_p50")) * 0.5)
+                .when((pl.col("_ri") % 20) < 15)
+                .then((pl.col("_p50") + pl.col("_p75")) * 0.5)
+                .when((pl.col("_ri") % 20) < 18)
+                .then((pl.col("_p75") + pl.col("_p90")) * 0.5)
+                .when((pl.col("_ri") % 20) < 19)
+                .then((pl.col("_p90") + pl.col("_p95")) * 0.5)
+                .otherwise(pl.col("_p95") + 8.0)
+            )
+            .otherwise(pl.col("realized_draftkings_offense_points"))
+            .alias("realized_draftkings_offense_points"),
+            pl.lit(None, dtype=pl.Float64).alias("draftkings_offense_points_l8"),
+            pl.lit(0, dtype=base_pf["prior_offense_games_l8"].dtype).alias("prior_offense_games_l8"),
+        )
+        .drop(["_ri", "_yhat", "_p10", "_p25", "_p50", "_p75", "_p90", "_p95"])
+    )
+    played_tf = base_tf.filter(pl.col("is_played") & (pl.col("season") >= PROJECTION_MIN_SEASON))
+    extra_pf = [
+        cal_pf.with_columns(
+            (pl.lit(f"cal{k}_") + pl.col("game_id")).alias("game_id"),
+            pl.lit(2025 - k, dtype=base_pf["season"].dtype).alias("season"),
+            (pl.col("kickoff_utc") - timedelta(days=365 * k)).alias("kickoff_utc"),
+        )
+        for k in (1, 2)
+    ]
+    extra_tf = [
+        played_tf.with_columns(
+            (pl.lit(f"cal{k}_") + pl.col("game_id")).alias("game_id"),
+            pl.lit(2025 - k, dtype=base_tf["season"].dtype).alias("season"),
+            (pl.col("kickoff_utc") - timedelta(days=365 * k)).alias("kickoff_utc"),
+        )
+        for k in (1, 2)
+    ]
+    _edit_features(
+        lake2,
+        edit_team=lambda df: pl.concat([df, *extra_tf]),
+        edit_player=lambda df: pl.concat([df, *extra_pf]),
+    )
+
+    def cal_runner(features_dir: Path, staged_dir: Path, projection_run_id: str, model_id: str) -> dict[str, int]:
+        staged_dir.mkdir(parents=True, exist_ok=True)
+        counts: dict[str, int] = {}
+        for name, feat_name, keys in (
+            ("team_game_projections", "team_game_features", ["game_id", "team"]),
+            ("player_game_projections", "player_game_features", ["game_id", "gsis_id"]),
+        ):
+            feat_df = (
+                pl.read_parquet(features_dir / f"{feat_name}.parquet")
+                .select([*keys, "season", "kickoff_utc"])
+                .with_columns(pl.col("game_id").str.replace(r"^cal[12]_", "").alias("_src_game_id"))
+            )
+            src_keys = ["_src_game_id", *keys[1:]]
+            base_df = (
+                pl.read_parquet(baseline_projections_lake.gold_projections_dir / f"{name}.parquet")
+                .rename({"game_id": "_src_game_id"})
+                .drop(["season", "kickoff_utc"])
+            )
+            frame = (
+                feat_df.join(base_df, on=src_keys, how="inner")
+                .drop("_src_game_id")
+                .with_columns(
+                    pl.lit(projection_run_id).alias("projection_run_id"),
+                    pl.lit(model_id).alias("model_id"),
+                    pl.when(pl.col("game_id").str.starts_with("cal"))
+                    .then(pl.col("kickoff_utc") - timedelta(seconds=1))
+                    .otherwise(pl.col("projection_as_of_utc"))
+                    .alias("projection_as_of_utc"),
+                )
+                .select(
+                    pl.read_parquet_schema(baseline_projections_lake.gold_projections_dir / f"{name}.parquet").names()
+                )
+            )
+            frame.write_parquet(staged_dir / f"{name}.parquet")
+            counts[name] = len(frame)
+        return counts
+
+    assert build_projection_tables(lake2, model_runner=cal_runner).published
+    shutil.rmtree(lake2.gold_projections_dir)
+    (lake2.manifest_dir / "projections_state.json").unlink()
+
     def degrade_runner(features_dir: Path, staged_dir: Path, projection_run_id: str, model_id: str) -> dict[str, int]:
-        counts = base_runner(features_dir, staged_dir, projection_run_id, model_id)
+        counts = cal_runner(features_dir, staged_dir, projection_run_id, model_id)
         staged_pp = staged_dir / "player_game_projections.parquet"
         pl.read_parquet(staged_pp).with_columns(
             pl.when(pl.col("projected_draftkings_offense_points") >= 5.0)
@@ -879,15 +997,74 @@ def test_upgraded_publish_gates_are_warn_only_and_flag_bucket_mis_calibration(
         ).write_parquet(staged_pp)
         return counts
 
-    degraded = build_projection_tables(lake2, model_runner=degrade_runner)
-    assert degraded.published
-    degraded_quality = lake2.load_projections_quality_report()
-    assert degraded_quality is not None
-    warn_checks = {c.name: c for c in degraded_quality.checks if c.severity == "warn"}
-    assert (
-        warn_checks["projections_quantile_bucket_coverage_gate"].failure_count
-        > checks["projections_quantile_bucket_coverage_gate"].failure_count
-    )
+    with pytest.raises(ProjectionsBuildFailed) as exc_info:
+        build_projection_tables(lake2, model_runner=degrade_runner)
+    assert not lake2.projections_dir.exists()
+    assert "projections_quantile_bucket_coverage_gate" in _failed_check_names(exc_info.value)
+
+    for label, scale in (("up_10pct", 1.10), ("down_10pct", 0.90)):
+        scaled_lake = league_build.copy_to(tmp_path / label).lake
+
+        def scaled_runner(
+            features_dir: Path,
+            staged_dir: Path,
+            projection_run_id: str,
+            model_id: str,
+            *,
+            _scale: float = scale,
+        ) -> dict[str, int]:
+            counts = base_runner(features_dir, staged_dir, projection_run_id, model_id)
+            pp_path = staged_dir / "player_game_projections.parquet"
+            tp_path = staged_dir / "team_game_projections.parquet"
+            scaled_pp = pl.read_parquet(pp_path).with_columns(
+                (pl.col("projected_draftkings_offense_points_if_plays") * _scale).alias(
+                    "projected_draftkings_offense_points_if_plays"
+                ),
+                (pl.col("projected_draftkings_offense_points") * _scale).alias("projected_draftkings_offense_points"),
+                *[
+                    (pl.col(f"projected_draftkings_offense_points_p{q}") * _scale).alias(
+                        f"projected_draftkings_offense_points_p{q}"
+                    )
+                    for q in (10, 25, 50, 75, 90, 95)
+                ],
+            )
+            team_sums = scaled_pp.group_by(["game_id", "team"]).agg(
+                pl.col("projected_draftkings_offense_points").sum().alias("sum_pts")
+            )
+            scaled_tp = (
+                pl.read_parquet(tp_path)
+                .join(team_sums, on=["game_id", "team"], how="left")
+                .with_columns(pl.col("sum_pts").fill_null(0.0).alias("projected_team_skill_draftkings_points"))
+                .drop("sum_pts")
+            )
+            scaled_pp.write_parquet(pp_path)
+            scaled_tp.write_parquet(tp_path)
+            return counts
+
+        with pytest.raises(ProjectionsBuildFailed) as scaled_exc:
+            build_projection_tables(scaled_lake, model_runner=scaled_runner)
+        assert not scaled_lake.projections_dir.exists()
+        assert {
+            "projections_team_conservation_summary",
+            "projections_walk_forward_upgraded_gate",
+        } <= _failed_check_names(scaled_exc.value)
+
+    neg_tail_lake = league_build.copy_to(tmp_path / "neg_tail").lake
+
+    def neg_tail_runner(features_dir: Path, staged_dir: Path, projection_run_id: str, model_id: str) -> dict[str, int]:
+        counts = base_runner(features_dir, staged_dir, projection_run_id, model_id)
+        pp_path = staged_dir / "player_game_projections.parquet"
+        pl.read_parquet(pp_path).with_row_index("row_idx").with_columns(
+            pl.when(pl.col("row_idx") == 0)
+            .then(pl.lit(-0.1))
+            .otherwise(pl.col("projected_draftkings_offense_points_p90"))
+            .alias("projected_draftkings_offense_points_p90")
+        ).drop("row_idx").write_parquet(pp_path)
+        return counts
+
+    with pytest.raises(ProjectionsBuildFailed) as neg_exc:
+        build_projection_tables(neg_tail_lake, model_runner=neg_tail_runner)
+    assert "projections_no_nonfinite_floats_and_valid_ranges" in _failed_check_names(neg_exc.value)
 
 
 def test_vendor_head_to_head_comparison_report_and_cli(baseline_projections_lake: LakeStore, tmp_path: Path, run_cli):
@@ -958,6 +1135,18 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
     baseline_projections_lake: LakeStore, tmp_path: Path
 ):
     lake = _copy_lake(baseline_projections_lake, tmp_path)
+    initial_state = lake.load_projections_state()
+    assert initial_state is not None and initial_state.extra_inputs == {}
+    assert not (lake.root_dir / "_cache" / "gold_projections").exists()
+    assert projections_needs_rebuild(lake) is None
+    assert verify_projection_tables(lake) == (2, [])
+
+    proj_state_path = lake.manifest_dir / "projections_state.json"
+    legacy_payload = json.loads(proj_state_path.read_text(encoding="utf-8"))
+    legacy_payload.pop("extra_inputs", None)
+    proj_state_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    loaded_legacy = lake.load_projections_state()
+    assert isinstance(loaded_legacy, ProjectionsState) and loaded_legacy.extra_inputs == {}
     assert projections_needs_rebuild(lake) is None
     assert verify_projection_tables(lake) == (2, [])
 
@@ -999,8 +1188,17 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
     ).write_parquet(roster_path)
 
     assert projections_needs_rebuild(lake) is not None
+    assert verify_projection_tables(lake)[1]
+    with pytest.raises(ValueError):
+        create_snapshot(lake, name="blocked_proj_extra")
     summary2 = build_projection_tables(lake)
     assert summary2.published
+    assert not (lake.root_dir / "_cache" / "gold_projections").exists()
+    assert summary2.changes is not None
+    assert all("projection_run_id" not in change.changed_columns for change in summary2.changes)
+    state2 = lake.load_projections_state()
+    assert state2 is not None
+    assert state2.extra_inputs == {"silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(roster_path)}
     assert projections_needs_rebuild(lake) is None
     assert verify_projection_tables(lake) == (2, [])
 
@@ -1033,15 +1231,92 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
     ).write_parquet(roster_path)
 
     assert projections_needs_rebuild(lake) is not None
+    assert verify_projection_tables(lake)[1]
     summary3 = build_projection_tables(lake)
     assert summary3.published
     assert projections_needs_rebuild(lake) is None
     assert verify_projection_tables(lake) == (2, [])
+    state3 = lake.load_projections_state()
+    assert state3 is not None
+    assert state3.extra_inputs == {"silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(roster_path)}
     pp3 = pl.read_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
     row_second = pp3.filter(
         (pl.col("game_id") == second_target["game_id"]) & (pl.col("gsis_id") == second_target["gsis_id"])
     ).row(0, named=True)
     assert row_second["projected_draftkings_offense_points"] == 0.0
+
+    roster_path.unlink()
+    assert projections_needs_rebuild(lake) is not None
+    assert verify_projection_tables(lake)[1]
+
+
+def test_create_snapshot_blocks_when_dfs_pregame_roster_added_with_valid_dfs_state(
+    baseline_projections_lake: LakeStore, tmp_path: Path
+):
+    lake = _copy_lake(baseline_projections_lake, tmp_path)
+    initial_state = lake.load_projections_state()
+    assert initial_state is not None and initial_state.extra_inputs == {}
+
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    max_season = int(pf["season"].max())
+    max_week = int(pf.filter(pl.col("season") == max_season)["week"].max())
+    target = (
+        pf.filter(
+            (pl.col("season") == max_season)
+            & (pl.col("week") == max_week)
+            & pl.col("on_active_roster")
+            & (pl.col("report_status").fill_null("") != "Out")
+        )
+        .sort(["game_id", "gsis_id"])
+        .row(0, named=True)
+    )
+
+    roster_path = lake.silver_dfs_dir / "dfs_pregame_roster.parquet"
+    roster_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        [
+            {
+                "game_id": target["game_id"],
+                "gsis_id": target["gsis_id"],
+                "active_status": "Inactive",
+                "is_starter": False,
+                "kickoff_utc": target["kickoff_utc"],
+                "known_at_main_lock": True,
+            }
+        ],
+        schema={
+            "game_id": pl.String,
+            "gsis_id": pl.String,
+            "active_status": pl.String,
+            "is_starter": pl.Boolean,
+            "kickoff_utc": pl.Datetime("us", "UTC"),
+            "known_at_main_lock": pl.Boolean,
+        },
+    ).write_parquet(roster_path)
+    lake.save_dfs_silver_state(
+        DfsSilverState(
+            run_id="dfs_valid_1",
+            built_at="2026-12-03T12:00:00Z",
+            bronze_stat_api_inputs={},
+            silver_nfl_inputs={},
+            tables={
+                "dfs_pregame_roster": CoreTableRecord(
+                    rows=1,
+                    files={"silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(roster_path)},
+                )
+            },
+            code_sha256=hash_silver_dfs_code(),
+        )
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        create_snapshot(lake, name="blocked_valid_dfs_state")
+    assert "dfs_pregame_roster.parquet" in str(exc_info.value)
+
+    summary = build_projection_tables(lake)
+    assert summary.published
+    snap = create_snapshot(lake, name="unblocked_valid_dfs_state")
+    assert snap.snapshot_id == "unblocked_valid_dfs_state"
 
 
 def test_nonfinite_float_in_team_or_player_projections_fails_check(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import urllib.parse
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +22,13 @@ from nfl_lake.bronze.streams.runner import (
     run_capture,
     run_compact,
 )
+from nfl_lake.bronze.streams.sources.base import BackfillTracker, CapturedEndpointResult, StreamRunContext
 from nfl_lake.bronze.streams.sources.polymarket import (
     compute_books_batch_request_key,
     parse_clob_token_ids,
 )
 from nfl_lake.bronze.streams.spool import StreamSpool
+from nfl_lake.bronze.streams.transport import HttpTransport
 from nfl_lake.platform.query import connect_lake, run_read_only_query
 from nfl_lake.platform.store import LakeStore
 
@@ -156,6 +158,8 @@ class InMemoryMarketRouter:
         ]
         self.polymarket_books_etag: str | None = None
         self.polymarket_fail_on_if_none_match_post: bool = True
+        self.polymarket_prices_history_payload: object = {"data": [{"t": 1796386800, "p": 0.53}]}
+        self.polymarket_prices_history_statuses: list[int] = []
         self.enable_conditional_304: bool = False
         self.kalshi_status_by_path: dict[str, int] = {}
         self.polymarket_status_by_path: dict[str, int] = {}
@@ -234,8 +238,12 @@ class InMemoryMarketRouter:
             ]
             book_headers = {"ETag": self.polymarket_books_etag} if self.polymarket_books_etag else None
             return json_response(books, headers=book_headers)
-        if rec.host == "clob.polymarket.com" and rec.path == "/prices-history":
-            return json_response({"history": [{"t": 1796386800, "p": 0.53}]}, headers=headers)
+        if rec.host == "data-api.polymarket.com" and rec.path == "/v2/prices-history":
+            if self.polymarket_prices_history_statuses:
+                code = self.polymarket_prices_history_statuses.pop(0)
+                if code != 200:
+                    raise make_http_error(rec.url, code, b"prices history error")
+            return json_response(self.polymarket_prices_history_payload, headers=headers)
         if rec.host == "data-api.polymarket.com" and rec.path == "/v2/trades":
             return json_response({"data": [{"id": "poly_evt_1", "volume": 1000}]}, headers=headers)
         raise make_http_error(rec.url, 404, b"unknown polymarket path")
@@ -430,7 +438,11 @@ def test_polymarket_filtering_token_parsing_chunked_books_post_and_backfill(lake
     assert len([r for r in router.requests if r.path == "/books"]) == 6
     assert compute_books_batch_request_key(["b", "a"]) == compute_books_batch_request_key(["a", "b"])
 
-    watchlist_path = write_watchlist(tmp_path, "watchlist_poly.yml", polymarket={"pinned_event_ids": ["poly_pinned_1"]})
+    watchlist_path = write_watchlist(
+        tmp_path,
+        "watchlist_poly.yml",
+        polymarket={"pinned_event_ids": ["poly_pinned_1"], "enable_prices_history_backfill": True},
+    )
     clock.advance(60.0)
     bf_summary = backfill(lake, router, clock, sources=["polymarket"], watchlist_path=watchlist_path)
     assert not bf_summary.has_errors
@@ -440,10 +452,13 @@ def test_polymarket_filtering_token_parsing_chunked_books_post_and_backfill(lake
     closed_gamma_reqs = [
         r for r in router.requests if r.host == "gamma-api.polymarket.com" and r.query.get("closed") == ["true"]
     ]
-    prices_reqs = [r for r in router.requests if r.path == "/prices-history"]
+    prices_reqs = [r for r in router.requests if r.host == "data-api.polymarket.com" and r.path == "/v2/prices-history"]
     data_api_reqs = [r for r in router.requests if r.host == "data-api.polymarket.com" and r.path == "/v2/trades"]
     assert len(closed_gamma_reqs) == 1
     assert len(prices_reqs) >= 1
+    assert "token_id" in prices_reqs[0].query
+    assert "startTs" in prices_reqs[0].query and "endTs" in prices_reqs[0].query
+    assert "interval" not in prices_reqs[0].query and "market" not in prices_reqs[0].query
     assert len(data_api_reqs) == 1
     assert data_api_reqs[0].query.get("event_id") == ["poly_pinned_1"]
 
@@ -784,3 +799,173 @@ def test_kalshi_snapshot_series_scoping_and_volume_ranked_depth_and_polymarket_y
     assert len(pm_books_reqs) == 1
     sent_tokens = [item["token_id"] for item in json.loads((pm_books_reqs[0].body or b"[]").decode("utf-8"))]
     assert sent_tokens == ["tok_yes_liq"]
+
+
+def test_polymarket_prices_history_gating_short_circuit_and_closed_token_pruning(
+    lake: LakeStore, tmp_path: Path
+) -> None:
+    clock = FakeClock(datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC))
+
+    gated_router = InMemoryMarketRouter()
+    gated_summary = backfill(lake, gated_router, clock, sources=["polymarket"])
+    assert not gated_summary.has_errors
+    assert gated_summary.outcomes[0].backfill_status == "ok"
+    assert [r for r in gated_router.requests if r.path == "/v2/prices-history"] == []
+    assert any(r.host == "data-api.polymarket.com" and r.path == "/v2/trades" for r in gated_router.requests)
+
+    sc_lake = LakeStore(tmp_path / "sc_lake")
+    sc_router = InMemoryMarketRouter()
+    sc_router.polymarket_open_events = []
+    sc_router.polymarket_closed_events = [
+        {
+            "id": "closed_evt",
+            "active": False,
+            "closed": True,
+            "markets": [
+                {
+                    "conditionId": f"cond_{idx}",
+                    "active": False,
+                    "closed": True,
+                    "enableOrderBook": True,
+                    "clobTokenIds": [f"tok_{idx:02d}"],
+                }
+                for idx in range(7)
+            ],
+        }
+    ]
+    sc_router.polymarket_prices_history_statuses = [410, 410, 200, 410, 410, 410, 200]
+    sc_watchlist = write_watchlist(tmp_path, "wl_sc.yml", polymarket={"enable_prices_history_backfill": True})
+    sc_summary = backfill(sc_lake, sc_router, clock, sources=["polymarket"], watchlist_path=sc_watchlist)
+    sc_outcome = sc_summary.outcomes[0]
+    assert sc_outcome.backfill_status == "partial"
+    assert sc_outcome.error_count == 5
+    sc_price_reqs = [r for r in sc_router.requests if r.path == "/v2/prices-history"]
+    assert [r.query["token_id"][0] for r in sc_price_reqs] == [f"tok_{i:02d}" for i in range(6)]
+    assert any(r.path == "/v2/trades" for r in sc_router.requests)
+    assert sc_outcome.detail is not None
+    detail_parts = sc_outcome.detail.split("; ")
+    assert detail_parts[0] == "HTTP 410 for polymarket.prices_history (x5)"
+    assert "prices_history_short_circuit:http_gone" in detail_parts
+
+    prune_lake = LakeStore(tmp_path / "prune_lake")
+    prune_spool = StreamSpool(prune_lake)
+    prev_end_ts = int((clock.utc - timedelta(hours=2)).timestamp())
+    closed_past = (clock.utc - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    closed_recent = (clock.utc - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for tok in ("tok_pruned", "tok_pinned", "tok_recent"):
+        prune_spool.upsert_endpoint_state(
+            source_name="polymarket",
+            endpoint_name="prices_history",
+            request_key=f"prices_history:{tok}",
+            last_payload_sha256="sha",
+            etag=None,
+            last_modified=None,
+            last_schema_fingerprint=None,
+            last_schema_json=None,
+            last_captured_at_utc=clock.utc - timedelta(hours=2),
+            last_cursor=str(prev_end_ts),
+        )
+
+    prune_router = InMemoryMarketRouter()
+    prune_router.polymarket_open_events = []
+    prune_router.polymarket_closed_events = [
+        {
+            "id": "closed_prune_evt",
+            "active": False,
+            "closed": True,
+            "markets": [
+                {
+                    "conditionId": "c_pruned",
+                    "active": False,
+                    "closed": True,
+                    "closedTime": closed_past,
+                    "enableOrderBook": True,
+                    "clobTokenIds": ["tok_pruned"],
+                },
+                {
+                    "conditionId": "c_pinned",
+                    "active": False,
+                    "closed": True,
+                    "closedTime": closed_past,
+                    "enableOrderBook": True,
+                    "clobTokenIds": ["tok_pinned"],
+                },
+                {
+                    "conditionId": "c_recent",
+                    "active": False,
+                    "closed": True,
+                    "closedTime": closed_recent,
+                    "enableOrderBook": True,
+                    "clobTokenIds": ["tok_recent"],
+                },
+            ],
+        }
+    ]
+    prune_watchlist = write_watchlist(
+        tmp_path,
+        "wl_prune.yml",
+        polymarket={"enable_prices_history_backfill": True, "pinned_token_ids": ["tok_pinned"]},
+    )
+    prune_summary = backfill(prune_lake, prune_router, clock, sources=["polymarket"], watchlist_path=prune_watchlist)
+    assert not prune_summary.has_errors
+    requested_tokens = {r.query["token_id"][0] for r in prune_router.requests if r.path == "/v2/prices-history"}
+    assert requested_tokens == {"tok_pinned", "tok_recent"}
+
+
+def test_backfill_tracker_deduplicates_and_caps_detail_notes(lake: LakeStore) -> None:
+    clock = FakeClock()
+    streams = load_streams_catalog()
+    spool = StreamSpool(lake)
+    ctx = StreamRunContext(
+        lake=lake,
+        streams_catalog=streams,
+        watchlist=load_watchlist_catalog(),
+        spool=spool,
+        transport=HttpTransport(streams, state_store=spool),
+        utc_clock=clock.utc_now,
+        cycle_id="cyc_tracker_dedupe",
+    )
+    tracker = BackfillTracker(ctx, "polymarket", clock.utc, clock.utc)
+    for idx in range(500):
+        tracker.record_step(
+            "prices_history",
+            f"tok_{idx}",
+            clock.utc - timedelta(days=1),
+            CapturedEndpointResult(
+                source_name="polymarket",
+                endpoint_name="prices_history",
+                job_name="backfill",
+                request_url="https://data-api.polymarket.com/v2/prices-history",
+                request_key=f"prices_history:tok_{idx}",
+                http_status=410,
+                error_kind="http_gone",
+                error_message="HTTP 410 for polymarket.prices_history",
+            ),
+            "1",
+        )
+    for idx in range(25):
+        tracker.record_step(
+            "prices_history",
+            f"tok_other_{idx}",
+            clock.utc - timedelta(days=1),
+            CapturedEndpointResult(
+                source_name="polymarket",
+                endpoint_name="prices_history",
+                job_name="backfill",
+                request_url="https://data-api.polymarket.com/v2/prices-history",
+                request_key=f"prices_history:tok_other_{idx}",
+                http_status=400,
+                error_kind="http_client_error",
+                error_message=f"err_{idx}",
+            ),
+            "1",
+        )
+
+    final_result = tracker.finalize()
+    assert final_result.error_count == 525
+    assert final_result.detail is not None
+    parts = final_result.detail.split("; ")
+    assert parts[0] == "HTTP 410 for polymarket.prices_history (x500)"
+    assert parts[-1] == "+6 more"
+    assert len(parts) == 21
+    assert len(final_result.detail) < 400

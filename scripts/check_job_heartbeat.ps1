@@ -3,6 +3,7 @@ param(
     [string]$RepoRoot = "",
     [string]$LakeRoot = "",
     [int]$CaptureMaxAgeMinutes = 30,
+    [int]$CompactMaxAgeMinutes = 90,
     [int]$DailySyncMaxAgeHours = 26,
     [switch]$ActiveGameWindow,
     [switch]$InactiveGameWindow,
@@ -10,6 +11,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 . (Join-Path $PSScriptRoot "_job_common.ps1")
 
 if ($ActiveGameWindow -and $InactiveGameWindow) {
@@ -62,29 +64,92 @@ print('ACTIVE' if (kickoff is not None and kickoff <= now_utc + timedelta(minute
     }
 }
 
-function Get-JobFreshnessAlert {
+function Get-MonitoredJobStatus {
     param(
         [AllowEmptyCollection()][System.Collections.IDictionary]$StatusMap,
         [Parameter(Mandatory = $true)][DateTime]$NowUtc,
         [Parameter(Mandatory = $true)][string]$JobName,
         [Parameter(Mandatory = $true)][int]$MaxAge,
         [Parameter(Mandatory = $true)][ValidateSet("h", "m")][string]$Unit,
+        [bool]$RequirePresenceAndFreshness = $true,
         [string]$Context = ""
     )
     $ctx = if ($Context) { " $Context" } else { "" }
     if ($null -eq $StatusMap -or -not $StatusMap.Contains($JobName)) {
-        return "$JobName has no recorded run$ctx (threshold: ${MaxAge}${Unit})."
+        if ($RequirePresenceAndFreshness) {
+            return [pscustomobject]@{
+                JobName    = $JobName
+                State      = "missing"
+                Alert      = "$JobName has no recorded run$ctx (threshold: ${MaxAge}${Unit})."
+                StatusLine = "STATUS: $JobName state=missing threshold=${MaxAge}${Unit}$ctx"
+            }
+        }
+        return [pscustomobject]@{
+            JobName    = $JobName
+            State      = "off_window_idle"
+            Alert      = $null
+            StatusLine = "STATUS: $JobName state=off_window_idle threshold=${MaxAge}${Unit}_in_game_window"
+        }
     }
+
     $entry = $StatusMap[$JobName]
+    $props = $entry.PSObject.Properties
+    $hasSucceeded = ($null -ne $props['succeeded'])
+    $succeededOk = if ($hasSucceeded) { [bool]$entry.succeeded } else { $true }
+    $hasExitCode = ($null -ne $props['exit_code'] -and $null -ne $entry.exit_code)
+    $exitCodeVal = if ($hasExitCode) { [int]$entry.exit_code } else { $null }
+    $exitCodeOk = if ($hasExitCode) { $exitCodeVal -eq 0 } else { $true }
+    $failedRun = (-not $succeededOk) -or (-not $exitCodeOk)
+
     $lastSuccess = Get-LastSuccessUtc -Entry $entry
-    if ($null -eq $lastSuccess) {
-        return "$JobName has no recorded successful run$ctx (last exit_code=$($entry.exit_code))."
+    $lastSuccessText = if ($null -ne $lastSuccess) { $lastSuccess.ToString("yyyy-MM-ddTHH:mm:ssZ") } else { "none" }
+    $age = if ($null -ne $lastSuccess) {
+        if ($Unit -eq "h") { ($NowUtc - $lastSuccess).TotalHours } else { ($NowUtc - $lastSuccess).TotalMinutes }
+    } else {
+        $null
     }
-    $age = if ($Unit -eq "h") { ($NowUtc - $lastSuccess).TotalHours } else { ($NowUtc - $lastSuccess).TotalMinutes }
-    if ($age -gt $MaxAge) {
-        return ("{0} last succeeded {1:F1}{2} ago at {3}{4} (exceeds {5}{2} threshold)." -f $JobName, $age, $Unit, $lastSuccess.ToString("yyyy-MM-ddTHH:mm:ssZ"), $ctx, $MaxAge)
+    $ageText = if ($null -ne $age) { "{0:F1}{1}" -f $age, $Unit } else { "unknown" }
+    $finishedText = if ($null -ne $props['finished_at_utc'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.finished_at_utc)) {
+        [string]$entry.finished_at_utc
+    } else {
+        "unknown"
     }
-    return $null
+    $exitDisplay = if ($null -ne $exitCodeVal) { "$exitCodeVal" } else { "unknown" }
+    $succeededDisplay = if ($hasSucceeded) { "$succeededOk".ToLowerInvariant() } else { "unset" }
+
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($failedRun) {
+        $reasons.Add("latest run failed (succeeded=$succeededDisplay, exit_code=$exitDisplay, finished_at=$finishedText, last_success=$lastSuccessText)")
+    }
+    if ($RequirePresenceAndFreshness) {
+        if ($null -eq $lastSuccess) {
+            if (-not $failedRun) {
+                $reasons.Add("has no recorded successful run$ctx (exit_code=$exitDisplay)")
+            } else {
+                $reasons.Add("has no prior successful run$ctx")
+            }
+        } elseif ($age -gt $MaxAge) {
+            $reasons.Add(("last succeeded {0} ago at {1}{2} (exceeds {3}{4} threshold)" -f $ageText, $lastSuccessText, $ctx, $MaxAge, $Unit))
+        }
+    }
+
+    if ($reasons.Count -gt 0) {
+        $state = if ($failedRun) { "failed" } else { "stale" }
+        return [pscustomobject]@{
+            JobName    = $JobName
+            State      = $state
+            Alert      = "$JobName $($reasons -join '; ')."
+            StatusLine = "STATUS: $JobName state=$state exit_code=$exitDisplay succeeded=$succeededDisplay last_success=$lastSuccessText age=$ageText threshold=${MaxAge}${Unit}$ctx"
+        }
+    }
+
+    $state = if ($RequirePresenceAndFreshness) { "healthy" } else { "off_window_ok" }
+    return [pscustomobject]@{
+        JobName    = $JobName
+        State      = $state
+        Alert      = $null
+        StatusLine = "STATUS: $JobName state=$state exit_code=$exitDisplay succeeded=$succeededDisplay last_success=$lastSuccessText age=$ageText threshold=${MaxAge}${Unit}$ctx"
+    }
 }
 
 $ResolvedRepoRoot = Resolve-RepoRoot -RepoRoot $RepoRoot -ScriptRoot $PSScriptRoot
@@ -116,11 +181,14 @@ if (-not (Test-Path -LiteralPath $StatusFilePath)) {
     }
 }
 
-$dailyAlert = Get-JobFreshnessAlert -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_DailyBackfillAndSync" -MaxAge $DailySyncMaxAgeHours -Unit "h"
-if ($null -ne $dailyAlert) { $alerts.Add($dailyAlert) }
-if ($InGameWindow) {
-    $capAlert = Get-JobFreshnessAlert -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_BronzeCapture" -MaxAge $CaptureMaxAgeMinutes -Unit "m" -Context "during active NFL game window"
-    if ($null -ne $capAlert) { $alerts.Add($capAlert) }
+$monitoredJobs = @(
+    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_BronzeCapture" -MaxAge $CaptureMaxAgeMinutes -Unit "m" -RequirePresenceAndFreshness $InGameWindow -Context "during active NFL game window"),
+    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_BronzeCompact" -MaxAge $CompactMaxAgeMinutes -Unit "m"),
+    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_DailyBackfillAndSync" -MaxAge $DailySyncMaxAgeHours -Unit "h")
+)
+foreach ($jobStatus in $monitoredJobs) {
+    Write-Output $jobStatus.StatusLine
+    if ($null -ne $jobStatus.Alert) { $alerts.Add($jobStatus.Alert) }
 }
 
 if ($alerts.Count -gt 0) {

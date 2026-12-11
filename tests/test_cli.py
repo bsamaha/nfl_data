@@ -751,6 +751,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
 
     now = datetime.now(UTC)
     fresh_capture = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh_compact = (now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
     fresh_daily = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     stale_capture = (now - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
     stale_daily = (now - timedelta(hours=28)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -759,6 +760,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         json.dumps(
             {
                 "NFLData_BronzeCapture": {"finished_at_utc": fresh_capture, "exit_code": 0},
+                "NFLData_BronzeCompact": {"finished_at_utc": fresh_compact, "exit_code": 0},
                 "NFLData_DailyBackfillAndSync": {"finished_at_utc": fresh_daily, "exit_code": 0},
             }
         ),
@@ -791,6 +793,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         json.dumps(
             {
                 "NFLData_BronzeCapture": {"finished_at_utc": stale_capture, "exit_code": 0},
+                "NFLData_BronzeCompact": {"finished_at_utc": fresh_compact, "exit_code": 0},
                 "NFLData_DailyBackfillAndSync": {"finished_at_utc": fresh_daily, "exit_code": 0},
             }
         ),
@@ -847,6 +850,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
         json.dumps(
             {
                 "NFLData_BronzeCapture": {"finished_at_utc": fresh_capture, "exit_code": 0},
+                "NFLData_BronzeCompact": {"finished_at_utc": fresh_compact, "exit_code": 0},
                 "NFLData_DailyBackfillAndSync": {"finished_at_utc": stale_daily, "exit_code": 0},
             }
         ),

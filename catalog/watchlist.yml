@@ -55,6 +55,7 @@ polymarket:
   depth_lookahead_days: 8
   pinned_event_ids: []
   pinned_token_ids: []
+  enable_prices_history_backfill: false
   prices_history_interval: "1h"
   prices_history_fidelity: 60
   backfill_lookback_days: 7

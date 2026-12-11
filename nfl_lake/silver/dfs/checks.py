@@ -213,7 +213,7 @@ def run_silver_dfs_checks(
 ) -> CheckReport:
     """Run all SQL, lineup-file, and bronze-reconciliation checks for `silver_dfs.*`."""
     outcomes = list(run_checks(connection, build_silver_dfs_checks()).outcomes)
-    if lake is not None:
+    if lake is not None and include_bronze_reconciliation:
         rows = connection.execute(
             "SELECT contest_id, lineup_file_relative_path FROM silver_dfs.dfs_contest WHERE has_lineups = true"
         ).fetchall()
@@ -228,28 +228,27 @@ def run_silver_dfs_checks(
                 missing[:5],
             )
         )
-        if include_bronze_reconciliation:
-            stat_dir = bronze_stat_api_dir(lake)
-            mismatches = (
-                [
-                    (m, s, b)
-                    for m, tbl, expr, src in _BRONZE_RECON_SPECS
-                    if (s := _scalar_int(connection, f"SELECT {expr} FROM silver_dfs.{tbl}"))
-                    != (b := _bronze_count(connection, stat_dir, src, expr))
-                ]
-                if stat_dir.is_dir()
-                else []
+        stat_dir = bronze_stat_api_dir(lake)
+        mismatches = (
+            [
+                (m, s, b)
+                for m, tbl, expr, src in _BRONZE_RECON_SPECS
+                if (s := _scalar_int(connection, f"SELECT {expr} FROM silver_dfs.{tbl}"))
+                != (b := _bronze_count(connection, stat_dir, src, expr))
+            ]
+            if stat_dir.is_dir()
+            else []
+        )
+        outcomes.append(
+            CheckOutcome(
+                "dfs_bronze_row_reconciliation",
+                "error",
+                "Reconcile silver/dfs table and distinct counts against bronze/stat_api files.",
+                len(mismatches),
+                ["metric", "silver_count", "bronze_count"],
+                mismatches[:5],
             )
-            outcomes.append(
-                CheckOutcome(
-                    "dfs_bronze_row_reconciliation",
-                    "error",
-                    "Reconcile silver/dfs table and distinct counts against bronze/stat_api files.",
-                    len(mismatches),
-                    ["metric", "silver_count", "bronze_count"],
-                    mismatches[:5],
-                )
-            )
+        )
     summary_df = compute_2026_room_fee_rake_summary(connection)
     outcomes.append(
         CheckOutcome(
