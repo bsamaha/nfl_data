@@ -1,16 +1,20 @@
 """What an update run guarantees, checked against a fake upstream folder."""
 
+import contextlib
 import dataclasses
 import hashlib
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import polars as pl
 import pytest
+import yaml
 from conftest import (
     GAMES_DATASET_SPEC,
     GAMES_FILE_ID,
@@ -26,7 +30,15 @@ from polars.testing import assert_frame_equal
 from nfl_lake.bronze.batch.contract import CLEAN_BUILD_VERSION
 from nfl_lake.bronze.batch.ingest import UpdateFailed, run_update, verify_lake
 from nfl_lake.bronze.batch.source import FetchResult, LocalFolderSource, ReleaseRoutedSource, SourceError
-from nfl_lake.platform.store import LakeLocked, LakeStore, recover_interrupted_core_publish
+from nfl_lake.platform.store import (
+    LakeLocked,
+    LakeStore,
+    compute_file_sha256,
+    hash_files_sha256,
+    recover_interrupted_core_publish,
+    sha256_cache_path,
+    use_sha256_cache,
+)
 
 
 def read_clean_frame(lake, dataset_name="stats", filename=STATS_FILENAME) -> pl.DataFrame:
@@ -901,3 +913,82 @@ def test_source_error_after_recovery_still_persists_notes_in_runs_jsonl(tmp_path
     assert run_record["status"] == "failed"
     assert len(run_record["notes"]) == 1
     assert any(str(stale_pid) in note for note in run_record["notes"])
+
+
+def test_sha256_cache_hits_invalidation_bypass_and_windows_cleanup():
+    with tempfile.TemporaryDirectory() as temp_dir:
+        temp_lake = LakeStore(Path(temp_dir) / "lake")
+        target = temp_lake.silver_nfl_dir / "sample.parquet"
+        other = temp_lake.silver_nfl_dir / "other.parquet"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        original_bytes = b"PAR1-original-payload-bytes"
+        corrupted_bytes = b"PAR1-tampered-payload-bytes"
+        assert len(original_bytes) == len(corrupted_bytes)
+        target.write_bytes(original_bytes)
+        other.write_bytes(b"other-content")
+
+        orig_sha = hashlib.sha256(original_bytes).hexdigest()
+        corrupt_sha = hashlib.sha256(corrupted_bytes).hexdigest()
+        assert orig_sha != corrupt_sha
+
+        assert compute_file_sha256(target, lake_root=temp_lake.root_dir) == orig_sha
+        db_path = sha256_cache_path(temp_lake.root_dir)
+        assert db_path.is_file()
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+            rows = conn.execute("SELECT rel_path, sha256 FROM sha256_cache").fetchall()
+        assert rows == [("silver/nfl/sample.parquet", orig_sha)]
+
+        st = target.stat()
+        target.write_bytes(corrupted_bytes)
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+        assert compute_file_sha256(target, lake_root=temp_lake.root_dir) == orig_sha
+        batch_cached = hash_files_sha256([target, other], lake_root=temp_lake.root_dir)
+        assert batch_cached[target] == orig_sha
+        assert batch_cached[other] == hashlib.sha256(b"other-content").hexdigest()
+
+        assert compute_file_sha256(target, lake_root=temp_lake.root_dir, bypass_cache=True) == corrupt_sha
+        batch_bypassed = hash_files_sha256([target, other], lake_root=temp_lake.root_dir, bypass_cache=True)
+        assert batch_bypassed[target] == corrupt_sha
+
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+        assert compute_file_sha256(target, lake_root=temp_lake.root_dir) == corrupt_sha
+
+        expanded_bytes = corrupted_bytes + b"-extra"
+        target.write_bytes(expanded_bytes)
+        assert compute_file_sha256(target, lake_root=temp_lake.root_dir) == hashlib.sha256(expanded_bytes).hexdigest()
+
+        with use_sha256_cache(temp_lake.root_dir):
+            assert compute_file_sha256(target) == hashlib.sha256(expanded_bytes).hexdigest()
+
+
+def test_cli_verify_deep_bypasses_sha256_cache_on_silent_raw_corruption(upstream, tmp_path, run_cli):
+    lake = LakeStore(tmp_path / "lake")
+    stats_spec = {**STATS_DATASET_SPEC, "raw_history": "all"}
+    catalog = make_catalog(stats=stats_spec)
+    catalog_path = tmp_path / "datasets.yml"
+    catalog_path.write_text(
+        yaml.safe_dump({"default_repo": "example/repo", "datasets": {"stats": stats_spec}}),
+        encoding="utf-8",
+    )
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame(8))
+    run_update(catalog, upstream.source, lake)
+
+    assert run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path)).exit_code == 0
+    assert run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path), "--deep").exit_code == 0
+
+    (raw_path,) = stored_raw_paths(lake)
+    orig_raw = raw_path.read_bytes()
+    orig_sha = compute_file_sha256(raw_path, lake_root=lake.root_dir)
+    st = raw_path.stat()
+    mutated_raw = orig_raw[:-1] + bytes([orig_raw[-1] ^ 0xFF])
+    raw_path.write_bytes(mutated_raw)
+    os.utime(raw_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    assert compute_file_sha256(raw_path, lake_root=lake.root_dir) == orig_sha
+    assert run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path)).exit_code == 0
+    assert run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path), "--deep").exit_code == 1
+
+    raw_path.write_bytes(orig_raw)
+    os.utime(raw_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path), "--deep").exit_code == 0

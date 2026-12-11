@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 from compression import zstd
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import polars as pl
@@ -43,15 +45,50 @@ def _read_csv_bytes(raw: bytes, columns: list[str] | list[int] | None = None) ->
     return df.filter(~pl.all_horizontal(pl.all().is_null())) if has_blank else df
 
 
+def _count_csv_stream(stream: BinaryIO) -> int | None:
+    total = 0
+    saw_nonempty = False
+    tail = b""
+    while chunk := stream.read(262_144):
+        if tail:
+            chunk = tail + chunk
+        parts = chunk.split(b"\n")
+        tail = parts.pop()
+        for line in parts:
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            if not line or line.isspace() or b"\r" in line or (line.count(34) & 1):
+                return None
+            saw_nonempty = True
+            total += 1
+    if tail:
+        if tail.endswith(b"\r"):
+            tail = tail[:-1]
+        if not tail or tail.isspace() or b"\r" in tail or (tail.count(34) & 1):
+            return None
+        saw_nonempty = True
+        total += 1
+    return max(total - 1, 0) if saw_nonempty else 0
+
+
 def count_lineup_csv_bytes(raw_zst: bytes) -> int:
     """Return the exact number of entry rows in compressed `.csv.zst` bytes."""
+    with zstd.open(io.BytesIO(raw_zst), "rb") as stream:
+        counted = _count_csv_stream(stream)
+    if counted is not None:
+        return counted
     raw = zstd.decompress(raw_zst)
-    return 0 if not raw or not raw.strip() else _read_csv_bytes(raw, [0]).height
+    return 0 if not raw or raw.isspace() else _read_csv_bytes(raw, [0]).height
 
 
 def count_lineup_csv_entries(file_path: Path) -> int:
     """Return the exact number of entry rows in a `.csv.zst` lineup file."""
-    return count_lineup_csv_bytes(file_path.read_bytes())
+    with zstd.open(file_path, "rb") as stream:
+        counted = _count_csv_stream(stream)
+    if counted is not None:
+        return counted
+    raw = zstd.decompress(file_path.read_bytes())
+    return 0 if not raw or raw.isspace() else _read_csv_bytes(raw, [0]).height
 
 
 @lru_cache(maxsize=16)
