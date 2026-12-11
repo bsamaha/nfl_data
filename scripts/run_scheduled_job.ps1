@@ -157,8 +157,10 @@ function Invoke-ProcessStreaming {
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
         $proc.WaitForExit()
-        Write-StreamToLogAndConsole -Text $outTask.GetAwaiter().GetResult() -LogWriter $LogWriter -ConsoleWriter ([Console]::Out)
-        Write-StreamToLogAndConsole -Text $errTask.GetAwaiter().GetResult() -LogWriter $LogWriter -ConsoleWriter ([Console]::Error)
+        $outText = $outTask.GetAwaiter().GetResult()
+        $errText = Remove-ClixmlNoise -Text ($errTask.GetAwaiter().GetResult())
+        Write-StreamToLogAndConsole -Text $outText -LogWriter $LogWriter -ConsoleWriter ([Console]::Out)
+        Write-StreamToLogAndConsole -Text $errText -LogWriter $LogWriter -ConsoleWriter ([Console]::Error)
         return [int]$proc.ExitCode
     } finally {
         $proc.Dispose()
@@ -204,7 +206,12 @@ try {
             $execFile = $Command
             $execArgs = (@($Arguments | ForEach-Object { Format-WindowsArgument -Arg $_ }) -join " ")
         } else {
-            $encoded = if (-not [string]::IsNullOrWhiteSpace($EncodedScript)) { $EncodedScript } else { ConvertTo-EncodedPowerShell -ScriptText $InlineScript }
+            $childScript = if (-not [string]::IsNullOrWhiteSpace($EncodedScript)) {
+                ConvertFrom-EncodedPowerShell -EncodedScript $EncodedScript
+            } else {
+                $InlineScript
+            }
+            $encoded = ConvertTo-EncodedPowerShell -ScriptText (Add-SilentProgressPreference -ScriptText $childScript)
             $execFile = "powershell.exe"
             $execArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $encoded"
         }
