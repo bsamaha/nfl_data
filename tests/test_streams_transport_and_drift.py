@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import timedelta
 from email.utils import format_datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -37,6 +38,7 @@ from nfl_lake.bronze.streams.drift import (
 )
 from nfl_lake.bronze.streams.sources.base import is_cooldown_error
 from nfl_lake.bronze.streams.transport import (
+    HttpResponseRecord,
     HttpTransport,
     InMemoryTransportStateStore,
     TransportError,
@@ -700,3 +702,115 @@ def test_circuit_breaker_half_open_canary_failure_advances_open_until_in_spool(t
     assert reopened.state == "open"
     assert reopened.open_until_utc is not None
     assert reopened.open_until_utc > first_breaker.open_until_utc
+
+
+def test_http_response_record_parse_json_caches_parsed_payload_including_falsy_values() -> None:
+    catalog = make_test_streams_catalog()
+    clock = FakeClock()
+
+    cases: list[tuple[bytes, Any, bool]] = [
+        (b'{"nested":[1,2]}', {"nested": [1, 2]}, True),
+        (b"null", None, False),
+        (b"false", False, False),
+        (b"[]", [], True),
+        (b"{}", {}, True),
+    ]
+    for raw_body, expected, check_container_identity in cases:
+        open_url, _ = make_opener(lambda idx, req, body=raw_body: FakeHttpResponse(body))
+        transport = make_transport(catalog, open_url, clock)
+        record = transport.request("alpha", "items")
+
+        first = record.parse_json()
+        second = record.parse_json()
+        assert first == expected
+        assert first is second
+        if check_container_identity:
+            assert first is not json.loads(raw_body)
+
+        manual = HttpResponseRecord(
+            source_name=record.source_name,
+            endpoint_name=record.endpoint_name,
+            request_url=record.request_url,
+            request_key=record.request_key,
+            http_status=record.http_status,
+            not_modified=record.not_modified,
+            payload_bytes=record.payload_bytes,
+            payload_sha256=record.payload_sha256,
+            previous_sha256=record.previous_sha256,
+            wire_bytes=record.wire_bytes,
+            raw_byte_length=record.raw_byte_length,
+            elapsed_ms=record.elapsed_ms,
+            etag=record.etag,
+            last_modified=record.last_modified,
+            captured_at_utc=record.captured_at_utc,
+        )
+        assert manual == record
+        assert hash(manual) == hash(record)
+        assert manual.parse_json() == expected
+        if check_container_identity:
+            assert manual.parse_json() is not manual.parse_json()
+
+    open_raw, _ = make_opener(lambda idx, req: FakeHttpResponse(b'{"deferred":1}'))
+    deferred = make_transport(catalog, open_raw, clock).request("alpha", "items", expect_json=False)
+    assert deferred.parse_json() == {"deferred": 1}
+    assert deferred.parse_json() is not deferred.parse_json()
+
+
+def test_extract_schema_signature_max_array_items_bounds_scan_and_preserves_homogeneous_signatures() -> None:
+    homogeneous = {
+        "events": [{"id": i, "price": float(i), "tags": ["nfl", "live"]} for i in range(40)],
+    }
+    full_sig = extract_schema_signature(homogeneous)
+    bounded_sig = extract_schema_signature(homogeneous, max_array_items=5)
+    assert bounded_sig == full_sig
+    assert schema_fingerprint(bounded_sig) == schema_fingerprint(full_sig)
+
+    heterogeneous = [
+        *({"val": i} for i in range(5)),
+        {"val": "late", "late_key": True},
+    ]
+    assert extract_schema_signature(heterogeneous, max_array_items=5) == {
+        "$": ["array"],
+        "$[*]": ["object"],
+        "$[*].val": ["number"],
+    }
+    assert extract_schema_signature(heterogeneous, max_array_items=6) == extract_schema_signature(heterogeneous)
+    assert extract_schema_signature(heterogeneous) == {
+        "$": ["array"],
+        "$[*]": ["object"],
+        "$[*].late_key": ["bool"],
+        "$[*].val": ["number", "str"],
+    }
+
+    tuple_payload = tuple({"k": i} if i < 3 else {"k": "late", "extra": True} for i in range(5))
+    assert extract_schema_signature(tuple_payload, max_array_items=3) == {
+        "$": ["array"],
+        "$[*]": ["object"],
+        "$[*].k": ["number"],
+    }
+    nested = {"outer": [{"inner": [1, 2, "late"]}]}
+    assert extract_schema_signature(nested, max_array_items=2)["$.outer[*].inner[*]"] == ["number"]
+    assert extract_schema_signature(nested)["$.outer[*].inner[*]"] == ["number", "str"]
+
+    proxy_sig = extract_schema_signature(MappingProxyType({"a": 1, "b": (True, None)}))
+    assert proxy_sig == {"$": ["object"], "$.a": ["number"], "$.b": ["array"], "$.b[*]": ["bool", "null"]}
+    assert extract_schema_signature([{True: 1}, {1: "x"}]) == {
+        "$": ["array"],
+        "$[*]": ["object"],
+        "$[*].1": ["str"],
+        "$[*].True": ["number"],
+    }
+    assert extract_schema_signature({"a.b": 1, "a": {"b": "x"}}) == {
+        "$": ["object"],
+        "$.a": ["object"],
+        "$.a.b": ["number", "str"],
+    }
+    assert extract_schema_signature({"custom": [b"raw", "text"]}) == {
+        "$": ["object"],
+        "$.custom": ["array"],
+        "$.custom[*]": ["bytes", "str"],
+    }
+
+    for invalid_limit in (0, -1, True, False):
+        with pytest.raises(ValueError):
+            extract_schema_signature([1, 2], max_array_items=invalid_limit)

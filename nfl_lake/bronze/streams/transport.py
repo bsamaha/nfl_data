@@ -16,13 +16,15 @@ import urllib.request
 import zlib
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from email.message import Message
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
 from .config import StreamsCatalog, ensure_utc
 
+_UNSET_JSON: Any = object()
 _READ_CHUNK_BYTES = 65536
 _MAX_POOL_PER_HOST = 8
 _MAX_REDIRECTS = 3
@@ -66,12 +68,11 @@ class _PooledHttpResponse:
         if connection is None:
             return
         self._connection = None
-        conn_header = (_get_header(self.headers, "Connection") or "").lower()
         reusable = (
             self._response.isclosed()
             and not self._response.will_close
-            and "close" not in conn_header
             and self.status < 500
+            and "close" not in (_get_header(self.headers, "Connection") or "").lower()
         )
         if reusable:
             self._pool.release(self._host_key, connection)
@@ -85,6 +86,7 @@ class _KeepAliveHttpPool:
         self._lock = threading.Lock()
         self._idle: dict[tuple[str, str, int], deque[http.client.HTTPConnection]] = {}
         self._ssl_context = ssl.create_default_context()
+        self._has_proxies = bool(urllib.request.getproxies())
 
     def _acquire(self, host_key: tuple[str, str, int], timeout: float) -> tuple[http.client.HTTPConnection, bool]:
         with self._lock:
@@ -117,13 +119,16 @@ class _KeepAliveHttpPool:
             _close_quietly(*queue)
 
     def open_request(self, request: urllib.request.Request, *, timeout: float) -> Any:
-        if urllib.request.getproxies():
+        if self._has_proxies:
             return urllib.request.urlopen(request, timeout=timeout)
 
         current_url = request.full_url
         method = request.get_method()
         body = request.data
-        base_headers = dict(request.header_items())
+        req_headers = dict(request.header_items())
+        req_headers.setdefault("Connection", "keep-alive")
+        if body is not None and not any(k.lower() == "content-length" for k in req_headers):
+            req_headers["Content-Length"] = str(len(body))
 
         for _ in range(_MAX_REDIRECTS + 1):
             parsed = urllib.parse.urlsplit(current_url)
@@ -131,11 +136,6 @@ class _KeepAliveHttpPool:
                 return urllib.request.urlopen(request, timeout=timeout)
             host_key = (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
             target = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
-
-            req_headers = dict(base_headers)
-            req_headers.setdefault("Connection", "keep-alive")
-            if body is not None and not any(k.lower() == "content-length" for k in req_headers):
-                req_headers["Content-Length"] = str(len(body))
 
             for attempt in range(2):
                 connection, reused = self._acquire(host_key, timeout)
@@ -161,6 +161,7 @@ class _KeepAliveHttpPool:
                     current_url = urllib.parse.urljoin(current_url, location)
                     if response.status == 303:
                         method, body = "GET", None
+                        req_headers = {k: v for k, v in req_headers.items() if k.lower() != "content-length"}
                     break
 
                 return _PooledHttpResponse(self, host_key, connection, response)
@@ -216,7 +217,7 @@ def parse_retry_after(header_value: str | None, *, now_utc: datetime, max_second
     return max(0.0, min(max_seconds, delay))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CircuitBreakerState:
     """Persisted per-`(source_name, endpoint_name)` circuit breaker and cooldown state."""
 
@@ -230,7 +231,7 @@ class CircuitBreakerState:
     updated_at_utc: datetime
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EndpointValidators:
     """Cached HTTP conditional-GET validators and previous payload digest for an endpoint key."""
 
@@ -239,7 +240,7 @@ class EndpointValidators:
     last_payload_sha256: str | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DlqWriteRecord:
     """Dead-letter queue record for failed or unparseable HTTP responses."""
 
@@ -254,7 +255,7 @@ class DlqWriteRecord:
     body_snippet: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HttpResponseRecord:
     """Result of one completed HTTP request, including `304 Not Modified` heartbeats."""
 
@@ -273,9 +274,12 @@ class HttpResponseRecord:
     etag: str | None
     last_modified: str | None
     captured_at_utc: datetime
+    _parsed_json: Any = field(default=_UNSET_JSON, repr=False, compare=False)
 
     def parse_json(self) -> Any:
-        """Decode and parse `payload_bytes` as JSON."""
+        """Return cached parsed JSON when available, otherwise decode `payload_bytes`."""
+        if self._parsed_json is not _UNSET_JSON:
+            return self._parsed_json
         return json.loads(self.payload_bytes)
 
 
@@ -439,6 +443,21 @@ class _ResponseTooLarge(Exception):
 def _get_header(headers: Any, name: str) -> str | None:
     if headers is None:
         return None
+    if isinstance(headers, Message):
+        value = headers.get(name)
+        return str(value) if value is not None else None
+    if isinstance(headers, dict):
+        if name in headers:
+            value = headers[name]
+            return str(value) if value is not None else None
+        target = name.lower()
+        if target in headers:
+            value = headers[target]
+            return str(value) if value is not None else None
+        for key, value in headers.items():
+            if str(key).lower() == target:
+                return str(value) if value is not None else None
+        return None
     target = name.lower()
     if hasattr(headers, "items"):
         for key, value in headers.items():
@@ -464,8 +483,10 @@ def _get_status(response: Any) -> int:
     return 200
 
 
-def _read_bounded_stream(response: Any, max_response_bytes: int, content_encoding: str) -> tuple[int, bytes]:
-    content_length_raw = _get_header(getattr(response, "headers", None), "Content-Length")
+def _read_bounded_stream(
+    response: Any, response_headers: Any, max_response_bytes: int, content_encoding: str
+) -> tuple[int, bytes]:
+    content_length_raw = _get_header(response_headers, "Content-Length")
     if content_length_raw is not None:
         try:
             content_length = int(content_length_raw)
@@ -558,6 +579,14 @@ class HttpTransport:
         self._clock = clock
         self._utc_clock = utc_clock
         self._sleep_fn = sleep_fn
+        default_headers = {
+            "User-Agent": streams_catalog.defaults.user_agent,
+            "Accept-Encoding": "gzip",
+        }
+        self._base_headers = {
+            source_name: {**default_headers, **source.headers}
+            for source_name, source in streams_catalog.sources.items()
+        }
         self._buckets = {
             source_name: _TokenBucket(source.rate_limit_rps, source.burst_capacity, clock, sleep_fn)
             for source_name, source in streams_catalog.sources.items()
@@ -801,11 +830,7 @@ class HttpTransport:
 
         try:
             method = endpoint.method
-            headers: dict[str, str] = {
-                "User-Agent": self._catalog.defaults.user_agent,
-                "Accept-Encoding": "gzip",
-            }
-            headers.update(source.headers)
+            headers = self._base_headers[source_name].copy()
             if extra_headers:
                 headers.update(extra_headers)
 
@@ -828,12 +853,13 @@ class HttpTransport:
                 if not any(key.lower() == "content-type" for key in headers):
                     headers["Content-Type"] = "application/json"
 
+            defaults = self._catalog.defaults
             timeout_seconds = self._catalog.effective_timeout_seconds(source_name)
-            max_retries = self._catalog.defaults.max_retries
-            backoff_base = self._catalog.defaults.backoff_base_seconds
-            backoff_max = self._catalog.defaults.backoff_max_seconds
-            max_response_bytes = self._catalog.defaults.max_response_bytes
-            dlq_snippet_bytes = self._catalog.defaults.dlq_snippet_bytes
+            max_retries = defaults.max_retries
+            backoff_base = defaults.backoff_base_seconds
+            backoff_max = defaults.backoff_max_seconds
+            max_response_bytes = defaults.max_response_bytes
+            dlq_snippet_bytes = defaults.dlq_snippet_bytes
             bucket = self._buckets[source_name]
 
             start_mono = self._clock()
@@ -849,7 +875,9 @@ class HttpTransport:
                         response_headers = getattr(response, "headers", None)
                         if 200 <= status < 300:
                             encoding = _get_header(response_headers, "Content-Encoding") or ""
-                            wire_bytes, payload_bytes = _read_bounded_stream(response, max_response_bytes, encoding)
+                            wire_bytes, payload_bytes = _read_bounded_stream(
+                                response, response_headers, max_response_bytes, encoding
+                            )
                             return self._handle_success_payload(
                                 source_name=source_name,
                                 endpoint_name=endpoint_name,
@@ -1046,9 +1074,10 @@ class HttpTransport:
     ) -> HttpResponseRecord:
         now_utc = self._now_utc()
         payload_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+        parsed_json: Any = _UNSET_JSON
         if expect_json:
             try:
-                json.loads(payload_bytes)
+                parsed_json = json.loads(payload_bytes)
             except (UnicodeDecodeError, json.JSONDecodeError) as json_error:
                 self._fail_request(
                     cycle_id=cycle_id,
@@ -1091,4 +1120,5 @@ class HttpTransport:
             etag=etag,
             last_modified=last_modified,
             captured_at_utc=now_utc,
+            _parsed_json=parsed_json,
         )
