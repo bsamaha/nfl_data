@@ -962,11 +962,14 @@ class HttpTransport:
                     self._sleep_fn(delay)
                     continue
 
-                error_kind = (
-                    "http_429"
-                    if status == 429
-                    else ("http_server_error" if 500 <= status < 600 else "http_client_error")
-                )
+                if status == 429:
+                    error_kind = "http_429"
+                elif status == 410:
+                    error_kind = "http_gone"
+                elif 500 <= status < 600:
+                    error_kind = "http_server_error"
+                else:
+                    error_kind = "http_client_error"
                 self._fail_request(
                     cycle_id=cycle_id,
                     source_name=source_name,

@@ -87,9 +87,9 @@ sources:
         base_url_key: "clob"
         batch_size: 200
       prices_history:
-        path: "/prices-history"
+        path: "/v2/prices-history"
         method: "GET"
-        base_url_key: "clob"
+        base_url_key: "data_api"
       data_api_v2:
         path: "/v2/trades"
         method: "GET"
