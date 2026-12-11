@@ -67,27 +67,28 @@ def _extract_events_list(payload: object) -> list[Mapping[str, object]]:
     return [item for item in items if isinstance(item, Mapping)] if isinstance(items, list) else []
 
 
-def _assess_events_payload(payload: object) -> CompletenessAssessment:
+def _assess_object_list(payload: object, label: str, empty_detail: str) -> CompletenessAssessment | None:
     if is_empty_payload(payload):
-        return CompletenessAssessment("complete", 0, "empty_events_page")
+        return CompletenessAssessment("complete", 0, empty_detail)
     if isinstance(payload, list):
         non_objects = sum(1 for item in payload if not isinstance(item, Mapping))
         if non_objects:
-            return CompletenessAssessment("partial", len(payload), f"non_object_events={non_objects}")
-        return CompletenessAssessment("complete", len(payload), f"events={len(payload)}")
+            return CompletenessAssessment("partial", len(payload), f"non_object_{label}={non_objects}")
+        return CompletenessAssessment("complete", len(payload), f"{label}={len(payload)}")
+    return None
+
+
+def _assess_events_payload(payload: object) -> CompletenessAssessment:
+    if (assessed := _assess_object_list(payload, "events", "empty_events_page")) is not None:
+        return assessed
     if isinstance(payload, Mapping) and isinstance(payload.get("events"), list):
         return CompletenessAssessment("complete", len(payload["events"]), f"events={len(payload['events'])}")
     return CompletenessAssessment("partial", 0, f"unexpected_events_payload:{type(payload).__name__}")
 
 
 def _assess_books_payload(payload: object) -> CompletenessAssessment:
-    if is_empty_payload(payload):
-        return CompletenessAssessment("complete", 0, "empty_books_batch")
-    if isinstance(payload, list):
-        non_objects = sum(1 for item in payload if not isinstance(item, Mapping))
-        if non_objects:
-            return CompletenessAssessment("partial", len(payload), f"non_object_books={non_objects}")
-        return CompletenessAssessment("complete", len(payload), f"books={len(payload)}")
+    if (assessed := _assess_object_list(payload, "books", "empty_books_batch")) is not None:
+        return assessed
     if isinstance(payload, Mapping) and ("bids" in payload or "asks" in payload or "books" in payload):
         books = payload.get("books")
         count = len(books) if isinstance(books, list) else 1
@@ -305,10 +306,8 @@ class PolymarketSource:
 
         endpoint_results: list[CapturedEndpointResult] = []
         raw_events: list[Mapping[str, object]] = []
-        completeness = "complete"
-        detail_notes: list[str] = []
-        cooldown_until_utc: datetime | None = None
-        blocked = False
+        extra_notes: list[str] = []
+        truncated = False
         used_not_modified = False
 
         for page_index in range(_MAX_GAMMA_PAGES):
@@ -329,33 +328,22 @@ class PolymarketSource:
                 request_key=request_key,
                 assess_payload=_assess_events_payload,
                 is_empty_valid=True,
+                schema_scope_key="events",
+                persist_endpoint_state=page_index == 0,
             )
             endpoint_results.append(result)
-
             if not result.succeeded:
-                completeness = "partial"
-                if result.error_message:
-                    detail_notes.append(result.error_message)
-                if is_cooldown_error(result.error_kind):
-                    cooldown_until_utc = result.cooldown_until_utc
-                    blocked = True
                 break
             if result.not_modified:
-                if page_index == 0:
-                    used_not_modified = True
+                used_not_modified = page_index == 0
                 break
-            if result.completeness_status == "partial":
-                completeness = "partial"
-                if result.completeness_detail:
-                    detail_notes.append(result.completeness_detail)
-
             page_events = _extract_events_list(result.payload)
             raw_events.extend(page_events)
             if len(page_events) < page_limit:
                 break
         else:
-            completeness = "partial"
-            detail_notes.append("gamma_events_pagination_truncated")
+            truncated = True
+            extra_notes.append("gamma_events_pagination_truncated")
 
         if used_not_modified and previous_cache is not None:
             event_ids = {str(e) for e in previous_cache.get("event_ids", []) if e}
@@ -367,7 +355,8 @@ class PolymarketSource:
                 raw_events, wl, now_utc=started_at_utc
             )
 
-        if not blocked and wl.pinned_event_ids:
+        blocked_after_pages = any(not r.succeeded and is_cooldown_error(r.error_kind) for r in endpoint_results)
+        if not blocked_after_pages and wl.pinned_event_ids:
             for pinned_eid in wl.pinned_event_ids:
                 if pinned_eid in event_ids:
                     continue
@@ -380,15 +369,11 @@ class PolymarketSource:
                     request_key=f"{cache_key}:pinned_event:{pinned_eid}",
                     assess_payload=_assess_events_payload,
                     is_empty_valid=True,
+                    schema_scope_key="events",
                 )
                 endpoint_results.append(pinned_result)
                 if not pinned_result.succeeded:
-                    completeness = "partial"
-                    if pinned_result.error_message:
-                        detail_notes.append(pinned_result.error_message)
                     if is_cooldown_error(pinned_result.error_kind):
-                        cooldown_until_utc = pinned_result.cooldown_until_utc
-                        blocked = True
                         break
                     continue
                 if not pinned_result.not_modified:
@@ -399,6 +384,11 @@ class PolymarketSource:
                     token_ids |= p_tokens
                     condition_ids |= p_conditions
                     depth_token_ids |= p_depth_tokens
+
+        completeness, blocked, cooldown_until_utc, detail_notes = collect_worker_results(endpoint_results)
+        if truncated:
+            completeness = "partial"
+        detail_notes.extend(extra_notes)
 
         finished_at_utc = context.now_utc()
         if not blocked and any(r.succeeded for r in endpoint_results):
@@ -513,6 +503,8 @@ class PolymarketSource:
                 request_key=compute_books_batch_request_key(batch),
                 assess_payload=_assess_books_payload,
                 is_empty_valid=True,
+                schema_scope_key="books",
+                persist_endpoint_state=False,
             )
             if not result.succeeded and is_cooldown_error(result.error_kind):
                 stop_event.set()
@@ -579,6 +571,8 @@ class PolymarketSource:
                 assess_payload=_assess_events_payload,
                 is_empty_valid=True,
                 next_cursor=str(end_ts),
+                schema_scope_key="events",
+                persist_endpoint_state=page_index == 0,
             )
             if not tracker.record_step(
                 "events", f"closed_events:offset:{offset}", default_start_utc, result, str(offset)
@@ -639,6 +633,7 @@ class PolymarketSource:
                     assess_payload=_assess_prices_history_payload,
                     is_empty_valid=True,
                     next_cursor=str(end_ts),
+                    schema_scope_key="prices_history",
                 )
                 consecutive_gone = consecutive_gone + 1 if result.error_kind == "http_gone" else 0
                 if (
@@ -676,6 +671,7 @@ class PolymarketSource:
                     assess_payload=_assess_data_api_payload,
                     is_empty_valid=True,
                     next_cursor=str(end_ts),
+                    schema_scope_key="data_api_v2",
                 )
                 if (
                     not tracker.record_step("data_api_v2", entity_key, default_start_utc, result, str(end_ts))

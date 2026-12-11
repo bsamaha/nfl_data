@@ -444,31 +444,20 @@ def _get_header(headers: Any, name: str) -> str | None:
     if headers is None:
         return None
     if isinstance(headers, Message):
-        value = headers.get(name)
-        return str(value) if value is not None else None
+        return str(val) if (val := headers.get(name)) is not None else None
+    target = name.lower()
     if isinstance(headers, dict):
         if name in headers:
-            value = headers[name]
-            return str(value) if value is not None else None
-        target = name.lower()
+            return str(val) if (val := headers[name]) is not None else None
         if target in headers:
-            value = headers[target]
-            return str(value) if value is not None else None
-        for key, value in headers.items():
-            if str(key).lower() == target:
-                return str(value) if value is not None else None
-        return None
-    target = name.lower()
+            return str(val) if (val := headers[target]) is not None else None
     if hasattr(headers, "items"):
-        for key, value in headers.items():
+        for key, val in headers.items():
             if str(key).lower() == target:
-                return str(value) if value is not None else None
+                return str(val) if val is not None else None
+        return None
     getter = getattr(headers, "get", None)
-    if callable(getter):
-        value = getter(name)
-        if value is not None:
-            return str(value)
-    return None
+    return str(val) if callable(getter) and (val := getter(name)) is not None else None
 
 
 def _get_status(response: Any) -> int:
@@ -862,6 +851,17 @@ class HttpTransport:
             dlq_snippet_bytes = defaults.dlq_snippet_bytes
             bucket = self._buckets[source_name]
 
+            def _fail(error_kind: str, error_message: str, **kwargs: Any) -> Any:
+                self._fail_request(
+                    cycle_id=cycle_id,
+                    source_name=source_name,
+                    endpoint_name=endpoint_name,
+                    request_url=request_url,
+                    error_kind=error_kind,
+                    error_message=error_message,
+                    **kwargs,
+                )
+
             start_mono = self._clock()
             for attempt in range(max_retries + 1):
                 bucket.acquire()
@@ -904,24 +904,11 @@ class HttpTransport:
                             encoding = _get_header(response_headers, "Content-Encoding") or ""
                             raw_error_snippet = _read_error_snippet(http_error.fp, dlq_snippet_bytes, encoding)
                 except _ResponseTooLarge as size_error:
-                    self._fail_request(
-                        cycle_id=cycle_id,
-                        source_name=source_name,
-                        endpoint_name=endpoint_name,
-                        request_url=request_url,
-                        error_kind="response_too_large",
-                        error_message=str(size_error),
-                        http_status=status or None,
-                        cause=size_error,
-                    )
+                    _fail("response_too_large", str(size_error), http_status=status or None, cause=size_error)
                 except zlib.error as gzip_error:
-                    self._fail_request(
-                        cycle_id=cycle_id,
-                        source_name=source_name,
-                        endpoint_name=endpoint_name,
-                        request_url=request_url,
-                        error_kind="gzip_decode_error",
-                        error_message=f"gzip decode failed: {gzip_error}",
+                    _fail(
+                        "gzip_decode_error",
+                        f"gzip decode failed: {gzip_error}",
                         http_status=status or None,
                         transient_breaker=(breaker, was_half_open),
                         cause=gzip_error,
@@ -931,13 +918,9 @@ class HttpTransport:
                     if attempt < max_retries:
                         self._sleep_fn(min(backoff_max, backoff_base * (2**attempt)))
                         continue
-                    self._fail_request(
-                        cycle_id=cycle_id,
-                        source_name=source_name,
-                        endpoint_name=endpoint_name,
-                        request_url=request_url,
-                        error_kind="network_error",
-                        error_message=f"network error for {source_name}.{endpoint_name}: {err_msg}",
+                    _fail(
+                        "network_error",
+                        f"network error for {source_name}.{endpoint_name}: {err_msg}",
                         dlq_message=err_msg,
                         retryable=True,
                         transient_breaker=(breaker, was_half_open),
@@ -963,13 +946,9 @@ class HttpTransport:
                     cooldown_until = fail_utc + timedelta(seconds=cooldown_seconds)
                     msg = f"HTTP 403 forbidden for {source_name}.{endpoint_name}; cooling down for {cooldown_seconds}s"
                     self._state_store.set_source_cooldown(source_name, endpoint_name, cooldown_until, msg, fail_utc)
-                    self._fail_request(
-                        cycle_id=cycle_id,
-                        source_name=source_name,
-                        endpoint_name=endpoint_name,
-                        request_url=request_url,
-                        error_kind="cloudflare_403",
-                        error_message=msg,
+                    _fail(
+                        "cloudflare_403",
+                        msg,
                         http_status=403,
                         snippet_source=raw_error_snippet,
                         cooldown_until_utc=cooldown_until,
@@ -990,21 +969,18 @@ class HttpTransport:
                     self._sleep_fn(delay)
                     continue
 
-                if status == 429:
-                    error_kind = "http_429"
-                elif status == 410:
-                    error_kind = "http_gone"
-                elif 500 <= status < 600:
-                    error_kind = "http_server_error"
-                else:
-                    error_kind = "http_client_error"
-                self._fail_request(
-                    cycle_id=cycle_id,
-                    source_name=source_name,
-                    endpoint_name=endpoint_name,
-                    request_url=request_url,
-                    error_kind=error_kind,
-                    error_message=f"HTTP {status} for {source_name}.{endpoint_name}",
+                error_kind = (
+                    "http_429"
+                    if status == 429
+                    else (
+                        "http_gone"
+                        if status == 410
+                        else ("http_server_error" if 500 <= status < 600 else "http_client_error")
+                    )
+                )
+                _fail(
+                    error_kind,
+                    f"HTTP {status} for {source_name}.{endpoint_name}",
                     http_status=status,
                     snippet_source=raw_error_snippet,
                     retryable=is_retryable_http,
@@ -1038,21 +1014,21 @@ class HttpTransport:
         )
         elapsed_ms = max(0, round((self._clock() - start_mono) * 1000))
         return HttpResponseRecord(
-            source_name=source_name,
-            endpoint_name=endpoint_name,
-            request_url=request_url,
-            request_key=request_key,
-            http_status=304,
-            not_modified=True,
-            payload_bytes=b"",
-            payload_sha256=previous_sha256,
-            previous_sha256=previous_sha256,
-            wire_bytes=0,
-            raw_byte_length=0,
-            elapsed_ms=elapsed_ms,
-            etag=etag,
-            last_modified=last_modified,
-            captured_at_utc=now_utc,
+            source_name,
+            endpoint_name,
+            request_url,
+            request_key,
+            304,
+            True,
+            b"",
+            previous_sha256,
+            previous_sha256,
+            0,
+            0,
+            elapsed_ms,
+            etag,
+            last_modified,
+            now_utc,
         )
 
     def _handle_success_payload(
@@ -1105,20 +1081,20 @@ class HttpTransport:
             )
         elapsed_ms = max(0, round((self._clock() - start_mono) * 1000))
         return HttpResponseRecord(
-            source_name=source_name,
-            endpoint_name=endpoint_name,
-            request_url=request_url,
-            request_key=request_key,
-            http_status=status,
-            not_modified=False,
-            payload_bytes=payload_bytes,
-            payload_sha256=payload_sha256,
-            previous_sha256=previous_sha256,
-            wire_bytes=wire_bytes,
-            raw_byte_length=len(payload_bytes),
-            elapsed_ms=elapsed_ms,
-            etag=etag,
-            last_modified=last_modified,
-            captured_at_utc=now_utc,
-            _parsed_json=parsed_json,
+            source_name,
+            endpoint_name,
+            request_url,
+            request_key,
+            status,
+            False,
+            payload_bytes,
+            payload_sha256,
+            previous_sha256,
+            wire_bytes,
+            len(payload_bytes),
+            elapsed_ms,
+            etag,
+            last_modified,
+            now_utc,
+            parsed_json,
         )

@@ -6,7 +6,7 @@ import re
 import shutil
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -142,18 +142,7 @@ def _partition_rel_path(table_name: str, source_name: str, utc_hour: str, run_id
     return Path(table_name) / f"source={source_name}" / f"dt={date_part}" / f"hr={hour_part}" / f"part_{run_id}.parquet"
 
 
-def _group_by_partition[RowT](
-    rows: Sequence[RowT],
-    key_fn: Callable[[RowT], tuple[str, str]],
-) -> dict[tuple[str, str], list[RowT]]:
-    grouped: dict[tuple[str, str], list[RowT]] = defaultdict(list)
-    for row in rows:
-        grouped[key_fn(row)].append(row)
-    return dict(grouped)
-
-
 def _stage_partition_parquet(
-    *,
     run_staging_dir: Path,
     table_name: str,
     source_name: str,
@@ -165,8 +154,7 @@ def _stage_partition_parquet(
     rel_path = _partition_rel_path(table_name, source_name, utc_hour, run_id)
     staged_path = run_staging_dir / "bronze" / "markets" / rel_path
     staged_path.parent.mkdir(parents=True, exist_ok=True)
-    frame = pl.DataFrame(records, schema=schema)
-    frame.write_parquet(staged_path, compression="zstd")
+    pl.DataFrame(records, schema=schema).write_parquet(staged_path, compression="zstd")
     return staged_path, rel_path
 
 
@@ -185,15 +173,7 @@ def compact_market_spool(
     run_id = f"compact_{current_utc:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
 
     def _empty_summary() -> CompactionSummary:
-        return CompactionSummary(
-            run_id=run_id,
-            cutoff_hour=cutoff_hour,
-            include_open_hour=include_open_hour,
-            compacted_hours=(),
-            table_row_counts={},
-            written_files=(),
-            unlinked_blobs=0,
-        )
+        return CompactionSummary(run_id, cutoff_hour, include_open_hour, (), {}, (), 0)
 
     with lake.acquire_lock("compact"):
         if not lake.markets_spool_db_path.is_file():
@@ -224,9 +204,10 @@ def compact_market_spool(
                     if not rows:
                         continue
                     table_row_counts[table_name] = len(rows)
-                    for (source_name, utc_hour), part_rows in sorted(
-                        _group_by_partition(rows, lambda r: (r.source_name, r.utc_hour)).items()
-                    ):
+                    grouped: dict[tuple[str, str], list[Any]] = defaultdict(list)
+                    for row in rows:
+                        grouped[(row.source_name, row.utc_hour)].append(row)
+                    for (source_name, utc_hour), part_rows in sorted(grouped.items()):
                         compacted_hours.add(utc_hour)
                         records: list[dict[str, object]] = []
                         for row in part_rows:
@@ -244,13 +225,7 @@ def compact_market_spool(
                             records.append(record)
                         staged_pairs.append(
                             _stage_partition_parquet(
-                                run_staging_dir=run_staging_dir,
-                                table_name=table_name,
-                                source_name=source_name,
-                                utc_hour=utc_hour,
-                                run_id=run_id,
-                                records=records,
-                                schema=schema,
+                                run_staging_dir, table_name, source_name, utc_hour, run_id, records, schema
                             )
                         )
 
@@ -272,13 +247,15 @@ def compact_market_spool(
                 )
                 spool.prune_ephemeral_endpoint_state(current_utc - _EPHEMERAL_STATE_RETENTION)
 
+                has_legacy_blob_files = spool.blobs_dir.is_dir() and any(spool.blobs_dir.iterdir())
                 unlinked_blobs = 0
                 for row in batch.blobs:
                     cleared = row.payload_zstd is not None
-                    blob_path = spool.blob_file_path(row.payload_sha256)
-                    if blob_path.exists():
-                        blob_path.unlink(missing_ok=True)
-                        cleared = True
+                    if has_legacy_blob_files:
+                        blob_path = spool.blob_file_path(row.payload_sha256)
+                        if blob_path.exists():
+                            blob_path.unlink(missing_ok=True)
+                            cleared = True
                     if cleared:
                         unlinked_blobs += 1
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,7 +23,15 @@ from nfl_lake.bronze.streams.runner import (
     run_capture,
     run_compact,
 )
-from nfl_lake.bronze.streams.sources.base import BackfillTracker, CapturedEndpointResult, StreamRunContext
+from nfl_lake.bronze.streams.sources.base import (
+    BackfillTracker,
+    CapturedEndpointResult,
+    CompletenessAssessment,
+    StreamRunContext,
+    capture_endpoint_json,
+    save_cached_json_cursor,
+)
+from nfl_lake.bronze.streams.sources.kalshi import KalshiSource
 from nfl_lake.bronze.streams.sources.polymarket import (
     compute_books_batch_request_key,
     parse_clob_token_ids,
@@ -30,6 +39,7 @@ from nfl_lake.bronze.streams.sources.polymarket import (
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.bronze.streams.transport import HttpTransport
 from nfl_lake.platform.query import connect_lake, run_read_only_query
+from nfl_lake.platform.sql import ExecutionBudget, use_execution_budget
 from nfl_lake.platform.store import LakeStore
 
 
@@ -1149,3 +1159,356 @@ def test_polymarket_shared_events_sweep_for_catalog_snapshot_and_auto_depth(lake
     finally:
         cd_conn.close()
     assert cd_catalog_row == (0, "cooldown", "shared_events_sweep_with:snapshot")
+
+
+def test_kalshi_min_settled_ts_incremental_backfill_and_conditional_304(lake: LakeStore, tmp_path: Path) -> None:
+    router = InMemoryMarketRouter()
+    router.enable_conditional_304 = True
+    clock = FakeClock(datetime(2026, 12, 6, 18, 0, 0, tzinfo=UTC))
+    lookback_days = 14
+    watchlist_path = write_watchlist(tmp_path, "wl_kalshi_bf.yml", kalshi={"backfill_lookback_days": lookback_days})
+
+    assert not capture(lake, router, clock, job="catalog", sources=["kalshi"], watchlist_path=watchlist_path).has_errors
+
+    clock.advance(60.0)
+    t1 = clock.utc
+    t1_ts = int(t1.timestamp())
+    expected_initial_min_ts = str(int((t1 - timedelta(days=lookback_days)).timestamp()))
+
+    bf1 = backfill(lake, router, clock, sources=["kalshi"], watchlist_path=watchlist_path)
+    assert not bf1.has_errors
+    assert bf1.outcomes[0].backfill_status == "ok"
+
+    settled_reqs_1 = [
+        r
+        for r in router.requests_for_host("api.elections.kalshi.com")
+        if r.path.endswith("/markets") and r.query.get("status") == ["settled"]
+    ]
+    assert len(settled_reqs_1) == 2
+    assert all(r.query.get("min_settled_ts") == [expected_initial_min_ts] for r in settled_reqs_1)
+
+    with StreamSpool(lake) as spool:
+        settled_state = spool.get_endpoint_state("kalshi", "markets", "backfill:settled:KXNFLGAME")
+        assert settled_state is not None
+        assert settled_state.last_cursor == str(t1_ts)
+
+    before_repeat = len(router.requests)
+    repeat_bf = backfill(lake, router, clock, sources=["kalshi"], watchlist_path=watchlist_path, now_utc=t1)
+    assert not repeat_bf.has_errors
+    assert repeat_bf.outcomes[0].backfill_status == "ok"
+    assert router.requests[before_repeat:] == []
+
+    clock.advance(300.0)
+    before_t2 = len(router.requests)
+    bf2 = backfill(lake, router, clock, sources=["kalshi"], watchlist_path=watchlist_path)
+    assert not bf2.has_errors
+    assert bf2.outcomes[0].backfill_status == "ok"
+    assert bf2.outcomes[0].written_backfill_rows == 0
+
+    settled_reqs_2 = [
+        r for r in router.requests[before_t2:] if r.path.endswith("/markets") and r.query.get("status") == ["settled"]
+    ]
+    assert len(settled_reqs_2) == 2
+    assert all(r.query.get("min_settled_ts") == [str(t1_ts)] for r in settled_reqs_2)
+    assert all(r.headers.get("if-none-match") == '"etag-v1"' for r in settled_reqs_2)
+
+    router.enable_conditional_304 = False
+    clock.advance(300.0)
+    t3_ts = int(clock.utc.timestamp())
+    before_t3 = len(router.requests)
+    bf3 = backfill(lake, router, clock, sources=["kalshi"], watchlist_path=watchlist_path)
+    assert not bf3.has_errors
+    settled_reqs_3 = [
+        r for r in router.requests[before_t3:] if r.path.endswith("/markets") and r.query.get("status") == ["settled"]
+    ]
+    assert len(settled_reqs_3) == 2
+    assert all(r.query.get("min_settled_ts") == [str(t1_ts)] for r in settled_reqs_3)
+    with StreamSpool(lake) as spool:
+        advanced_state = spool.get_endpoint_state("kalshi", "markets", "backfill:settled:KXNFLGAME")
+        assert advanced_state is not None and advanced_state.last_cursor == str(t3_ts)
+
+
+class _LivePoolHttpTransport(HttpTransport):
+    @property
+    def uses_live_pool(self) -> bool:
+        return True
+
+
+def test_kalshi_parallel_backfill_determinism_and_403_cooldown_stop(lake: LakeStore, tmp_path: Path) -> None:
+    clock = FakeClock(datetime(2026, 12, 6, 20, 0, 0, tzinfo=UTC))
+    streams = load_streams_catalog()
+    watchlist = load_watchlist_catalog()
+    series_list = ["KXNFLA", "KXNFLB", "KXNFLC", "KXNFLD"]
+
+    in_flight = 0
+    max_concurrent = 0
+    market_hits = 0
+    candle_hits = 0
+    lock = threading.Lock()
+    market_barrier = threading.Barrier(2, timeout=5.0)
+    candle_barrier = threading.Barrier(2, timeout=5.0)
+    requested_paths: list[str] = []
+
+    def parallel_open_url(request: Any, timeout: float) -> FakeHttpResponse:
+        nonlocal in_flight, max_concurrent, market_hits, candle_hits
+        rec = RecordedRequest(request)
+        barrier: threading.Barrier | None = None
+        with lock:
+            requested_paths.append(rec.path)
+            if rec.path.endswith("/markets"):
+                market_hits += 1
+                if market_hits <= 2:
+                    barrier = market_barrier
+            elif rec.path.endswith("/candlesticks"):
+                candle_hits += 1
+                if candle_hits <= 2:
+                    barrier = candle_barrier
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+        try:
+            if barrier is not None:
+                barrier.wait()
+            if rec.path.endswith("/markets"):
+                series = rec.query["series_ticker"][0]
+                return json_response({"markets": [{"ticker": f"{series}-M1"}]})
+            if rec.path.endswith("/candlesticks"):
+                return json_response({"candlesticks": [{"end_period_ts": 1796390400, "price": {"close": 50}}]})
+            raise make_http_error(rec.url, 404, b"not found")
+        finally:
+            with lock:
+                in_flight -= 1
+
+    with use_execution_budget(ExecutionBudget(max_threads=4)), StreamSpool(lake) as spool:
+        save_cached_json_cursor(
+            spool,
+            "kalshi",
+            "series",
+            "catalog",
+            {"series_tickers": series_list},
+            captured_at_utc=clock.utc - timedelta(minutes=10),
+        )
+        transport = _LivePoolHttpTransport(
+            streams,
+            state_store=spool,
+            open_url=parallel_open_url,
+            clock=clock.monotonic,
+            utc_clock=clock.utc_now,
+            sleep_fn=clock.sleep,
+        )
+        ctx = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_kalshi_parallel_bf",
+        )
+        bf_res = KalshiSource().run_backfill(ctx)
+
+    assert bf_res.cycle_status == "ok"
+    assert bf_res.completeness_status == "complete"
+    assert max_concurrent >= 2
+    market_entities = [r.entity_key for r in bf_res.endpoint_results if r.endpoint_name == "markets"]
+    candle_entities = [r.entity_key for r in bf_res.endpoint_results if r.endpoint_name == "candlesticks"]
+    assert market_entities == series_list
+    assert candle_entities == [f"{s}:{s}-M1" for s in series_list]
+
+    cd_lake = LakeStore(tmp_path / "kalshi_bf_403")
+    cd_requests: list[str] = []
+
+    def cooldown_open_url(request: Any, timeout: float) -> FakeHttpResponse:
+        rec = RecordedRequest(request)
+        with lock:
+            cd_requests.append(rec.path)
+        if rec.path.endswith("/markets"):
+            raise make_http_error(rec.url, 403, b"forbidden")
+        raise make_http_error(rec.url, 404, b"unexpected")
+
+    with use_execution_budget(ExecutionBudget(max_threads=4)), StreamSpool(cd_lake) as cd_spool:
+        save_cached_json_cursor(
+            cd_spool,
+            "kalshi",
+            "series",
+            "catalog",
+            {"series_tickers": series_list},
+            captured_at_utc=clock.utc - timedelta(minutes=10),
+        )
+        cd_transport = _LivePoolHttpTransport(
+            streams,
+            state_store=cd_spool,
+            open_url=cooldown_open_url,
+            clock=clock.monotonic,
+            utc_clock=clock.utc_now,
+            sleep_fn=clock.sleep,
+        )
+        cd_ctx = StreamRunContext(
+            lake=cd_lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=cd_spool,
+            transport=cd_transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_kalshi_bf_403",
+        )
+        cd_res = KalshiSource().run_backfill(cd_ctx)
+
+    assert cd_res.cycle_status == "cooldown"
+    assert cd_res.completeness_status == "partial"
+    assert cd_res.cooldown_until_utc is not None
+    assert [p for p in cd_requests if p.endswith("/candlesticks")] == []
+
+
+def test_unchanged_sha_drift_skip_and_zero_endpoint_state_row_bloat(lake: LakeStore, tmp_path: Path) -> None:
+    router = InMemoryMarketRouter()
+    clock = FakeClock(datetime(2026, 12, 6, 15, 0, 0, tzinfo=UTC))
+    streams = load_streams_catalog()
+    watchlist = load_watchlist_catalog()
+
+    with StreamSpool(lake) as spool:
+        transport = HttpTransport(
+            streams,
+            state_store=spool,
+            open_url=router.open_url,
+            clock=clock.monotonic,
+            utc_clock=clock.utc_now,
+            sleep_fn=clock.sleep,
+        )
+        ctx = StreamRunContext(lake, streams, watchlist, spool, transport, clock.utc_now, "cyc_sha_1")
+
+        def assess(payload: Any) -> CompletenessAssessment:
+            return CompletenessAssessment("complete", len(payload) if isinstance(payload, list) else 1)
+
+        first = capture_endpoint_json(
+            ctx, source_name="bovada", endpoint_name="coupon", job_name="snapshot", assess_payload=assess
+        )
+        clock.advance(60.0)
+        second = capture_endpoint_json(
+            ctx, source_name="bovada", endpoint_name="coupon", job_name="snapshot", assess_payload=assess
+        )
+        assert first.succeeded and second.succeeded
+        assert first.payload_sha256 == second.payload_sha256
+        assert not first.has_drift and not second.has_drift
+        assert spool.get_status_summary().total_known_blobs == 1
+        assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+
+        spool.upsert_endpoint_state(
+            source_name="bovada",
+            endpoint_name="coupon",
+            request_key=first.request_key,
+            last_payload_sha256=first.payload_sha256,
+            last_schema_fingerprint="fp_sentinel_unchanged",
+            last_schema_json='{"$.sentinel_only":["str"]}',
+            last_captured_at_utc=clock.utc,
+        )
+        clock.advance(60.0)
+        skipped = capture_endpoint_json(
+            ctx, source_name="bovada", endpoint_name="coupon", job_name="snapshot", assess_payload=assess
+        )
+        assert skipped.succeeded and not skipped.has_drift
+        preserved_sentinel = spool.get_endpoint_state("bovada", "coupon", first.request_key)
+        assert preserved_sentinel is not None and preserved_sentinel.last_schema_fingerprint == "fp_sentinel_unchanged"
+
+        clock.advance(60.0)
+        router.bovada_payload = [
+            {
+                "events": [
+                    {
+                        "id": "evt_kc_lac",
+                        "numMarkets": 42,
+                        "newField": "added",
+                        "displayGroups": [{"id": "dg_main", "markets": [{"id": "mkt_ml", "outcomes": [{"id": "o1"}]}]}],
+                    }
+                ]
+            }
+        ]
+        third = capture_endpoint_json(
+            ctx, source_name="bovada", endpoint_name="coupon", job_name="snapshot", assess_payload=assess
+        )
+        assert third.succeeded and third.has_drift
+        assert spool.get_status_summary().uncompacted_drift == 1
+
+    bloat_lake = LakeStore(tmp_path / "bloat_lake")
+    bloat_router = InMemoryMarketRouter()
+    bloat_router.polymarket_open_events = [
+        {
+            "id": f"pm_evt_{idx}",
+            "active": True,
+            "closed": False,
+            "markets": [
+                {
+                    "conditionId": f"cond_{idx}",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "clobTokenIds": [f"tok_{idx}_y", f"tok_{idx}_n"],
+                }
+            ],
+        }
+        for idx in range(5)
+    ]
+    bloat_router.polymarket_closed_events = [
+        {
+            "id": f"pm_closed_{idx}",
+            "active": False,
+            "closed": True,
+            "markets": [
+                {
+                    "conditionId": f"cond_c_{idx}",
+                    "active": False,
+                    "closed": True,
+                    "enableOrderBook": True,
+                    "clobTokenIds": [f"tok_c_{idx}"],
+                }
+            ],
+        }
+        for idx in range(3)
+    ]
+    bloat_router.kalshi_open_pages["KXNFLGAME"] = [
+        {"markets": [{"ticker": "KXNFLGAME-M1"}], "cursor": "1"},
+        {"markets": [{"ticker": "KXNFLGAME-M2"}], "cursor": ""},
+    ]
+    bloat_wl = write_watchlist(
+        tmp_path,
+        "wl_bloat.yml",
+        polymarket={"gamma_page_limit": 2, "books_batch_size": 2, "depth_yes_token_only": False},
+        kalshi={"max_depth_markets": 2},
+    )
+
+    assert not capture(
+        bloat_lake, bloat_router, clock, auto=True, sources=["polymarket", "kalshi"], watchlist_path=bloat_wl
+    ).has_errors
+    clock.advance(60.0)
+    assert not backfill(
+        bloat_lake, bloat_router, clock, sources=["polymarket", "kalshi"], watchlist_path=bloat_wl
+    ).has_errors
+
+    conn = sqlite3.connect(bloat_lake.markets_spool_db_path)
+    try:
+        rows = conn.execute(
+            "SELECT source_name, endpoint_name, request_key, last_schema_json FROM endpoint_state"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    by_ep: dict[tuple[str, str], dict[str, str | None]] = {}
+    for src, ep, key, schema_json in rows:
+        by_ep.setdefault((str(src), str(ep)), {})[str(key)] = schema_json
+
+    assert set(by_ep[("polymarket", "books")]) == {"books"}
+    assert by_ep[("polymarket", "books")]["books"] is not None
+
+    pm_event_keys = set(by_ep[("polymarket", "events")])
+    assert "events" in pm_event_keys and by_ep[("polymarket", "events")]["events"] is not None
+    assert not any(":offset:" in k and not k.endswith(":offset:0") for k in pm_event_keys)
+    for k, schema_json in by_ep[("polymarket", "events")].items():
+        if k != "events":
+            assert schema_json is None
+
+    for ep in ("series", "markets", "orderbook", "candlesticks"):
+        ep_map = by_ep[("kalshi", ep)]
+        assert ep in ep_map and ep_map[ep] is not None
+        assert not any(":cursor:" in k for k in ep_map)
+        for k, schema_json in ep_map.items():
+            if k != ep:
+                assert schema_json is None

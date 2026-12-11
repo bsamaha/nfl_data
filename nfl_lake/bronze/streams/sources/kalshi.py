@@ -125,6 +125,21 @@ def _extract_mapping_list(payload: object, key: str, *, allow_top_list: bool = F
     return [item for item in items if isinstance(item, Mapping)] if isinstance(items, list) else []
 
 
+def _iter_cached_markets(
+    cache: Mapping[str, object] | None, watchlist: KalshiWatchlistConfig
+) -> list[tuple[str, str, dict[str, object]]]:
+    if cache is None:
+        return []
+    items: list[tuple[str, str, dict[str, object]]] = []
+    for entry in cache.get("markets", []):
+        if isinstance(entry, Mapping):
+            s_ticker = str(entry.get("series_ticker") or "").strip()
+            m_ticker = str(entry.get("ticker") or "").strip()
+            if s_ticker and m_ticker and not _is_excluded_ticker(m_ticker, watchlist):
+                items.append((s_ticker, m_ticker, dict(entry)))
+    return items
+
+
 def _next_cursor_step(
     payload: object,
     seen_cursors: set[str],
@@ -153,6 +168,7 @@ def _paginate_endpoint(
     repeat_note: str,
     truncated_note: str,
     first_page_cursor: str | None = None,
+    schema_scope_key: str | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[list[CapturedEndpointResult], list[str], bool]:
     results: list[CapturedEndpointResult] = []
@@ -180,6 +196,8 @@ def _paginate_endpoint(
             assess_payload=assess_payload,
             is_empty_valid=False,
             next_cursor=first_page_cursor if page_index == 0 else None,
+            schema_scope_key=schema_scope_key,
+            persist_endpoint_state=page_index == 0,
         )
         results.append(result)
 
@@ -236,6 +254,7 @@ class KalshiSource:
             assess_payload=_assess_series_payload,
             repeat_note="repeating_series_cursor",
             truncated_note="series_pagination_truncated",
+            schema_scope_key="series",
         )
         completeness, blocked, cooldown_until_utc, detail_notes = collect_worker_results(endpoint_results)
         if page_partial:
@@ -327,6 +346,7 @@ class KalshiSource:
                 assess_payload=_assess_markets_payload,
                 repeat_note=f"repeating_markets_cursor:{series_ticker}",
                 truncated_note=f"markets_pagination_truncated:{series_ticker}",
+                schema_scope_key="markets",
                 stop_event=stop_event,
             )
             return series_ticker, results, notes, partial
@@ -338,13 +358,8 @@ class KalshiSource:
             previous_snapshot = load_cached_json_cursor(
                 context.spool, self.source_name, "markets", _MARKETS_SNAPSHOT_CACHE_KEY
             )
-            if previous_snapshot is not None:
-                for entry in previous_snapshot.get("markets", []):
-                    if isinstance(entry, Mapping):
-                        s_ticker = str(entry.get("series_ticker") or "")
-                        m_ticker = str(entry.get("ticker") or "")
-                        if s_ticker and m_ticker and not _is_excluded_ticker(m_ticker, wl):
-                            previous_by_series.setdefault(s_ticker, []).append(dict(entry))
+            for s_ticker, _, entry in _iter_cached_markets(previous_snapshot, wl):
+                previous_by_series.setdefault(s_ticker, []).append(entry)
 
         endpoint_results: list[CapturedEndpointResult] = []
         discovered_markets: list[dict[str, object]] = []
@@ -442,13 +457,14 @@ class KalshiSource:
                 self.source_name, "depth", discovery_results, discovery_cooldown, "snapshot_autodiscover_cooldown"
             )
 
-        pinned_tickers: list[str] = []
-        seen: set[str] = set()
-        for pinned_ticker in wl.pinned_market_tickers:
-            cleaned = pinned_ticker.strip()
-            if cleaned and cleaned not in seen and not _is_excluded_ticker(cleaned, wl):
-                seen.add(cleaned)
-                pinned_tickers.append(cleaned)
+        pinned_tickers = list(
+            dict.fromkeys(
+                cleaned
+                for raw in wl.pinned_market_tickers
+                if (cleaned := raw.strip()) and not _is_excluded_ticker(cleaned, wl)
+            )
+        )
+        seen = set(pinned_tickers)
 
         has_any_volume_metadata = any(
             entry.get("volume_24h") is not None or entry.get("volume") is not None for entry in open_entries
@@ -498,6 +514,7 @@ class KalshiSource:
                 request_key=f"orderbook:{ticker}",
                 assess_payload=_assess_orderbook_payload,
                 is_empty_valid=False,
+                schema_scope_key="orderbook",
             )
             if not result.succeeded and is_cooldown_error(result.error_kind):
                 stop_event.set()
@@ -535,17 +552,17 @@ class KalshiSource:
         if discovery_cooldown is not None:
             ok_c, _, err_c, wire_b, _ = summarize_endpoint_results(discovery_results)
             return SourceBackfillResult(
-                source_name=self.source_name,
-                cycle_status="cooldown",
-                completeness_status="partial",
-                request_count=len(discovery_results),
-                ok_count=ok_c,
-                error_count=err_c,
-                total_wire_bytes=wire_b,
-                written_backfill_rows=0,
-                item_count=0,
-                detail="catalog_autodiscover_cooldown",
-                cooldown_until_utc=discovery_cooldown,
+                self.source_name,
+                "cooldown",
+                "partial",
+                len(discovery_results),
+                ok_c,
+                err_c,
+                wire_b,
+                0,
+                0,
+                "catalog_autodiscover_cooldown",
+                discovery_cooldown,
             )
 
         window_end_utc = started_at_utc
@@ -594,6 +611,7 @@ class KalshiSource:
                 repeat_note=f"repeating_settled_cursor:{series_ticker}",
                 truncated_note=f"settled_pagination_truncated:{series_ticker}",
                 first_page_cursor=end_ts_str,
+                schema_scope_key="markets",
                 stop_event=stop_event,
             )
             return series_ticker, series_start_utc, results, notes, partial
@@ -622,19 +640,14 @@ class KalshiSource:
             snapshot_cache = load_cached_json_cursor(
                 context.spool, self.source_name, "markets", _MARKETS_SNAPSHOT_CACHE_KEY
             )
-            if snapshot_cache is not None:
-                for entry in snapshot_cache.get("markets", []):
-                    if isinstance(entry, Mapping):
-                        s_ticker = str(entry.get("series_ticker") or "").strip()
-                        m_ticker = str(entry.get("ticker") or "").strip()
-                        pair = (s_ticker, m_ticker)
-                        if s_ticker and m_ticker and not _is_excluded_ticker(m_ticker, wl) and pair not in seen_pairs:
-                            seen_pairs.add(pair)
-                            settled_markets.append(pair)
+            for s_ticker, m_ticker, _ in _iter_cached_markets(snapshot_cache, wl):
+                pair = (s_ticker, m_ticker)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    settled_markets.append(pair)
 
             settled_by_ticker = {m_ticker: s_ticker for s_ticker, m_ticker in settled_markets}
-            ordered_markets: list[tuple[str, str]] = []
-            seen_ordered: set[tuple[str, str]] = set()
+            pinned_pairs: list[tuple[str, str]] = []
             for pinned_ticker in wl.pinned_market_tickers:
                 cleaned = pinned_ticker.strip()
                 if not cleaned or _is_excluded_ticker(cleaned, wl):
@@ -642,11 +655,9 @@ class KalshiSource:
                 matched_series = settled_by_ticker.get(cleaned) or (
                     cleaned.split("-", 1)[0] if "-" in cleaned else (series_tickers[0] if series_tickers else "")
                 )
-                pair = (matched_series, cleaned)
-                if matched_series and pair not in seen_ordered:
-                    seen_ordered.add(pair)
-                    ordered_markets.append(pair)
-            ordered_markets.extend(pair for pair in sorted(settled_markets) if pair not in seen_ordered)
+                if matched_series:
+                    pinned_pairs.append((matched_series, cleaned))
+            ordered_markets = list(dict.fromkeys([*pinned_pairs, *sorted(settled_markets)]))
 
             candle_tasks: list[tuple[str, str, int, datetime]] = []
             for series_ticker, market_ticker in ordered_markets:
@@ -681,6 +692,7 @@ class KalshiSource:
                     assess_payload=_assess_candlesticks_payload,
                     is_empty_valid=False,
                     next_cursor=end_ts_str,
+                    schema_scope_key="candlesticks",
                 )
                 if not result.succeeded and is_cooldown_error(result.error_kind):
                     stop_event.set()
