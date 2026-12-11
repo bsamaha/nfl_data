@@ -20,13 +20,17 @@ folder swapped in for `silver/nfl/` as a whole and recorded in `manifest/core_st
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
+import os
 import re
 import shutil
 import time
 import uuid
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -38,12 +42,15 @@ from nfl_lake.platform.sql import (
     STRICT_MIN_SEASON,
     TEMPERATURE_IN_WEATHER_TEXT,
     WIND_IN_WEATHER_TEXT,
+    ExecutionBudget,
     clean_text_sql,
     depth_chart_slot_sql,
     fumble_recovery_touchdowns_sql,
     json_scalar,
     normalize_franchise_code_sql,
     open_utc_duckdb,
+    resolve_execution_budget,
+    resolve_max_threads,
     snap_counts_with_player_sql,
     sql_path,
     write_cleaned_text_parquet,
@@ -907,13 +914,241 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     return write_cleaned_text_parquet(connection, query, staged_core_dir / "player_game.parquet")
 
 
+_PLAY_GAME_COLUMNS = ("stadium", "stadium_id", "roof", "surface", "temp", "wind")
+_PLAY_PART_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("offense_formation", "VARCHAR", "part.offense_formation"),
+    ("offense_personnel", "VARCHAR", "part.offense_personnel"),
+    ("defenders_in_box", "INTEGER", "part.defenders_in_box"),
+    ("defense_personnel", "VARCHAR", "part.defense_personnel"),
+    *(
+        (
+            count_column,
+            "INTEGER",
+            f"""CASE WHEN p.play_type IN ({_SPECIAL_TEAMS_PLAY_TYPES}) THEN NULL
+                     WHEN NULLIF(trim(part.{personnel_column}), '') IS NOT NULL THEN CAST(coalesce(list_sum(list_transform(
+                         regexp_extract_all(part.{personnel_column}, '(\\d+) (?:{position_words})(?:,|$)', 1),
+                         lambda players: CAST(players AS INTEGER))), 0) AS INTEGER)
+                END""",
+        )
+        for count_column, (personnel_column, position_words) in _PERSONNEL_COUNTS.items()
+    ),
+    ("number_of_pass_rushers", "INTEGER", "CASE WHEN p.qb_dropback = 1 THEN part.number_of_pass_rushers END"),
+    ("n_offense", "INTEGER", "NULLIF(part.n_offense, 0)"),
+    ("n_defense", "INTEGER", "NULLIF(part.n_defense, 0)"),
+    ("offense_players", "VARCHAR", "part.offense_players"),
+    ("defense_players", "VARCHAR", "part.defense_players"),
+    ("ngs_air_yards", "DOUBLE", "CASE WHEN p.qb_dropback = 1 THEN part.ngs_air_yards END"),
+    ("time_to_throw", "DOUBLE", "CASE WHEN p.qb_dropback = 1 THEN part.time_to_throw END"),
+    ("was_pressure", "BOOLEAN", "CASE WHEN p.play_type = 'pass' THEN part.was_pressure END"),
+    ("route", "VARCHAR", "CASE WHEN p.qb_dropback = 1 THEN part.route END"),
+    ("defense_man_zone_type", "VARCHAR", "CASE WHEN p.play_type = 'pass' THEN part.defense_man_zone_type END"),
+    ("defense_coverage_type", "VARCHAR", "CASE WHEN p.play_type = 'pass' THEN part.defense_coverage_type END"),
+)
+
+
 def _optional_play_columns_sql(columns: Sequence[tuple[str, str, str]], available: bool) -> str:
     return ",\n                ".join(
         f"{expr} AS {name}" if available else f"CAST(NULL AS {sql_type}) AS {name}" for name, sql_type, expr in columns
     )
 
 
-def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, staged_core_dir: Path) -> int:
+def _encode_digest_value(value: object) -> str:
+    if value is None:
+        return "N"
+    if isinstance(value, bool):
+        return f"B:{int(value)}"
+    if isinstance(value, int):
+        return f"I:{value}"
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "F:nan"
+        return f"F:{value!r}"
+    text = str(value)
+    return f"S:{len(text)}:{text}"
+
+
+def _game_venue_weather_digests(
+    connection: duckdb.DuckDBPyConnection, game_parquet_path: Path
+) -> tuple[tuple[tuple[str, str], ...], dict[int, str]]:
+    col_list = ", ".join(_PLAY_GAME_COLUMNS)
+    col_types = tuple(
+        (str(row[0]), str(row[1]))
+        for row in connection.sql(
+            f"DESCRIBE SELECT {col_list} FROM read_parquet('{sql_path(game_parquet_path)}')"
+        ).fetchall()
+    )
+    rows = connection.sql(
+        f"SELECT season, game_id, {col_list} FROM read_parquet('{sql_path(game_parquet_path)}') ORDER BY season, game_id"
+    ).fetchall()
+    season_digests: dict[int, str] = {}
+    current_season: int | None = None
+    digest = None
+    for row in rows:
+        if row[0] is None:
+            continue
+        season = int(row[0])
+        if season != current_season:
+            if current_season is not None and digest is not None:
+                season_digests[current_season] = digest.hexdigest()
+            current_season = season
+            digest = hashlib.sha256()
+        if digest is not None:
+            digest.update(("|".join(_encode_digest_value(val) for val in row[1:]) + "\n").encode())
+    if current_season is not None and digest is not None:
+        season_digests[current_season] = digest.hexdigest()
+    return col_types, season_digests
+
+
+def _link_or_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def _find_reusable_play_seasons(
+    connection: duckdb.DuckDBPyConnection,
+    season_inputs: Sequence[tuple[int, Path]],
+    clean_dir: Path,
+    staged_core_dir: Path,
+    *,
+    lake: LakeStore | None,
+    core_state: CoreState | None,
+    clean_inputs: Mapping[str, str] | None,
+    current_code_sha256: str | None,
+) -> dict[int, Path]:
+    if (
+        lake is None
+        or core_state is None
+        or clean_inputs is None
+        or current_code_sha256 is None
+        or core_state.code_sha256 != current_code_sha256
+    ):
+        return {}
+    published_core_dir = lake.silver_nfl_dir
+    published_game_path = published_core_dir / "game.parquet"
+    staged_game_path = staged_core_dir / "game.parquet"
+    game_record = core_state.tables.get("game")
+    play_record = core_state.tables.get("play")
+    if (
+        game_record is None
+        or play_record is None
+        or not published_game_path.is_file()
+        or not staged_game_path.is_file()
+    ):
+        return {}
+    published_game_rel = lake.relative_posix_path(published_game_path)
+    expected_game_sha256 = game_record.files.get(published_game_rel)
+    if expected_game_sha256 is None:
+        return {}
+    try:
+        if compute_file_sha256(published_game_path) != expected_game_sha256:
+            return {}
+        published_types, published_digests = _game_venue_weather_digests(connection, published_game_path)
+        staged_types, staged_digests = _game_venue_weather_digests(connection, staged_game_path)
+    except OSError, duckdb.Error:
+        return {}
+    if published_types != staged_types:
+        return {}
+
+    candidates: list[tuple[int, Path, str]] = []
+    for season, pbp_path in season_inputs:
+        pbp_rel = lake.relative_posix_path(pbp_path)
+        part_rel = lake.relative_posix_path(clean_dir / "pbp_participation" / f"pbp_participation_{season}.parquet")
+        ftn_rel = lake.relative_posix_path(clean_dir / "ftn_charting" / f"ftn_charting_{season}.parquet")
+        if (
+            pbp_rel not in core_state.clean_inputs
+            or clean_inputs.get(pbp_rel) != core_state.clean_inputs.get(pbp_rel)
+            or clean_inputs.get(part_rel) != core_state.clean_inputs.get(part_rel)
+            or clean_inputs.get(ftn_rel) != core_state.clean_inputs.get(ftn_rel)
+            or published_digests.get(season) != staged_digests.get(season)
+        ):
+            continue
+        published_play_path = published_core_dir / "play" / f"play_{season}.parquet"
+        play_rel = lake.relative_posix_path(published_play_path)
+        expected_play_sha256 = play_record.files.get(play_rel)
+        if expected_play_sha256 is None or not published_play_path.is_file():
+            continue
+        candidates.append((season, published_play_path, expected_play_sha256))
+
+    if not candidates:
+        return {}
+
+    def _matches_recorded_sha(item: tuple[int, Path, str]) -> tuple[int, Path] | None:
+        season, path, expected = item
+        try:
+            if compute_file_sha256(path) == expected:
+                return season, path
+        except OSError:
+            return None
+        return None
+
+    workers = resolve_max_threads(len(candidates), default_cap=min(os.cpu_count() or 4, 8))
+    if workers <= 1 or len(candidates) <= 1:
+        verified = [_matches_recorded_sha(item) for item in candidates]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            verified = list(executor.map(_matches_recorded_sha, candidates))
+    return {pair[0]: pair[1] for pair in verified if pair is not None}
+
+
+def _play_season_query(clean_dir: Path, game_path: str, season: int, pbp_path: Path) -> str:
+    part_path = clean_dir / "pbp_participation" / f"pbp_participation_{season}.parquet"
+    ftn_path = clean_dir / "ftn_charting" / f"ftn_charting_{season}.parquet"
+    has_part = part_path.exists()
+    has_ftn = ftn_path.exists()
+    part_select = _optional_play_columns_sql(_PLAY_PART_COLUMNS, has_part)
+    ftn_select = _optional_play_columns_sql(_PLAY_FTN_COLUMNS, has_ftn)
+    part_join = (
+        f"LEFT JOIN read_parquet('{sql_path(part_path)}') part "
+        "ON p.game_id = part.nflverse_game_id AND p.play_id = CAST(part.play_id AS DOUBLE)"
+        if has_part
+        else ""
+    )
+    ftn_join = (
+        f"LEFT JOIN read_parquet('{sql_path(ftn_path)}') ftn "
+        "ON p.game_id = ftn.nflverse_game_id AND p.play_id = CAST(ftn.nflverse_play_id AS DOUBLE)"
+        if has_ftn
+        else ""
+    )
+    return f"""
+        SELECT
+            p.* EXCLUDE (home_team, away_team, posteam, defteam, game_stadium)
+                REPLACE (
+                    CAST(p.play_id AS INTEGER) AS play_id,
+                    CAST(p.game_date AS DATE) AS game_date,
+                    g.stadium AS stadium,
+                    g.stadium_id AS stadium_id,
+                    g.roof AS roof,
+                    g.surface AS surface,
+                    g.temp AS temp,
+                    g.wind AS wind
+                ),
+            {normalize_franchise_code_sql("p.home_team")} AS home_team,
+            {normalize_franchise_code_sql("p.away_team")} AS away_team,
+            {normalize_franchise_code_sql("p.posteam")} AS posteam,
+            {normalize_franchise_code_sql("p.defteam")} AS defteam,
+            {part_select},
+            {ftn_select}
+        FROM read_parquet('{sql_path(pbp_path)}') p
+        LEFT JOIN read_parquet('{game_path}') g ON g.game_id = p.game_id
+        {part_join}
+        {ftn_join}
+        ORDER BY p.game_id, p.play_id
+    """
+
+
+def _build_play_tables(
+    connection: duckdb.DuckDBPyConnection,
+    clean_dir: Path,
+    staged_core_dir: Path,
+    *,
+    lake: LakeStore | None = None,
+    core_state: CoreState | None = None,
+    clean_inputs: Mapping[str, str] | None = None,
+    current_code_sha256: str | None = None,
+) -> int:
     """Build per-season `core/play/play_<season>.parquet` so peak RAM stays low.
 
     Participation changed source with the 2023 season, and these columns are put on one footing: the personnel
@@ -925,38 +1160,7 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
     `game` table, so a play agrees with its game after the corrections made there. `game_stadium` is excluded as a
     duplicate of `stadium`.
     """
-    game_path = sql_path(staged_core_dir / "game.parquet")
-    on_dropback = "p.qb_dropback = 1"
-    part_columns: tuple[tuple[str, str, str], ...] = (
-        ("offense_formation", "VARCHAR", "part.offense_formation"),
-        ("offense_personnel", "VARCHAR", "part.offense_personnel"),
-        ("defenders_in_box", "INTEGER", "part.defenders_in_box"),
-        ("defense_personnel", "VARCHAR", "part.defense_personnel"),
-        *(
-            (
-                count_column,
-                "INTEGER",
-                f"""CASE WHEN p.play_type IN ({_SPECIAL_TEAMS_PLAY_TYPES}) THEN NULL
-                         WHEN NULLIF(trim(part.{personnel_column}), '') IS NOT NULL THEN CAST(coalesce(list_sum(list_transform(
-                             regexp_extract_all(part.{personnel_column}, '(\\d+) (?:{position_words})(?:,|$)', 1),
-                             lambda players: CAST(players AS INTEGER))), 0) AS INTEGER)
-                    END""",
-            )
-            for count_column, (personnel_column, position_words) in _PERSONNEL_COUNTS.items()
-        ),
-        ("number_of_pass_rushers", "INTEGER", f"CASE WHEN {on_dropback} THEN part.number_of_pass_rushers END"),
-        ("n_offense", "INTEGER", "NULLIF(part.n_offense, 0)"),
-        ("n_defense", "INTEGER", "NULLIF(part.n_defense, 0)"),
-        ("offense_players", "VARCHAR", "part.offense_players"),
-        ("defense_players", "VARCHAR", "part.defense_players"),
-        ("ngs_air_yards", "DOUBLE", f"CASE WHEN {on_dropback} THEN part.ngs_air_yards END"),
-        ("time_to_throw", "DOUBLE", f"CASE WHEN {on_dropback} THEN part.time_to_throw END"),
-        ("was_pressure", "BOOLEAN", "CASE WHEN p.play_type = 'pass' THEN part.was_pressure END"),
-        ("route", "VARCHAR", f"CASE WHEN {on_dropback} THEN part.route END"),
-        ("defense_man_zone_type", "VARCHAR", "CASE WHEN p.play_type = 'pass' THEN part.defense_man_zone_type END"),
-        ("defense_coverage_type", "VARCHAR", "CASE WHEN p.play_type = 'pass' THEN part.defense_coverage_type END"),
-    )
-    total_rows = 0
+    season_inputs: list[tuple[int, Path]] = []
     for pbp_path in sorted((clean_dir / "pbp").glob("*.parquet")):
         season_match = re.fullmatch(r"play_by_play_(\d{4})", pbp_path.stem)
         if season_match is None:
@@ -968,53 +1172,80 @@ def _build_play_tables(connection: duckdb.DuckDBPyConnection, clean_dir: Path, s
                     )
                 ]
             )
-        season = int(season_match.group(1))
-        part_path = clean_dir / "pbp_participation" / f"pbp_participation_{season}.parquet"
-        ftn_path = clean_dir / "ftn_charting" / f"ftn_charting_{season}.parquet"
-        has_part = part_path.exists()
-        has_ftn = ftn_path.exists()
-        part_select = _optional_play_columns_sql(part_columns, has_part)
-        ftn_select = _optional_play_columns_sql(_PLAY_FTN_COLUMNS, has_ftn)
-        part_join = (
-            f"LEFT JOIN read_parquet('{sql_path(part_path)}') part "
-            "ON p.game_id = part.nflverse_game_id AND p.play_id = CAST(part.play_id AS DOUBLE)"
-            if has_part
-            else ""
-        )
-        ftn_join = (
-            f"LEFT JOIN read_parquet('{sql_path(ftn_path)}') ftn "
-            "ON p.game_id = ftn.nflverse_game_id AND p.play_id = CAST(ftn.nflverse_play_id AS DOUBLE)"
-            if has_ftn
-            else ""
-        )
+        season_inputs.append((int(season_match.group(1)), pbp_path))
+    season_inputs.sort(key=lambda item: item[0])
 
-        query = f"""
-            SELECT
-                p.* EXCLUDE (home_team, away_team, posteam, defteam, game_stadium)
-                    REPLACE (
-                        CAST(p.play_id AS INTEGER) AS play_id,
-                        CAST(p.game_date AS DATE) AS game_date,
-                        g.stadium AS stadium,
-                        g.stadium_id AS stadium_id,
-                        g.roof AS roof,
-                        g.surface AS surface,
-                        g.temp AS temp,
-                        g.wind AS wind
-                    ),
-                {normalize_franchise_code_sql("p.home_team")} AS home_team,
-                {normalize_franchise_code_sql("p.away_team")} AS away_team,
-                {normalize_franchise_code_sql("p.posteam")} AS posteam,
-                {normalize_franchise_code_sql("p.defteam")} AS defteam,
-                {part_select},
-                {ftn_select}
-            FROM read_parquet('{sql_path(pbp_path)}') p
-            LEFT JOIN read_parquet('{game_path}') g ON g.game_id = p.game_id
-            {part_join}
-            {ftn_join}
-            ORDER BY p.game_id, p.play_id
-        """
-        total_rows += write_cleaned_text_parquet(connection, query, staged_core_dir / "play" / f"play_{season}.parquet")
-    return total_rows
+    staged_play_dir = staged_core_dir / "play"
+    staged_play_dir.mkdir(parents=True, exist_ok=True)
+
+    reusable = _find_reusable_play_seasons(
+        connection,
+        season_inputs,
+        clean_dir,
+        staged_core_dir,
+        lake=lake,
+        core_state=core_state,
+        clean_inputs=clean_inputs,
+        current_code_sha256=current_code_sha256,
+    )
+
+    row_counts_by_season: dict[int, int] = {}
+    seasons_to_build: list[tuple[int, Path]] = []
+    for season, pbp_path in season_inputs:
+        staged_play_path = staged_play_dir / f"play_{season}.parquet"
+        published_play_path = reusable.get(season)
+        if published_play_path is not None:
+            _link_or_copy_file(published_play_path, staged_play_path)
+            try:
+                row_counts_by_season[season] = int(
+                    connection.sql(f"SELECT count(*) FROM read_parquet('{sql_path(staged_play_path)}')").fetchall()[0][
+                        0
+                    ]
+                )
+                continue
+            except duckdb.Error:
+                staged_play_path.unlink(missing_ok=True)
+        seasons_to_build.append((season, pbp_path))
+
+    if seasons_to_build:
+        game_path = sql_path(staged_core_dir / "game.parquet")
+        workers = resolve_max_threads(len(seasons_to_build), default_cap=min(os.cpu_count() or 4, 8))
+        if workers <= 1 or len(seasons_to_build) <= 1:
+            for season, pbp_path in seasons_to_build:
+                query = _play_season_query(clean_dir, game_path, season, pbp_path)
+                row_counts_by_season[season] = write_cleaned_text_parquet(
+                    connection, query, staged_play_dir / f"play_{season}.parquet"
+                )
+        else:
+            parent_budget = resolve_execution_budget()
+            worker_budget = ExecutionBudget(
+                max_threads=parent_budget.max_threads,
+                duckdb_threads=parent_budget.duckdb_threads or 1,
+                duckdb_memory_limit=parent_budget.duckdb_memory_limit,
+            )
+
+            def _build_one_season(item: tuple[int, Path]) -> tuple[int, int]:
+                season, pbp_path = item
+                query = _play_season_query(clean_dir, game_path, season, pbp_path)
+                worker_conn = open_utc_duckdb(worker_budget)
+                try:
+                    rows = write_cleaned_text_parquet(worker_conn, query, staged_play_dir / f"play_{season}.parquet")
+                finally:
+                    worker_conn.close()
+                return season, rows
+
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [executor.submit(_build_one_season, item) for item in seasons_to_build]
+                for future in futures:
+                    season, rows = future.result()
+                    row_counts_by_season[season] = rows
+
+    logger.info(
+        "play seasons: %d reused, %d built",
+        len(season_inputs) - len(seasons_to_build),
+        len(seasons_to_build),
+    )
+    return sum(row_counts_by_season[season] for season, _ in season_inputs)
 
 
 def _build_player_week_availability_table(
@@ -1801,12 +2032,32 @@ def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_dat
         shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
             clean_inputs = _hash_clean_inputs(lake)
+            current_code_sha256 = hash_silver_nfl_code()
+            try:
+                published_core_state = lake.load_core_state()
+            except ValueError:
+                published_core_state = None
+            table_specs = tuple(
+                replace(
+                    spec,
+                    build=lambda conn, cdir, sdir: _build_play_tables(
+                        conn,
+                        cdir,
+                        sdir,
+                        lake=lake,
+                        core_state=published_core_state,
+                        clean_inputs=clean_inputs,
+                        current_code_sha256=current_code_sha256,
+                    ),
+                )
+                if spec.name == "play"
+                else spec
+                for spec in CORE_TABLE_SPECS
+            )
             connection = open_utc_duckdb()
             try:
                 clean_report = check_clean_readiness(lake, as_of_date=checks_as_of, connection=connection)
-                row_counts = build_tables(
-                    connection, CORE_TABLE_SPECS, lake.clean_dir, staged_core_dir, CoreBuildFailed
-                )
+                row_counts = build_tables(connection, table_specs, lake.clean_dir, staged_core_dir, CoreBuildFailed)
                 core_checks = build_core_validation_checks(
                     staged_core_dir,
                     lake.clean_dir,
@@ -1826,7 +2077,7 @@ def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_dat
                 check_label="core",
                 layer_label="silver/nfl",
                 state_filename="core_state.json",
-                specs=CORE_TABLE_SPECS,
+                specs=table_specs,
                 published_dir=lake.silver_nfl_dir,
                 staged_dir=staged_core_dir,
                 backup_dir=lake.silver_nfl_backup_dir,
@@ -1839,7 +2090,7 @@ def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_dat
                     built_at=format_utc_iso(utc_now()),
                     clean_inputs=clean_inputs,
                     tables=tables,
-                    code_sha256=hash_silver_nfl_code(),
+                    code_sha256=current_code_sha256,
                 ),
                 save_state=lake.save_core_state,
                 save_quality_report=lake.save_quality_report,
