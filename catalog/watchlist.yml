@@ -43,6 +43,7 @@ kalshi:
 
 polymarket:
   gamma_tag_slug: "nfl"
+  gamma_page_limit: 100
   require_active: true
   require_closed: false
   require_enable_order_book: true

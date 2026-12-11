@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import sqlite3
 from compression import zstd
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,7 @@ from nfl_lake.bronze.streams.cadence import (
 from nfl_lake.bronze.streams.compact import compact_market_spool
 from nfl_lake.bronze.streams.config import CadenceConfig, load_streams_catalog, load_watchlist_catalog
 from nfl_lake.bronze.streams.sources.base import StreamRunContext, record_cycle_and_watermark
-from nfl_lake.bronze.streams.spool import StreamSpool
+from nfl_lake.bronze.streams.spool import DriftWriteRecord, StreamSpool
 from nfl_lake.bronze.streams.transport import DlqWriteRecord, HttpTransport
 from nfl_lake.platform.query import connect_lake, format_table_profile, profile_table, run_read_only_query
 from nfl_lake.platform.store import LakeStore
@@ -57,6 +58,15 @@ def _sqlite_row_counts(db_path: Path) -> dict[str, int]:
             "spooled_drift",
         )
         return {tbl: int(conn.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]) for tbl in tables}
+    finally:
+        conn.close()
+
+
+def _known_blob_payloads(db_path: Path) -> dict[str, bytes | None]:
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute("SELECT payload_sha256, payload_zstd FROM known_blobs").fetchall()
+        return {str(sha): (bytes(raw) if raw is not None else None) for sha, raw in rows}
     finally:
         conn.close()
 
@@ -96,7 +106,13 @@ def test_spool_wal_mode_cross_source_blob_dedupe_and_304_heartbeat(lake: LakeSto
     assert spool.read_blob_bytes(event_blob.payload_sha256) == event_payload
 
     zst_files = list(lake.markets_spool_blobs_dir.rglob("*.zst"))
-    assert len(zst_files) == 2
+    assert zst_files == []
+    stored_payloads = _known_blob_payloads(lake.markets_spool_db_path)
+    assert len(stored_payloads) == 2
+    assert stored_payloads[first_empty.payload_sha256] is not None
+    assert stored_payloads[event_blob.payload_sha256] is not None
+    assert zstd.decompress(stored_payloads[first_empty.payload_sha256]) == empty_payload
+    assert zstd.decompress(stored_payloads[event_blob.payload_sha256]) == event_payload
 
     obs_200 = spool.record_observation(
         cycle_id="cyc_1",
@@ -149,7 +165,8 @@ def test_spool_wal_mode_cross_source_blob_dedupe_and_304_heartbeat(lake: LakeSto
     )
 
     assert obs_200 != obs_304
-    assert len(list(lake.markets_spool_blobs_dir.rglob("*.zst"))) == 2
+    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+    assert len(_known_blob_payloads(lake.markets_spool_db_path)) == 2
 
     batch = spool.load_uncompacted_batch("2026-12-04T13", include_open_hour=True)
     assert len(batch.observations) == 2
@@ -249,6 +266,11 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
     sibling_staging.parent.mkdir(parents=True, exist_ok=True)
     sibling_staging.write_text("keep", encoding="utf-8")
 
+    pre_compact_blobs = _known_blob_payloads(lake.markets_spool_db_path)
+    assert pre_compact_blobs[closed_sha] is not None
+    assert pre_compact_blobs[open_sha] is not None
+    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+
     summary_closed = compact_market_spool(lake, include_open_hour=False, now_utc=open_hour_ts)
     assert summary_closed.compacted_hours == ("2026-12-04T13",)
     assert summary_closed.table_row_counts == {
@@ -263,8 +285,10 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
     assert sibling_staging.read_text(encoding="utf-8") == "keep"
     assert [p.name for p in lake.staging_dir.iterdir()] == ["other_active_build"]
 
-    assert not spool.blob_file_path(closed_sha).exists()
-    assert spool.blob_file_path(open_sha).is_file()
+    post_closed_blobs = _known_blob_payloads(lake.markets_spool_db_path)
+    assert post_closed_blobs[closed_sha] is None
+    assert post_closed_blobs[open_sha] is not None
+    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
 
     dedupe_after_compact = spool.write_blob_if_new(
         closed_payload,
@@ -273,7 +297,8 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
         first_seen_utc=open_hour_ts,
     )
     assert dedupe_after_compact.was_new is False
-    assert not spool.blob_file_path(closed_sha).exists()
+    assert _known_blob_payloads(lake.markets_spool_db_path)[closed_sha] is None
+    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
 
     # Verify Parquet schemas: Datetime('us', 'UTC') for all *_utc columns and Binary for payload_zstd.
     obs_parquet = next((lake.markets_dir / "observations").rglob("*.parquet"))
@@ -312,7 +337,8 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
     assert summary_open.compacted_hours == ("2026-12-04T14",)
     assert summary_open.table_row_counts == {"observations": 1, "blobs": 1}
     assert summary_open.unlinked_blobs == 1
-    assert not spool.blob_file_path(open_sha).exists()
+    assert _known_blob_payloads(lake.markets_spool_db_path)[open_sha] is None
+    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
 
     counts = _sqlite_row_counts(lake.markets_spool_db_path)
     assert counts["known_blobs"] == 2
@@ -611,22 +637,22 @@ def test_profile_mixed_populated_and_empty_bronze_markets_tables(lake: LakeStore
 def concurrent_spool_worker(root_dir_str: str, worker_index: int, barrier: Any, error_queue: Any) -> None:
     try:
         worker_lake = LakeStore(Path(root_dir_str))
-        spool = StreamSpool(worker_lake)
-        ts = datetime(2026, 12, 4, 16, 0, 0, tzinfo=UTC)
-        barrier.wait(timeout=15.0)
-        spool.ensure_schema()
-        spool.write_blob_if_new(
-            b'{"shared":"payload"}',
-            source_name="bovada",
-            endpoint_name="coupon",
-            first_seen_utc=ts,
-        )
-        spool.write_blob_if_new(
-            json.dumps({"worker": worker_index}).encode("utf-8"),
-            source_name="kalshi",
-            endpoint_name="markets",
-            first_seen_utc=ts,
-        )
+        with StreamSpool(worker_lake) as spool:
+            ts = datetime(2026, 12, 4, 16, 0, 0, tzinfo=UTC)
+            barrier.wait(timeout=15.0)
+            spool.ensure_schema()
+            spool.write_blob_if_new(
+                b'{"shared":"payload"}',
+                source_name="bovada",
+                endpoint_name="coupon",
+                first_seen_utc=ts,
+            )
+            spool.write_blob_if_new(
+                json.dumps({"worker": worker_index}).encode("utf-8"),
+                source_name="kalshi",
+                endpoint_name="markets",
+                first_seen_utc=ts,
+            )
     except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
         error_queue.put((worker_index, repr(exc)))
 
@@ -662,9 +688,311 @@ def test_concurrent_multiprocess_spool_initialization_and_blob_dedupe(tmp_path: 
         errors.append(error_queue.get_nowait())
     assert errors == []
 
-    spool = StreamSpool(LakeStore(fresh_root))
+    with StreamSpool(LakeStore(fresh_root)) as spool:
+        summary = spool.get_status_summary()
+        assert summary.total_known_blobs == 1 + worker_count
+        assert summary.uncompacted_blobs == 1 + worker_count
+        assert list(spool.blobs_dir.rglob("*.zst")) == []
+        inline_blobs = _known_blob_payloads(spool.db_path)
+        assert len(inline_blobs) == 1 + worker_count
+        assert all(raw is not None for raw in inline_blobs.values())
+        assert _read_sqlite_journal_mode(spool.db_path) == "wal"
+
+
+def test_legacy_disk_blob_migration_read_compact_and_unlink(lake: LakeStore) -> None:
+    legacy_payload = b'{"legacy_market":"nfl-wk14"}'
+    legacy_sha = hashlib.sha256(legacy_payload).hexdigest()
+    legacy_compressed = zstd.compress(legacy_payload)
+    captured_at = datetime(2026, 12, 4, 10, 30, 0, tzinfo=UTC)
+
+    lake.markets_spool_db_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_conn = sqlite3.connect(lake.markets_spool_db_path)
+    try:
+        legacy_conn.execute(
+            """
+            CREATE TABLE known_blobs (
+                payload_sha256 TEXT PRIMARY KEY,
+                raw_byte_length INTEGER NOT NULL,
+                zstd_byte_length INTEGER NOT NULL,
+                first_seen_utc TEXT NOT NULL,
+                utc_hour TEXT NOT NULL,
+                source_name TEXT NOT NULL,
+                endpoint_name TEXT NOT NULL,
+                compacted_at_utc TEXT
+            )
+            """
+        )
+        legacy_conn.execute(
+            """
+            INSERT INTO known_blobs (
+                payload_sha256, raw_byte_length, zstd_byte_length,
+                first_seen_utc, utc_hour, source_name, endpoint_name, compacted_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (
+                legacy_sha,
+                len(legacy_payload),
+                len(legacy_compressed),
+                "2026-12-04T10:30:00.000000Z",
+                "2026-12-04T10",
+                "kalshi",
+                "markets",
+            ),
+        )
+        legacy_conn.commit()
+    finally:
+        legacy_conn.close()
+
+    with StreamSpool(lake) as spool:
+        legacy_path = spool.blob_file_path(legacy_sha)
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        legacy_path.write_bytes(legacy_compressed)
+
+        spool.ensure_schema()
+        assert spool.read_blob_bytes(legacy_sha) == legacy_payload
+        assert _known_blob_payloads(lake.markets_spool_db_path)[legacy_sha] is None
+
+    summary = compact_market_spool(lake, include_open_hour=False, now_utc=captured_at + timedelta(hours=2))
+    assert summary.compacted_hours == ("2026-12-04T10",)
+    assert summary.table_row_counts == {"blobs": 1}
+    assert summary.unlinked_blobs == 1
+    assert not (lake.markets_spool_blobs_dir / legacy_sha[:2] / f"{legacy_sha}.zst").exists()
+    assert not (lake.markets_spool_blobs_dir / legacy_sha[:2]).exists()
+
+    blobs_frame = pl.read_parquet(next((lake.markets_dir / "blobs").rglob("*.parquet")))
+    assert blobs_frame["payload_sha256"][0] == legacy_sha
+    assert zstd.decompress(blobs_frame["payload_zstd"][0]) == legacy_payload
+
+
+def test_record_capture_batch_atomicity_shared_schema_scope_and_rollback(lake: LakeStore) -> None:
+    t0 = datetime(2026, 12, 4, 15, 0, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 4, 15, 5, 0, tzinfo=UTC)
+    payload_a = b'{"book":{"bids":[[0.45,100]]}}'
+    payload_b = b'{"book":{"bids":[[0.46,200]]}}'
+
+    with StreamSpool(lake) as spool:
+        first = spool.record_capture_batch(
+            cycle_id="cyc_batch_1",
+            source_name="polymarket",
+            endpoint_name="books",
+            job_name="depth",
+            request_url="https://clob.polymarket.com/books",
+            request_key="books:tok_1",
+            captured_at_utc=t0,
+            http_status=200,
+            not_modified=False,
+            payload_bytes=payload_a,
+            wire_bytes=len(payload_a),
+            elapsed_ms=9.5,
+            completeness_status="complete",
+            item_count=1,
+            schema_fingerprint="fp_books_v1",
+            observation_id="obs_fixed_1",
+            drift=DriftWriteRecord(
+                previous_fingerprint=None,
+                current_fingerprint="fp_books_v1",
+                added_paths_json='["$.book.bids"]',
+                removed_paths_json="[]",
+                type_changes_json="{}",
+            ),
+            persist_endpoint_state=False,
+            state_schema_fingerprint="fp_books_v1",
+            state_schema_json='{"$.book.bids":["array"]}',
+            schema_scope_key="books",
+        )
+        assert first.observation_id == "obs_fixed_1"
+        assert first.blob_result is not None and first.blob_result.was_new is True
+        assert first.drift_id is not None
+        assert spool.read_blob_bytes(first.blob_result.payload_sha256) == payload_a
+        assert spool.get_endpoint_state("polymarket", "books", "books:tok_1") is None
+
+        shared_state = spool.get_endpoint_state("polymarket", "books", "books")
+        assert shared_state is not None
+        assert shared_state.last_schema_fingerprint == "fp_books_v1"
+        assert shared_state.last_schema_json == '{"$.book.bids":["array"]}'
+        assert shared_state.last_captured_at_utc == t0
+
+        spool.upsert_endpoint_state(
+            source_name="kalshi",
+            endpoint_name="markets",
+            request_key="markets:open:KXNFL",
+            last_payload_sha256="sha_page0",
+            etag='"etag-page0"',
+            last_modified="Fri, 04 Dec 2026 15:00:00 GMT",
+            last_schema_fingerprint="fp_m1",
+            last_schema_json='{"$.markets":["array"]}',
+            last_captured_at_utc=t0,
+            last_cursor="cur_0",
+        )
+        page1 = spool.record_capture_batch(
+            cycle_id="cyc_batch_2",
+            source_name="kalshi",
+            endpoint_name="markets",
+            job_name="snapshot",
+            request_url="https://api.elections.kalshi.com/trade-api/v2/markets?cursor=cur_0",
+            request_key="markets:open:KXNFL:cursor:cur_0",
+            captured_at_utc=t1,
+            http_status=200,
+            not_modified=False,
+            payload_bytes=payload_a,
+            wire_bytes=len(payload_a),
+            elapsed_ms=5.0,
+            completeness_status="complete",
+            item_count=1,
+            schema_fingerprint="fp_m2",
+            etag='"etag-page1"',
+            persist_endpoint_state=True,
+            state_schema_fingerprint="fp_m2",
+            state_schema_json='{"$.markets":["array"],"$.cursor":["string"]}',
+            last_cursor="cur_1",
+            schema_scope_key="markets:open:KXNFL",
+        )
+        assert page1.blob_result is not None and page1.blob_result.was_new is False
+        page1_state = spool.get_endpoint_state("kalshi", "markets", "markets:open:KXNFL:cursor:cur_0")
+        assert page1_state is not None
+        assert page1_state.etag == '"etag-page1"'
+        assert page1_state.last_cursor == "cur_1"
+        assert page1_state.last_schema_json is None
+
+        root_state = spool.get_endpoint_state("kalshi", "markets", "markets:open:KXNFL")
+        assert root_state is not None
+        assert root_state.etag == '"etag-page0"'
+        assert root_state.last_cursor == "cur_0"
+        assert root_state.last_payload_sha256 == "sha_page0"
+        assert root_state.last_schema_fingerprint == "fp_m2"
+        assert root_state.last_schema_json == '{"$.markets":["array"],"$.cursor":["string"]}'
+
+        with pytest.raises(sqlite3.IntegrityError):
+            spool.record_capture_batch(
+                cycle_id="cyc_batch_fail",
+                source_name="polymarket",
+                endpoint_name="books",
+                job_name="depth",
+                request_url="https://clob.polymarket.com/books",
+                request_key="books:tok_rollback",
+                captured_at_utc=t1,
+                http_status=200,
+                not_modified=False,
+                payload_bytes=payload_b,
+                wire_bytes=len(payload_b),
+                elapsed_ms=4.0,
+                completeness_status="complete",
+                item_count=1,
+                observation_id="obs_fixed_1",
+                drift=DriftWriteRecord(
+                    previous_fingerprint="fp_books_v1",
+                    current_fingerprint="fp_books_v2",
+                    added_paths_json='["$.book.asks"]',
+                    removed_paths_json="[]",
+                    type_changes_json="{}",
+                ),
+                persist_endpoint_state=True,
+                state_schema_fingerprint="fp_books_v2",
+                state_schema_json='{"$.book.asks":["array"]}',
+            )
+
+        counts = _sqlite_row_counts(lake.markets_spool_db_path)
+        assert counts["known_blobs"] == 1
+        assert counts["spooled_observations"] == 2
+        assert counts["spooled_drift"] == 1
+        assert spool.get_endpoint_state("polymarket", "books", "books:tok_rollback") is None
+
+
+def test_prune_ephemeral_endpoint_state_direct_and_during_compaction(lake: LakeStore) -> None:
+    now = datetime(2026, 12, 6, 18, 0, 0, tzinfo=UTC)
+    stale_ts = now - timedelta(hours=30)
+    fresh_ts = now - timedelta(hours=6)
+
+    with StreamSpool(lake) as spool:
+        for src, ep, key, ts in (
+            ("polymarket", "books", "books:tok_old", stale_ts),
+            ("kalshi", "markets", "markets:open:KXNFL:cursor:old_cur", stale_ts),
+            ("polymarket", "events", "events:offset:100", stale_ts),
+            ("polymarket", "books", "books:tok_fresh", fresh_ts),
+            ("polymarket", "books", "books", stale_ts),
+            ("bovada", "coupon", "coupon", stale_ts),
+        ):
+            spool.upsert_endpoint_state(
+                source_name=src,
+                endpoint_name=ep,
+                request_key=key,
+                last_captured_at_utc=ts,
+            )
+
+        deleted = spool.prune_ephemeral_endpoint_state(now - timedelta(hours=24))
+        assert deleted == 3
+        assert spool.get_endpoint_state("polymarket", "books", "books:tok_old") is None
+        assert spool.get_endpoint_state("kalshi", "markets", "markets:open:KXNFL:cursor:old_cur") is None
+        assert spool.get_endpoint_state("polymarket", "events", "events:offset:100") is None
+        assert spool.get_endpoint_state("polymarket", "books", "books:tok_fresh") is not None
+        assert spool.get_endpoint_state("polymarket", "books", "books") is not None
+        assert spool.get_endpoint_state("bovada", "coupon", "coupon") is not None
+
+        spool.upsert_endpoint_state(
+            source_name="polymarket",
+            endpoint_name="books",
+            request_key="books:tok_compact_prune",
+            last_captured_at_utc=stale_ts,
+        )
+
+    compact_market_spool(lake, include_open_hour=False, now_utc=now)
+    with StreamSpool(lake) as spool:
+        assert spool.get_endpoint_state("polymarket", "books", "books:tok_compact_prune") is None
+        assert spool.get_endpoint_state("bovada", "coupon", "coupon") is not None
+
+
+def test_multithreaded_pooled_spool_writes_and_close(lake: LakeStore) -> None:
+    ts = datetime(2026, 12, 4, 17, 0, 0, tzinfo=UTC)
+    worker_count = 6
+    writes_per_worker = 8
+
+    spool = StreamSpool(lake)
+
+    def _worker(worker_idx: int) -> list[str]:
+        obs_ids: list[str] = []
+        for item_idx in range(writes_per_worker):
+            payload = json.dumps({"worker": worker_idx, "item": item_idx}).encode("utf-8")
+            schema_fp = f"fp_mt_{worker_idx}_{item_idx}"
+            schema_dict = {"$": ["object"], f"$.w_{worker_idx}_{item_idx}": ["number"]}
+            result = spool.record_capture_batch(
+                cycle_id=f"cyc_mt_{worker_idx}",
+                source_name="kalshi",
+                endpoint_name="markets",
+                job_name="snapshot",
+                request_url=f"https://api.elections.kalshi.com/trade-api/v2/markets/{worker_idx}/{item_idx}",
+                request_key=f"markets:mt:{worker_idx}:{item_idx}",
+                captured_at_utc=ts + timedelta(seconds=worker_idx * 10 + item_idx),
+                http_status=200,
+                not_modified=False,
+                payload_bytes=payload,
+                wire_bytes=len(payload),
+                elapsed_ms=1.5,
+                completeness_status="complete",
+                item_count=1,
+                schema_fingerprint=schema_fp,
+                state_schema_fingerprint=schema_fp,
+                state_schema_json=json.dumps(schema_dict, sort_keys=True, separators=(",", ":")),
+                state_schema_parsed=schema_dict,
+                schema_scope_key="markets",
+            )
+            spool.get_schema_baseline("kalshi", "markets", "markets")
+            obs_ids.append(result.observation_id)
+        return obs_ids
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        all_ids = [obs_id for batch_ids in executor.map(_worker, range(worker_count)) for obs_id in batch_ids]
+
+    cached_fp, cached_json, cached_parsed = spool.get_schema_baseline("kalshi", "markets", "markets")
+    db_state = spool.get_endpoint_state("kalshi", "markets", "markets")
+    assert db_state is not None
+    assert cached_fp == db_state.last_schema_fingerprint
+    assert cached_json == db_state.last_schema_json
+    assert cached_parsed == json.loads(db_state.last_schema_json or "{}")
+    spool.close()
+    assert len(set(all_ids)) == worker_count * writes_per_worker
+
     summary = spool.get_status_summary()
-    assert summary.total_known_blobs == 1 + worker_count
-    assert summary.uncompacted_blobs == 1 + worker_count
-    assert len(list(spool.blobs_dir.rglob("*.zst"))) == 1 + worker_count
-    assert _read_sqlite_journal_mode(spool.db_path) == "wal"
+    spool.close()
+    assert summary.uncompacted_observations == worker_count * writes_per_worker
+    assert summary.total_known_blobs == worker_count * writes_per_worker
+    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []

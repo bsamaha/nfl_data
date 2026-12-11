@@ -269,32 +269,23 @@ def _open_stream_env(
     plugin_map = DEFAULT_SOURCE_PLUGINS if plugins is None else plugins
     target_sources = _resolve_target_sources(streams_catalog, sources, plugin_map)
 
-    spool = StreamSpool(lake)
-    transport = HttpTransport(
-        streams_catalog,
-        state_store=spool,
-        open_url=open_url,
-        clock=clock,
-        utc_clock=effective_utc_clock,
-        sleep_fn=sleep_fn,
-    )
-    try:
-        yield (
-            _StreamRunEnv(
-                lake=lake,
-                streams_catalog=streams_catalog,
-                watchlist=watchlist,
-                spool=spool,
-                transport=transport,
-                utc_clock=effective_utc_clock,
-                plugin_map=plugin_map,
-                run_id=run_id,
-            ),
-            target_sources,
-            started_at_utc,
+    with StreamSpool(lake) as spool:
+        transport = HttpTransport(
+            streams_catalog,
+            state_store=spool,
+            open_url=open_url,
+            clock=clock,
+            utc_clock=effective_utc_clock,
+            sleep_fn=sleep_fn,
         )
-    finally:
-        transport.close()
+        with contextlib.closing(transport):
+            yield (
+                _StreamRunEnv(
+                    lake, streams_catalog, watchlist, spool, transport, effective_utc_clock, plugin_map, run_id
+                ),
+                target_sources,
+                started_at_utc,
+            )
 
 
 def _run_locked_source[T](
@@ -380,21 +371,21 @@ def run_capture(
                 )
 
             def _exec(plugin: StreamSource, context: StreamRunContext) -> SourceCaptureOutcome:
-                res = plugin.run_jobs(context, due_jobs)
+                r = plugin.run_jobs(context, due_jobs)
                 return SourceCaptureOutcome(
-                    source_name=source_name,
-                    capture_status=res.cycle_status,
-                    job_names=res.job_names,
-                    completeness_status=res.completeness_status,
-                    request_count=res.request_count,
-                    ok_count=res.ok_count,
-                    not_modified_count=res.not_modified_count,
-                    error_count=res.error_count,
-                    total_wire_bytes=res.total_wire_bytes,
-                    item_count=res.item_count,
-                    drift_count=res.drift_count,
-                    detail=res.detail,
-                    cooldown_until_utc=res.cooldown_until_utc,
+                    source_name,
+                    r.cycle_status,
+                    r.job_names,
+                    r.completeness_status,
+                    r.request_count,
+                    r.ok_count,
+                    r.not_modified_count,
+                    r.error_count,
+                    r.total_wire_bytes,
+                    r.item_count,
+                    r.drift_count,
+                    r.detail,
+                    r.cooldown_until_utc,
                 )
 
             return _run_locked_source(
@@ -473,19 +464,19 @@ def run_backfill(
 
         def _backfill_one(source_name: str) -> SourceBackfillOutcome:
             def _exec(plugin: StreamSource, context: StreamRunContext) -> SourceBackfillOutcome:
-                res = plugin.run_backfill(context)
+                r = plugin.run_backfill(context)
                 return SourceBackfillOutcome(
-                    source_name=source_name,
-                    backfill_status=res.cycle_status,
-                    completeness_status=res.completeness_status,
-                    request_count=res.request_count,
-                    ok_count=res.ok_count,
-                    error_count=res.error_count,
-                    total_wire_bytes=res.total_wire_bytes,
-                    written_backfill_rows=res.written_backfill_rows,
-                    item_count=res.item_count,
-                    detail=res.detail,
-                    cooldown_until_utc=res.cooldown_until_utc,
+                    source_name,
+                    r.cycle_status,
+                    r.completeness_status,
+                    r.request_count,
+                    r.ok_count,
+                    r.error_count,
+                    r.total_wire_bytes,
+                    r.written_backfill_rows,
+                    r.item_count,
+                    r.detail,
+                    r.cooldown_until_utc,
                 )
 
             return _run_locked_source(
@@ -527,47 +518,37 @@ def get_market_streams_status(
     """Inspect Bronze market stream spool, cadence, circuit breakers, locks, and compacted partitions."""
     checked_at_utc = ensure_utc(now_utc or utc_now())
     streams_catalog = load_streams_catalog(streams_catalog_path)
-    spool = StreamSpool(lake)
-    spool_summary = spool.get_status_summary()
-
-    configured_sources = tuple(streams_catalog.sources)
-    all_source_names = tuple(sorted(set(configured_sources) | set(spool_summary.sources)))
-    cadence_eval = evaluate_due_jobs(
-        lake,
-        spool,
-        streams_catalog.defaults.cadence,
-        now_utc=checked_at_utc,
-        sources=all_source_names,
-    )
-
-    sources_status: dict[str, MarketSourceStatus] = {}
-    for source_name in all_source_names:
-        src_cfg = streams_catalog.sources.get(source_name)
-        src_spool = spool_summary.sources.get(source_name)
-        latest_compacted_hour, compacted_obs_files = _scan_compacted_observations(lake, source_name)
-        sources_status[source_name] = MarketSourceStatus(
-            source_name=source_name,
-            enabled=src_cfg.enabled if src_cfg is not None else False,
-            latest_observation_utc=src_spool.latest_observation_utc if src_spool is not None else None,
-            latest_compacted_hour=latest_compacted_hour,
-            compacted_observation_files=compacted_obs_files,
-            uncompacted_observations=src_spool.uncompacted_observations if src_spool is not None else 0,
-            uncompacted_blobs=src_spool.uncompacted_blobs if src_spool is not None else 0,
-            uncompacted_cycles=src_spool.uncompacted_cycles if src_spool is not None else 0,
-            uncompacted_backfill=src_spool.uncompacted_backfill if src_spool is not None else 0,
-            uncompacted_dlq=src_spool.uncompacted_dlq if src_spool is not None else 0,
-            uncompacted_drift=src_spool.uncompacted_drift if src_spool is not None else 0,
-            cooldown_until_utc=src_spool.cooldown_until_utc if src_spool is not None else None,
-            open_circuit_breakers=src_spool.open_circuit_breakers if src_spool is not None else 0,
-            due_jobs=cadence_eval.due_jobs_by_source.get(source_name, ()),
-            backfill_due=is_backfill_due(
-                spool,
-                source_name,
-                streams_catalog.defaults.cadence,
-                now_utc=checked_at_utc,
-            ),
-            job_watermarks=src_spool.job_watermarks if src_spool is not None else {},
+    with StreamSpool(lake) as spool:
+        spool_summary = spool.get_status_summary()
+        all_source_names = tuple(sorted(set(streams_catalog.sources) | set(spool_summary.sources)))
+        cadence_eval = evaluate_due_jobs(
+            lake, spool, streams_catalog.defaults.cadence, now_utc=checked_at_utc, sources=all_source_names
         )
+        sources_status: dict[str, MarketSourceStatus] = {}
+        for source_name in all_source_names:
+            src_cfg = streams_catalog.sources.get(source_name)
+            src_spool = spool_summary.sources.get(source_name)
+            latest_compacted_hour, compacted_obs_files = _scan_compacted_observations(lake, source_name)
+            sources_status[source_name] = MarketSourceStatus(
+                source_name=source_name,
+                enabled=src_cfg.enabled if src_cfg is not None else False,
+                latest_observation_utc=src_spool.latest_observation_utc if src_spool else None,
+                latest_compacted_hour=latest_compacted_hour,
+                compacted_observation_files=compacted_obs_files,
+                uncompacted_observations=src_spool.uncompacted_observations if src_spool else 0,
+                uncompacted_blobs=src_spool.uncompacted_blobs if src_spool else 0,
+                uncompacted_cycles=src_spool.uncompacted_cycles if src_spool else 0,
+                uncompacted_backfill=src_spool.uncompacted_backfill if src_spool else 0,
+                uncompacted_dlq=src_spool.uncompacted_dlq if src_spool else 0,
+                uncompacted_drift=src_spool.uncompacted_drift if src_spool else 0,
+                cooldown_until_utc=src_spool.cooldown_until_utc if src_spool else None,
+                open_circuit_breakers=src_spool.open_circuit_breakers if src_spool else 0,
+                due_jobs=cadence_eval.due_jobs_by_source.get(source_name, ()),
+                backfill_due=is_backfill_due(
+                    spool, source_name, streams_catalog.defaults.cadence, now_utc=checked_at_utc
+                ),
+                job_watermarks=src_spool.job_watermarks if src_spool else {},
+            )
 
     return MarketStreamsStatus(
         checked_at_utc=checked_at_utc,

@@ -4,12 +4,29 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
+
+_T_ARRAY, _T_BOOL, _T_NULL, _T_NUMBER, _T_OBJECT, _T_STR = 1, 2, 4, 8, 16, 32
+_PRIMITIVE_MASKS: dict[type[Any], int] = {
+    str: _T_STR,
+    int: _T_NUMBER,
+    float: _T_NUMBER,
+    bool: _T_BOOL,
+    type(None): _T_NULL,
+}
+_TYPE_MASKS: tuple[tuple[int, str], ...] = (
+    (_T_ARRAY, "array"),
+    (_T_BOOL, "bool"),
+    (_T_NULL, "null"),
+    (_T_NUMBER, "number"),
+    (_T_OBJECT, "object"),
+    (_T_STR, "str"),
+)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SchemaDrift:
     """Structural changes detected between a baseline JSON signature and a current signature."""
 
@@ -27,52 +44,106 @@ def is_empty_payload(payload: object) -> bool:
     return payload == {} or payload == []
 
 
-def _walk_json_schema(value: object, path: str, types_by_path: dict[str, set[str]]) -> None:
-    if value is None:
-        types_by_path[path].add("null")
+def _walk_json_schema(
+    value: Any,
+    node: list[Any],
+    max_array_items: int | None,
+    _prim_get: Any = _PRIMITIVE_MASKS.get,
+) -> None:
+    value_type = type(value)
+    if value_type is dict:
+        is_mapping = True
+    elif value_type is list:
+        is_mapping = False
+    elif (mask := _prim_get(value_type)) is not None:
+        node[0] |= mask
         return
-    if isinstance(value, bool):
-        types_by_path[path].add("bool")
+    elif isinstance(value, (int, float)):
+        node[0] |= _T_NUMBER
         return
-    if isinstance(value, (int, float)):
-        types_by_path[path].add("number")
+    elif isinstance(value, str):
+        node[0] |= _T_STR
         return
-    if isinstance(value, str):
-        types_by_path[path].add("str")
+    elif isinstance(value, Mapping):
+        is_mapping = True
+    elif isinstance(value, (list, tuple)):
+        is_mapping = False
+    else:
+        extra = node[3]
+        if extra is None:
+            extra = node[3] = set()
+        extra.add(value_type.__name__)
         return
-    if isinstance(value, Mapping):
-        types_by_path[path].add("object")
+
+    if is_mapping:
+        node[0] |= _T_OBJECT
+        if not value:
+            return
+        if (children := node[1]) is None:
+            children = node[1] = {}
+        get_child = children.get
         for key, item in value.items():
-            _walk_json_schema(item, f"{path}.{key}", types_by_path)
+            key = key if type(key) is str else str(key)
+            if (child := get_child(key)) is None:
+                child = children[key] = [0, None, None, None]
+            if (mask := _prim_get(type(item))) is not None:
+                child[0] |= mask
+            else:
+                _walk_json_schema(item, child, max_array_items)
         return
-    if isinstance(value, (list, tuple)):
-        types_by_path[path].add("array")
-        element_path = f"{path}[*]"
-        for item in value:
-            _walk_json_schema(item, element_path, types_by_path)
+
+    node[0] |= _T_ARRAY
+    if not value:
         return
-    types_by_path[path].add(type(value).__name__)
+    if (elem := node[2]) is None:
+        elem = node[2] = [0, None, None, None]
+    items = value[:max_array_items] if max_array_items is not None and len(value) > max_array_items else value
+    for item in items:
+        if (mask := _prim_get(type(item))) is not None:
+            elem[0] |= mask
+        else:
+            _walk_json_schema(item, elem, max_array_items)
 
 
-def extract_schema_signature(payload: object) -> dict[str, list[str]]:
+def _flatten_schema_trie(
+    node: list[Any], path: str, masks_by_path: dict[str, int], extras_by_path: dict[str, set[str]]
+) -> None:
+    mask, children, elem, extra = node
+    if mask:
+        masks_by_path[path] = masks_by_path.get(path, 0) | mask
+    if extra is not None:
+        extras_by_path.setdefault(path, set()).update(extra)
+    if children is not None:
+        for key, child in children.items():
+            _flatten_schema_trie(child, f"{path}.{key}", masks_by_path, extras_by_path)
+    if elem is not None:
+        _flatten_schema_trie(elem, f"{path}[*]", masks_by_path, extras_by_path)
+
+
+def extract_schema_signature(payload: object, *, max_array_items: int | None = None) -> dict[str, list[str]]:
     """Extract sorted `{json_path: [type_names...]}` collapsing indices to `[*]` and ints/floats to `number`."""
-    types_by_path: dict[str, set[str]] = defaultdict(set)
-    _walk_json_schema(payload, "$", types_by_path)
-    return {path: sorted(type_names) for path, type_names in sorted(types_by_path.items())}
+    if max_array_items is not None and (isinstance(max_array_items, bool) or max_array_items <= 0):
+        raise ValueError("max_array_items must be a positive integer or None")
+    root: list[Any] = [0, None, None, None]
+    _walk_json_schema(payload, root, max_array_items)
+    masks_by_path: dict[str, int] = {}
+    extras_by_path: dict[str, set[str]] = {}
+    _flatten_schema_trie(root, "$", masks_by_path, extras_by_path)
+    all_paths = sorted(masks_by_path) if not extras_by_path else sorted(masks_by_path.keys() | extras_by_path.keys())
+    return {
+        path: (
+            sorted(extras_by_path[path].union(name for bit, name in _TYPE_MASKS if masks_by_path.get(path, 0) & bit))
+            if path in extras_by_path
+            else [name for bit, name in _TYPE_MASKS if masks_by_path[path] & bit]
+        )
+        for path in all_paths
+    }
 
 
 def schema_fingerprint(signature: Mapping[str, Sequence[str]]) -> str:
     """Compute a deterministic SHA-256 fingerprint over a structural JSON schema signature."""
     canonical = {path: sorted(set(types)) for path, types in sorted(signature.items())}
-    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _is_empty_signature(signature: Mapping[str, Sequence[str]]) -> bool:
-    if len(signature) != 1 or "$" not in signature:
-        return False
-    root_types = tuple(sorted(set(signature["$"])))
-    return root_types in {("object",), ("array",)}
+    return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def detect_schema_drift(
@@ -82,29 +153,32 @@ def detect_schema_drift(
     is_empty_valid: bool = False,
 ) -> SchemaDrift:
     """Compare two schema signatures, ignoring nullability oscillation when non-null types match."""
-    if is_empty_valid and previous_signature and _is_empty_signature(current_signature):
+    if (
+        is_empty_valid
+        and previous_signature
+        and len(current_signature) == 1
+        and "$" in current_signature
+        and tuple(sorted(set(current_signature["$"]))) in {("object",), ("array",)}
+    ):
         return SchemaDrift(added_paths=(), removed_paths=(), type_changes={})
 
-    previous_paths = set(previous_signature)
-    current_paths = set(current_signature)
-
-    added_paths = tuple(sorted(current_paths - previous_paths))
-    removed_paths = tuple(sorted(previous_paths - current_paths))
+    previous_paths, current_paths = set(previous_signature), set(current_signature)
     type_changes: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
-
     for path in sorted(previous_paths & current_paths):
-        previous_types = tuple(sorted(set(previous_signature[path])))
-        current_types = tuple(sorted(set(current_signature[path])))
-        if previous_types == current_types:
+        prev_raw, curr_raw = previous_signature[path], current_signature[path]
+        if prev_raw == curr_raw:
             continue
-        previous_non_null = {name for name in previous_types if name != "null"}
-        current_non_null = {name for name in current_types if name != "null"}
-        if previous_non_null and current_non_null and previous_non_null == current_non_null:
+        prev_types, curr_types = tuple(sorted(set(prev_raw))), tuple(sorted(set(curr_raw)))
+        if prev_types == curr_types:
             continue
-        type_changes[path] = (previous_types, current_types)
+        prev_nn = {name for name in prev_types if name != "null"}
+        curr_nn = {name for name in curr_types if name != "null"}
+        if prev_nn and prev_nn == curr_nn:
+            continue
+        type_changes[path] = (prev_types, curr_types)
 
     return SchemaDrift(
-        added_paths=added_paths,
-        removed_paths=removed_paths,
+        added_paths=tuple(sorted(current_paths - previous_paths)),
+        removed_paths=tuple(sorted(previous_paths - current_paths)),
         type_changes=type_changes,
     )
