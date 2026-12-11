@@ -26,6 +26,53 @@ function ConvertTo-EncodedPowerShell {
     return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ScriptText))
 }
 
+function ConvertFrom-EncodedPowerShell {
+    param([Parameter(Mandatory = $true)][string]$EncodedScript)
+    return [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($EncodedScript))
+}
+
+function Add-SilentProgressPreference {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$ScriptText)
+    if ($ScriptText.TrimStart() -match '^\$ProgressPreference\s*=\s*[''"]SilentlyContinue[''"]') {
+        return $ScriptText
+    }
+    return "`$ProgressPreference = `"SilentlyContinue`";`n$ScriptText"
+}
+
+function Remove-ClixmlNoise {
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return "" }
+    if ($Text -notmatch '#<\s*CLIXML|<Objs\b') { return $Text }
+
+    $cleaned = [regex]::Replace($Text, '#<\s*CLIXML\r?\n?', '')
+    $cleaned = [regex]::Replace($cleaned, '(?s)<Objs\b[^>]*>.*?</Objs>\r?\n?', {
+        param($match)
+        $block = $match.Value
+        try {
+            [xml]$xmlDoc = $block
+            if ($null -eq $xmlDoc.Objs) { return "" }
+            $keptLines = New-Object System.Collections.Generic.List[string]
+            foreach ($child in $xmlDoc.Objs.ChildNodes) {
+                if ($child.LocalName -eq "Obj" -and $child.GetAttribute("S") -eq "progress") {
+                    continue
+                }
+                $inner = $child.InnerText
+                if (-not [string]::IsNullOrEmpty($inner)) {
+                    $decoded = $inner -replace '_x000D__x000A_', "`n" -replace '_x000A_', "`n" -replace '_x000D_', '' -replace '_x0009_', "`t"
+                    $keptLines.Add($decoded.TrimEnd("`r", "`n"))
+                }
+            }
+            if ($keptLines.Count -eq 0) { return "" }
+            return (($keptLines -join "`n") + "`n")
+        } catch {
+            $fallback = [regex]::Replace($block, '(?s)<Obj\b[^>]*\bS="progress"[^>]*>.*?</Obj>', '')
+            $fallback = [regex]::Replace($fallback, '(?s)^\s*<Objs\b[^>]*>\s*</Objs>\s*$', '')
+            return $fallback
+        }
+    })
+    return $cleaned
+}
+
 function Parse-UtcTimestamp {
     param([string]$Text)
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }

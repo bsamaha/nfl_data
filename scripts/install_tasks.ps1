@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 . (Join-Path $PSScriptRoot "_job_common.ps1")
 
 $RepoRoot = Resolve-RepoRoot -RepoRoot $WorktreeRoot -ScriptRoot $PSScriptRoot
@@ -35,7 +36,7 @@ function Register-NflTask {
 
 function Format-WrapperArgs {
     param([Parameter(Mandatory = $true)][string]$JobName, [Parameter(Mandatory = $true)][string]$ScriptText)
-    $encoded = ConvertTo-EncodedPowerShell -ScriptText $ScriptText
+    $encoded = ConvertTo-EncodedPowerShell -ScriptText (Add-SilentProgressPreference -ScriptText $ScriptText)
     return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$WrapperScript`" -JobName `"$JobName`" -RepoRoot `"$RepoRoot`" -LakeRoot `"$ResolvedLakeRoot`" -EncodedScript $encoded"
 }
 
@@ -93,5 +94,5 @@ if (-not $SkipHeartbeatTask) {
         -Trigger (New-ScheduledTaskTrigger -Once -At ($TodayMidnight.AddMinutes(2)) -RepetitionInterval (New-TimeSpan -Minutes 15)) `
         -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$HeartbeatScript`" -RepoRoot `"$RepoRoot`" -LakeRoot `"$ResolvedLakeRoot`"" `
         -TimeLimit (New-TimeSpan -Minutes 5) `
-        -Description "Check scheduled capture and daily sync job heartbeats"
+        -Description "Check scheduled capture, compaction, and daily sync job heartbeats"
 }
