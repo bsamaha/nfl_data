@@ -16,6 +16,8 @@ $WrapperScript = Join-Path $RepoRoot "scripts\run_scheduled_job.ps1"
 if (-not (Test-Path -LiteralPath $WrapperScript)) { throw "Scheduled job wrapper not found at '$WrapperScript'." }
 $HeartbeatScript = Join-Path $RepoRoot "scripts\check_job_heartbeat.ps1"
 if ((-not $SkipHeartbeatTask) -and (-not (Test-Path -LiteralPath $HeartbeatScript))) { throw "Heartbeat check script not found at '$HeartbeatScript'." }
+$HiddenLauncher = Join-Path $RepoRoot "scripts\run_hidden.vbs"
+if (-not (Test-Path -LiteralPath $HiddenLauncher)) { throw "Hidden launcher not found at '$HiddenLauncher'." }
 
 $ResolvedLakeRoot = Resolve-LakeRoot -LakeRoot $LakeRoot -ResolvedRepoRoot $RepoRoot
 
@@ -28,7 +30,7 @@ function Register-NflTask {
         [Parameter(Mandatory = $true)][string]$Description,
         [switch]$WakeToRun
     )
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $Argument -WorkingDirectory $RepoRoot
+    $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "//B //Nologo `"$HiddenLauncher`" powershell.exe $Argument" -WorkingDirectory $RepoRoot
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit $TimeLimit -WakeToRun:$WakeToRun
     Register-ScheduledTask -TaskName $TaskName -Trigger $Trigger -Action $action -Settings $settings -Description $Description -Force | Out-Null
 }
