@@ -35,6 +35,7 @@ from .platform.changes import format_table_change
 from .platform.sql import open_utc_duckdb, sql_path
 from .silver import dfs as silver_dfs
 from .silver import markets as silver_markets
+from .silver.dfs import state as silver_dfs_state
 from .silver.nfl import checks as nfl_checks
 from .silver.nfl import core as silver_nfl
 
@@ -475,6 +476,19 @@ def _cmd_status(args: argparse.Namespace) -> None:
     def _changed(base_fn, extra_fn):
         return lambda s, st: [*base_fn(s, st), *extra_fn(s)]
 
+    def _changed_features(s: store.LakeStore, st: store.FeaturesState) -> list[str]:
+        return [*store.list_changed_core_inputs(s, st), *gold_features.list_changed_features_extra_inputs(s, st)]
+
+    def _changed_silver_dfs(s: store.LakeStore, st: silver_dfs.DfsSilverState) -> list[str]:
+        return sorted(
+            {
+                *store.list_changed_files(
+                    silver_dfs_state.collect_bronze_stat_api_inputs(s), st.bronze_stat_api_inputs
+                ),
+                *store.list_changed_files(silver_dfs_state.collect_silver_nfl_inputs(s), st.silver_nfl_inputs),
+            }
+        )
+
     dk_msg = "nfl_lake code or DraftKings rules"
     core_dmg = _print_layer_status(
         lake,
@@ -502,7 +516,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
         "silver/nfl",
         upstream_file_label="silver/nfl",
         upstream_damage=core_dmg,
-        list_changed_inputs=_changed(store.list_changed_core_inputs, gold_features.list_changed_features_extra_inputs),
+        list_changed_inputs=_changed_features,
         code_mismatch_subject=dk_msg,
     )
     _print_layer_status(
@@ -523,7 +537,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
         code_mismatch_subject=dk_msg,
     )
     _warn_unplayed_projections_without_injuries(lake)
-    for layer, lbl, mod, names, load_st, load_qr, up, pfx in (
+    for layer, lbl, mod, names, load_st, load_qr, up, pfx, up_lbl, list_ch, needs_rb in (
         (
             "silver/markets",
             "silver/markets table",
@@ -533,6 +547,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
             lake.load_markets_quality_report,
             "bronze/markets",
             "silver_markets",
+            "",
+            None,
+            silver_markets.silver_markets_needs_rebuild,
         ),
         (
             "silver/dfs",
@@ -543,6 +560,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
             partial(silver_dfs.load_dfs_quality_report, lake),
             "bronze/stat_api",
             "silver_dfs",
+            "input",
+            _changed_silver_dfs,
+            None,
         ),
         (
             "gold/market_signals",
@@ -553,6 +573,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
             lake.load_market_signals_quality_report,
             "silver/markets",
             "market_signals",
+            "",
+            None,
+            market_signals.market_signals_needs_rebuild,
         ),
     ):
         _print_layer_status(
@@ -565,7 +588,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
             getattr(mod, f"{pfx}_was_built_by_this_code"),
             load_qr,
             up,
-            needs_rebuild=getattr(mod, f"{pfx}_needs_rebuild"),
+            upstream_file_label=up_lbl,
+            list_changed_inputs=list_ch,
+            needs_rebuild=needs_rb,
         )
 
     streams_status = stream_runner.get_market_streams_status(lake, streams_catalog_path=args.streams_catalog)
@@ -724,7 +749,12 @@ def _print_layer_status[T: _LayerState](
         if not was_built_by_this_code(state):
             what_changes = "" if upstream_damage is not None else f"; {build_cmd} --dry-run shows what changes"
             print(f"{layer} was built by other {code_mismatch_subject} than this checkout's{what_changes}")
-        elif needs_rebuild is not None and damage is None and (reason := needs_rebuild(lake)) is not None:
+        if (
+            needs_rebuild is not None
+            and damage is None
+            and (reason := needs_rebuild(lake)) is not None
+            and reason != f"{layer} code changed"
+        ):
             print(f"{layer} is behind {upstream_layer}: {reason}; run {build_cmd}")
         try:
             qr = load_quality_report()

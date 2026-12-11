@@ -54,7 +54,7 @@ import socket
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -265,6 +265,7 @@ class FeaturesState(_CoreRecord):
     core_inputs: dict[LakeRelativePath, Sha256Hex]
     draftkings_sha256: Sha256Hex
     tables: dict[str, CoreTableRecord]
+    extra_inputs: dict[LakeRelativePath, Sha256Hex] = Field(default_factory=dict)
     code_sha256: Sha256Hex = ""
     duckdb_version: str = ""
 
@@ -282,6 +283,7 @@ class ProjectionsState(_CoreRecord):
     model_id: str
     projection_run_id: str
     tables: dict[str, CoreTableRecord]
+    extra_inputs: dict[LakeRelativePath, Sha256Hex] = Field(default_factory=dict)
     code_sha256: Sha256Hex = ""
     numpy_version: str = ""
 
@@ -1219,6 +1221,23 @@ def list_changed_features_inputs(lake: LakeStore, projections_state: Projections
     return _list_changed_recorded_inputs(lake.load_features_state, projections_state.features_inputs)
 
 
+def list_changed_extra_inputs(
+    lake: LakeStore,
+    recorded_extra_inputs: Mapping[str, str],
+    current_extra_inputs: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Extra input files whose disk SHA-256 differs from `recorded_extra_inputs`."""
+    if current_extra_inputs is None:
+        current = {
+            rel_path: compute_file_sha256(file_path)
+            for rel_path in recorded_extra_inputs
+            if (file_path := lake.root_dir / rel_path).is_file()
+        }
+    else:
+        current = dict(current_extra_inputs)
+    return list_changed_files(current, dict(recorded_extra_inputs))
+
+
 def _is_reparse_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
@@ -1510,11 +1529,20 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             lake, "features", reject_untracked_without_state=True
         )
         assert features_state is None or isinstance(features_state, FeaturesState)
-        if features_state is not None and (stale := list_changed_core_inputs(lake, features_state)):
-            raise ValueError(
-                f"cannot create snapshot: gold/features/ is behind silver/nfl/ ({', '.join(stale)}); "
-                "run gold build features first"
+        if features_state is not None:
+            features_extra_current = (
+                {"silver/dfs/dfs_game_line.parquet": compute_file_sha256(dfs_game_line_path)}
+                if (dfs_game_line_path := lake.silver_dfs_dir / "dfs_game_line.parquet").is_file()
+                else {}
             )
+            if stale := [
+                *list_changed_core_inputs(lake, features_state),
+                *list_changed_extra_inputs(lake, features_state.extra_inputs, features_extra_current),
+            ]:
+                raise ValueError(
+                    f"cannot create snapshot: gold/features/ is behind silver/nfl/ ({', '.join(stale)}); "
+                    "run gold build features first"
+                )
 
         projections_state, projections_files, projections_manifests, include_projections_report = (
             _collect_optional_snapshot_layer(
@@ -1530,7 +1558,12 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             )
         )
         assert projections_state is None or isinstance(projections_state, ProjectionsState)
-        if projections_state is not None and (stale := list_changed_features_inputs(lake, projections_state)):
+        if projections_state is not None and (
+            stale := [
+                *list_changed_features_inputs(lake, projections_state),
+                *list_changed_extra_inputs(lake, projections_state.extra_inputs),
+            ]
+        ):
             raise ValueError(
                 f"cannot create snapshot: gold/projections/ is behind gold/features/ ({', '.join(stale)}); "
                 "run gold build projections first"
@@ -1538,6 +1571,9 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
 
         _, silver_markets_files, markets_manifests, _ = _collect_optional_snapshot_layer(
             lake, "markets_silver", allow_raw_parquets_without_state=True
+        )
+        _, silver_dfs_files, dfs_manifests, _ = _collect_optional_snapshot_layer(
+            lake, "dfs_silver", reject_untracked_without_state=True
         )
         _, gold_market_signals_files, signals_manifests, _ = _collect_optional_snapshot_layer(lake, "market_signals")
 
@@ -1592,6 +1628,7 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         source_files: list[Path] = [
             *silver_nfl_files,
             *silver_markets_files,
+            *silver_dfs_files,
             *features_files,
             *projections_files,
             *gold_market_signals_files,
@@ -1599,6 +1636,7 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         manifest_names = [
             *_SNAPSHOT_MANIFEST_FILES,
             *markets_manifests,
+            *dfs_manifests,
             *features_manifests,
             *projections_manifests,
             *signals_manifests,
