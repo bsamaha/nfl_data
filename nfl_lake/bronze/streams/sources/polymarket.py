@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+from nfl_lake.bronze.streams.cadence import CAPTURE_JOB_NAMES
 from nfl_lake.bronze.streams.config import PolymarketWatchlistConfig
 from nfl_lake.bronze.streams.drift import is_empty_payload
 
@@ -28,13 +29,12 @@ from .base import (
     parse_int_cursor,
     parse_optional_float,
     parse_utc_iso,
+    record_cycle_and_watermark,
     run_ordered_source_jobs,
     run_workers,
     save_cached_json_cursor,
-    summarize_endpoint_results,
 )
 
-_GAMMA_PAGE_LIMIT = 20
 _MAX_GAMMA_PAGES = 250
 _MAX_BACKFILL_CLOSED_PAGES = 25
 _MAX_BACKFILL_TOKENS = 200
@@ -46,25 +46,19 @@ _EVENTS_SNAPSHOT_CACHE_KEY = "snapshot_cache"
 
 def parse_clob_token_ids(raw: object) -> list[str]:
     """Parse Polymarket `clobTokenIds` from either a JSON list or a stringified JSON list."""
-    if raw is None:
-        return []
-    if isinstance(raw, list):
-        return [str(item).strip() for item in raw if item is not None and str(item).strip()]
     if isinstance(raw, str):
         stripped = raw.strip()
         if not stripped:
             return []
         if stripped.startswith("["):
             try:
-                parsed = json.loads(stripped)
+                raw = json.loads(stripped)
             except json.JSONDecodeError:
                 return []
-            return (
-                [str(item).strip() for item in parsed if item is not None and str(item).strip()]
-                if isinstance(parsed, list)
-                else []
-            )
-        return [part.strip() for part in stripped.split(",") if part.strip()]
+        else:
+            return [token for part in stripped.split(",") if (token := part.strip())]
+    if isinstance(raw, list):
+        return [token for item in raw if item is not None and (token := str(item).strip())]
     return []
 
 
@@ -144,25 +138,6 @@ def _parse_closed_ts(market: Mapping[str, object], event: Mapping[str, object]) 
     return None
 
 
-def _extract_closed_token_timestamps(events: Sequence[Mapping[str, object]]) -> dict[str, int]:
-    closed_ts_by_token: dict[str, int] = {}
-    for event in events:
-        markets = event.get("markets")
-        if not isinstance(markets, list):
-            continue
-        for market in markets:
-            if not isinstance(market, Mapping):
-                continue
-            closed_ts = _parse_closed_ts(market, event)
-            if closed_ts is None:
-                continue
-            for token_id in parse_clob_token_ids(market.get("clobTokenIds")):
-                prev = closed_ts_by_token.get(token_id)
-                if prev is None or closed_ts > prev:
-                    closed_ts_by_token[token_id] = closed_ts
-    return closed_ts_by_token
-
-
 def _parse_event_utc(event: Mapping[str, object]) -> datetime | None:
     for key in ("startTime", "endDate"):
         if (parsed := parse_utc_iso(event.get(key))) is not None:
@@ -174,11 +149,13 @@ def _is_market_liquid(market: Mapping[str, object], watchlist: PolymarketWatchli
     vol = parse_optional_float(market.get("volumeNum"))
     if vol is None:
         vol = parse_optional_float(market.get("volume"))
+    if vol is not None and watchlist.depth_min_volume_usd > 0.0 and vol < watchlist.depth_min_volume_usd:
+        return False
     best_bid = parse_optional_float(market.get("bestBid"))
     best_ask = parse_optional_float(market.get("bestAsk"))
     if vol is None and best_bid is None and best_ask is None:
         return True
-    vol_ok = watchlist.depth_min_volume_usd <= 0.0 or (vol is not None and vol >= watchlist.depth_min_volume_usd)
+    vol_ok = watchlist.depth_min_volume_usd <= 0.0 or vol is not None
     quote_ok = not watchlist.depth_require_book_quote or (
         best_bid is not None and best_ask is not None and best_bid > 0.0 and best_ask < 1.0
     )
@@ -191,17 +168,19 @@ def _filter_gamma_events(
     *,
     allow_closed: bool = False,
     now_utc: datetime | None = None,
-) -> tuple[list[str], list[str], list[str], list[str]]:
+    collect_depth: bool = True,
+    closed_ts_by_token: dict[str, int] | None = None,
+) -> tuple[set[str], set[str], set[str], set[str]]:
     pinned_events = set(watchlist.pinned_event_ids)
     event_ids: set[str] = set()
     token_ids: set[str] = set(watchlist.pinned_token_ids)
-    depth_token_ids: set[str] = set(watchlist.pinned_token_ids)
+    depth_token_ids: set[str] = set(watchlist.pinned_token_ids) if collect_depth else set()
     condition_ids: set[str] = set()
 
-    window_start = now_utc - timedelta(hours=6) if now_utc is not None else None
+    window_start = now_utc - timedelta(hours=6) if collect_depth and now_utc is not None else None
     window_end = (
         now_utc + timedelta(days=watchlist.depth_lookahead_days)
-        if now_utc is not None and watchlist.depth_lookahead_days is not None
+        if window_start is not None and now_utc is not None and watchlist.depth_lookahead_days is not None
         else None
     )
 
@@ -214,17 +193,20 @@ def _filter_gamma_events(
             if not allow_closed and not watchlist.require_closed and bool(event.get("closed", False)):
                 continue
 
-        slug = str(event.get("slug") or "").strip().lower()
-        event_dt = _parse_event_utc(event) if not is_pinned_event else None
-        event_eligible_for_depth = is_pinned_event or (
-            (not watchlist.game_slug_prefixes or not slug or slug.startswith(watchlist.game_slug_prefixes))
-            and (
-                window_start is None
-                or window_end is None
-                or event_dt is None
-                or (window_start <= event_dt <= window_end)
-            )
-        )
+        if not collect_depth:
+            event_eligible_for_depth = False
+        elif is_pinned_event:
+            event_eligible_for_depth = True
+        else:
+            slug = str(event.get("slug") or "").strip().lower()
+            slug_ok = not watchlist.game_slug_prefixes or not slug or slug.startswith(watchlist.game_slug_prefixes)
+            if not slug_ok:
+                event_eligible_for_depth = False
+            elif window_start is None or window_end is None:
+                event_eligible_for_depth = True
+            else:
+                event_dt = _parse_event_utc(event)
+                event_eligible_for_depth = event_dt is None or (window_start <= event_dt <= window_end)
 
         markets = event.get("markets")
         matched_any_market = False
@@ -232,6 +214,13 @@ def _filter_gamma_events(
             for market in markets:
                 if not isinstance(market, Mapping):
                     continue
+                parsed_tokens: list[str] | None = None
+                if closed_ts_by_token is not None and (closed_ts := _parse_closed_ts(market, event)) is not None:
+                    parsed_tokens = parse_clob_token_ids(market.get("clobTokenIds"))
+                    for token_id in parsed_tokens:
+                        prev = closed_ts_by_token.get(token_id)
+                        if prev is None or closed_ts > prev:
+                            closed_ts_by_token[token_id] = closed_ts
                 if not is_pinned_event:
                     if watchlist.require_active and not allow_closed and not bool(market.get("active", True)):
                         continue
@@ -240,7 +229,8 @@ def _filter_gamma_events(
                     if watchlist.require_enable_order_book and not bool(market.get("enableOrderBook", False)):
                         continue
                 matched_any_market = True
-                parsed_tokens = parse_clob_token_ids(market.get("clobTokenIds"))
+                if parsed_tokens is None:
+                    parsed_tokens = parse_clob_token_ids(market.get("clobTokenIds"))
                 token_ids.update(parsed_tokens)
                 if condition_id := str(market.get("conditionId") or "").strip():
                     condition_ids.add(condition_id)
@@ -253,7 +243,7 @@ def _filter_gamma_events(
         if event_id and (matched_any_market or is_pinned_event):
             event_ids.add(event_id)
 
-    return sorted(event_ids), sorted(token_ids), sorted(condition_ids), sorted(depth_token_ids)
+    return event_ids, token_ids, condition_ids, depth_token_ids
 
 
 def compute_books_batch_request_key(token_ids: Sequence[str]) -> str:
@@ -279,16 +269,25 @@ class PolymarketSource:
 
     def run_jobs(self, context: StreamRunContext, job_names: Sequence[str]) -> SourceJobResult:
         """Execute one or more due capture jobs in dependency order (`catalog` -> `snapshot` -> `depth`)."""
-        return run_ordered_source_jobs(
+        ordered_jobs = tuple(job for job in CAPTURE_JOB_NAMES if job in job_names)
+        if not ordered_jobs:
+            raise ValueError(f"unsupported {self.source_name} capture job(s): {list(job_names)!r}")
+        share_catalog = "catalog" in ordered_jobs and "snapshot" in ordered_jobs
+        effective_jobs = tuple(job for job in ordered_jobs if not (share_catalog and job == "catalog"))
+        result = run_ordered_source_jobs(
             self.source_name,
             context,
-            job_names,
+            effective_jobs,
             {
                 "catalog": lambda ctx: self._run_events_sweep(ctx, job_name="catalog", cache_key=_EVENTS_CATALOG_KEY),
-                "snapshot": self._run_snapshot,
+                "snapshot": lambda ctx: self._run_snapshot(
+                    ctx,
+                    share_catalog_cycle_id=f"{context.cycle_id}_catalog" if share_catalog else None,
+                ),
                 "depth": self._run_depth,
             },
         )
+        return replace(result, job_names=ordered_jobs) if share_catalog else result
 
     def _run_events_sweep(
         self,
@@ -296,9 +295,12 @@ class PolymarketSource:
         *,
         job_name: str,
         cache_key: str,
+        extra_cache_keys: Sequence[str] = (),
+        share_catalog_cycle_id: str | None = None,
     ) -> SourceJobResult:
         started_at_utc = context.now_utc()
         wl = context.watchlist.polymarket
+        page_limit = wl.gamma_page_limit
         previous_cache = load_cached_json_cursor(context.spool, self.source_name, "events", cache_key)
 
         endpoint_results: list[CapturedEndpointResult] = []
@@ -310,7 +312,7 @@ class PolymarketSource:
         used_not_modified = False
 
         for page_index in range(_MAX_GAMMA_PAGES):
-            offset = page_index * _GAMMA_PAGE_LIMIT
+            offset = page_index * page_limit
             request_key = cache_key if page_index == 0 else f"{cache_key}:offset:{offset}"
             result = capture_endpoint_json(
                 context,
@@ -321,7 +323,7 @@ class PolymarketSource:
                     "tag_slug": wl.gamma_tag_slug,
                     "active": wl.require_active,
                     "closed": wl.require_closed,
-                    "limit": _GAMMA_PAGE_LIMIT,
+                    "limit": page_limit,
                     "offset": offset,
                 },
                 request_key=request_key,
@@ -349,25 +351,26 @@ class PolymarketSource:
 
             page_events = _extract_events_list(result.payload)
             raw_events.extend(page_events)
-            if len(page_events) < _GAMMA_PAGE_LIMIT:
+            if len(page_events) < page_limit:
                 break
         else:
             completeness = "partial"
             detail_notes.append("gamma_events_pagination_truncated")
 
         if used_not_modified and previous_cache is not None:
-            event_ids = sorted({str(e) for e in previous_cache.get("event_ids", []) if e})
-            token_ids = sorted({str(t) for t in previous_cache.get("token_ids", []) if t} | set(wl.pinned_token_ids))
-            condition_ids = sorted({str(c) for c in previous_cache.get("condition_ids", []) if c})
-            depth_token_ids = _tokens_from_cache(previous_cache, wl)
+            event_ids = {str(e) for e in previous_cache.get("event_ids", []) if e}
+            token_ids = {str(t) for t in previous_cache.get("token_ids", []) if t} | set(wl.pinned_token_ids)
+            condition_ids = {str(c) for c in previous_cache.get("condition_ids", []) if c}
+            depth_token_ids = set(_tokens_from_cache(previous_cache, wl))
         else:
             event_ids, token_ids, condition_ids, depth_token_ids = _filter_gamma_events(
                 raw_events, wl, now_utc=started_at_utc
             )
 
         if not blocked and wl.pinned_event_ids:
-            seen_events = set(event_ids)
-            for pinned_eid in (eid for eid in wl.pinned_event_ids if eid not in seen_events):
+            for pinned_eid in wl.pinned_event_ids:
+                if pinned_eid in event_ids:
+                    continue
                 pinned_result = capture_endpoint_json(
                     context,
                     source_name=self.source_name,
@@ -392,29 +395,30 @@ class PolymarketSource:
                     p_events, p_tokens, p_conditions, p_depth_tokens = _filter_gamma_events(
                         _extract_events_list(pinned_result.payload), wl, now_utc=started_at_utc
                     )
-                    event_ids = sorted(set(event_ids) | set(p_events))
-                    token_ids = sorted(set(token_ids) | set(p_tokens))
-                    condition_ids = sorted(set(condition_ids) | set(p_conditions))
-                    depth_token_ids = sorted(set(depth_token_ids) | set(p_depth_tokens))
+                    event_ids |= p_events
+                    token_ids |= p_tokens
+                    condition_ids |= p_conditions
+                    depth_token_ids |= p_depth_tokens
 
         finished_at_utc = context.now_utc()
-        ok_count, not_modified_count, _, _, _ = summarize_endpoint_results(endpoint_results)
-        if not blocked and (ok_count > 0 or not_modified_count > 0):
-            save_cached_json_cursor(
-                context.spool,
-                self.source_name,
-                "events",
-                cache_key,
-                {
-                    "event_ids": event_ids,
-                    "token_ids": token_ids,
-                    "depth_token_ids": depth_token_ids,
-                    "condition_ids": condition_ids,
-                },
-                captured_at_utc=finished_at_utc,
-            )
+        if not blocked and any(r.succeeded for r in endpoint_results):
+            cache_payload = {
+                "event_ids": sorted(event_ids),
+                "token_ids": sorted(token_ids),
+                "depth_token_ids": sorted(depth_token_ids),
+                "condition_ids": sorted(condition_ids),
+            }
+            for target_key in (cache_key, *extra_cache_keys):
+                save_cached_json_cursor(
+                    context.spool,
+                    self.source_name,
+                    "events",
+                    target_key,
+                    cache_payload,
+                    captured_at_utc=finished_at_utc,
+                )
 
-        return finalize_job_result(
+        job_result = finalize_job_result(
             context,
             source_name=self.source_name,
             job_name=job_name,
@@ -430,58 +434,37 @@ class PolymarketSource:
             default_detail=f"events={len(event_ids)},tokens={len(token_ids)}",
             item_count=len(token_ids),
         )
-
-    def _run_snapshot(self, context: StreamRunContext) -> SourceJobResult:
-        discovery_results: list[CapturedEndpointResult] = []
-        if load_cached_json_cursor(context.spool, self.source_name, "events", _EVENTS_CATALOG_KEY) is None:
-            catalog_result = self._run_events_sweep(
-                replace(context, cycle_id=f"{context.cycle_id}_catalog"),
+        if share_catalog_cycle_id is not None:
+            record_cycle_and_watermark(
+                context,
+                source_name=self.source_name,
                 job_name="catalog",
-                cache_key=_EVENTS_CATALOG_KEY,
+                cycle_id=share_catalog_cycle_id,
+                started_at_utc=started_at_utc,
+                finished_at_utc=finished_at_utc,
+                cycle_status=job_result.cycle_status,
+                request_count=0,
+                ok_count=0,
+                not_modified_count=0,
+                error_count=0,
+                total_wire_bytes=0,
+                completeness_status=job_result.completeness_status,
+                detail="shared_events_sweep_with:snapshot",
+                update_watermark=not blocked,
             )
-            discovery_results.extend(catalog_result.endpoint_results)
-            if catalog_result.cycle_status == "cooldown":
-                return cooldown_job_result(
-                    self.source_name,
-                    "snapshot",
-                    discovery_results,
-                    catalog_result.cooldown_until_utc,
-                    "catalog_autodiscover_cooldown",
-                )
+        return job_result
 
-        snapshot_result = self._run_events_sweep(context, job_name="snapshot", cache_key=_EVENTS_SNAPSHOT_CACHE_KEY)
-        if not discovery_results:
-            return snapshot_result
-        combined = tuple(discovery_results) + snapshot_result.endpoint_results
-        c_ok, c_nm, c_err, c_bytes, c_drift = summarize_endpoint_results(combined)
-        combined_partial = (
-            snapshot_result.completeness_status == "partial"
-            or c_err > 0
-            or any(r.completeness_status == "partial" for r in combined)
+    def _run_snapshot(self, context: StreamRunContext, *, share_catalog_cycle_id: str | None = None) -> SourceJobResult:
+        save_catalog = (
+            share_catalog_cycle_id is not None
+            or load_cached_json_cursor(context.spool, self.source_name, "events", _EVENTS_CATALOG_KEY) is None
         )
-        if snapshot_result.cycle_status == "cooldown":
-            combined_status = "cooldown"
-        elif c_err > 0 and c_ok == 0 and c_nm == 0:
-            combined_status = "error"
-        elif combined_partial or snapshot_result.cycle_status == "partial":
-            combined_status = "partial"
-        else:
-            combined_status = snapshot_result.cycle_status
-        return SourceJobResult(
-            source_name=self.source_name,
-            job_names=("snapshot",),
-            cycle_status=combined_status,
-            completeness_status="partial" if combined_partial else "complete",
-            request_count=len(combined),
-            ok_count=c_ok,
-            not_modified_count=c_nm,
-            error_count=c_err,
-            total_wire_bytes=c_bytes,
-            item_count=snapshot_result.item_count,
-            drift_count=c_drift,
-            detail=snapshot_result.detail,
-            cooldown_until_utc=snapshot_result.cooldown_until_utc,
-            endpoint_results=combined,
+        return self._run_events_sweep(
+            context,
+            job_name="snapshot",
+            cache_key=_EVENTS_SNAPSHOT_CACHE_KEY,
+            extra_cache_keys=(_EVENTS_CATALOG_KEY,) if save_catalog else (),
+            share_catalog_cycle_id=share_catalog_cycle_id,
         )
 
     def _load_or_discover_token_ids(
@@ -513,7 +496,7 @@ class PolymarketSource:
         batch_size = (
             min(wl.books_batch_size, endpoint_cfg.batch_size) if endpoint_cfg.batch_size else wl.books_batch_size
         )
-        batches = [sorted(token_ids[i : i + batch_size]) for i in range(0, len(token_ids), batch_size)]
+        batches = [token_ids[i : i + batch_size] for i in range(0, len(token_ids), batch_size)]
 
         stop_event = threading.Event()
         max_workers = source_cfg.max_workers if context.transport.uses_live_pool else 1
@@ -575,9 +558,11 @@ class PolymarketSource:
                 discovered_tokens.update(str(t) for t in cached.get("token_ids", []) if t)
                 discovered_conditions.update(str(c) for c in cached.get("condition_ids", []) if c)
 
+        page_limit = wl.gamma_page_limit
         end_date_min = default_start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        closed_ts_target = token_closed_ts if wl.enable_prices_history_backfill else None
         for page_index in range(min(_MAX_GAMMA_PAGES, _MAX_BACKFILL_CLOSED_PAGES)):
-            offset = page_index * _GAMMA_PAGE_LIMIT
+            offset = page_index * page_limit
             result = capture_endpoint_json(
                 context,
                 source_name=self.source_name,
@@ -587,7 +572,7 @@ class PolymarketSource:
                     "tag_slug": wl.gamma_tag_slug,
                     "closed": True,
                     "end_date_min": end_date_min,
-                    "limit": _GAMMA_PAGE_LIMIT,
+                    "limit": page_limit,
                     "offset": offset,
                 },
                 request_key=f"backfill:closed_events:offset:{offset}",
@@ -602,21 +587,22 @@ class PolymarketSource:
             if result.not_modified:
                 break
             page_events = _extract_events_list(result.payload)
-            _, closed_tokens, closed_conditions, _ = _filter_gamma_events(page_events, wl, allow_closed=True)
-            discovered_tokens.update(closed_tokens)
-            discovered_conditions.update(closed_conditions)
-            for token_id, closed_ts in _extract_closed_token_timestamps(page_events).items():
-                prev = token_closed_ts.get(token_id)
-                if prev is None or closed_ts > prev:
-                    token_closed_ts[token_id] = closed_ts
-            if len(page_events) < _GAMMA_PAGE_LIMIT:
+            _, closed_tokens, closed_conditions, _ = _filter_gamma_events(
+                page_events,
+                wl,
+                allow_closed=True,
+                collect_depth=False,
+                closed_ts_by_token=closed_ts_target,
+            )
+            discovered_tokens |= closed_tokens
+            discovered_conditions |= closed_conditions
+            if len(page_events) < page_limit:
                 break
 
         if not tracker.blocked and wl.enable_prices_history_backfill:
-            pinned_tokens = {t.strip() for t in wl.pinned_token_ids if t.strip()}
-            ordered_tokens = list(
-                dict.fromkeys([*(t.strip() for t in wl.pinned_token_ids if t.strip()), *sorted(discovered_tokens)])
-            )
+            pinned_list = [tok for t in wl.pinned_token_ids if (tok := t.strip())]
+            pinned_tokens = set(pinned_list)
+            ordered_tokens = [*dict.fromkeys(pinned_list), *sorted(discovered_tokens - pinned_tokens)]
             attempted_tokens = 0
             consecutive_gone = 0
             for token_id in ordered_tokens:
@@ -665,17 +651,18 @@ class PolymarketSource:
                     break
 
         if not tracker.blocked:
-            data_api_queries: list[tuple[str, dict[str, str | int | bool | None]]] = [
-                (f"event:{event_id}", {"event_id": event_id}) for event_id in wl.pinned_event_ids
-            ]
-            if not data_api_queries and wl.pinned_token_ids:
+            if wl.pinned_event_ids:
+                data_api_queries: list[tuple[str, dict[str, str | int | bool | None]]] = [
+                    (f"event:{event_id}", {"event_id": event_id}) for event_id in wl.pinned_event_ids
+                ]
+            elif wl.pinned_token_ids:
                 data_api_queries = [(f"token:{token_id}", {"token_id": token_id}) for token_id in wl.pinned_token_ids]
-            if not data_api_queries and discovered_conditions:
+            elif discovered_conditions:
                 data_api_queries = [
                     (f"condition:{condition_id}", {"condition": condition_id, "limit": 100})
                     for condition_id in sorted(discovered_conditions)[:_MAX_BACKFILL_DATA_API_MARKETS]
                 ]
-            if not data_api_queries:
+            else:
                 data_api_queries = [(f"tag:{wl.gamma_tag_slug}", {"limit": 100})]
 
             for entity_key, query_params in data_api_queries:

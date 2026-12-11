@@ -216,6 +216,7 @@ class PolymarketWatchlistConfig(_StrictModel):
     """NFL-only discovery, order-book batching, and backfill rules for Polymarket."""
 
     gamma_tag_slug: str = "nfl"
+    gamma_page_limit: int = Field(100, ge=1, le=500)
     require_active: bool = True
     require_closed: bool = False
     require_enable_order_book: bool = True
