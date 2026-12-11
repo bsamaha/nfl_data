@@ -49,6 +49,7 @@ from nfl_lake.platform.store import (
     format_utc_iso,
     hash_features_code,
     list_changed_core_inputs,
+    list_changed_extra_inputs,
     recover_interrupted_features_publish,
     recovery_restores_recorded_features,
     utc_now,
@@ -2875,17 +2876,18 @@ FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
 FEATURE_TABLE_NAMES = tuple(spec.name for spec in FEATURE_TABLE_SPECS)
 
 
-def _dfs_game_line_cache_state(lake: LakeStore) -> tuple[Path, str, str]:
-    dfs_game_line_path = _resolve_dfs_game_line_path(lake.silver_nfl_dir)
-    current_sha256 = compute_file_sha256(dfs_game_line_path) if dfs_game_line_path is not None else ""
-    cache_path = lake.root_dir / "_cache" / "gold_features" / "dfs_game_line.sha256"
-    cached_sha256 = cache_path.read_text(encoding="utf-8").strip() if cache_path.is_file() else ""
-    return cache_path, current_sha256, cached_sha256
+def _collect_features_extra_inputs(lake: LakeStore) -> dict[str, str]:
+    dfs_game_line_path = lake.silver_dfs_dir / "dfs_game_line.parquet"
+    if not dfs_game_line_path.is_file():
+        return {}
+    return {lake.relative_posix_path(dfs_game_line_path): compute_file_sha256(dfs_game_line_path)}
 
 
-def list_changed_features_extra_inputs(lake: LakeStore) -> list[str]:
-    _, current_sha256, cached_sha256 = _dfs_game_line_cache_state(lake)
-    return ["silver/dfs/dfs_game_line.parquet"] if current_sha256 != cached_sha256 else []
+def list_changed_features_extra_inputs(lake: LakeStore, features_state: FeaturesState | None = None) -> list[str]:
+    """Optional `silver/dfs` inputs for `gold/features` whose disk SHA-256 differs from `features_state.extra_inputs`."""
+    state = lake.load_features_state() if features_state is None else features_state
+    recorded = {} if state is None else state.extra_inputs
+    return list_changed_extra_inputs(lake, recorded, _collect_features_extra_inputs(lake))
 
 
 def build_feature_tables(
@@ -2916,16 +2918,16 @@ def build_feature_tables(
         shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
             core_inputs = _hash_core_inputs(lake)
+            extra_inputs = _collect_features_extra_inputs(lake)
             draftkings_sha256 = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
             code_sha256 = hash_features_code()
-            dfs_cache_path, dfs_game_line_sha256, cached_dfs_line_sha256 = _dfs_game_line_cache_state(lake)
             rebuilt_from_published_inputs = published_state is not None and (
                 published_state.core_inputs,
+                published_state.extra_inputs,
                 published_state.code_sha256,
                 published_state.draftkings_sha256,
                 published_state.duckdb_version,
-                cached_dfs_line_sha256,
-            ) == (core_inputs, code_sha256, draftkings_sha256, duckdb.__version__, dfs_game_line_sha256)
+            ) == (core_inputs, extra_inputs, code_sha256, draftkings_sha256, duckdb.__version__)
             connection = open_utc_duckdb()
             try:
                 row_counts = build_tables(
@@ -2961,6 +2963,7 @@ def build_feature_tables(
                     built_at=format_utc_iso(utc_now()),
                     core_run_id=core_run_id,
                     core_inputs=core_inputs,
+                    extra_inputs=extra_inputs,
                     draftkings_sha256=draftkings_sha256,
                     tables=tables,
                     code_sha256=code_sha256,
@@ -2976,9 +2979,6 @@ def build_feature_tables(
                     else None
                 ),
             )
-            if summary.published:
-                dfs_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                dfs_cache_path.write_text(dfs_game_line_sha256, encoding="utf-8")
             return summary
         finally:
             shutil.rmtree(run_staging_dir, ignore_errors=True)
@@ -3021,7 +3021,10 @@ def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> 
         list_changed_inputs=lambda: (
             []
             if find_silver_nfl_damage(lake, after_recovery=after_recovery) is not None
-            else [*list_changed_core_inputs(lake, features_state), *list_changed_features_extra_inputs(lake)]
+            else [
+                *list_changed_core_inputs(lake, features_state),
+                *list_changed_features_extra_inputs(lake, features_state),
+            ]
         ),
         input_label="silver/nfl",
         was_built_by_this_code=lambda: features_was_built_by_this_code(features_state),
@@ -3042,6 +3045,14 @@ def verify_feature_tables(lake: LakeStore, *, deep: bool = False, snapshot: bool
                 (
                     f"gold/features was built at {features_state.built_at} from an earlier silver/nfl layer, "
                     f"such as {changed_core[0]}; run gold build features"
+                )
+            ]
+        changed_extra = list_changed_features_extra_inputs(lake, features_state)
+        if changed_extra:
+            return [
+                (
+                    f"gold/features was built at {features_state.built_at} from an earlier silver/dfs input, "
+                    f"such as {changed_extra[0]}; run gold build features"
                 )
             ]
         if not snapshot and not features_was_built_by_this_code(features_state):

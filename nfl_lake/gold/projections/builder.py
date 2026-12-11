@@ -53,6 +53,7 @@ from nfl_lake.platform.store import (
     compute_file_sha256,
     format_utc_iso,
     hash_projections_code,
+    list_changed_extra_inputs,
     list_changed_features_inputs,
     recover_interrupted_projections_publish,
     recovery_restores_recorded_features,
@@ -88,10 +89,11 @@ _DST_L2_PER_ROW = 0.12
 _MIN_TRAIN_ROWS = 20
 _CONSERVATION_RATIO_MIN = 0.75
 _CONSERVATION_RATIO_MAX = 1.25
-_CONSERVATION_MEAN_MIN = 0.90
-_CONSERVATION_MEAN_MAX = 1.10
-_CONSERVATION_MAX_OUTSIDE_SHARE = 0.05
-_MAX_MEAN_CALIBRATION_BIAS = 0.75
+_CONSERVATION_MEAN_MIN = 0.96
+_CONSERVATION_MEAN_MAX = 1.04
+_CONSERVATION_MAX_OUTSIDE_SHARE = 0.015
+_MAX_MEAN_CALIBRATION_BIAS = 0.35
+_MAX_RELEVANT_MEAN_CALIBRATION_BIAS = 0.50
 _SQRT_HALF_PI = math.sqrt(math.pi / 2.0)
 _SKILL_QUANTILE_BIN_EDGES = np.array([2.0, 5.0, 10.0, 15.0, 20.0], dtype=np.float64)
 _DST_QUANTILE_BIN_EDGES = np.array([5.5, 7.0, 8.5], dtype=np.float64)
@@ -1315,6 +1317,7 @@ PROJECTION_TABLE_SPECS: tuple[TableSpec, ...] = (
             "projected_team_skill_draftkings_points",
             "projected_draftkings_dst_points",
         ),
+        ignore_columns=("projection_run_id",),
     ),
     TableSpec(
         name="player_game_projections",
@@ -1327,6 +1330,7 @@ PROJECTION_TABLE_SPECS: tuple[TableSpec, ...] = (
             "projected_draftkings_offense_points",
             "projected_draftkings_offense_points_p90",
         ),
+        ignore_columns=("projection_run_id",),
     ),
 )
 PROJECTION_TABLE_NAMES = tuple(spec.name for spec in PROJECTION_TABLE_SPECS)
@@ -1645,7 +1649,7 @@ def _walk_forward_gate_sql(
     team_feat: str,
     *,
     availability_weighted: bool,
-    segments: Sequence[tuple[str, int, str, str, str]],
+    segments: Sequence[tuple[str, int, str, str, str, float]],
 ) -> str:
     avail_mult = " * coalesce(prior_candidate_played_offense_rate_l8, 0.5)" if availability_weighted else ""
     avail_mult_f = " * coalesce(f.prior_candidate_played_offense_rate_l8, 0.5)" if availability_weighted else ""
@@ -1661,9 +1665,10 @@ def _walk_forward_gate_sql(
                    avg(abs(y - yhat)) AS model_mae, avg(abs(y - bhat)) AS baseline_mae, avg(yhat - y) AS mean_bias,
                    {_pb("q75", 0.75)} AS model_pb75, {_pb("bq75", 0.75)} AS baseline_pb75,
                    {_pb("q90", 0.90)} AS model_pb90, {_pb("bq90", 0.90)} AS baseline_pb90,
-                   {check_q} AS check_quantiles_and_bias
+                   {check_q} AS check_quantiles_and_bias,
+                   {max_bias} AS max_mean_bias
             FROM {src}{extra}"""
-        for seg, min_r, check_q, src, extra in segments
+        for seg, min_r, check_q, src, extra, max_bias in segments
     )
     skill_res = f"realized_draftkings_offense_points - coalesce(draftkings_offense_points_l8, 0.0){avail_mult}"
     dst_res = "realized_draftkings_dst_points - coalesce(def_draftkings_dst_points_per_game_l8, 0.0)"
@@ -1735,7 +1740,7 @@ def _walk_forward_gate_sql(
           AND (
               model_mae >= baseline_mae
               OR (check_quantiles_and_bias AND (
-                  abs(mean_bias) > {_MAX_MEAN_CALIBRATION_BIAS} OR model_pb75 >= baseline_pb75 OR model_pb90 >= baseline_pb90
+                  abs(mean_bias) > max_mean_bias OR model_pb75 >= baseline_pb75 OR model_pb90 >= baseline_pb90
               ))
           )
         ORDER BY segment
@@ -1817,7 +1822,7 @@ def build_projection_validation_checks(
     )
     player_range_where = _range_preds(
         non_null=(*common_non_null, "classic_position", *player_zero_cols),
-        non_neg=(*player_zero_cols[:6], "projected_draftkings_offense_points_standard_deviation"),
+        non_neg=tuple(player_zero_cols),
         quantiles=player_q_cols,
         extra=(
             "projected_plays_offense_probability > 1.0",
@@ -1875,8 +1880,9 @@ def build_projection_validation_checks(
             severity="error",
             description=(
                 "Every projection float is finite, projection_as_of_utc < kickoff_utc, probabilities lie in [0, 1], "
-                "quantiles are monotonic (p10 <= p25 <= p50 <= p75 <= p90 <= p95), standard deviations are >= 0, "
-                "reconciliation factors lie in [0.80, 1.25], and team skill sums match summed player projections within 1e-6"
+                "quantiles are monotonic (p10 <= p25 <= p50 <= p75 <= p90 <= p95), player projections, quantiles, and "
+                "standard deviations are >= 0, reconciliation factors lie in [0.80, 1.25], and team skill sums match "
+                "summed player projections within 1e-6"
             ),
             query=f"""
                 SELECT table_name, column_name AS issue, CAST(bad_rows AS VARCHAR) AS detail
@@ -1977,7 +1983,7 @@ def build_projection_validation_checks(
             description=(
                 f"Across 100+ team-games with Vegas totals, league-mean projected/implied skill ratio lies in "
                 f"[{_CONSERVATION_MEAN_MIN:.2f}, {_CONSERVATION_MEAN_MAX:.2f}] and at most "
-                f"{int(_CONSERVATION_MAX_OUTSIDE_SHARE * 100)}% of team-games fall outside "
+                f"{_CONSERVATION_MAX_OUTSIDE_SHARE * 100:.1f}% of team-games fall outside "
                 f"[{_CONSERVATION_RATIO_MIN:.2f}, {_CONSERVATION_RATIO_MAX:.2f}]"
             ),
             query=f"""
@@ -2018,19 +2024,27 @@ def build_projection_validation_checks(
                 team_feat,
                 availability_weighted=False,
                 segments=(
-                    ("'ALL_SKILL'", 200, "true", "skill_with_base_q", ""),
-                    ("classic_position", 1000, "false", "skill_with_base_q", " GROUP BY classic_position"),
-                    ("'DST'", 100, "true", "dst_eval", ""),
+                    ("'ALL_SKILL'", 200, "true", "skill_with_base_q", "", _MAX_MEAN_CALIBRATION_BIAS),
+                    (
+                        "classic_position",
+                        1000,
+                        "false",
+                        "skill_with_base_q",
+                        " GROUP BY classic_position",
+                        _MAX_MEAN_CALIBRATION_BIAS,
+                    ),
+                    ("'DST'", 100, "true", "dst_eval", "", _MAX_MEAN_CALIBRATION_BIAS),
                 ),
             ),
         ),
         DataCheck(
             name="projections_walk_forward_upgraded_gate",
-            severity="warn",
+            severity="error",
             description=(
-                "Upgraded warn-only OOS gate using an availability-aware trailing-8 baseline across overall skill, "
-                "each classic_position, relevant players (>= 8 points), DST, and the latest played season separately, "
-                f"requiring lower MAE and p75/p90 Pinball loss and mean bias within +/-{_MAX_MEAN_CALIBRATION_BIAS:.2f}"
+                "Full-history OOS gate using an availability-aware trailing-8 baseline across overall skill, "
+                "each classic_position, relevant players (>= 8 points), and DST, requiring lower MAE and "
+                f"p75/p90 Pinball loss and mean bias within +/-{_MAX_MEAN_CALIBRATION_BIAS:.2f} "
+                f"(+/-{_MAX_RELEVANT_MEAN_CALIBRATION_BIAS:.2f} for relevant skill)"
             ),
             query=_walk_forward_gate_sql(
                 player_proj,
@@ -2039,28 +2053,76 @@ def build_projection_validation_checks(
                 team_feat,
                 availability_weighted=True,
                 segments=(
-                    ("'ALL_SKILL'", 200, "true", "skill_with_base_q", ""),
-                    ("classic_position", 1000, "true", "skill_with_base_q", " GROUP BY classic_position"),
-                    ("'RELEVANT_SKILL'", 200, "true", "skill_with_base_q", " WHERE is_relevant"),
-                    ("'LATEST_SEASON_ALL'", 200, "true", "skill_with_base_q", " WHERE season = max_played_season"),
+                    ("'ALL_SKILL'", 5000, "true", "skill_with_base_q", "", _MAX_MEAN_CALIBRATION_BIAS),
+                    (
+                        "classic_position",
+                        1000,
+                        "true",
+                        "skill_with_base_q",
+                        " GROUP BY classic_position",
+                        _MAX_MEAN_CALIBRATION_BIAS,
+                    ),
+                    (
+                        "'RELEVANT_SKILL'",
+                        200,
+                        "true",
+                        "skill_with_base_q",
+                        " WHERE is_relevant",
+                        _MAX_RELEVANT_MEAN_CALIBRATION_BIAS,
+                    ),
+                    ("'DST'", 100, "true", "dst_eval", "", _MAX_MEAN_CALIBRATION_BIAS),
+                ),
+            ),
+        ),
+        DataCheck(
+            name="projections_walk_forward_latest_season_monitor",
+            severity="warn",
+            description=(
+                "Warn-only monitor on latest-season OOS segments using an availability-aware trailing-8 baseline "
+                "across overall skill, relevant players (>= 8 points), and DST, checking MAE, p75/p90 Pinball loss, "
+                f"and mean bias within +/-{_MAX_MEAN_CALIBRATION_BIAS:.2f} "
+                f"(+/-{_MAX_RELEVANT_MEAN_CALIBRATION_BIAS:.2f} for relevant skill)"
+            ),
+            query=_walk_forward_gate_sql(
+                player_proj,
+                player_feat,
+                team_proj,
+                team_feat,
+                availability_weighted=True,
+                segments=(
+                    (
+                        "'LATEST_SEASON_ALL'",
+                        200,
+                        "true",
+                        "skill_with_base_q",
+                        " WHERE season = max_played_season",
+                        _MAX_MEAN_CALIBRATION_BIAS,
+                    ),
                     (
                         "'LATEST_SEASON_RELEVANT'",
                         100,
                         "true",
                         "skill_with_base_q",
                         " WHERE season = max_played_season AND is_relevant",
+                        _MAX_RELEVANT_MEAN_CALIBRATION_BIAS,
                     ),
-                    ("'DST'", 100, "true", "dst_eval", ""),
-                    ("'LATEST_SEASON_DST'", 30, "true", "dst_eval", " WHERE season = max_played_season"),
+                    (
+                        "'LATEST_SEASON_DST'",
+                        30,
+                        "true",
+                        "dst_eval",
+                        " WHERE season = max_played_season",
+                        _MAX_MEAN_CALIBRATION_BIAS,
+                    ),
                 ),
             ),
         ),
         DataCheck(
             name="projections_quantile_bucket_coverage_gate",
-            severity="warn",
+            severity="error",
             description=(
-                "Warn-only quantile calibration check verifying empirical coverage across projection bins "
-                "on positive quantile estimates (100+ rows) stays within +/-0.06 of nominal levels"
+                "Quantile calibration check verifying empirical coverage across projection bins "
+                "on positive quantile estimates (1,000+ rows) stays within +/-0.06 of nominal levels"
             ),
             query=f"""
                 WITH base AS (
@@ -2088,7 +2150,7 @@ def build_projection_validation_checks(
                 FROM unpiv
                 WHERE bucket IN ('5-10', '10-15', '15-20', '20+') OR (bucket = '2-5' AND tau >= 0.50) OR (bucket = '<2' AND tau >= 0.75)
                 GROUP BY bucket, q_name, tau
-                HAVING count(*) >= 100 AND abs(avg(CASE WHEN y <= q_val THEN 1.0 ELSE 0.0 END) - tau) > 0.06
+                HAVING count(*) >= 1000 AND abs(avg(CASE WHEN y <= q_val THEN 1.0 ELSE 0.0 END) - tau) > 0.06
                 ORDER BY bucket, tau
             """,
         ),
@@ -2156,17 +2218,20 @@ def find_projections_damage(lake: LakeStore, *, after_recovery: bool = False) ->
     )
 
 
-def _dfs_pregame_roster_cache_state(lake: LakeStore) -> tuple[Path, str, str]:
-    roster_path = _resolve_pregame_roster_path(lake.gold_features_dir)
-    current_sha256 = compute_file_sha256(roster_path) if roster_path is not None else ""
-    cache_path = lake.root_dir / "_cache" / "gold_projections" / "dfs_pregame_roster.sha256"
-    cached_sha256 = cache_path.read_text(encoding="utf-8").strip() if cache_path.is_file() else ""
-    return cache_path, current_sha256, cached_sha256
+def _collect_projections_extra_inputs(lake: LakeStore) -> dict[str, str]:
+    roster_path = lake.silver_dfs_dir / "dfs_pregame_roster.parquet"
+    if not roster_path.is_file():
+        return {}
+    return {lake.relative_posix_path(roster_path): compute_file_sha256(roster_path)}
 
 
-def list_changed_projections_extra_inputs(lake: LakeStore) -> list[str]:
-    _, current_sha256, cached_sha256 = _dfs_pregame_roster_cache_state(lake)
-    return ["silver/dfs/dfs_pregame_roster.parquet"] if current_sha256 != cached_sha256 else []
+def list_changed_projections_extra_inputs(
+    lake: LakeStore, projections_state: ProjectionsState | None = None
+) -> list[str]:
+    """Optional `silver/dfs` inputs for `gold/projections` whose disk SHA-256 differs from `projections_state.extra_inputs`."""
+    state = lake.load_projections_state() if projections_state is None else projections_state
+    recorded = {} if state is None else state.extra_inputs
+    return list_changed_extra_inputs(lake, recorded, _collect_projections_extra_inputs(lake))
 
 
 def projections_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
@@ -2182,7 +2247,7 @@ def projections_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) 
             if _find_features_input_damage(lake, after_recovery=after_recovery) is not None
             else [
                 *list_changed_features_inputs(lake, projections_state),
-                *list_changed_projections_extra_inputs(lake),
+                *list_changed_projections_extra_inputs(lake, projections_state),
             ]
         ),
         input_label="feature",
@@ -2235,20 +2300,21 @@ def build_projection_tables(
         shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
             features_inputs = _hash_features_inputs(lake)
+            extra_inputs = _collect_projections_extra_inputs(lake)
+            roster_sha256 = extra_inputs.get("silver/dfs/dfs_pregame_roster.parquet", "")
             draftkings_sha256 = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
             code_sha256 = hash_projections_code()
-            roster_cache_path, roster_sha256, cached_roster_sha256 = _dfs_pregame_roster_cache_state(lake)
             projection_run_id = _deterministic_projection_run_id(
                 model_id, features_inputs, draftkings_sha256, code_sha256, roster_sha256
             )
             rebuilt_from_published_inputs = published_state is not None and (
                 published_state.features_inputs,
+                published_state.extra_inputs,
                 published_state.code_sha256,
                 published_state.draftkings_sha256,
                 published_state.model_id,
                 published_state.numpy_version,
-                cached_roster_sha256,
-            ) == (features_inputs, code_sha256, draftkings_sha256, model_id, np.__version__, roster_sha256)
+            ) == (features_inputs, extra_inputs, code_sha256, draftkings_sha256, model_id, np.__version__)
             live_as_of_utc = (
                 datetime.fromisoformat(published_state.built_at)
                 if rebuilt_from_published_inputs and published_state is not None
@@ -2335,6 +2401,7 @@ def build_projection_tables(
                     built_at=format_utc_iso(live_as_of_utc),
                     features_run_id=features_run_id,
                     features_inputs=features_inputs,
+                    extra_inputs=extra_inputs,
                     draftkings_sha256=draftkings_sha256,
                     model_id=model_id,
                     projection_run_id=projection_run_id,
@@ -2353,9 +2420,6 @@ def build_projection_tables(
                     else None
                 ),
             )
-            if summary.published:
-                roster_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                roster_cache_path.write_text(roster_sha256, encoding="utf-8")
             return summary
         finally:
             shutil.rmtree(run_staging_dir, ignore_errors=True)
@@ -2371,6 +2435,14 @@ def verify_projection_tables(lake: LakeStore, *, deep: bool = False, snapshot: b
                 (
                     f"gold/projections was built at {projections_state.built_at} from an earlier gold/features layer, "
                     f"such as {changed_features[0]}; run gold build projections"
+                )
+            ]
+        changed_extra = list_changed_projections_extra_inputs(lake, projections_state)
+        if changed_extra:
+            return [
+                (
+                    f"gold/projections was built at {projections_state.built_at} from an earlier silver/dfs input, "
+                    f"such as {changed_extra[0]}; run gold build projections"
                 )
             ]
         if not snapshot and not projections_was_built_by_this_code(projections_state):

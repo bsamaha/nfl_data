@@ -37,10 +37,18 @@ from conftest import (
 )
 
 from nfl_lake.cli import EXIT_DEFERRED
+from nfl_lake.gold.features.builder import (
+    build_feature_tables,
+    features_needs_rebuild,
+    verify_feature_tables,
+)
 from nfl_lake.platform.changes import TableChange, format_table_change
 from nfl_lake.platform.store import (
     LakeLocked,
     LakeStore,
+    ProjectionsState,
+    compute_file_sha256,
+    create_snapshot,
     hash_silver_nfl_code,
     recover_interrupted_core_publish,
 )
@@ -2381,3 +2389,79 @@ def test_checks_catch_empty_columns_and_team_sack_and_fumble_mismatches(lake: La
         "core_fumble_recovery_tds_add_up_to_upstream",
     ):
         assert outcomes[check_name].failure_count == 1
+
+
+def test_features_extra_inputs_manifest_staleness_verify_snapshot_and_status(
+    league_build: LeagueBuild, tmp_path: Path, run_cli
+):
+    build = league_build.copy_to(tmp_path)
+    lake = build.lake
+    assert lake.load_features_state().extra_inputs == {}
+    assert not (lake.root_dir / "_cache" / "gold_features").exists()
+
+    feat_state_path = lake.manifest_dir / "features_state.json"
+    legacy_payload = json.loads(feat_state_path.read_text(encoding="utf-8"))
+    legacy_payload.pop("extra_inputs", None)
+    feat_state_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    loaded_legacy_features = lake.load_features_state()
+    assert loaded_legacy_features is not None and loaded_legacy_features.extra_inputs == {}
+    assert features_needs_rebuild(lake) is None and verify_feature_tables(lake) == (2, [])
+
+    legacy_proj = ProjectionsState.model_validate_json(
+        json.dumps(
+            {
+                "run_id": "proj_legacy",
+                "built_at": "2026-01-01T00:00:00Z",
+                "features_run_id": loaded_legacy_features.run_id,
+                "features_inputs": {},
+                "draftkings_sha256": loaded_legacy_features.draftkings_sha256,
+                "model_id": "m",
+                "projection_run_id": "p",
+                "tables": {},
+            }
+        )
+    )
+    assert legacy_proj.extra_inputs == {}
+
+    sample = pl.read_parquet(lake.gold_features_dir / "team_game_features.parquet").row(0, named=True)
+    dfs_line_path = lake.silver_dfs_dir / "dfs_game_line.parquet"
+    dfs_line_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "game_id": [sample["game_id"]],
+            "captured_at_utc": [datetime(2020, 1, 1, 12, 0, tzinfo=UTC)],
+            "line_kind": ["opening"],
+        }
+    ).write_parquet(dfs_line_path)
+
+    assert features_needs_rebuild(lake) is not None
+    assert verify_feature_tables(lake)[1]
+    with pytest.raises(ValueError):
+        create_snapshot(lake, name="blocked_by_extra_input")
+
+    lake.save_features_state(lake.load_features_state().model_copy(update={"code_sha256": "0" * 64}))
+    status = run_cli(lake.root_dir, "status", *build.catalog_option)
+    assert status.exit_code == 0
+    feat_lines = [line for line in status.stdout.splitlines() if "gold/features" in line]
+    assert any("silver/dfs/dfs_game_line.parquet" in line for line in feat_lines)
+    assert any("--dry-run" in line for line in feat_lines)
+
+    assert build_feature_tables(lake).published
+    assert not (lake.root_dir / "_cache" / "gold_features").exists()
+    rebuilt_state = lake.load_features_state()
+    assert rebuilt_state is not None
+    assert rebuilt_state.extra_inputs == {"silver/dfs/dfs_game_line.parquet": compute_file_sha256(dfs_line_path)}
+    assert features_needs_rebuild(lake) is None and verify_feature_tables(lake) == (2, [])
+
+    pl.DataFrame(
+        {
+            "game_id": [sample["game_id"]],
+            "captured_at_utc": [datetime(2020, 1, 2, 12, 0, tzinfo=UTC)],
+            "line_kind": ["pregame"],
+        }
+    ).write_parquet(dfs_line_path)
+    assert features_needs_rebuild(lake) is not None and verify_feature_tables(lake)[1]
+
+    assert build_feature_tables(lake).published
+    dfs_line_path.unlink()
+    assert features_needs_rebuild(lake) is not None and verify_feature_tables(lake)[1]
