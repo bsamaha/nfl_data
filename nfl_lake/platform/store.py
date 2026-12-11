@@ -1558,16 +1558,20 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             )
         )
         assert projections_state is None or isinstance(projections_state, ProjectionsState)
-        if projections_state is not None and (
-            stale := [
-                *list_changed_features_inputs(lake, projections_state),
-                *list_changed_extra_inputs(lake, projections_state.extra_inputs),
-            ]
-        ):
-            raise ValueError(
-                f"cannot create snapshot: gold/projections/ is behind gold/features/ ({', '.join(stale)}); "
-                "run gold build projections first"
+        if projections_state is not None:
+            projections_extra_current = (
+                {"silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(roster_path)}
+                if (roster_path := lake.silver_dfs_dir / "dfs_pregame_roster.parquet").is_file()
+                else {}
             )
+            if stale := [
+                *list_changed_features_inputs(lake, projections_state),
+                *list_changed_extra_inputs(lake, projections_state.extra_inputs, projections_extra_current),
+            ]:
+                raise ValueError(
+                    f"cannot create snapshot: gold/projections/ is behind gold/features/ ({', '.join(stale)}); "
+                    "run gold build projections first"
+                )
 
         _, silver_markets_files, markets_manifests, _ = _collect_optional_snapshot_layer(
             lake, "markets_silver", allow_raw_parquets_without_state=True

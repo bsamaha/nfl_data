@@ -547,9 +547,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
             lake.load_markets_quality_report,
             "bronze/markets",
             "silver_markets",
-            "",
+            "input",
+            silver_markets.list_changed_silver_markets_inputs,
             None,
-            silver_markets.silver_markets_needs_rebuild,
         ),
         (
             "silver/dfs",
@@ -573,9 +573,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
             lake.load_market_signals_quality_report,
             "silver/markets",
             "market_signals",
-            "",
+            "input",
+            market_signals.list_changed_market_signals_inputs,
             None,
-            market_signals.market_signals_needs_rebuild,
         ),
     ):
         _print_layer_status(

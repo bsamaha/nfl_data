@@ -596,6 +596,11 @@ _INPUT_SOURCES = (
 )
 
 
+def list_changed_silver_markets_inputs(lake: store.LakeStore, state: store.MarketsSilverState) -> list[str]:
+    """Return sorted Bronze/Silver input paths whose disk SHA-256 differs from `state`."""
+    return checks.list_changed_market_layer_inputs(lake, state, _INPUT_SOURCES)
+
+
 def silver_markets_needs_rebuild(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a rebuild reason string when Bronze/Silver inputs, code hash, or published files differ from state."""
     return checks.market_layer_needs_rebuild(

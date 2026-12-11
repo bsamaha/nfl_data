@@ -410,6 +410,11 @@ def market_signals_was_built_by_this_code(state: store.MarketSignalsState) -> bo
 _INPUT_SOURCES = (("silver/markets", _collect_silver_markets_inputs, lambda s: s.markets_silver_inputs),)
 
 
+def list_changed_market_signals_inputs(lake: store.LakeStore, state: store.MarketSignalsState) -> list[str]:
+    """Return sorted `silver/markets` input paths whose disk SHA-256 differs from `state`."""
+    return checks.list_changed_market_layer_inputs(lake, state, _INPUT_SOURCES)
+
+
 def market_signals_needs_rebuild(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a rebuild reason string if `gold/market_signals/` is missing, damaged, or stale."""
     return checks.market_layer_needs_rebuild(

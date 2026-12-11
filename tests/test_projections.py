@@ -35,6 +35,8 @@ from nfl_lake.gold.projections.comparison import (
 from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
 from nfl_lake.platform.sql import ExecutionBudget
 from nfl_lake.platform.store import (
+    CoreTableRecord,
+    DfsSilverState,
     LakeStore,
     ProjectionsState,
     compute_file_sha256,
@@ -42,6 +44,7 @@ from nfl_lake.platform.store import (
     recover_interrupted_projections_publish,
 )
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
+from nfl_lake.silver.dfs import hash_silver_dfs_code
 
 
 @pytest.fixture(scope="module")
@@ -1245,6 +1248,75 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
     roster_path.unlink()
     assert projections_needs_rebuild(lake) is not None
     assert verify_projection_tables(lake)[1]
+
+
+def test_create_snapshot_blocks_when_dfs_pregame_roster_added_with_valid_dfs_state(
+    baseline_projections_lake: LakeStore, tmp_path: Path
+):
+    lake = _copy_lake(baseline_projections_lake, tmp_path)
+    initial_state = lake.load_projections_state()
+    assert initial_state is not None and initial_state.extra_inputs == {}
+
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    max_season = int(pf["season"].max())
+    max_week = int(pf.filter(pl.col("season") == max_season)["week"].max())
+    target = (
+        pf.filter(
+            (pl.col("season") == max_season)
+            & (pl.col("week") == max_week)
+            & pl.col("on_active_roster")
+            & (pl.col("report_status").fill_null("") != "Out")
+        )
+        .sort(["game_id", "gsis_id"])
+        .row(0, named=True)
+    )
+
+    roster_path = lake.silver_dfs_dir / "dfs_pregame_roster.parquet"
+    roster_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        [
+            {
+                "game_id": target["game_id"],
+                "gsis_id": target["gsis_id"],
+                "active_status": "Inactive",
+                "is_starter": False,
+                "kickoff_utc": target["kickoff_utc"],
+                "known_at_main_lock": True,
+            }
+        ],
+        schema={
+            "game_id": pl.String,
+            "gsis_id": pl.String,
+            "active_status": pl.String,
+            "is_starter": pl.Boolean,
+            "kickoff_utc": pl.Datetime("us", "UTC"),
+            "known_at_main_lock": pl.Boolean,
+        },
+    ).write_parquet(roster_path)
+    lake.save_dfs_silver_state(
+        DfsSilverState(
+            run_id="dfs_valid_1",
+            built_at="2026-12-03T12:00:00Z",
+            bronze_stat_api_inputs={},
+            silver_nfl_inputs={},
+            tables={
+                "dfs_pregame_roster": CoreTableRecord(
+                    rows=1,
+                    files={"silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(roster_path)},
+                )
+            },
+            code_sha256=hash_silver_dfs_code(),
+        )
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        create_snapshot(lake, name="blocked_valid_dfs_state")
+    assert "dfs_pregame_roster.parquet" in str(exc_info.value)
+
+    summary = build_projection_tables(lake)
+    assert summary.published
+    snap = create_snapshot(lake, name="unblocked_valid_dfs_state")
+    assert snap.snapshot_id == "unblocked_valid_dfs_state"
 
 
 def test_nonfinite_float_in_team_or_player_projections_fails_check(

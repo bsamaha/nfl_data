@@ -395,6 +395,21 @@ def find_market_layer_damage(
     return None
 
 
+def list_changed_market_layer_inputs(
+    lake: LakeStore,
+    state: Any,
+    input_sources: Sequence[tuple[str, Callable[[LakeStore], dict[str, str]], Callable[[Any], Mapping[str, str]]]],
+) -> list[str]:
+    """Return sorted lake-relative input paths whose disk SHA-256 differs from `state`."""
+    return sorted(
+        {
+            changed_path
+            for _, current_fn, recorded_fn in input_sources
+            for changed_path in list_changed_files(current_fn(lake), recorded_fn(state))
+        }
+    )
+
+
 def market_layer_needs_rebuild(
     lake: LakeStore,
     spec: MarketLayerSpec[Any],
