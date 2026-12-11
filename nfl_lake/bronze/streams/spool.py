@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import os
 import random
 import sqlite3
 import threading
@@ -15,11 +14,11 @@ from compression import zstd
 from dataclasses import dataclass, fields
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from nfl_lake.bronze.streams.config import ensure_utc
 from nfl_lake.bronze.streams.transport import CircuitBreakerState, DlqWriteRecord, EndpointValidators
-from nfl_lake.platform.store import LakeStore, replace_with_retry, utc_now
+from nfl_lake.platform.store import LakeStore, utc_now
 
 CompletenessStatus = Literal["complete", "partial"]
 _VALID_COMPLETENESS = frozenset({"complete", "partial"})
@@ -35,7 +34,8 @@ _DDL_STATEMENTS = (
         utc_hour TEXT NOT NULL,
         source_name TEXT NOT NULL,
         endpoint_name TEXT NOT NULL,
-        compacted_at_utc TEXT
+        compacted_at_utc TEXT,
+        payload_zstd BLOB
     )
     """,
     """
@@ -280,6 +280,27 @@ class BlobWriteResult:
 
 
 @dataclass(frozen=True)
+class DriftWriteRecord:
+    """Structural JSON schema drift payload for atomic capture persistence."""
+
+    previous_fingerprint: str | None
+    current_fingerprint: str
+    added_paths_json: str
+    removed_paths_json: str
+    type_changes_json: str
+    drift_id: str | None = None
+
+
+@dataclass(frozen=True)
+class CaptureBatchResult:
+    """Result of atomically persisting one capture batch in a single SQLite transaction."""
+
+    observation_id: str
+    blob_result: BlobWriteResult | None
+    drift_id: str | None
+
+
+@dataclass(frozen=True)
 class EndpointStateRecord:
     """Persisted validator, schema baseline, and cursor state for one endpoint request key."""
 
@@ -341,6 +362,7 @@ class KnownBlobRow:
     utc_hour: str
     source_name: str
     endpoint_name: str
+    payload_zstd: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -464,19 +486,72 @@ class StreamSpool:
         self.blobs_dir: Path = lake.markets_spool_blobs_dir
         self._schema_ready = False
         self._write_lock = threading.RLock()
+        self._conn_lock = threading.Lock()
+        self._local = threading.local()
+        self._connections: set[sqlite3.Connection] = set()
+        self._pool_generation = 0
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        connections = getattr(self, "_connections", None)
+        if not connections:
+            return
+        for connection in tuple(connections):
+            with contextlib.suppress(sqlite3.Error):
+                connection.close()
+        connections.clear()
 
     def _require_writable(self) -> None:
         if self.lake.read_only:
             raise PermissionError(f"{self.lake.root_dir} is a read-only snapshot store")
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
+        # Each connection is confined to one thread via `_local`; disabling SQLite's
+        # thread check allows `close()` to release worker connections from any thread.
+        connection = sqlite3.connect(
+            self.db_path,
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         connection.execute("PRAGMA busy_timeout=15000")
         connection.execute("PRAGMA synchronous=NORMAL")
         return connection
 
+    def _get_connection(self) -> sqlite3.Connection:
+        connection: sqlite3.Connection | None = getattr(self._local, "connection", None)
+        generation: int = getattr(self._local, "generation", -1)
+        if connection is not None and generation == self._pool_generation:
+            return connection
+        with self._conn_lock:
+            connection = getattr(self._local, "connection", None)
+            generation = getattr(self._local, "generation", -1)
+            if connection is not None and generation == self._pool_generation:
+                return connection
+            new_connection = self._connect()
+            self._connections.add(new_connection)
+            self._local.connection = new_connection
+            self._local.generation = self._pool_generation
+            return new_connection
+
+    def close(self) -> None:
+        """Close all pooled SQLite connections across threads."""
+        with self._conn_lock:
+            self._pool_generation += 1
+            connections = tuple(self._connections)
+            self._connections.clear()
+        self._local.connection = None
+        for connection in connections:
+            with contextlib.suppress(sqlite3.Error):
+                connection.close()
+
     def ensure_schema(self) -> None:
-        """Create the spool database, enable WAL mode, and ensure all 9 tables exist."""
+        """Create the spool database, enable WAL mode, ensure all 9 tables exist, and apply idempotent migrations."""
         with self._write_lock:
             if self._schema_ready and self.db_path.is_file():
                 return
@@ -489,14 +564,19 @@ class StreamSpool:
                 connection: sqlite3.Connection | None = None
                 committed = False
                 try:
-                    connection = self._connect()
-                    mode_row = connection.execute("PRAGMA journal_mode").fetchone()
-                    current_mode = str(mode_row[0]).lower() if mode_row is not None else ""
+                    connection = self._get_connection()
+                    mode_rows = connection.execute("PRAGMA journal_mode").fetchall()
+                    current_mode = str(mode_rows[0][0]).lower() if mode_rows else ""
                     if current_mode != "wal":
-                        connection.execute("PRAGMA journal_mode=WAL")
+                        connection.execute("PRAGMA journal_mode=WAL").fetchall()
                     connection.execute("BEGIN IMMEDIATE")
                     for ddl in _DDL_STATEMENTS:
                         connection.execute(ddl)
+                    known_blob_columns = {
+                        str(row[1]) for row in connection.execute("PRAGMA table_info(known_blobs)").fetchall()
+                    }
+                    if "payload_zstd" not in known_blob_columns:
+                        connection.execute("ALTER TABLE known_blobs ADD COLUMN payload_zstd BLOB")
                     connection.execute("COMMIT")
                     committed = True
                     self._schema_ready = True
@@ -506,11 +586,9 @@ class StreamSpool:
                     if ("locked" not in message and "busy" not in message) or time.monotonic() >= deadline:
                         raise
                 finally:
-                    if connection is not None:
-                        if not committed:
-                            with contextlib.suppress(sqlite3.Error):
-                                connection.execute("ROLLBACK")
-                        connection.close()
+                    if connection is not None and not committed:
+                        with contextlib.suppress(sqlite3.Error):
+                            connection.execute("ROLLBACK")
                 time.sleep(backoff + random.uniform(0.0, 0.015))
                 backoff = min(0.1, backoff * 1.5)
 
@@ -518,7 +596,7 @@ class StreamSpool:
     def _write_transaction(self) -> Iterator[sqlite3.Connection]:
         with self._write_lock:
             self.ensure_schema()
-            connection = self._connect()
+            connection = self._get_connection()
             committed = False
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -529,7 +607,6 @@ class StreamSpool:
                 if not committed:
                     with contextlib.suppress(sqlite3.Error):
                         connection.execute("ROLLBACK")
-                connection.close()
 
     @contextlib.contextmanager
     def _read_connection(self) -> Iterator[sqlite3.Connection | None]:
@@ -538,19 +615,80 @@ class StreamSpool:
             return
         if not self.lake.read_only and not self._schema_ready:
             self.ensure_schema()
-        connection = self._connect()
-        try:
-            yield connection
-        finally:
-            connection.close()
+        yield self._get_connection()
 
     def blob_file_path(self, payload_sha256: str) -> Path:
         """Return the `_spool/blobs/<sha[:2]>/<sha>.zst` path for a SHA-256 hex digest."""
         return self.blobs_dir / payload_sha256[:2] / f"{payload_sha256}.zst"
 
     def read_blob_bytes(self, payload_sha256: str) -> bytes:
-        """Read and decompress a spooled Zstd blob by its SHA-256 hex digest."""
+        """Read and decompress a spooled Zstd blob from `known_blobs.payload_zstd` or a legacy `.zst` file."""
+        row = self._fetch_one(
+            "SELECT payload_zstd FROM known_blobs WHERE payload_sha256 = ?",
+            (payload_sha256,),
+        )
+        if row is not None and row[0] is not None:
+            return zstd.decompress(bytes(row[0]))
         return zstd.decompress(self.blob_file_path(payload_sha256).read_bytes())
+
+    def _lookup_known_blob(self, payload_sha256: str) -> BlobWriteResult | None:
+        row = self._fetch_one(
+            "SELECT raw_byte_length, zstd_byte_length FROM known_blobs WHERE payload_sha256 = ?",
+            (payload_sha256,),
+        )
+        if row is None:
+            return None
+        return BlobWriteResult(
+            payload_sha256=payload_sha256,
+            raw_byte_length=int(row[0]),
+            zstd_byte_length=int(row[1]),
+            was_new=False,
+        )
+
+    def _insert_known_blob_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        payload_sha256: str,
+        raw_byte_length: int,
+        compressed: bytes,
+        source_name: str,
+        endpoint_name: str,
+        first_seen_utc: datetime,
+    ) -> BlobWriteResult:
+        zstd_byte_length = len(compressed)
+        cursor = connection.execute(
+            """
+            INSERT OR IGNORE INTO known_blobs (
+                payload_sha256, raw_byte_length, zstd_byte_length,
+                first_seen_utc, utc_hour, source_name, endpoint_name, compacted_at_utc, payload_zstd
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+            """,
+            (
+                payload_sha256,
+                raw_byte_length,
+                zstd_byte_length,
+                _format_sqlite_utc(first_seen_utc),
+                _utc_hour_key(first_seen_utc),
+                source_name,
+                endpoint_name,
+                sqlite3.Binary(compressed),
+            ),
+        )
+        was_new = cursor.rowcount == 1
+        if not was_new:
+            rows = connection.execute(
+                "SELECT raw_byte_length, zstd_byte_length FROM known_blobs WHERE payload_sha256 = ?",
+                (payload_sha256,),
+            ).fetchall()
+            if rows:
+                raw_byte_length, zstd_byte_length = int(rows[0][0]), int(rows[0][1])
+        return BlobWriteResult(
+            payload_sha256=payload_sha256,
+            raw_byte_length=raw_byte_length,
+            zstd_byte_length=zstd_byte_length,
+            was_new=was_new,
+        )
 
     def write_blob_if_new(
         self,
@@ -560,74 +698,34 @@ class StreamSpool:
         endpoint_name: str,
         first_seen_utc: datetime | None = None,
     ) -> BlobWriteResult:
-        """Store a Zstd-compressed blob under `_spool/blobs/` and record it in `known_blobs` if unseen."""
+        """Compress an unseen payload with Zstd and store it inline in `known_blobs`."""
         self._require_writable()
         self.ensure_schema()
         payload_sha256 = hashlib.sha256(payload_bytes).hexdigest()
-        raw_byte_length = len(payload_bytes)
-
-        with self._read_connection() as connection:
-            if connection is not None:
-                row = connection.execute(
-                    "SELECT raw_byte_length, zstd_byte_length FROM known_blobs WHERE payload_sha256 = ?",
-                    (payload_sha256,),
-                ).fetchone()
-                if row is not None:
-                    return BlobWriteResult(
-                        payload_sha256=payload_sha256,
-                        raw_byte_length=int(row[0]),
-                        zstd_byte_length=int(row[1]),
-                        was_new=False,
-                    )
+        existing = self._lookup_known_blob(payload_sha256)
+        if existing is not None:
+            return existing
 
         compressed = zstd.compress(payload_bytes)
-        zstd_byte_length = len(compressed)
-        blob_path = self.blob_file_path(payload_sha256)
-        _mkdir_concurrent_safe(blob_path.parent)
-        if not blob_path.is_file():
-            temp_path = blob_path.parent / f".{payload_sha256}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-            try:
-                with open(temp_path, "wb") as file_handle:
-                    file_handle.write(compressed)
-                    file_handle.flush()
-                    os.fsync(file_handle.fileno())
-                replace_with_retry(temp_path, blob_path)
-            finally:
-                temp_path.unlink(missing_ok=True)
-
         seen_at = ensure_utc(first_seen_utc or utc_now())
         with self._write_transaction() as connection:
-            cursor = connection.execute(
-                """
-                INSERT OR IGNORE INTO known_blobs (
-                    payload_sha256, raw_byte_length, zstd_byte_length,
-                    first_seen_utc, utc_hour, source_name, endpoint_name, compacted_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-                """,
-                (
-                    payload_sha256,
-                    raw_byte_length,
-                    zstd_byte_length,
-                    _format_sqlite_utc(seen_at),
-                    _utc_hour_key(seen_at),
-                    source_name,
-                    endpoint_name,
-                ),
+            return self._insert_known_blob_in_tx(
+                connection,
+                payload_sha256=payload_sha256,
+                raw_byte_length=len(payload_bytes),
+                compressed=compressed,
+                source_name=source_name,
+                endpoint_name=endpoint_name,
+                first_seen_utc=seen_at,
             )
-            was_new = cursor.rowcount == 1
-        return BlobWriteResult(
-            payload_sha256=payload_sha256,
-            raw_byte_length=raw_byte_length,
-            zstd_byte_length=zstd_byte_length,
-            was_new=was_new,
-        )
 
     def _fetch_one(self, sql: str, params: tuple[object, ...] = ()) -> tuple[Any, ...] | None:
         with self._read_connection() as connection:
             if connection is None:
                 return None
             try:
-                return connection.execute(sql, params).fetchone()
+                rows = connection.execute(sql, params).fetchall()
+                return rows[0] if rows else None
             except sqlite3.OperationalError:
                 return None
 
@@ -727,14 +825,18 @@ class StreamSpool:
             return None
         return EndpointValidators(etag=row[0], last_modified=row[1], last_payload_sha256=row[2])
 
-    def _insert_spooled(self, table: str, values: Mapping[str, object]) -> None:
+    @staticmethod
+    def _insert_spooled_in_tx(connection: sqlite3.Connection, table: str, values: Mapping[str, object]) -> None:
         cols = ", ".join(values)
         placeholders = ", ".join("?" for _ in values)
+        connection.execute(
+            f"INSERT INTO {table} ({cols}, compacted) VALUES ({placeholders}, 0)",
+            tuple(values.values()),
+        )
+
+    def _insert_spooled(self, table: str, values: Mapping[str, object]) -> None:
         with self._write_transaction() as connection:
-            connection.execute(
-                f"INSERT INTO {table} ({cols}, compacted) VALUES ({placeholders}, 0)",
-                tuple(values.values()),
-            )
+            self._insert_spooled_in_tx(connection, table, values)
 
     def record_dlq(self, entry: DlqWriteRecord) -> None:
         """Append a dead-letter error record with bounded body snippet to `spooled_dlq`."""
@@ -782,37 +884,30 @@ class StreamSpool:
         observation_id: str | None = None,
     ) -> str:
         """Append a captured HTTP observation or 304 heartbeat to `spooled_observations`."""
-        _validate_completeness(completeness_status)
-        obs_id = observation_id or f"obs_{uuid.uuid4().hex}"
-        captured_utc = ensure_utc(captured_at_utc)
-        self._insert_spooled(
-            "spooled_observations",
-            {
-                "observation_id": obs_id,
-                "cycle_id": cycle_id,
-                "source_name": source_name,
-                "endpoint_name": endpoint_name,
-                "job_name": job_name,
-                "request_url": request_url,
-                "request_key": request_key,
-                "captured_at_utc": _format_sqlite_utc(captured_utc),
-                "utc_hour": _utc_hour_key(captured_utc),
-                "http_status": http_status,
-                "not_modified": 1 if not_modified else 0,
-                "payload_sha256": payload_sha256,
-                "previous_sha256": previous_sha256,
-                "wire_bytes": wire_bytes,
-                "raw_byte_length": raw_byte_length,
-                "elapsed_ms": elapsed_ms,
-                "completeness_status": completeness_status,
-                "completeness_detail": completeness_detail,
-                "item_count": item_count,
-                "schema_fingerprint": schema_fingerprint,
-                "etag": etag,
-                "last_modified": last_modified,
-            },
-        )
-        return obs_id
+        return self.record_capture_batch(
+            cycle_id=cycle_id,
+            source_name=source_name,
+            endpoint_name=endpoint_name,
+            job_name=job_name,
+            request_url=request_url,
+            request_key=request_key,
+            captured_at_utc=captured_at_utc,
+            http_status=http_status,
+            not_modified=not_modified,
+            payload_sha256=payload_sha256,
+            previous_sha256=previous_sha256,
+            wire_bytes=wire_bytes,
+            raw_byte_length=raw_byte_length,
+            elapsed_ms=elapsed_ms,
+            completeness_status=completeness_status,
+            completeness_detail=completeness_detail,
+            item_count=item_count,
+            schema_fingerprint=schema_fingerprint,
+            etag=etag,
+            last_modified=last_modified,
+            observation_id=observation_id,
+            persist_endpoint_state=False,
+        ).observation_id
 
     def record_cycle(
         self,
@@ -955,6 +1050,84 @@ class StreamSpool:
             last_cursor=row[9],
         )
 
+    @staticmethod
+    def _upsert_endpoint_state_in_tx(
+        connection: sqlite3.Connection,
+        *,
+        source_name: str,
+        endpoint_name: str,
+        request_key: str,
+        last_payload_sha256: str | None = None,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        last_schema_fingerprint: str | None = None,
+        last_schema_json: str | None = None,
+        last_captured_at_utc: datetime | None = None,
+        last_cursor: str | None = None,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO endpoint_state (
+                source_name, endpoint_name, request_key, last_payload_sha256,
+                etag, last_modified, last_schema_fingerprint, last_schema_json,
+                last_captured_at_utc, last_cursor
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_name, endpoint_name, request_key) DO UPDATE SET
+                last_payload_sha256 = excluded.last_payload_sha256,
+                etag = excluded.etag,
+                last_modified = excluded.last_modified,
+                last_schema_fingerprint = excluded.last_schema_fingerprint,
+                last_schema_json = excluded.last_schema_json,
+                last_captured_at_utc = excluded.last_captured_at_utc,
+                last_cursor = excluded.last_cursor
+            """,
+            (
+                source_name,
+                endpoint_name,
+                request_key,
+                last_payload_sha256,
+                etag,
+                last_modified,
+                last_schema_fingerprint,
+                last_schema_json,
+                _format_optional_sqlite_utc(last_captured_at_utc),
+                last_cursor,
+            ),
+        )
+
+    @staticmethod
+    def _upsert_schema_baseline_in_tx(
+        connection: sqlite3.Connection,
+        *,
+        source_name: str,
+        endpoint_name: str,
+        request_key: str,
+        last_schema_fingerprint: str | None,
+        last_schema_json: str | None,
+        last_captured_at_utc: datetime,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO endpoint_state (
+                source_name, endpoint_name, request_key, last_payload_sha256,
+                etag, last_modified, last_schema_fingerprint, last_schema_json,
+                last_captured_at_utc, last_cursor
+            ) VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL)
+            ON CONFLICT(source_name, endpoint_name, request_key) DO UPDATE SET
+                last_schema_fingerprint = excluded.last_schema_fingerprint,
+                last_schema_json = excluded.last_schema_json,
+                last_captured_at_utc = excluded.last_captured_at_utc
+            """,
+            (
+                source_name,
+                endpoint_name,
+                request_key,
+                last_schema_fingerprint,
+                last_schema_json,
+                _format_sqlite_utc(last_captured_at_utc),
+            ),
+        )
+
     def upsert_endpoint_state(
         self,
         *,
@@ -971,35 +1144,186 @@ class StreamSpool:
     ) -> None:
         """Insert or update persisted validators, schema baseline, and cursor for an endpoint request key."""
         with self._write_transaction() as connection:
-            connection.execute(
-                """
-                INSERT INTO endpoint_state (
-                    source_name, endpoint_name, request_key, last_payload_sha256,
-                    etag, last_modified, last_schema_fingerprint, last_schema_json,
-                    last_captured_at_utc, last_cursor
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source_name, endpoint_name, request_key) DO UPDATE SET
-                    last_payload_sha256 = excluded.last_payload_sha256,
-                    etag = excluded.etag,
-                    last_modified = excluded.last_modified,
-                    last_schema_fingerprint = excluded.last_schema_fingerprint,
-                    last_schema_json = excluded.last_schema_json,
-                    last_captured_at_utc = excluded.last_captured_at_utc,
-                    last_cursor = excluded.last_cursor
-                """,
-                (
-                    source_name,
-                    endpoint_name,
-                    request_key,
-                    last_payload_sha256,
-                    etag,
-                    last_modified,
-                    last_schema_fingerprint,
-                    last_schema_json,
-                    _format_optional_sqlite_utc(last_captured_at_utc),
-                    last_cursor,
-                ),
+            self._upsert_endpoint_state_in_tx(
+                connection,
+                source_name=source_name,
+                endpoint_name=endpoint_name,
+                request_key=request_key,
+                last_payload_sha256=last_payload_sha256,
+                etag=etag,
+                last_modified=last_modified,
+                last_schema_fingerprint=last_schema_fingerprint,
+                last_schema_json=last_schema_json,
+                last_captured_at_utc=last_captured_at_utc,
+                last_cursor=last_cursor,
             )
+
+    def record_capture_batch(
+        self,
+        *,
+        cycle_id: str,
+        source_name: str,
+        endpoint_name: str,
+        job_name: str,
+        request_url: str,
+        request_key: str,
+        captured_at_utc: datetime,
+        http_status: int,
+        not_modified: bool,
+        payload_bytes: bytes | None = None,
+        payload_sha256: str | None = None,
+        previous_sha256: str | None = None,
+        wire_bytes: int = 0,
+        raw_byte_length: int | None = None,
+        elapsed_ms: float = 0.0,
+        completeness_status: CompletenessStatus = "complete",
+        completeness_detail: str | None = None,
+        item_count: int = 0,
+        schema_fingerprint: str | None = None,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        observation_id: str | None = None,
+        drift: DriftWriteRecord | None = None,
+        persist_endpoint_state: bool = True,
+        state_schema_fingerprint: str | None = None,
+        state_schema_json: str | None = None,
+        last_cursor: str | None = None,
+        schema_scope_key: str | None = None,
+    ) -> CaptureBatchResult:
+        """Atomically persist blob, observation, optional drift, and endpoint state in one SQLite transaction."""
+        self._require_writable()
+        _validate_completeness(completeness_status)
+        captured_utc = ensure_utc(captured_at_utc)
+        captured_iso = _format_sqlite_utc(captured_utc)
+        utc_hour = _utc_hour_key(captured_utc)
+        obs_id = observation_id or f"obs_{uuid.uuid4().hex}"
+        drift_id = (drift.drift_id or f"drift_{uuid.uuid4().hex}") if drift is not None else None
+
+        blob_result: BlobWriteResult | None = None
+        compressed_payload: bytes | None = None
+        effective_sha = payload_sha256
+        if payload_bytes is not None:
+            if effective_sha is None:
+                effective_sha = hashlib.sha256(payload_bytes).hexdigest()
+            existing_blob = self._lookup_known_blob(effective_sha)
+            if existing_blob is not None:
+                blob_result = existing_blob
+            else:
+                compressed_payload = zstd.compress(payload_bytes)
+
+        effective_raw_bytes = (
+            raw_byte_length if raw_byte_length is not None else (len(payload_bytes) if payload_bytes is not None else 0)
+        )
+        has_separate_schema_scope = schema_scope_key is not None and schema_scope_key != request_key
+
+        with self._write_transaction() as connection:
+            if payload_bytes is not None and compressed_payload is not None and effective_sha is not None:
+                blob_result = self._insert_known_blob_in_tx(
+                    connection,
+                    payload_sha256=effective_sha,
+                    raw_byte_length=len(payload_bytes),
+                    compressed=compressed_payload,
+                    source_name=source_name,
+                    endpoint_name=endpoint_name,
+                    first_seen_utc=captured_utc,
+                )
+            self._insert_spooled_in_tx(
+                connection,
+                "spooled_observations",
+                {
+                    "observation_id": obs_id,
+                    "cycle_id": cycle_id,
+                    "source_name": source_name,
+                    "endpoint_name": endpoint_name,
+                    "job_name": job_name,
+                    "request_url": request_url,
+                    "request_key": request_key,
+                    "captured_at_utc": captured_iso,
+                    "utc_hour": utc_hour,
+                    "http_status": http_status,
+                    "not_modified": 1 if not_modified else 0,
+                    "payload_sha256": effective_sha,
+                    "previous_sha256": previous_sha256,
+                    "wire_bytes": wire_bytes,
+                    "raw_byte_length": effective_raw_bytes,
+                    "elapsed_ms": elapsed_ms,
+                    "completeness_status": completeness_status,
+                    "completeness_detail": completeness_detail,
+                    "item_count": item_count,
+                    "schema_fingerprint": schema_fingerprint,
+                    "etag": etag,
+                    "last_modified": last_modified,
+                },
+            )
+            if drift is not None and drift_id is not None:
+                self._insert_spooled_in_tx(
+                    connection,
+                    "spooled_drift",
+                    {
+                        "drift_id": drift_id,
+                        "cycle_id": cycle_id,
+                        "source_name": source_name,
+                        "endpoint_name": endpoint_name,
+                        "detected_at_utc": captured_iso,
+                        "utc_hour": utc_hour,
+                        "previous_fingerprint": drift.previous_fingerprint,
+                        "current_fingerprint": drift.current_fingerprint,
+                        "added_paths_json": drift.added_paths_json,
+                        "removed_paths_json": drift.removed_paths_json,
+                        "type_changes_json": drift.type_changes_json,
+                    },
+                )
+            if persist_endpoint_state:
+                self._upsert_endpoint_state_in_tx(
+                    connection,
+                    source_name=source_name,
+                    endpoint_name=endpoint_name,
+                    request_key=request_key,
+                    last_payload_sha256=effective_sha,
+                    etag=etag,
+                    last_modified=last_modified,
+                    last_schema_fingerprint=None if has_separate_schema_scope else state_schema_fingerprint,
+                    last_schema_json=None if has_separate_schema_scope else state_schema_json,
+                    last_captured_at_utc=captured_utc,
+                    last_cursor=last_cursor,
+                )
+            if (
+                schema_scope_key is not None
+                and (has_separate_schema_scope or not persist_endpoint_state)
+                and (state_schema_fingerprint is not None or state_schema_json is not None)
+            ):
+                self._upsert_schema_baseline_in_tx(
+                    connection,
+                    source_name=source_name,
+                    endpoint_name=endpoint_name,
+                    request_key=schema_scope_key,
+                    last_schema_fingerprint=state_schema_fingerprint,
+                    last_schema_json=state_schema_json,
+                    last_captured_at_utc=captured_utc,
+                )
+        return CaptureBatchResult(observation_id=obs_id, blob_result=blob_result, drift_id=drift_id)
+
+    def prune_ephemeral_endpoint_state(self, older_than_utc: datetime) -> int:
+        """Delete stale ephemeral `endpoint_state` rows older than `older_than_utc` and return deleted count."""
+        self._require_writable()
+        if not self.db_path.is_file():
+            return 0
+        cutoff_iso = _format_sqlite_utc(older_than_utc)
+        with self._write_transaction() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM endpoint_state
+                WHERE last_captured_at_utc IS NOT NULL
+                  AND last_captured_at_utc < ?
+                  AND (
+                      request_key LIKE 'books:%'
+                      OR request_key LIKE '%:cursor:%'
+                      OR request_key LIKE '%:offset:%'
+                  )
+                """,
+                (cutoff_iso,),
+            )
+            return max(0, int(cursor.rowcount))
 
     def get_job_watermark(self, source_name: str, job_name: str) -> JobWatermarkRecord | None:
         """Load the cadence watermark for `(source_name, job_name)`."""
@@ -1124,7 +1448,8 @@ class StreamSpool:
             for chunk in _chunked(blob_shas):
                 placeholders = ",".join("?" for _ in chunk)
                 connection.execute(
-                    f"UPDATE known_blobs SET compacted_at_utc = ? WHERE payload_sha256 IN ({placeholders})",
+                    f"UPDATE known_blobs SET compacted_at_utc = ?, payload_zstd = NULL "
+                    f"WHERE payload_sha256 IN ({placeholders})",
                     (compacted_iso, *chunk),
                 )
             for table_name, id_col, ids in (
@@ -1169,7 +1494,7 @@ class StreamSpool:
                 counts["drift"],
             )
             blob_counts = _count_by_source(connection, "known_blobs", "compacted_at_utc IS NULL")
-            total_known_blobs = int(connection.execute("SELECT count(*) FROM known_blobs").fetchone()[0])
+            total_known_blobs = int(connection.execute("SELECT count(*) FROM known_blobs").fetchall()[0][0])
 
             latest_obs: dict[str, datetime] = {}
             for src, ts_raw in connection.execute(
@@ -1263,6 +1588,8 @@ def _coerce_spool_field(value: Any, field_type: object, label: str) -> Any:
         return _require_utc_datetime(value, label)
     if field_type == "int | None":
         return int(value) if value is not None else None
+    if field_type == "bytes | None":
+        return bytes(value) if value is not None else None
     return value
 
 

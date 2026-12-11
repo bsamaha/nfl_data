@@ -8,7 +8,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ from nfl_lake.platform.store import LakeStore, replace_with_retry, utc_now
 
 _SAFE_SOURCE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 _UTC_HOUR_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}$")
+_EPHEMERAL_STATE_RETENTION = timedelta(hours=24)
 
 OBSERVATIONS_SCHEMA = {
     "observation_id": pl.String,
@@ -198,88 +199,97 @@ def compact_market_spool(
         if not lake.markets_spool_db_path.is_file():
             return _empty_summary()
 
-        spool = StreamSpool(lake)
-        batch = spool.load_uncompacted_batch(cutoff_hour, include_open_hour=include_open_hour)
-        if batch.is_empty:
-            return _empty_summary()
+        with StreamSpool(lake) as spool:
+            batch = spool.load_uncompacted_batch(cutoff_hour, include_open_hour=include_open_hour)
+            if batch.is_empty:
+                spool.prune_ephemeral_endpoint_state(current_utc - _EPHEMERAL_STATE_RETENTION)
+                return _empty_summary()
 
-        run_staging_dir = lake.staging_dir / run_id
-        staged_pairs: list[tuple[Path, Path]] = []
-        compacted_hours: set[str] = set()
-        table_row_counts: dict[str, int] = {}
+            run_staging_dir = lake.staging_dir / run_id
+            staged_pairs: list[tuple[Path, Path]] = []
+            compacted_hours: set[str] = set()
+            table_row_counts: dict[str, int] = {}
 
-        table_specs: tuple[tuple[str, Sequence[Any], dict[str, pl.DataType]], ...] = (
-            ("observations", batch.observations, OBSERVATIONS_SCHEMA),
-            ("blobs", batch.blobs, BLOBS_SCHEMA),
-            ("cycles", batch.cycles, CYCLES_SCHEMA),
-            ("backfill", batch.backfill, BACKFILL_SCHEMA),
-            ("dlq", batch.dlq, DLQ_SCHEMA),
-            ("drift", batch.drift, DRIFT_SCHEMA),
-        )
+            table_specs: tuple[tuple[str, Sequence[Any], dict[str, pl.DataType]], ...] = (
+                ("observations", batch.observations, OBSERVATIONS_SCHEMA),
+                ("blobs", batch.blobs, BLOBS_SCHEMA),
+                ("cycles", batch.cycles, CYCLES_SCHEMA),
+                ("backfill", batch.backfill, BACKFILL_SCHEMA),
+                ("dlq", batch.dlq, DLQ_SCHEMA),
+                ("drift", batch.drift, DRIFT_SCHEMA),
+            )
 
-        try:
-            for table_name, rows, schema in table_specs:
-                if not rows:
-                    continue
-                table_row_counts[table_name] = len(rows)
-                for (source_name, utc_hour), part_rows in sorted(
-                    _group_by_partition(rows, lambda r: (r.source_name, r.utc_hour)).items()
-                ):
-                    compacted_hours.add(utc_hour)
-                    records: list[dict[str, object]] = []
-                    for row in part_rows:
-                        record = {col: getattr(row, col) for col in schema if col != "payload_zstd"}
-                        if table_name == "blobs":
-                            blob_path = spool.blob_file_path(row.payload_sha256)
-                            if not blob_path.is_file():
-                                raise FileNotFoundError(f"missing spooled blob for {row.payload_sha256}: {blob_path}")
-                            record["payload_zstd"] = blob_path.read_bytes()
-                        records.append(record)
-                    staged_pairs.append(
-                        _stage_partition_parquet(
-                            run_staging_dir=run_staging_dir,
-                            table_name=table_name,
-                            source_name=source_name,
-                            utc_hour=utc_hour,
-                            run_id=run_id,
-                            records=records,
-                            schema=schema,
+            try:
+                for table_name, rows, schema in table_specs:
+                    if not rows:
+                        continue
+                    table_row_counts[table_name] = len(rows)
+                    for (source_name, utc_hour), part_rows in sorted(
+                        _group_by_partition(rows, lambda r: (r.source_name, r.utc_hour)).items()
+                    ):
+                        compacted_hours.add(utc_hour)
+                        records: list[dict[str, object]] = []
+                        for row in part_rows:
+                            record = {col: getattr(row, col) for col in schema if col != "payload_zstd"}
+                            if table_name == "blobs":
+                                payload_zstd = row.payload_zstd
+                                if payload_zstd is None:
+                                    blob_path = spool.blob_file_path(row.payload_sha256)
+                                    if not blob_path.is_file():
+                                        raise FileNotFoundError(
+                                            f"missing spooled blob for {row.payload_sha256}: {blob_path}"
+                                        )
+                                    payload_zstd = blob_path.read_bytes()
+                                record["payload_zstd"] = payload_zstd
+                            records.append(record)
+                        staged_pairs.append(
+                            _stage_partition_parquet(
+                                run_staging_dir=run_staging_dir,
+                                table_name=table_name,
+                                source_name=source_name,
+                                utc_hour=utc_hour,
+                                run_id=run_id,
+                                records=records,
+                                schema=schema,
+                            )
                         )
-                    )
 
-            written_files: list[str] = []
-            for staged_path, rel_path in staged_pairs:
-                target_path = lake.markets_dir / rel_path
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                replace_with_retry(staged_path, target_path)
-                written_files.append(lake.relative_posix_path(target_path))
+                written_files: list[str] = []
+                for staged_path, rel_path in staged_pairs:
+                    target_path = lake.markets_dir / rel_path
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    replace_with_retry(staged_path, target_path)
+                    written_files.append(lake.relative_posix_path(target_path))
 
-            blob_shas = [row.payload_sha256 for row in batch.blobs]
-            spool.mark_compacted(
-                compacted_at_utc=current_utc,
-                blob_shas=blob_shas,
-                observation_ids=[row.observation_id for row in batch.observations],
-                cycle_ids=[row.cycle_id for row in batch.cycles],
-                backfill_ids=[row.backfill_id for row in batch.backfill],
-                dlq_ids=[row.dlq_id for row in batch.dlq],
-                drift_ids=[row.drift_id for row in batch.drift],
-            )
+                spool.mark_compacted(
+                    compacted_at_utc=current_utc,
+                    blob_shas=[row.payload_sha256 for row in batch.blobs],
+                    observation_ids=[row.observation_id for row in batch.observations],
+                    cycle_ids=[row.cycle_id for row in batch.cycles],
+                    backfill_ids=[row.backfill_id for row in batch.backfill],
+                    dlq_ids=[row.dlq_id for row in batch.dlq],
+                    drift_ids=[row.drift_id for row in batch.drift],
+                )
+                spool.prune_ephemeral_endpoint_state(current_utc - _EPHEMERAL_STATE_RETENTION)
 
-            unlinked_blobs = 0
-            for payload_sha256 in blob_shas:
-                blob_path = spool.blob_file_path(payload_sha256)
-                if blob_path.exists():
-                    blob_path.unlink(missing_ok=True)
-                    unlinked_blobs += 1
+                unlinked_blobs = 0
+                for row in batch.blobs:
+                    cleared = row.payload_zstd is not None
+                    blob_path = spool.blob_file_path(row.payload_sha256)
+                    if blob_path.exists():
+                        blob_path.unlink(missing_ok=True)
+                        cleared = True
+                    if cleared:
+                        unlinked_blobs += 1
 
-            return CompactionSummary(
-                run_id=run_id,
-                cutoff_hour=cutoff_hour,
-                include_open_hour=include_open_hour,
-                compacted_hours=tuple(sorted(compacted_hours)),
-                table_row_counts=table_row_counts,
-                written_files=tuple(sorted(written_files)),
-                unlinked_blobs=unlinked_blobs,
-            )
-        finally:
-            shutil.rmtree(run_staging_dir, ignore_errors=True)
+                return CompactionSummary(
+                    run_id=run_id,
+                    cutoff_hour=cutoff_hour,
+                    include_open_hour=include_open_hour,
+                    compacted_hours=tuple(sorted(compacted_hours)),
+                    table_row_counts=table_row_counts,
+                    written_files=tuple(sorted(written_files)),
+                    unlinked_blobs=unlinked_blobs,
+                )
+            finally:
+                shutil.rmtree(run_staging_dir, ignore_errors=True)
