@@ -61,3 +61,6 @@ polymarket:
   prices_history_fidelity: 60
   backfill_lookback_days: 7
   data_api_version: "v2"
+  ws_lookahead_days: 7
+  gamma_rest_tier1_interval_seconds: 1800
+  gamma_rest_tier2_interval_seconds: 7200

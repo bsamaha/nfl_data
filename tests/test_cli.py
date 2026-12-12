@@ -560,7 +560,7 @@ def test_status_warns_on_stale_job_heartbeats_and_nonzero_exit(make_cli, upstrea
     assert command_succeeded(cli("bronze", "ingest"))
 
     now = datetime.now(UTC)
-    stale_capture_ts = (now - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_hb_ts = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     stale_daily_ts = (now - timedelta(hours=28)).strftime("%Y-%m-%dT%H:%M:%SZ")
     compact_ts = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     logs_dir = lake.root_dir / "_logs"
@@ -568,15 +568,6 @@ def test_status_warns_on_stale_job_heartbeats_and_nonzero_exit(make_cli, upstrea
     (logs_dir / "job_status.json").write_text(
         json.dumps(
             {
-                "NFLData_BronzeCapture": {
-                    "job_name": "NFLData_BronzeCapture",
-                    "started_at_utc": stale_capture_ts,
-                    "finished_at_utc": stale_capture_ts,
-                    "duration_seconds": 1.0,
-                    "exit_code": 0,
-                    "log_path": "capture.log",
-                    "checkout_ref": "main@abc1234",
-                },
                 "NFLData_BronzeCompact": {
                     "job_name": "NFLData_BronzeCompact",
                     "started_at_utc": compact_ts,
@@ -599,13 +590,184 @@ def test_status_warns_on_stale_job_heartbeats_and_nonzero_exit(make_cli, upstrea
         ),
         encoding="utf-8",
     )
+    (logs_dir / "collector_heartbeat.json").write_text(
+        json.dumps(
+            {
+                "pid": 9999,
+                "state": "running",
+                "started_at_utc": stale_hb_ts,
+                "updated_at_utc": stale_hb_ts,
+                "sources": ["bovada"],
+                "ws_connected": False,
+                "last_ws_frame_utc": None,
+                "ws_batches_written": 0,
+                "rest_cycles_completed": 1,
+                "clv_anchors_fired": 0,
+                "bursts_active": 0,
+                "clock_jumps_detected": 0,
+                "last_error": None,
+            }
+        ),
+        encoding="utf-8",
+    )
 
     result = cli("status")
     assert command_succeeded(result), result.output
     warn_lines = [line for line in result.stdout.splitlines() if line.strip().startswith("WARN")]
     assert any("NFLData_DailyBackfillAndSync" in line and "26h" in line for line in warn_lines)
-    assert any("NFLData_BronzeCapture" in line and "30m" in line for line in warn_lines)
+    assert any("NFLData_StreamCollector" in line and "5m" in line for line in warn_lines)
     assert any("NFLData_BronzeCompact" in line and "2" in line for line in warn_lines)
+
+
+def test_bronze_stream_dry_run_and_bad_args(cli, lake, tmp_path):
+    dry_default = cli("bronze", "stream", "--dry-run")
+    assert command_succeeded(dry_default), dry_default.output
+    assert "sources=bovada" in dry_default.stdout
+    assert "ws_enabled=False" in dry_default.stdout
+    assert not lake.collector_heartbeat_path.exists()
+    assert not lake.is_lock_held("collector")
+
+    custom_catalog = yaml.safe_load((REPO_ROOT / "catalog" / "streams.yml").read_text(encoding="utf-8"))
+    custom_catalog["sources"]["polymarket"]["enabled"] = True
+    custom_path = tmp_path / "streams_poly.yml"
+    custom_path.write_text(yaml.safe_dump(custom_catalog, sort_keys=False), encoding="utf-8")
+
+    dry_repeat = cli(
+        "bronze",
+        "stream",
+        "--streams-catalog",
+        str(custom_path),
+        "--sources",
+        "bovada",
+        "--sources",
+        "polymarket",
+        "--once",
+        "--dry-run",
+    )
+    assert command_succeeded(dry_repeat), dry_repeat.output
+    assert "sources=bovada,polymarket" in dry_repeat.stdout
+    assert "ws_enabled=True" in dry_repeat.stdout
+
+    assert command_refused(cli("bronze", "stream", "--max-seconds", "0"), exit_code=2)
+    assert command_refused(cli("bronze", "stream", "--max-seconds", "-5"), exit_code=2)
+
+
+def test_bronze_stream_once_against_loopback_http_server(cli, lake, tmp_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    payload = json.dumps(
+        [
+            {
+                "events": [
+                    {
+                        "id": "evt_loopback_1",
+                        "displayGroups": [{"id": "dg_1", "markets": [{"id": "mkt_1", "outcomes": [{"id": "o1"}]}]}],
+                    }
+                ]
+            }
+        ]
+    ).encode("utf-8")
+
+    class LoopbackHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        custom_catalog = yaml.safe_load((REPO_ROOT / "catalog" / "streams.yml").read_text(encoding="utf-8"))
+        custom_catalog["sources"]["bovada"]["base_url"] = f"http://127.0.0.1:{port}"
+        catalog_path = tmp_path / "streams_loopback.yml"
+        catalog_path.write_text(yaml.safe_dump(custom_catalog, sort_keys=False), encoding="utf-8")
+
+        result = cli("bronze", "stream", "--streams-catalog", str(catalog_path), "--sources", "bovada", "--once")
+        assert command_succeeded(result), result.output
+        assert "state=stopped" in result.stdout
+        assert "rest_cycles=1" in result.stdout
+        assert lake.collector_heartbeat_path.is_file()
+        hb = json.loads(lake.collector_heartbeat_path.read_text(encoding="utf-8"))
+        assert hb["state"] == "stopped"
+        assert hb["rest_cycles_completed"] == 1
+        assert not lake.is_lock_held("collector")
+
+        max_res = cli(
+            "bronze",
+            "stream",
+            "--streams-catalog",
+            str(catalog_path),
+            "--sources",
+            "bovada",
+            "--max-seconds",
+            "0.2",
+        )
+        assert command_succeeded(max_res), max_res.output
+        assert "state=stopped" in max_res.stdout
+        assert "rest_cycles=1" in max_res.stdout
+        max_hb = json.loads(lake.collector_heartbeat_path.read_text(encoding="utf-8"))
+        assert max_hb["state"] == "stopped"
+        assert max_hb["rest_cycles_completed"] >= 1
+        assert not lake.is_lock_held("collector")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_status_surfaces_collector_heartbeat_valid_missing_and_malformed(cli, upstream, lake):
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
+    assert command_succeeded(cli("bronze", "ingest"))
+
+    missing_res = cli("status")
+    assert command_succeeded(missing_res), missing_res.output
+    assert any(line.startswith("stream collector:") for line in missing_res.stdout.splitlines())
+
+    now = datetime.now(UTC)
+    updated_ts = (now - timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lake.logs_dir.mkdir(parents=True, exist_ok=True)
+    lake.collector_heartbeat_path.write_text(
+        json.dumps(
+            {
+                "pid": 4321,
+                "state": "running",
+                "started_at_utc": updated_ts,
+                "updated_at_utc": updated_ts,
+                "sources": ["bovada", "polymarket"],
+                "ws_connected": True,
+                "last_ws_frame_utc": updated_ts,
+                "ws_batches_written": 3,
+                "rest_cycles_completed": 5,
+                "clv_anchors_fired": 1,
+                "bursts_active": 0,
+                "clock_jumps_detected": 2,
+                "last_error": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    valid_res = cli("status")
+    assert command_succeeded(valid_res), valid_res.output
+    collector_line = next(line for line in valid_res.stdout.splitlines() if line.startswith("stream collector:"))
+    assert "state=running" in collector_line
+    assert f"updated_at_utc={updated_ts}" in collector_line
+    assert "ws_connected=True" in collector_line
+    assert "sources=bovada,polymarket" in collector_line
+    assert "clock_jumps_detected=2" in collector_line
+    assert "last_error=none" in collector_line
+
+    lake.collector_heartbeat_path.write_text("{not-json", encoding="utf-8")
+    bad_res = cli("status")
+    assert command_succeeded(bad_res), bad_res.output
+    assert any(line.startswith("stream collector:") and "unreadable" in line for line in bad_res.stdout.splitlines())
 
 
 @pytest.mark.slow
@@ -789,21 +951,25 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     assert status_after_fail["NFLData_BronzeCapture"]["exit_code"] == 2
     assert status_after_fail["NFLData_BronzeCapture"]["last_success_at_utc"] == capture_entry["finished_at_utc"]
 
+    heartbeat_path = temp_lake / "_logs" / "collector_heartbeat.json"
     now = datetime.now(UTC)
-    fresh_capture = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh_collector = (now - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     fresh_compact = (now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
     fresh_daily = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    stale_capture = (now - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_collector = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     stale_daily = (now - timedelta(hours=28)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     status_path.write_text(
         json.dumps(
             {
-                "NFLData_BronzeCapture": {"finished_at_utc": fresh_capture, "exit_code": 0},
                 "NFLData_BronzeCompact": {"finished_at_utc": fresh_compact, "exit_code": 0},
                 "NFLData_DailyBackfillAndSync": {"finished_at_utc": fresh_daily, "exit_code": 0},
             }
         ),
+        encoding="utf-8",
+    )
+    heartbeat_path.write_text(
+        json.dumps({"state": "running", "updated_at_utc": fresh_collector, "last_error": None}),
         encoding="utf-8",
     )
     hb_ok = subprocess.run(
@@ -829,14 +995,8 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     )
     assert hb_ok.returncode == 0, hb_ok.stderr
 
-    status_path.write_text(
-        json.dumps(
-            {
-                "NFLData_BronzeCapture": {"finished_at_utc": stale_capture, "exit_code": 0},
-                "NFLData_BronzeCompact": {"finished_at_utc": fresh_compact, "exit_code": 0},
-                "NFLData_DailyBackfillAndSync": {"finished_at_utc": fresh_daily, "exit_code": 0},
-            }
-        ),
+    heartbeat_path.write_text(
+        json.dumps({"state": "running", "updated_at_utc": stale_collector, "last_error": None}),
         encoding="utf-8",
     )
     hb_off = subprocess.run(
@@ -885,11 +1045,15 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     )
     assert hb_stale_cap.returncode != 0
     assert "ALERT:" in hb_stale_cap.stderr
+    assert "NFLData_StreamCollector" in hb_stale_cap.stderr
 
+    heartbeat_path.write_text(
+        json.dumps({"state": "running", "updated_at_utc": fresh_collector, "last_error": None}),
+        encoding="utf-8",
+    )
     status_path.write_text(
         json.dumps(
             {
-                "NFLData_BronzeCapture": {"finished_at_utc": fresh_capture, "exit_code": 0},
                 "NFLData_BronzeCompact": {"finished_at_utc": fresh_compact, "exit_code": 0},
                 "NFLData_DailyBackfillAndSync": {"finished_at_utc": stale_daily, "exit_code": 0},
             }
@@ -919,3 +1083,4 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     )
     assert hb_stale_daily.returncode != 0
     assert "ALERT:" in hb_stale_daily.stderr
+    assert "NFLData_DailyBackfillAndSync" in hb_stale_daily.stderr

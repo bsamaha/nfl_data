@@ -31,6 +31,7 @@ from .parsers import (
     parse_kalshi_orderbook,
     parse_polymarket_books,
     parse_polymarket_events,
+    parse_polymarket_ws_batch,
     shin_devig_two_way,
 )
 
@@ -55,6 +56,7 @@ __all__ = [
     "parse_kalshi_orderbook",
     "parse_polymarket_books",
     "parse_polymarket_events",
+    "parse_polymarket_ws_batch",
     "shin_devig_two_way",
     "silver_markets_needs_rebuild",
     "silver_markets_was_built_by_this_code",

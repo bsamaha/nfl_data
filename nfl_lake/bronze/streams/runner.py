@@ -2,28 +2,42 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import functools
 import json
+import logging
+import os
 import re
+import signal
 import sqlite3
+import threading
 import time
 import urllib.request
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
 from nfl_lake.bronze.streams.cadence import (
     CAPTURE_JOB_NAMES,
+    ClvAnchorTracker,
+    GameKickoffWindow,
+    VolatilityBurstTracker,
+    classify_market_tier,
+    compute_snapshot_interval_seconds,
     evaluate_due_jobs,
     is_backfill_due,
+    load_upcoming_kickoffs,
 )
 from nfl_lake.bronze.streams.compact import CompactionSummary, compact_market_spool
 from nfl_lake.bronze.streams.config import (
     StreamsCatalog,
+    TieredCadenceConfig,
     WatchlistCatalog,
     ensure_utc,
     load_streams_catalog,
@@ -36,11 +50,14 @@ from nfl_lake.bronze.streams.sources.base import (
 )
 from nfl_lake.bronze.streams.sources.bovada import BovadaSource
 from nfl_lake.bronze.streams.sources.kalshi import KalshiSource
-from nfl_lake.bronze.streams.sources.polymarket import PolymarketSource
+from nfl_lake.bronze.streams.sources.polymarket import PolymarketSource, load_polymarket_ws_token_ids
 from nfl_lake.bronze.streams.spool import CompletenessStatus, JobWatermarkRecord, StreamSpool
 from nfl_lake.bronze.streams.transport import CircuitBreakerState, HttpTransport, TransportError
+from nfl_lake.bronze.streams.websocket import PolymarketClobWebSocketFeed, wait_interruptible
 from nfl_lake.platform.sql import resolve_max_threads
-from nfl_lake.platform.store import LakeLocked, LakeStore, utc_now
+from nfl_lake.platform.store import LakeLocked, LakeStore, format_utc_iso, utc_now, write_json_atomic
+
+logger = logging.getLogger("nfl_lake")
 
 _DT_DIR_PATTERN = re.compile(r"^dt=(\d{4}-\d{2}-\d{2})$")
 _HR_DIR_PATTERN = re.compile(r"^hr=(\d{2})$")
@@ -231,6 +248,44 @@ def _dispatch_sources[T](
     return tuple(worker(source_name) for source_name in target_sources)
 
 
+def _resolve_stream_runtime(
+    lake: LakeStore,
+    *,
+    streams_catalog_path: Path | str | None,
+    watchlist_path: Path | str | None,
+    sources: Sequence[str] | None,
+    plugins: Mapping[str, StreamSource] | None,
+) -> tuple[StreamsCatalog, WatchlistCatalog, Mapping[str, StreamSource], tuple[str, ...]]:
+    if lake.read_only:
+        raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
+    lake.require_writer_checkout()
+    streams_catalog = load_streams_catalog(streams_catalog_path)
+    watchlist = load_watchlist_catalog(watchlist_path)
+    plugin_map = DEFAULT_SOURCE_PLUGINS if plugins is None else plugins
+    target_sources = _resolve_target_sources(streams_catalog, sources, plugin_map)
+    return streams_catalog, watchlist, plugin_map, target_sources
+
+
+def _build_http_transport(
+    streams_catalog: StreamsCatalog,
+    spool: StreamSpool,
+    *,
+    open_url: Callable[..., Any] | None,
+    clock: Callable[[], float],
+    utc_clock: Callable[[], datetime],
+    sleep_fn: Callable[[float], None],
+) -> HttpTransport:
+    effective_open_url = urllib.request.urlopen if open_url is None else open_url
+    return HttpTransport(
+        streams_catalog,
+        state_store=spool,
+        open_url=effective_open_url,
+        clock=clock,
+        utc_clock=utc_clock,
+        sleep_fn=sleep_fn,
+    )
+
+
 @dataclass(frozen=True)
 class _StreamRunEnv:
     lake: LakeStore
@@ -258,22 +313,21 @@ def _open_stream_env(
     now_utc: datetime | None,
     plugins: Mapping[str, StreamSource] | None,
 ) -> Iterator[tuple[_StreamRunEnv, tuple[str, ...], datetime]]:
-    if lake.read_only:
-        raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
-    lake.require_writer_checkout()
+    streams_catalog, watchlist, plugin_map, target_sources = _resolve_stream_runtime(
+        lake,
+        streams_catalog_path=streams_catalog_path,
+        watchlist_path=watchlist_path,
+        sources=sources,
+        plugins=plugins,
+    )
     effective_utc_clock = (lambda: ensure_utc(now_utc)) if now_utc is not None else utc_clock
     started_at_utc = ensure_utc(effective_utc_clock())
     run_id = f"{run_prefix}_{started_at_utc:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
 
-    streams_catalog = load_streams_catalog(streams_catalog_path)
-    watchlist = load_watchlist_catalog(watchlist_path)
-    plugin_map = DEFAULT_SOURCE_PLUGINS if plugins is None else plugins
-    target_sources = _resolve_target_sources(streams_catalog, sources, plugin_map)
-
     with StreamSpool(lake) as spool:
-        transport = HttpTransport(
+        transport = _build_http_transport(
             streams_catalog,
-            state_store=spool,
+            spool,
             open_url=open_url,
             clock=clock,
             utc_clock=effective_utc_clock,
@@ -289,31 +343,47 @@ def _open_stream_env(
             )
 
 
-def _run_locked_source[T](
-    env: _StreamRunEnv,
-    source_name: str,
+def _execute_locked_source_call[T](
     *,
+    lake: LakeStore,
+    streams_catalog: StreamsCatalog,
+    watchlist: WatchlistCatalog,
+    spool: StreamSpool,
+    transport: HttpTransport,
+    utc_clock: Callable[[], datetime],
+    plugin_map: Mapping[str, StreamSource],
+    source_name: str,
+    cycle_id: str,
+    acquire_lock: Callable[[], AbstractContextManager[Any]],
     execute_fn: Callable[[StreamSource, StreamRunContext], T],
     fallback_fn: Callable[[str, CompletenessStatus, int, int, str, datetime | None], T],
+    target_tiers: frozenset[str] | None = None,
+    completeness_detail: str | None = None,
+    daemon_mode: bool = False,
+    volatility_tracker: VolatilityBurstTracker | None = None,
 ) -> T:
-    if not env.streams_catalog.get_source(source_name).enabled:
+    if not streams_catalog.get_source(source_name).enabled:
         return fallback_fn("disabled", "complete", 0, 0, "source_disabled_in_catalog", None)
     try:
-        with env.lake.acquire_lock(source_name):
-            cooldown_until = env.spool.get_source_cooldown_until(source_name)
-            if cooldown_until is not None and ensure_utc(env.utc_clock()) < ensure_utc(cooldown_until):
+        with acquire_lock():
+            cooldown_until = spool.get_source_cooldown_until(source_name)
+            if cooldown_until is not None and ensure_utc(utc_clock()) < ensure_utc(cooldown_until):
                 return fallback_fn("cooldown", "partial", 0, 0, "source_in_403_cooldown", ensure_utc(cooldown_until))
             context = StreamRunContext(
-                lake=env.lake,
-                streams_catalog=env.streams_catalog,
-                watchlist=env.watchlist,
-                spool=env.spool,
-                transport=env.transport,
-                utc_clock=env.utc_clock,
-                cycle_id=f"{env.run_id}_{source_name}",
+                lake=lake,
+                streams_catalog=streams_catalog,
+                watchlist=watchlist,
+                spool=spool,
+                transport=transport,
+                utc_clock=utc_clock,
+                cycle_id=cycle_id,
+                target_tiers=target_tiers,
+                completeness_detail=completeness_detail,
+                daemon_mode=daemon_mode,
+                volatility_tracker=volatility_tracker,
             )
             try:
-                return execute_fn(get_source_plugin(source_name, env.plugin_map), context)
+                return execute_fn(get_source_plugin(source_name, plugin_map), context)
             except TransportError as error:
                 status = "cooldown" if is_cooldown_error(error.error_kind) else "error"
                 return fallback_fn(status, "partial", 1, 1, str(error), error.cooldown_until_utc)
@@ -321,6 +391,69 @@ def _run_locked_source[T](
                 return fallback_fn("error", "partial", 0, 1, str(error), None)
     except LakeLocked as lock_error:
         return fallback_fn("locked", "partial", 0, 0, str(lock_error), None)
+
+
+def _job_result_to_capture_outcome(source_name: str, r: Any) -> SourceCaptureOutcome:
+    return SourceCaptureOutcome(
+        source_name,
+        r.cycle_status,
+        r.job_names,
+        r.completeness_status,
+        r.request_count,
+        r.ok_count,
+        r.not_modified_count,
+        r.error_count,
+        r.total_wire_bytes,
+        r.item_count,
+        r.drift_count,
+        r.detail,
+        r.cooldown_until_utc,
+    )
+
+
+def _fallback_capture_outcome(
+    source_name: str,
+    job_names: tuple[str, ...],
+    status: str,
+    completeness: CompletenessStatus,
+    request_count: int,
+    error_count: int,
+    detail: str,
+    cooldown_until_utc: datetime | None,
+) -> SourceCaptureOutcome:
+    return SourceCaptureOutcome(
+        source_name,
+        status,
+        job_names,
+        completeness_status=completeness,
+        request_count=request_count,
+        error_count=error_count,
+        detail=detail,
+        cooldown_until_utc=cooldown_until_utc,
+    )
+
+
+def _run_locked_source[T](
+    env: _StreamRunEnv,
+    source_name: str,
+    *,
+    execute_fn: Callable[[StreamSource, StreamRunContext], T],
+    fallback_fn: Callable[[str, CompletenessStatus, int, int, str, datetime | None], T],
+) -> T:
+    return _execute_locked_source_call(
+        lake=env.lake,
+        streams_catalog=env.streams_catalog,
+        watchlist=env.watchlist,
+        spool=env.spool,
+        transport=env.transport,
+        utc_clock=env.utc_clock,
+        plugin_map=env.plugin_map,
+        source_name=source_name,
+        cycle_id=f"{env.run_id}_{source_name}",
+        acquire_lock=lambda: env.lake.acquire_lock(source_name),
+        execute_fn=execute_fn,
+        fallback_fn=fallback_fn,
+    )
 
 
 def run_capture(
@@ -371,37 +504,14 @@ def run_capture(
                     source_name, "not_due", (), completeness_status="complete", detail="no_jobs_due"
                 )
 
-            def _exec(plugin: StreamSource, context: StreamRunContext) -> SourceCaptureOutcome:
-                r = plugin.run_jobs(context, due_jobs)
-                return SourceCaptureOutcome(
-                    source_name,
-                    r.cycle_status,
-                    r.job_names,
-                    r.completeness_status,
-                    r.request_count,
-                    r.ok_count,
-                    r.not_modified_count,
-                    r.error_count,
-                    r.total_wire_bytes,
-                    r.item_count,
-                    r.drift_count,
-                    r.detail,
-                    r.cooldown_until_utc,
-                )
-
             return _run_locked_source(
                 env,
                 source_name,
-                execute_fn=_exec,
-                fallback_fn=lambda st, comp, req, err, dtl, cd: SourceCaptureOutcome(
-                    source_name,
-                    st,
-                    due_jobs,
-                    completeness_status=comp,
-                    request_count=req,
-                    error_count=err,
-                    detail=dtl,
-                    cooldown_until_utc=cd,
+                execute_fn=lambda plugin, context: _job_result_to_capture_outcome(
+                    source_name, plugin.run_jobs(context, due_jobs)
+                ),
+                fallback_fn=lambda st, comp, req, err, dtl, cd: _fallback_capture_outcome(
+                    source_name, due_jobs, st, comp, req, err, dtl, cd
                 ),
             )
 
@@ -570,6 +680,854 @@ def get_market_streams_status(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class StreamDaemonSummary:
+    """Summary returned when `StreamCollectorDaemon.run` completes or exits."""
+
+    run_id: str
+    state: Literal["stopped", "error", "dry_run"]
+    started_at_utc: datetime
+    finished_at_utc: datetime
+    sources: tuple[str, ...]
+    ws_enabled: bool
+    ws_batches_written: int
+    rest_cycles_completed: int
+    clv_anchors_fired: int
+    clock_jumps_detected: int
+    last_error: str | None = None
+
+
+@dataclass(slots=True)
+class _TierPollSlot:
+    source_name: str
+    tier_key: str
+    tiers: frozenset[str]
+    jobs: tuple[str, ...]
+    last_run_mono: float | None = None
+    last_run_utc: datetime | None = None
+    retry_at_mono: float | None = None
+
+
+def _slot_base_interval_seconds(
+    source_name: str,
+    tier_key: str,
+    *,
+    cadence: TieredCadenceConfig,
+    watchlist: WatchlistCatalog,
+    nearest_kickoff_utc: datetime | None,
+    nearest_tier2_kickoff_utc: datetime | None,
+    has_tier1: bool,
+    has_tier2: bool,
+    now_utc: datetime,
+) -> float:
+    if source_name == "kalshi":
+        if tier_key == "tier1":
+            return float(cadence.tier1_kalshi_interval_seconds)
+        if tier_key == "tier2":
+            return float(compute_snapshot_interval_seconds(nearest_tier2_kickoff_utc, cadence, now_utc=now_utc))
+        return float(cadence.tier3_futures_interval_seconds)
+    if source_name == "polymarket":
+        if tier_key == "tier1":
+            return float(
+                min(
+                    watchlist.polymarket.gamma_rest_tier1_interval_seconds,
+                    cadence.tier1_polymarket_gamma_interval_seconds,
+                )
+            )
+        if tier_key == "tier2":
+            return float(
+                min(
+                    watchlist.polymarket.gamma_rest_tier2_interval_seconds,
+                    cadence.tier2_polymarket_gamma_interval_seconds,
+                )
+            )
+        return float(cadence.tier3_futures_interval_seconds)
+    if has_tier1:
+        return float(cadence.tier1_bovada_interval_seconds)
+    if has_tier2:
+        return float(compute_snapshot_interval_seconds(nearest_kickoff_utc, cadence, now_utc=now_utc))
+    return float(cadence.tier3_futures_interval_seconds)
+
+
+def _next_clv_anchor_delay_seconds(
+    now_utc: datetime,
+    kickoffs: Sequence[GameKickoffWindow],
+    tracker: ClvAnchorTracker,
+) -> float | None:
+    nearest_delay: float | None = None
+    for kickoff in kickoffs:
+        ko_utc = ensure_utc(kickoff.kickoff_utc)
+        for offset_minutes in tracker.offsets_minutes:
+            key = (kickoff.game_id, ko_utc, offset_minutes)
+            if key in tracker.fired_anchors or key in tracker.skipped_anchors:
+                continue
+            anchor_utc = ko_utc - timedelta(minutes=offset_minutes)
+            delta = (anchor_utc - now_utc).total_seconds()
+            if 0.0 <= delta:
+                nearest_delay = delta if nearest_delay is None else min(nearest_delay, delta)
+    return nearest_delay
+
+
+class StreamCollectorDaemon:
+    """Persistent hybrid `asyncio` Bronze market collector combining Polymarket WS and tiered REST polling."""
+
+    def __init__(
+        self,
+        lake: LakeStore,
+        *,
+        streams_catalog_path: Path | str | None = None,
+        watchlist_path: Path | str | None = None,
+        sources: Sequence[str] | None = None,
+        open_url: Callable[..., Any] | None = None,
+        connect_fn: Callable[..., Any] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        utc_clock: Callable[[], datetime] = utc_now,
+        sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        once: bool = False,
+        max_seconds: float | None = None,
+        heartbeat_interval_seconds: float = 60.0,
+        watchdog_interval_seconds: float = 15.0,
+        clock_jump_threshold_seconds: float = 30.0,
+        dry_run: bool = False,
+        plugins: Mapping[str, StreamSource] | None = None,
+        sync_sleep_fn: Callable[[float], None] = time.sleep,
+        lock_retry_seconds: float = 5.0,
+    ) -> None:
+        for field_name, val in (
+            ("max_seconds", max_seconds),
+            ("heartbeat_interval_seconds", heartbeat_interval_seconds),
+            ("watchdog_interval_seconds", watchdog_interval_seconds),
+            ("clock_jump_threshold_seconds", clock_jump_threshold_seconds),
+            ("lock_retry_seconds", lock_retry_seconds),
+        ):
+            if val is not None and val <= 0.0:
+                raise ValueError(f"{field_name} must be > 0")
+
+        self._lake = lake
+        self._streams_catalog_path = streams_catalog_path
+        self._watchlist_path = watchlist_path
+        self._sources = tuple(sources) if sources is not None else None
+        self._open_url = open_url
+        self._connect_fn = connect_fn
+        self._clock = clock
+        self._utc_clock = utc_clock
+        self._sleep_fn = sleep_fn
+        self._sync_sleep_fn = sync_sleep_fn
+        self._once = once
+        self._max_seconds = float(max_seconds) if max_seconds is not None else None
+        self._heartbeat_interval_seconds = float(heartbeat_interval_seconds)
+        self._watchdog_interval_seconds = float(watchdog_interval_seconds)
+        self._clock_jump_threshold_seconds = float(clock_jump_threshold_seconds)
+        self._dry_run = dry_run
+        self._plugins = plugins
+        self._lock_retry_seconds = float(lock_retry_seconds)
+
+        self._source_locks: dict[str, threading.Lock] = {
+            name: threading.Lock() for name in ("bovada", "kalshi", "polymarket")
+        }
+        self._active_worker_futures: set[asyncio.Future[Any]] = set()
+        self._stop_event: asyncio.Event | None = None
+        self._schedule_wake_event: asyncio.Event | None = None
+
+        self._run_id: str = ""
+        self._state: str = "idle"
+        self._started_at_utc: datetime | None = None
+        self._target_sources: tuple[str, ...] = ()
+        self._ws_feed: PolymarketClobWebSocketFeed | None = None
+        self._volatility_tracker: VolatilityBurstTracker | None = None
+        self._clv_tracker: ClvAnchorTracker | None = None
+        self._rest_cycles_completed = 0
+        self._clv_anchors_fired = 0
+        self._clock_jumps_detected = 0
+        self._last_error: str | None = None
+        self._slots: dict[tuple[str, str], _TierPollSlot] = {}
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @property
+    def started_at_utc(self) -> datetime | None:
+        return self._started_at_utc
+
+    @property
+    def target_sources(self) -> tuple[str, ...]:
+        return self._target_sources
+
+    @property
+    def ws_connected(self) -> bool:
+        return self._ws_feed.is_connected if self._ws_feed is not None else False
+
+    @property
+    def last_ws_frame_utc(self) -> datetime | None:
+        return self._ws_feed.last_frame_utc if self._ws_feed is not None else None
+
+    @property
+    def ws_batches_written(self) -> int:
+        return self._ws_feed.batches_written if self._ws_feed is not None else 0
+
+    @property
+    def rest_cycles_completed(self) -> int:
+        return self._rest_cycles_completed
+
+    @property
+    def clv_anchors_fired(self) -> int:
+        return self._clv_anchors_fired
+
+    @property
+    def bursts_active(self) -> int:
+        if self._volatility_tracker is None:
+            return 0
+        return self._volatility_tracker.active_burst_count(now_monotonic=float(self._clock()))
+
+    @property
+    def clock_jumps_detected(self) -> int:
+        return self._clock_jumps_detected
+
+    @property
+    def last_error(self) -> str | None:
+        if self._last_error is not None:
+            return self._last_error
+        return self._ws_feed.last_error if self._ws_feed is not None else None
+
+    @property
+    def volatility_tracker(self) -> VolatilityBurstTracker | None:
+        return self._volatility_tracker
+
+    @property
+    def clv_tracker(self) -> ClvAnchorTracker | None:
+        return self._clv_tracker
+
+    def request_stop(self) -> None:
+        """Signal the running daemon loop to stop cleanly."""
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._schedule_wake_event is not None:
+            self._schedule_wake_event.set()
+
+    def heartbeat_snapshot(self) -> dict[str, Any]:
+        """Build the current JSON-serializable `collector_heartbeat.json` payload."""
+        now_utc = ensure_utc(self._utc_clock())
+        started = self._started_at_utc or now_utc
+        last_frame = self.last_ws_frame_utc
+        return {
+            "pid": os.getpid(),
+            "state": self._state,
+            "started_at_utc": format_utc_iso(started),
+            "updated_at_utc": format_utc_iso(now_utc),
+            "sources": list(self._target_sources),
+            "ws_connected": self.ws_connected,
+            "last_ws_frame_utc": format_utc_iso(last_frame) if last_frame is not None else None,
+            "ws_batches_written": self.ws_batches_written,
+            "rest_cycles_completed": self._rest_cycles_completed,
+            "clv_anchors_fired": self._clv_anchors_fired,
+            "bursts_active": self.bursts_active,
+            "clock_jumps_detected": self._clock_jumps_detected,
+            "last_error": self.last_error,
+        }
+
+    def _write_heartbeat(self) -> None:
+        write_json_atomic(self._lake.collector_heartbeat_path, self.heartbeat_snapshot())
+
+    @contextlib.contextmanager
+    def _acquire_source_lock(self, source_name: str) -> Iterator[None]:
+        in_proc_lock = self._source_locks.setdefault(source_name, threading.Lock())
+        with in_proc_lock, self._lake.acquire_lock(source_name):
+            yield
+
+    async def _run_in_thread[T](self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        loop = asyncio.get_running_loop()
+        bound = functools.partial(func, *args, **kwargs)
+        fut = loop.run_in_executor(None, bound)
+        self._active_worker_futures.add(fut)
+        try:
+            return await fut
+        finally:
+            self._active_worker_futures.discard(fut)
+
+    async def _drain_active_workers(self) -> None:
+        while self._active_worker_futures:
+            pending = [fut for fut in self._active_worker_futures if not fut.done()]
+            if not pending:
+                self._active_worker_futures.clear()
+                return
+            await asyncio.gather(*(asyncio.shield(fut) for fut in pending), return_exceptions=True)
+
+    def _poll_source_sync(
+        self,
+        source_name: str,
+        *,
+        streams_catalog: StreamsCatalog,
+        watchlist: WatchlistCatalog,
+        spool: StreamSpool,
+        transport: HttpTransport,
+        plugin_map: Mapping[str, StreamSource],
+        job_names: tuple[str, ...],
+        target_tiers: frozenset[str] | None,
+        completeness_detail: str | None,
+        volatility_tracker: VolatilityBurstTracker,
+        cycle_id: str,
+    ) -> SourceCaptureOutcome:
+        return _execute_locked_source_call(
+            lake=self._lake,
+            streams_catalog=streams_catalog,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=self._utc_clock,
+            plugin_map=plugin_map,
+            source_name=source_name,
+            cycle_id=cycle_id,
+            acquire_lock=lambda: self._acquire_source_lock(source_name),
+            execute_fn=lambda plugin, context: _job_result_to_capture_outcome(
+                source_name, plugin.run_jobs(context, job_names)
+            ),
+            fallback_fn=lambda st, comp, req, err, dtl, cd: _fallback_capture_outcome(
+                source_name, job_names, st, comp, req, err, dtl, cd
+            ),
+            target_tiers=target_tiers,
+            completeness_detail=completeness_detail,
+            daemon_mode=True,
+            volatility_tracker=volatility_tracker,
+        )
+
+    def _sync_slots(
+        self,
+        *,
+        active_sources: Sequence[str],
+        has_tier1: bool,
+        has_tier2: bool,
+        catalog_due_by_source: Mapping[str, bool],
+    ) -> None:
+        desired: dict[tuple[str, str], tuple[frozenset[str], tuple[str, ...]]] = {}
+        for source_name in active_sources:
+            cat_jobs: tuple[str, ...] = ("catalog",) if catalog_due_by_source.get(source_name, False) else ()
+            if source_name in {"kalshi", "polymarket"}:
+                if has_tier1:
+                    desired[(source_name, "tier1")] = (frozenset({"tier1"}), (*cat_jobs, "snapshot", "depth"))
+                if has_tier2:
+                    desired[(source_name, "tier2")] = (frozenset({"tier2"}), (*cat_jobs, "snapshot", "depth"))
+                desired[(source_name, "tier3")] = (frozenset({"tier3"}), ("catalog", "snapshot"))
+            else:
+                active_tiers = frozenset(
+                    t for t, enabled in (("tier1", has_tier1), ("tier2", has_tier2)) if enabled
+                ) or frozenset({"tier3"})
+                desired[(source_name, "active")] = (active_tiers, (*cat_jobs, "snapshot"))
+
+        for key in list(self._slots):
+            if key not in desired:
+                del self._slots[key]
+        for key, (tiers, jobs) in desired.items():
+            if key in self._slots:
+                self._slots[key].tiers = tiers
+                self._slots[key].jobs = jobs
+            else:
+                self._slots[key] = _TierPollSlot(source_name=key[0], tier_key=key[1], tiers=tiers, jobs=jobs)
+
+    def _reset_schedule_timers_on_clock_jump(self, now_mono: float, now_utc: datetime) -> None:
+        for slot in self._slots.values():
+            if slot.last_run_utc is not None:
+                elapsed_wall = max(0.0, (ensure_utc(now_utc) - ensure_utc(slot.last_run_utc)).total_seconds())
+                slot.last_run_mono = now_mono - elapsed_wall
+            else:
+                slot.last_run_mono = None
+            slot.retry_at_mono = None
+        if self._schedule_wake_event is not None:
+            self._schedule_wake_event.set()
+
+    async def _run_polymarket_ws_task(self, stop_event: asyncio.Event) -> None:
+        assert self._ws_feed is not None
+        try:
+            await self._ws_feed.run(stop_event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._last_error = f"polymarket_ws: {type(exc).__name__}: {exc}"
+            logger.exception("polymarket_ws_task failed")
+            if isinstance(exc, PermissionError):
+                raise
+
+    async def _run_rest_scheduler_task(
+        self,
+        *,
+        stop_event: asyncio.Event,
+        wake_event: asyncio.Event,
+        streams_catalog: StreamsCatalog,
+        watchlist: WatchlistCatalog,
+        spool: StreamSpool,
+        transport: HttpTransport,
+        plugin_map: Mapping[str, StreamSource],
+        active_sources: tuple[str, ...],
+        volatility_tracker: VolatilityBurstTracker,
+        clv_tracker: ClvAnchorTracker,
+        deadline_mono: float | None,
+    ) -> None:
+        cadence = streams_catalog.defaults.cadence
+        if not active_sources:
+            if self._once:
+                stop_event.set()
+            return
+
+        last_catalog_run_utc: dict[str, datetime | None] = {}
+        for source_name in active_sources:
+            wm = await self._run_in_thread(spool.get_job_watermark, source_name, "catalog")
+            last_catalog_run_utc[source_name] = wm.last_run_at_utc if wm is not None else None
+
+        last_kickoffs_refresh_mono: float | None = None
+        kickoffs: tuple[GameKickoffWindow, ...] = ()
+        poll_seq = 0
+
+        while not stop_event.is_set():
+            now_mono = float(self._clock())
+            if deadline_mono is not None and now_mono >= deadline_mono:
+                stop_event.set()
+                return
+            now_utc = ensure_utc(self._utc_clock())
+
+            if (
+                last_kickoffs_refresh_mono is None
+                or (now_mono - last_kickoffs_refresh_mono) >= 60.0
+                or wake_event.is_set()
+            ):
+                kickoffs = await self._run_in_thread(
+                    load_upcoming_kickoffs,
+                    self._lake,
+                    lookahead_days=cadence.tier2_window_days,
+                    now_utc=now_utc,
+                )
+                last_kickoffs_refresh_mono = now_mono
+
+            if wake_event.is_set():
+                wake_event.clear()
+
+            tier1_kickoffs: list[GameKickoffWindow] = []
+            tier2_kickoffs: list[GameKickoffWindow] = []
+            for k in kickoffs:
+                tier = classify_market_tier(k.kickoff_utc, now_utc=now_utc, config=cadence)
+                if tier == "tier1":
+                    tier1_kickoffs.append(k)
+                elif tier == "tier2":
+                    tier2_kickoffs.append(k)
+            has_tier1, has_tier2 = bool(tier1_kickoffs), bool(tier2_kickoffs)
+            nearest_kickoff_utc = kickoffs[0].kickoff_utc if kickoffs else None
+            nearest_tier2_kickoff_utc = tier2_kickoffs[0].kickoff_utc if tier2_kickoffs else None
+
+            catalog_due_by_source: dict[str, bool] = {}
+            for source_name in active_sources:
+                last_cat = last_catalog_run_utc.get(source_name)
+                catalog_due_by_source[source_name] = (
+                    last_cat is None or (now_utc - last_cat).total_seconds() >= cadence.catalog_interval_seconds
+                )
+
+            self._sync_slots(
+                active_sources=active_sources,
+                has_tier1=has_tier1,
+                has_tier2=has_tier2,
+                catalog_due_by_source=catalog_due_by_source,
+            )
+
+            anchor_events = clv_tracker.evaluate(now_utc, kickoffs)
+            anchor_detail: str | None = None
+            if anchor_events:
+                self._clv_anchors_fired += len(anchor_events)
+                anchor_detail = ";".join(dict.fromkeys(ev.completeness_detail for ev in anchor_events))
+
+            due_by_source: dict[str, list[_TierPollSlot]] = {}
+            next_due_delay: float | None = None
+            if self._once:
+                for source_name in active_sources:
+                    if source_slots := [slot for slot in self._slots.values() if slot.source_name == source_name]:
+                        due_by_source[source_name] = source_slots
+            elif anchor_detail is not None:
+                for source_name in active_sources:
+                    source_slots = [slot for slot in self._slots.values() if slot.source_name == source_name]
+                    if preferred := ([s for s in source_slots if s.tier_key in {"tier1", "active"}] or source_slots):
+                        due_by_source[source_name] = preferred
+            else:
+                for slot in self._slots.values():
+                    base_interval = _slot_base_interval_seconds(
+                        slot.source_name,
+                        slot.tier_key,
+                        cadence=cadence,
+                        watchlist=watchlist,
+                        nearest_kickoff_utc=nearest_kickoff_utc,
+                        nearest_tier2_kickoff_utc=nearest_tier2_kickoff_utc,
+                        has_tier1=has_tier1,
+                        has_tier2=has_tier2,
+                        now_utc=now_utc,
+                    )
+                    effective_interval = (
+                        base_interval
+                        if slot.source_name == "polymarket"
+                        else volatility_tracker.effective_interval_seconds(
+                            slot.source_name, base_interval, now_monotonic=now_mono
+                        )
+                    )
+                    if slot.retry_at_mono is not None:
+                        due_in = max(0.0, slot.retry_at_mono - now_mono)
+                    elif slot.last_run_mono is None:
+                        due_in = 0.0
+                    else:
+                        due_in = max(0.0, effective_interval - (now_mono - slot.last_run_mono))
+                    if due_in <= 0.0:
+                        due_by_source.setdefault(slot.source_name, []).append(slot)
+                    else:
+                        next_due_delay = due_in if next_due_delay is None else min(next_due_delay, due_in)
+
+            if due_by_source:
+                once_tiers = frozenset(
+                    t for t, active in (("tier1", has_tier1), ("tier2", has_tier2)) if active
+                ) or frozenset({"tier3"})
+                poll_specs: list[tuple[str, list[_TierPollSlot], frozenset[str], tuple[str, ...]]] = []
+                for source_name, slots_for_source in due_by_source.items():
+                    if self._once:
+                        merged_tiers = once_tiers
+                        merged_jobs: tuple[str, ...] = (
+                            ("catalog", "snapshot", "depth")
+                            if source_name in {"kalshi", "polymarket"}
+                            else ("snapshot",)
+                        )
+                    else:
+                        merged_tiers = frozenset().union(*(s.tiers for s in slots_for_source))
+                        merged_jobs = tuple(
+                            j for j in CAPTURE_JOB_NAMES if any(j in s.jobs for s in slots_for_source)
+                        ) or ("snapshot",)
+                    poll_specs.append((source_name, slots_for_source, merged_tiers, merged_jobs))
+
+                async def _dispatch_one(
+                    source_name: str,
+                    slots_for_source: list[_TierPollSlot],
+                    target_tiers: frozenset[str],
+                    job_names: tuple[str, ...],
+                    detail_text: str | None,
+                ) -> None:
+                    nonlocal poll_seq
+                    poll_seq += 1
+                    outcome = await self._run_in_thread(
+                        self._poll_source_sync,
+                        source_name,
+                        streams_catalog=streams_catalog,
+                        watchlist=watchlist,
+                        spool=spool,
+                        transport=transport,
+                        plugin_map=plugin_map,
+                        job_names=job_names,
+                        target_tiers=target_tiers,
+                        completeness_detail=detail_text,
+                        volatility_tracker=volatility_tracker,
+                        cycle_id=f"{self._run_id}_{source_name}_{poll_seq}",
+                    )
+                    done_mono = float(self._clock())
+                    done_utc = ensure_utc(self._utc_clock())
+                    if outcome.capture_status == "locked":
+                        logger.warning("%s poll deferred while external lock held: %s", source_name, outcome.detail)
+                        for slot in slots_for_source:
+                            slot.retry_at_mono = done_mono + self._lock_retry_seconds
+                        return
+                    self._rest_cycles_completed += 1
+                    for slot in slots_for_source:
+                        slot.last_run_mono, slot.last_run_utc, slot.retry_at_mono = done_mono, done_utc, None
+                    if "catalog" in job_names and outcome.capture_status not in {"cooldown", "error"}:
+                        last_catalog_run_utc[source_name] = done_utc
+                    if outcome.capture_status == "error":
+                        self._last_error = f"{source_name}: {outcome.detail or 'error'}"
+                    elif self._last_error is not None and self._last_error.startswith(f"{source_name}: "):
+                        self._last_error = None
+                    if source_name == "polymarket" and self._ws_feed is not None and not self._ws_feed.active_token_ids:
+                        self._ws_feed.request_reconnect()
+
+                await asyncio.gather(
+                    *(
+                        _dispatch_one(src, s_slots, tiers, jobs, anchor_detail)
+                        for src, s_slots, tiers, jobs in poll_specs
+                    )
+                )
+                if not self._once:
+                    continue
+
+            if self._once:
+                stop_event.set()
+                return
+
+            next_anchor_delay = _next_clv_anchor_delay_seconds(now_utc, kickoffs, clv_tracker)
+            wait_candidates = [self._watchdog_interval_seconds]
+            if next_due_delay is not None:
+                wait_candidates.append(next_due_delay)
+            if next_anchor_delay is not None:
+                wait_candidates.append(max(0.05, next_anchor_delay))
+            if deadline_mono is not None:
+                wait_candidates.append(max(0.0, deadline_mono - now_mono))
+            wait_seconds = max(0.01, min(wait_candidates))
+            await wait_interruptible(self._sleep_fn, wait_seconds, stop_event, wake_event)
+
+    async def _run_watchdog_and_heartbeat_task(
+        self,
+        *,
+        stop_event: asyncio.Event,
+        deadline_mono: float | None,
+    ) -> None:
+        last_mono = float(self._clock())
+        last_wall = ensure_utc(self._utc_clock()).timestamp()
+        last_heartbeat_mono = last_mono
+
+        while not stop_event.is_set():
+            now_mono = float(self._clock())
+            if deadline_mono is not None and now_mono >= deadline_mono:
+                stop_event.set()
+                return
+
+            since_hb = max(0.0, now_mono - last_heartbeat_mono)
+            hb_due_in = max(0.01, self._heartbeat_interval_seconds - since_hb)
+            wait_candidates = [self._watchdog_interval_seconds, hb_due_in]
+            if deadline_mono is not None:
+                wait_candidates.append(max(0.0, deadline_mono - now_mono))
+            wait_seconds = max(0.01, min(wait_candidates))
+
+            await wait_interruptible(self._sleep_fn, wait_seconds, stop_event)
+            if stop_event.is_set():
+                return
+
+            curr_mono = float(self._clock())
+            curr_utc = ensure_utc(self._utc_clock())
+            curr_wall = curr_utc.timestamp()
+
+            wall_delta = curr_wall - last_wall
+            mono_delta = curr_mono - last_mono
+            if abs(wall_delta - mono_delta) > self._clock_jump_threshold_seconds:
+                self._clock_jumps_detected += 1
+                logger.warning(
+                    "clock jump detected (wall_delta=%.2fs, mono_delta=%.2fs); reconnecting WS and resetting REST schedules",
+                    wall_delta,
+                    mono_delta,
+                )
+                if self._ws_feed is not None:
+                    self._ws_feed.request_reconnect()
+                self._reset_schedule_timers_on_clock_jump(curr_mono, curr_utc)
+
+            last_mono = curr_mono
+            last_wall = curr_wall
+
+            if deadline_mono is not None and curr_mono >= deadline_mono:
+                stop_event.set()
+                return
+
+            if (curr_mono - last_heartbeat_mono) >= self._heartbeat_interval_seconds:
+                self._write_heartbeat()
+                last_heartbeat_mono = curr_mono
+
+    def _install_signal_handlers(self, stop_event: asyncio.Event) -> Callable[[], None]:
+        loop = asyncio.get_running_loop()
+        loop_signals: list[signal.Signals] = []
+        fallback_signals: list[tuple[signal.Signals, Any]] = []
+        sig_list = [signal.SIGINT]
+        if hasattr(signal, "SIGTERM"):
+            sig_list.append(signal.SIGTERM)
+
+        def _on_signal() -> None:
+            stop_event.set()
+            if self._schedule_wake_event is not None:
+                self._schedule_wake_event.set()
+
+        for sig in sig_list:
+            try:
+                loop.add_signal_handler(sig, _on_signal)
+                loop_signals.append(sig)
+            except NotImplementedError, RuntimeError, ValueError:
+                if threading.current_thread() is threading.main_thread():
+                    prev = signal.getsignal(sig)
+                    signal.signal(sig, lambda _signum, _frame: loop.call_soon_threadsafe(_on_signal))
+                    fallback_signals.append((sig, prev))
+
+        def _restore() -> None:
+            for sig in loop_signals:
+                with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                    loop.remove_signal_handler(sig)
+            for sig, prev in fallback_signals:
+                with contextlib.suppress(ValueError, OSError):
+                    signal.signal(sig, prev)
+
+        return _restore
+
+    def _build_summary(
+        self,
+        state: Literal["stopped", "error", "dry_run"],
+        started_at_utc: datetime,
+        finished_at_utc: datetime,
+        sources: tuple[str, ...],
+        ws_enabled: bool,
+    ) -> StreamDaemonSummary:
+        return StreamDaemonSummary(
+            run_id=self._run_id,
+            state=state,
+            started_at_utc=started_at_utc,
+            finished_at_utc=finished_at_utc,
+            sources=sources,
+            ws_enabled=ws_enabled,
+            ws_batches_written=self.ws_batches_written,
+            rest_cycles_completed=self._rest_cycles_completed,
+            clv_anchors_fired=self._clv_anchors_fired,
+            clock_jumps_detected=self._clock_jumps_detected,
+            last_error=self.last_error,
+        )
+
+    async def run(self, stop_event: asyncio.Event | None = None) -> StreamDaemonSummary:
+        """Run the hybrid WebSocket + tiered REST collector daemon until stopped, `--once`, or `--max-seconds`."""
+        streams_catalog, watchlist, plugin_map, target_sources = _resolve_stream_runtime(
+            self._lake,
+            streams_catalog_path=self._streams_catalog_path,
+            watchlist_path=self._watchlist_path,
+            sources=self._sources,
+            plugins=self._plugins,
+        )
+        started_at_utc = ensure_utc(self._utc_clock())
+        self._started_at_utc = started_at_utc
+        self._run_id = f"stream_{started_at_utc:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
+        active_sources = tuple(s for s in target_sources if streams_catalog.get_source(s).enabled)
+        self._target_sources = active_sources
+
+        poly_cfg = streams_catalog.sources.get("polymarket")
+        ws_enabled = (
+            "polymarket" in active_sources
+            and poly_cfg is not None
+            and poly_cfg.enabled
+            and poly_cfg.websocket is not None
+        )
+
+        self._ws_feed = None
+        self._rest_cycles_completed = 0
+        self._clv_anchors_fired = 0
+        self._clock_jumps_detected = 0
+        self._last_error = None
+        if self._dry_run:
+            self._state = "stopped"
+            return self._build_summary("dry_run", started_at_utc, started_at_utc, active_sources, ws_enabled)
+
+        effective_stop = stop_event if stop_event is not None else asyncio.Event()
+        wake_event = asyncio.Event()
+        self._stop_event = effective_stop
+        self._schedule_wake_event = wake_event
+        self._slots.clear()
+
+        cadence = streams_catalog.defaults.cadence
+        volatility_tracker = VolatilityBurstTracker(cadence, clock=self._clock)
+        clv_tracker = ClvAnchorTracker(offsets_minutes=cadence.clv_anchor_offsets_minutes, grace_window_seconds=180.0)
+        self._volatility_tracker = volatility_tracker
+        self._clv_tracker = clv_tracker
+
+        start_mono = float(self._clock())
+        deadline_mono = start_mono + self._max_seconds if self._max_seconds is not None else None
+
+        def _on_ws_probability_delta(asset_id: str, delta: float) -> None:
+            if volatility_tracker.observe_probability_delta("polymarket", asset_id, delta):
+                wake_event.set()
+
+        with self._lake.acquire_lock("collector"):
+            spool = StreamSpool(self._lake)
+            transport = _build_http_transport(
+                streams_catalog,
+                spool,
+                open_url=self._open_url,
+                clock=self._clock,
+                utc_clock=self._utc_clock,
+                sleep_fn=self._sync_sleep_fn,
+            )
+            ws_feed: PolymarketClobWebSocketFeed | None = None
+            if ws_enabled and not self._once:
+                assert poly_cfg is not None and poly_cfg.websocket is not None
+                ws_feed = PolymarketClobWebSocketFeed(
+                    lake=self._lake,
+                    spool=spool,
+                    config=poly_cfg.websocket,
+                    token_ids_provider=lambda: load_polymarket_ws_token_ids(
+                        spool,
+                        lookahead_days=watchlist.polymarket.ws_lookahead_days,
+                        now_utc=ensure_utc(self._utc_clock()),
+                    ),
+                    acquire_source_lock=lambda: self._acquire_source_lock("polymarket"),
+                    connect_fn=self._connect_fn,
+                    clock=self._clock,
+                    utc_clock=self._utc_clock,
+                    sleep_fn=self._sleep_fn,
+                    on_probability_delta=_on_ws_probability_delta,
+                )
+            self._ws_feed = ws_feed
+            self._state = "running"
+            self._write_heartbeat()
+            restore_signals = self._install_signal_handlers(effective_stop)
+            tasks: list[asyncio.Task[Any]] = []
+            try:
+                if ws_feed is not None:
+                    tasks.append(asyncio.create_task(self._run_polymarket_ws_task(effective_stop)))
+                tasks.append(
+                    asyncio.create_task(
+                        self._run_rest_scheduler_task(
+                            stop_event=effective_stop,
+                            wake_event=wake_event,
+                            streams_catalog=streams_catalog,
+                            watchlist=watchlist,
+                            spool=spool,
+                            transport=transport,
+                            plugin_map=plugin_map,
+                            active_sources=active_sources,
+                            volatility_tracker=volatility_tracker,
+                            clv_tracker=clv_tracker,
+                            deadline_mono=deadline_mono,
+                        )
+                    )
+                )
+                tasks.append(
+                    asyncio.create_task(
+                        self._run_watchdog_and_heartbeat_task(
+                            stop_event=effective_stop,
+                            deadline_mono=deadline_mono,
+                        )
+                    )
+                )
+
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+                for task in done:
+                    if not task.cancelled() and (exc := task.exception()) is not None:
+                        raise exc
+                if pending:
+                    await asyncio.gather(*pending)
+                self._state = "stopped"
+            except BaseException as exc:
+                effective_stop.set()
+                wake_event.set()
+                if not isinstance(exc, asyncio.CancelledError):
+                    self._state = "error"
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                else:
+                    self._state = "stopped"
+                raise
+            finally:
+                effective_stop.set()
+                wake_event.set()
+                restore_signals()
+                for task in tasks:
+                    if not task.done():
+                        with contextlib.suppress(BaseException):
+                            await task
+                await self._drain_active_workers()
+                if self._state == "running":
+                    self._state = "stopped"
+                with contextlib.suppress(OSError):
+                    self._write_heartbeat()
+                transport.close()
+                spool.close()
+                self._stop_event = None
+                self._schedule_wake_event = None
+
+        finished_at_utc = ensure_utc(self._utc_clock())
+        return self._build_summary(
+            "error" if self._state == "error" else "stopped",
+            started_at_utc,
+            finished_at_utc,
+            active_sources,
+            ws_enabled,
+        )
+
+
 __all__ = [
     "DEFAULT_SOURCE_PLUGINS",
     "BackfillRunSummary",
@@ -578,6 +1536,8 @@ __all__ = [
     "MarketStreamsStatus",
     "SourceBackfillOutcome",
     "SourceCaptureOutcome",
+    "StreamCollectorDaemon",
+    "StreamDaemonSummary",
     "get_market_streams_status",
     "get_source_plugin",
     "run_backfill",

@@ -796,6 +796,10 @@ class HttpTransport:
     ) -> HttpResponseRecord:
         """Execute one rate-limited HTTP request with retries, conditional GET, 403 cooldown, and circuit breaker."""
         source = self._catalog.get_source(source_name)
+        if endpoint_name in source.endpoints and source.endpoints[endpoint_name].method == "WS":
+            raise ValueError(
+                f"endpoint {source_name}.{endpoint_name} uses method='WS' and cannot be called via HttpTransport"
+            )
         if not source.enabled:
             raise TransportError(
                 f"source {source_name!r} is disabled",

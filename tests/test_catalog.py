@@ -5,7 +5,9 @@ from conftest import STATS_DATASET_SPEC, make_catalog
 from pydantic import ValidationError
 
 from nfl_lake.bronze.batch.catalog import Catalog, load_catalog
+from nfl_lake.bronze.streams.config import load_streams_catalog, load_watchlist_catalog
 from nfl_lake.cli import MAX_SEASON
+from nfl_lake.platform.vocabulary import load_vocabulary
 from nfl_lake.silver.nfl.core import OPTIONAL_CLEAN_DATASETS, REQUIRED_CLEAN_DATASETS
 
 SINGLE_FILE_SPEC = {"release": "r", "file_pattern": "f.parquet", "key": ["a"]}
@@ -71,3 +73,36 @@ def test_select_takes_none_for_all_and_refuses_unknown_names():
     assert catalog.select_datasets([]) == []
     with pytest.raises(ValueError):
         catalog.select_datasets(["nope"])
+
+
+def test_repo_streams_watchlist_and_vocabulary_include_ws_and_tiered_cadence():
+    streams = load_streams_catalog()
+    watchlist = load_watchlist_catalog()
+    vocab = load_vocabulary()
+
+    assert streams.defaults.cadence.tier1_window_hours == 4.0
+    assert streams.defaults.cadence.tier1_bovada_interval_seconds == 180
+    assert streams.defaults.cadence.tier1_kalshi_interval_seconds == 300
+    assert streams.defaults.cadence.tier1_polymarket_gamma_interval_seconds == 1800
+    assert streams.defaults.cadence.tier2_window_days == 7
+    assert streams.defaults.cadence.tier2_polymarket_gamma_interval_seconds == 7200
+    assert streams.defaults.cadence.tier3_futures_interval_seconds == 21600
+    assert streams.defaults.cadence.clv_anchor_offsets_minutes == (90, 30, 10, 2)
+    assert streams.defaults.cadence.volatility_probability_delta == 0.015
+    assert streams.defaults.cadence.volatility_line_delta == 0.5
+    assert streams.defaults.cadence.volatility_burst_duration_seconds == 900
+    assert streams.defaults.cadence.volatility_burst_interval_seconds == 90
+
+    polymarket = streams.get_source("polymarket")
+    assert polymarket.enabled is False
+    assert streams.get_source("kalshi").enabled is False
+    assert polymarket.endpoints["ws_market"].method == "WS"
+    assert polymarket.endpoints["ws_market"].base_url_key == "clob_ws"
+    assert polymarket.resolve_endpoint_url("ws_market") == "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+    assert polymarket.websocket is not None
+    assert polymarket.websocket.url == "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+
+    assert watchlist.polymarket.ws_lookahead_days == 7
+    assert watchlist.polymarket.gamma_rest_tier1_interval_seconds == 1800
+    assert watchlist.polymarket.gamma_rest_tier2_interval_seconds == 7200
+    assert "bronze.streams.websocket" in vocab.python_audit.infrastructure_modules

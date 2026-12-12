@@ -354,7 +354,19 @@ def _collapse_market_quote_scd2(frame: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def _partition_chunks_by_utc_day(table: str, chunks: list[pl.DataFrame]) -> dict[str, pl.DataFrame]:
+def _dedup_sorted(frame: pl.DataFrame, keys: list[str]) -> pl.DataFrame:
+    return (
+        frame.with_row_index("_ord")
+        .sort([*keys, "_ord"])
+        .unique(subset=keys, keep="last", maintain_order=True)
+        .drop("_ord")
+        .sort(keys)
+    )
+
+
+def _partition_chunks_by_utc_day(
+    table: str, chunks: list[pl.DataFrame], *, collapse_quotes: bool = True
+) -> dict[str, pl.DataFrame]:
     if not chunks:
         return {}
     by_day: dict[str, list[pl.DataFrame]] = {}
@@ -369,23 +381,17 @@ def _partition_chunks_by_utc_day(table: str, chunks: list[pl.DataFrame]) -> dict
     chunks.clear()
     keys = list(_TABLE_KEYS[table])
     out: dict[str, pl.DataFrame] = {}
-    for day_str in sorted(by_day):
-        parts = by_day[day_str]
+    for day_str, parts in sorted(by_day.items()):
         if len(parts) == 1:
             df = parts[0]
-            out[day_str] = df if table == "market_quote" else df.sort(keys)
+            out[day_str] = df if (table == "market_quote" or not collapse_quotes) else df.sort(keys)
         else:
             combined = pl.concat(parts, how="vertical")
-            if table == "market_quote":
-                out[day_str] = _collapse_market_quote_scd2(combined)
-            else:
-                out[day_str] = (
-                    combined.with_row_index("_ord")
-                    .sort([*keys, "_ord"])
-                    .unique(subset=keys, keep="last", maintain_order=True)
-                    .drop("_ord")
-                    .sort(keys)
-                )
+            out[day_str] = (
+                (_collapse_market_quote_scd2(combined) if collapse_quotes else combined)
+                if table == "market_quote"
+                else _dedup_sorted(combined, keys)
+            )
     return out
 
 
@@ -432,13 +438,14 @@ def _load_observations_and_blob_index(
         ).fetchall()
         if not (ref_counts := Counter((str(r[0]), str(r[5])) for r in observations if r[0] and r[5])):
             return [], Counter(), {}
-        con.execute("CREATE TEMP TABLE needed_shas (payload_sha256 VARCHAR)")
-        con.executemany("INSERT INTO needed_shas VALUES (?)", [(sha,) for sha in sorted({s for _, s in ref_counts})])
+        needed_list = sorted({s for _, s in ref_counts})
         rows = con.execute(
+            f"WITH needed_shas AS (SELECT unnest(?::VARCHAR[]) AS payload_sha256) "
             f"SELECT b.source_name, b.payload_sha256, b.filename "
             f"FROM read_parquet('{sql_path(blobs_dir / '**' / '*.parquet')}', filename=true, {_PQ_OPTS}) b "
             "INNER JOIN needed_shas n ON b.payload_sha256 = n.payload_sha256 "
-            "QUALIFY row_number() OVER (PARTITION BY b.source_name, b.payload_sha256 ORDER BY b.first_seen_utc ASC) = 1"
+            "QUALIFY row_number() OVER (PARTITION BY b.source_name, b.payload_sha256 ORDER BY b.first_seen_utc ASC) = 1",
+            [needed_list],
         ).fetchall()
     finally:
         con.close()
@@ -449,7 +456,11 @@ def _load_observations_and_blob_index(
 
 
 def _parse_bronze_markets(
-    lake: store.LakeStore, poly_token_index: dict[str, dict[str, Any]], *, obs_paths: Sequence[str] | None = None
+    lake: store.LakeStore,
+    poly_token_index: dict[str, dict[str, Any]],
+    *,
+    obs_paths: Sequence[str] | None = None,
+    collapse_quotes: bool = True,
 ) -> tuple[dict[str, pl.DataFrame], dict[str, dict[str, pl.DataFrame]]]:
     observations, ref_counts, blob_files = _load_observations_and_blob_index(lake, obs_paths)
     if not blob_files:
@@ -501,16 +512,22 @@ def _parse_bronze_markets(
     chunks: dict[str, list[pl.DataFrame]] = {t: [] for t in _CHUNKED_TABLES}
     last_ts: dict[str, datetime | None] = dict.fromkeys(_CHUNKED_TABLES)
     deferred_poly_books: list[tuple[datetime, tuple[str, str]]] = []
+    deferred_poly_ws: list[tuple[datetime, tuple[str, str]]] = []
+
+    def _record_settlement(row: dict[str, Any]) -> None:
+        sk = (row["source_name"], row["source_market_id"], row["selection_key"])
+        ex, row_ts = settlements.get(sk), row["settled_at_utc"]
+        if ex is None or ex["settled_at_utc"] is None or (row_ts is not None and row_ts >= ex["settled_at_utc"]):
+            settlements[sk] = row
 
     def _flush(table: str) -> None:
         if not (buf := buffers[table]):
             return
         df = pl.DataFrame(buf, schema=_TABLE_SCHEMAS[table])
-        chunks[table].append(
-            _collapse_market_quote_scd2(df)
-            if table == "market_quote"
-            else df.unique(subset=list(_TABLE_KEYS[table]), keep="last", maintain_order=True)
-        )
+        if table == "market_quote":
+            chunks[table].append(_collapse_market_quote_scd2(df) if collapse_quotes else df)
+        else:
+            chunks[table].append(df.unique(subset=list(_TABLE_KEYS[table]), keep="last", maintain_order=True))
         buf.clear()
 
     def _append_chunked(table: str, ts: datetime, rows: Iterable[dict[str, Any]]) -> None:
@@ -527,6 +544,9 @@ def _parse_bronze_markets(
         ts = checks.ensure_utc(captured_raw)
         if src == "polymarket" and ep == "books":
             deferred_poly_books.append((ts, key))
+            continue
+        if src == "polymarket" and ep == "ws_market":
+            deferred_poly_ws.append((ts, key))
             continue
         if (payload := _consume(key)) is miss:
             continue
@@ -557,10 +577,7 @@ def _parse_bronze_markets(
         if quotes:
             _append_chunked("market_quote", ts, quotes)
         for row in settles:
-            sk = (row["source_name"], row["source_market_id"], row["selection_key"])
-            ex, row_ts = settlements.get(sk), row["settled_at_utc"]
-            if ex is None or ex["settled_at_utc"] is None or (row_ts is not None and row_ts >= ex["settled_at_utc"]):
-                settlements[sk] = row
+            _record_settlement(row)
 
     _flush("market_orderbook")
     last_ts["market_orderbook"] = None
@@ -571,6 +588,17 @@ def _parse_bronze_markets(
                 ts,
                 parsers.parse_polymarket_books(payload, captured_at_utc=ts, token_index=poly_token_index),
             )
+    for ts, key in deferred_poly_ws:
+        if (payload := _consume(key)) is not miss:
+            ws_quotes, ws_orderbooks, ws_settles = parsers.parse_polymarket_ws_batch(
+                payload, fallback_captured_at_utc=ts, token_index=poly_token_index
+            )
+            if ws_quotes:
+                _append_chunked("market_quote", ts, ws_quotes)
+            if ws_orderbooks:
+                _append_chunked("market_orderbook", ts, ws_orderbooks)
+            for row in ws_settles:
+                _record_settlement(row)
     for t in _CHUNKED_TABLES:
         _flush(t)
     decoded_cache.clear()
@@ -583,7 +611,9 @@ def _parse_bronze_markets(
     return (
         {"market_event": event_df, "market_settlement": settle_df},
         {
-            "market_quote": _partition_chunks_by_utc_day("market_quote", chunks["market_quote"]),
+            "market_quote": _partition_chunks_by_utc_day(
+                "market_quote", chunks["market_quote"], collapse_quotes=collapse_quotes
+            ),
             "market_orderbook": _partition_chunks_by_utc_day("market_orderbook", chunks["market_orderbook"]),
         },
     )
@@ -705,6 +735,32 @@ def _stage_partitioned_parts(
     return store.CoreTableRecord(rows=total_rows, files=files), meta_by_dt, written_paths
 
 
+def _link_existing_partition(
+    lake: store.LakeStore,
+    staged_dir: Path,
+    name: str,
+    meta: store.MarketPartitionRecord,
+    files: dict[str, str],
+    known_file_rows: dict[Path, int],
+) -> int:
+    src = lake.silver_markets_dir / name / meta.filename
+    dst = staged_dir / name / meta.filename
+    _hardlink_or_copy(src, dst)
+    files[lake.relative_posix_path(src)] = meta.sha256
+    known_file_rows[dst] = meta.row_count
+    return meta.row_count
+
+
+def _merge_day_frame(
+    name: str, existing_df: pl.DataFrame, delta_df: pl.DataFrame, keys: list[str]
+) -> pl.DataFrame | None:
+    if name == "market_quote":
+        if _has_out_of_order_late_arrival(existing_df, delta_df):
+            return None
+        return _collapse_market_quote_scd2(pl.concat([existing_df, delta_df], how="vertical"))
+    return _dedup_sorted(pl.concat([existing_df, delta_df], how="vertical"), keys)
+
+
 def _stage_incremental_partitioned_table(
     lake: store.LakeStore,
     staged_dir: Path,
@@ -719,14 +775,14 @@ def _stage_incremental_partitioned_table(
         merged_parts: dict[str, pl.DataFrame] = {}
         for dt in sorted(existing_parts.keys() | delta_parts.keys()):
             if dt in existing_parts and dt in delta_parts:
-                ex_df, d_df = existing_parts[dt], delta_parts[dt]
-                if name == "market_quote" and _has_out_of_order_late_arrival(ex_df, d_df):
+                if (merged := _merge_day_frame(name, existing_parts[dt], delta_parts[dt], keys)) is None:
                     return None
-                kept = ex_df.join(d_df.select(keys), on=keys, how="anti")
-                combined = pl.concat([kept, d_df], how="vertical").sort(keys)
-                merged_parts[dt] = _collapse_market_quote_scd2(combined) if name == "market_quote" else combined
+                merged_parts[dt] = merged
+            elif dt in existing_parts:
+                merged_parts[dt] = existing_parts[dt]
             else:
-                merged_parts[dt] = existing_parts[dt] if dt in existing_parts else delta_parts[dt]
+                d_df = delta_parts[dt]
+                merged_parts[dt] = _collapse_market_quote_scd2(d_df) if name == "market_quote" else d_df
         return _stage_partitioned_parts(lake, staged_dir, name, merged_parts, known_file_rows)
 
     prefix = _PARTITION_PREFIXES[name]
@@ -734,14 +790,10 @@ def _stage_incremental_partitioned_table(
     if not non_empty_deltas:
         if base_part.partitions:
             files: dict[str, str] = {}
-            total_rows = 0
-            for meta in base_part.partitions.values():
-                src = lake.silver_markets_dir / name / meta.filename
-                dst = staged_dir / name / meta.filename
-                _hardlink_or_copy(src, dst)
-                files[lake.relative_posix_path(src)] = meta.sha256
-                known_file_rows[dst] = meta.row_count
-                total_rows += meta.row_count
+            total_rows = sum(
+                _link_existing_partition(lake, staged_dir, name, meta, files, known_file_rows)
+                for meta in base_part.partitions.values()
+            )
             return store.CoreTableRecord(rows=total_rows, files=files), dict(base_part.partitions), []
         if base_part.empty_file is not None:
             src_empty, empty_sha = base_part.empty_file
@@ -755,28 +807,19 @@ def _stage_incremental_partitioned_table(
     meta_by_dt: dict[str, store.MarketPartitionRecord] = {}
     total_rows = 0
     dirty_paths: list[Path] = []
-    all_dts = sorted(base_part.partitions.keys() | non_empty_deltas.keys())
-    for dt in all_dts:
+    for dt in sorted(base_part.partitions.keys() | non_empty_deltas.keys()):
         if dt not in non_empty_deltas:
             meta = base_part.partitions[dt]
-            src = lake.silver_markets_dir / name / meta.filename
-            dst = staged_dir / name / meta.filename
-            _hardlink_or_copy(src, dst)
-            files[lake.relative_posix_path(src)] = meta.sha256
+            total_rows += _link_existing_partition(lake, staged_dir, name, meta, files, known_file_rows)
             meta_by_dt[dt] = meta
-            known_file_rows[dst] = meta.row_count
-            total_rows += meta.row_count
             continue
         delta_sub = non_empty_deltas[dt]
         if dt in base_part.partitions:
             existing_dt_df = pl.read_parquet(lake.silver_markets_dir / name / base_part.partitions[dt].filename)
-            if name == "market_quote" and _has_out_of_order_late_arrival(existing_dt_df, delta_sub):
+            if (part_df := _merge_day_frame(name, existing_dt_df, delta_sub, keys)) is None:
                 return None
-            kept = existing_dt_df.join(delta_sub.select(keys), on=keys, how="anti")
-            combined = pl.concat([kept, delta_sub], how="vertical").sort(keys)
-            part_df = _collapse_market_quote_scd2(combined) if name == "market_quote" else combined
         else:
-            part_df = delta_sub
+            part_df = _collapse_market_quote_scd2(delta_sub) if name == "market_quote" else delta_sub
         rel, sha, meta = _write_partition_file(lake, staged_dir, name, prefix, dt, part_df, known_file_rows)
         files[rel] = sha
         meta_by_dt[dt] = meta
@@ -913,7 +956,9 @@ def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False)
             poly_token_index = baseline.poly_token_index
             new_obs = baseline.new_obs
             if new_obs:
-                delta_single, delta_days = _parse_bronze_markets(lake, poly_token_index, obs_paths=new_obs)
+                delta_single, delta_days = _parse_bronze_markets(
+                    lake, poly_token_index, obs_paths=new_obs, collapse_quotes=False
+                )
             else:
                 delta_single = {
                     n: pl.DataFrame(schema=_TABLE_SCHEMAS[n]) for n in ("market_event", "market_settlement")

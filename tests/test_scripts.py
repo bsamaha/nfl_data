@@ -67,7 +67,7 @@ def test_scheduled_job_suppresses_clixml_progress_noise(tmp_path):
             "-File",
             str(wrapper),
             "-JobName",
-            "NFLData_BronzeCapture",
+            "NFLData_StreamCollector",
             "-RepoRoot",
             str(REPO_ROOT),
             "-LakeRoot",
@@ -165,15 +165,10 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
     logs_dir = lake_dir / "_logs"
     logs_dir.mkdir(parents=True)
     status_path = logs_dir / "job_status.json"
+    heartbeat_path = logs_dir / "collector_heartbeat.json"
     as_of = "2026-10-18T18:00:00Z"
 
-    healthy_payload = {
-        "NFLData_BronzeCapture": {
-            "finished_at_utc": "2026-10-18T17:50:00Z",
-            "last_success_at_utc": "2026-10-18T17:50:00Z",
-            "exit_code": 0,
-            "succeeded": True,
-        },
+    healthy_status = {
         "NFLData_BronzeCompact": {
             "finished_at_utc": "2026-10-18T17:30:00Z",
             "last_success_at_utc": "2026-10-18T17:30:00Z",
@@ -187,18 +182,29 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
             "succeeded": True,
         },
     }
-    status_path.write_text(json.dumps(healthy_payload), encoding="utf-8")
+    healthy_heartbeat = {
+        "pid": 4321,
+        "state": "running",
+        "started_at_utc": "2026-10-18T14:00:00Z",
+        "updated_at_utc": "2026-10-18T17:58:00Z",
+        "sources": ["bovada"],
+        "ws_connected": False,
+        "last_error": None,
+    }
+    status_path.write_text(json.dumps(healthy_status), encoding="utf-8")
+    heartbeat_path.write_text(json.dumps(healthy_heartbeat), encoding="utf-8")
+
     healthy_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow")
     assert healthy_proc.returncode == 0, healthy_proc.stderr
     healthy_statuses = _parse_status_lines(healthy_proc.stdout)
     assert set(healthy_statuses) == {
-        "NFLData_BronzeCapture",
+        "NFLData_StreamCollector",
         "NFLData_BronzeCompact",
         "NFLData_DailyBackfillAndSync",
     }
     assert all("state=healthy" in line for line in healthy_statuses.values())
 
-    recent_fail_payload = dict(healthy_payload)
+    recent_fail_payload = dict(healthy_status)
     recent_fail_payload["NFLData_DailyBackfillAndSync"] = {
         "finished_at_utc": "2026-10-18T17:55:00Z",
         "last_success_at_utc": "2026-10-18T16:00:00Z",
@@ -213,8 +219,7 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
     assert "state=failed" in _parse_status_lines(recent_fail_proc.stdout)["NFLData_DailyBackfillAndSync"]
 
     missing_compact_payload = {
-        "NFLData_BronzeCapture": healthy_payload["NFLData_BronzeCapture"],
-        "NFLData_DailyBackfillAndSync": healthy_payload["NFLData_DailyBackfillAndSync"],
+        "NFLData_DailyBackfillAndSync": healthy_status["NFLData_DailyBackfillAndSync"],
     }
     status_path.write_text(json.dumps(missing_compact_payload), encoding="utf-8")
     missing_compact_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow")
@@ -222,7 +227,7 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
     assert "NFLData_BronzeCompact" in missing_compact_proc.stderr
     assert "state=missing" in _parse_status_lines(missing_compact_proc.stdout)["NFLData_BronzeCompact"]
 
-    stale_compact_payload = dict(healthy_payload)
+    stale_compact_payload = dict(healthy_status)
     stale_compact_payload["NFLData_BronzeCompact"] = {
         "finished_at_utc": "2026-10-18T16:20:00Z",
         "last_success_at_utc": "2026-10-18T16:20:00Z",
@@ -235,30 +240,113 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
     assert "NFLData_BronzeCompact" in stale_compact_proc.stderr
     assert "state=stale" in _parse_status_lines(stale_compact_proc.stdout)["NFLData_BronzeCompact"]
 
-    off_window_ok_payload = dict(healthy_payload)
-    off_window_ok_payload["NFLData_BronzeCapture"] = {
-        "finished_at_utc": "2026-10-18T17:00:00Z",
-        "last_success_at_utc": "2026-10-18T17:00:00Z",
-        "exit_code": 0,
-        "succeeded": True,
-    }
-    status_path.write_text(json.dumps(off_window_ok_payload), encoding="utf-8")
-    off_window_ok_proc = _run_heartbeat(lake_dir, as_of, "-InactiveGameWindow")
-    assert off_window_ok_proc.returncode == 0, off_window_ok_proc.stderr
-    assert "state=off_window_ok" in _parse_status_lines(off_window_ok_proc.stdout)["NFLData_BronzeCapture"]
+    status_path.write_text(json.dumps(healthy_status), encoding="utf-8")
+    stale_hb = dict(healthy_heartbeat, updated_at_utc="2026-10-18T17:54:00Z")
+    heartbeat_path.write_text(json.dumps(stale_hb), encoding="utf-8")
+    stale_hb_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow")
+    assert stale_hb_proc.returncode == 1
+    assert "NFLData_StreamCollector" in stale_hb_proc.stderr
+    assert "state=stale" in _parse_status_lines(stale_hb_proc.stdout)["NFLData_StreamCollector"]
 
-    off_window_failed_capture = dict(healthy_payload)
-    off_window_failed_capture["NFLData_BronzeCapture"] = {
-        "finished_at_utc": "2026-10-18T17:55:00Z",
-        "last_success_at_utc": "2026-10-18T17:00:00Z",
+    error_hb = dict(healthy_heartbeat, state="error", last_error="boom")
+    heartbeat_path.write_text(json.dumps(error_hb), encoding="utf-8")
+    for window_flag in ("-ActiveGameWindow", "-InactiveGameWindow"):
+        err_proc = _run_heartbeat(lake_dir, as_of, window_flag)
+        assert err_proc.returncode == 1
+        assert "NFLData_StreamCollector" in err_proc.stderr
+        assert "state=failed" in _parse_status_lines(err_proc.stdout)["NFLData_StreamCollector"]
+
+    heartbeat_path.write_text(json.dumps(healthy_heartbeat), encoding="utf-8")
+    newer_fail_status = dict(healthy_status)
+    newer_fail_status["NFLData_StreamCollector"] = {
+        "finished_at_utc": "2026-10-18T17:59:00Z",
+        "last_success_at_utc": "2026-10-18T14:00:00Z",
         "exit_code": 2,
         "succeeded": False,
     }
-    status_path.write_text(json.dumps(off_window_failed_capture), encoding="utf-8")
-    off_window_fail_proc = _run_heartbeat(lake_dir, as_of, "-InactiveGameWindow")
-    assert off_window_fail_proc.returncode == 1
-    assert "NFLData_BronzeCapture" in off_window_fail_proc.stderr
-    assert "state=failed" in _parse_status_lines(off_window_fail_proc.stdout)["NFLData_BronzeCapture"]
+    status_path.write_text(json.dumps(newer_fail_status), encoding="utf-8")
+    for window_flag in ("-ActiveGameWindow", "-InactiveGameWindow"):
+        newer_fail_proc = _run_heartbeat(lake_dir, as_of, window_flag)
+        assert newer_fail_proc.returncode == 1
+        assert "NFLData_StreamCollector" in newer_fail_proc.stderr
+        assert "state=failed" in _parse_status_lines(newer_fail_proc.stdout)["NFLData_StreamCollector"]
+
+    older_fail_status = dict(healthy_status)
+    older_fail_status["NFLData_StreamCollector"] = {
+        "finished_at_utc": "2026-10-18T17:40:00Z",
+        "last_success_at_utc": "2026-10-18T14:00:00Z",
+        "exit_code": 2,
+        "succeeded": False,
+    }
+    status_path.write_text(json.dumps(older_fail_status), encoding="utf-8")
+    recovered_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow")
+    assert recovered_proc.returncode == 0, recovered_proc.stderr
+    assert "state=healthy" in _parse_status_lines(recovered_proc.stdout)["NFLData_StreamCollector"]
+
+    status_path.write_text(json.dumps(healthy_status), encoding="utf-8")
+    off_window_running_proc = _run_heartbeat(lake_dir, as_of, "-InactiveGameWindow")
+    assert off_window_running_proc.returncode == 0, off_window_running_proc.stderr
+    assert "state=off_window_ok" in _parse_status_lines(off_window_running_proc.stdout)["NFLData_StreamCollector"]
+
+    stopped_hb = dict(healthy_heartbeat, state="stopped")
+    heartbeat_path.write_text(json.dumps(stopped_hb), encoding="utf-8")
+    off_window_stopped_proc = _run_heartbeat(lake_dir, as_of, "-InactiveGameWindow")
+    assert off_window_stopped_proc.returncode == 0, off_window_stopped_proc.stderr
+    assert "state=off_window_idle" in _parse_status_lines(off_window_stopped_proc.stdout)["NFLData_StreamCollector"]
+
+    heartbeat_path.unlink()
+    missing_active_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow")
+    assert missing_active_proc.returncode == 1
+    assert "NFLData_StreamCollector" in missing_active_proc.stderr
+    assert "state=missing" in _parse_status_lines(missing_active_proc.stdout)["NFLData_StreamCollector"]
+
+    off_window_absent_proc = _run_heartbeat(lake_dir, as_of, "-InactiveGameWindow")
+    assert off_window_absent_proc.returncode == 0, off_window_absent_proc.stderr
+    assert "state=off_window_idle" in _parse_status_lines(off_window_absent_proc.stdout)["NFLData_StreamCollector"]
+
+
+def test_install_and_uninstall_scripts_parse_cleanly_and_register_stream_collector():
+    script_names = ("install_tasks.ps1", "uninstall_tasks.ps1", "check_job_heartbeat.ps1")
+    parse_checks = "\n".join(
+        [
+            f"$errs = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('{SCRIPTS_DIR / name}', [ref]$null, [ref]$errs); "
+            f"if ($errs.Count -gt 0) {{ throw '{name} parse error: ' + ($errs[0].Message) }}"
+            for name in script_names
+        ]
+    )
+    parse_proc = subprocess.run(
+        [*PS_BASE, "-Command", parse_checks],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert parse_proc.returncode == 0, parse_proc.stderr
+
+    install_text = (SCRIPTS_DIR / "install_tasks.ps1").read_text(encoding="utf-8")
+    assert re.search(r'Register-NflTask\s+-TaskName\s+"NFLData_StreamCollector"', install_text)
+    assert re.search(r'Register-NflTask\s+-TaskName\s+"NFLData_BronzeCapture"', install_text) is None
+    assert re.search(r'Unregister-ScheduledTask\s+-TaskName\s+"NFLData_BronzeCapture"', install_text)
+    assert re.search(r"New-ScheduledTaskTrigger\s+-AtLogOn", install_text)
+    assert re.search(r"-RepetitionInterval\s+\(New-TimeSpan\s+-Minutes\s+15\)", install_text)
+    assert re.search(r"MultipleInstances\s*=\s*\"IgnoreNew\"", install_text)
+    assert re.search(r"-TimeLimit\s+\(\[TimeSpan\]::Zero\)", install_text)
+    assert re.search(r"-RestartCount\s+999", install_text)
+    assert re.search(r"-RestartInterval\s+\(New-TimeSpan\s+-Minutes\s+1\)", install_text)
+    assert re.search(r"-m\s+nfl_lake\s+bronze\s+stream", install_text)
+    for kept_task in ("NFLData_BronzeCompact", "NFLData_DailyBackfillAndSync", "NFLData_JobHeartbeat"):
+        assert kept_task in install_text
+
+    uninstall_text = (SCRIPTS_DIR / "uninstall_tasks.ps1").read_text(encoding="utf-8")
+    for removed_task in (
+        "NFLData_StreamCollector",
+        "NFLData_BronzeCapture",
+        "NFLData_BronzeCompact",
+        "NFLData_DailyBackfillAndSync",
+        "NFLData_JobHeartbeat",
+    ):
+        assert removed_task in uninstall_text
 
 
 def test_writer_marker_written_when_jobs_are_installed_lets_only_that_checkout_take_a_lock(tmp_path):
