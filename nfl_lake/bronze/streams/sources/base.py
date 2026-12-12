@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from nfl_lake.bronze.streams.cadence import CAPTURE_JOB_NAMES
+from nfl_lake.bronze.streams.cadence import CAPTURE_JOB_NAMES, VolatilityBurstTracker
 from nfl_lake.bronze.streams.config import StreamsCatalog, WatchlistCatalog, ensure_utc
 from nfl_lake.bronze.streams.drift import (
     detect_schema_drift,
@@ -49,9 +49,45 @@ class StreamRunContext:
     transport: HttpTransport
     utc_clock: Callable[[], datetime]
     cycle_id: str
+    target_tiers: frozenset[str] | None = None
+    completeness_detail: str | None = None
+    daemon_mode: bool = False
+    volatility_tracker: VolatilityBurstTracker | None = None
 
     def now_utc(self) -> datetime:
         return ensure_utc(self.utc_clock())
+
+
+def merge_completeness_detail(prefix: str | None, detail: str | None) -> str | None:
+    """Combine a caller-supplied context completeness detail (e.g. CLV anchor) with an endpoint detail."""
+    if not prefix:
+        return detail
+    if not detail or detail == prefix:
+        return prefix
+    if prefix in detail:
+        return detail
+    return f"{prefix};{detail}"
+
+
+def record_volatility_observations(
+    context: StreamRunContext,
+    source_name: str,
+    observations: Sequence[tuple[str, float | None, float | None]],
+) -> bool:
+    """Feed extracted `(market_key, line_value, implied_probability)` points into `context.volatility_tracker`."""
+    tracker = context.volatility_tracker
+    if tracker is None or not observations:
+        return False
+    triggered = False
+    for market_key, line_value, implied_probability in observations:
+        if tracker.observe(
+            source_name,
+            market_key,
+            line_value=line_value,
+            implied_probability=implied_probability,
+        ):
+            triggered = True
+    return triggered
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,6 +374,13 @@ def capture_endpoint_json(
         else:
             cursor_to_store = None
 
+    if context.completeness_detail:
+        completeness_detail = (
+            context.completeness_detail
+            if completeness_status == "complete" and not response.not_modified
+            else merge_completeness_detail(context.completeness_detail, completeness_detail)
+        )
+
     write_state_schema = (not separate_schema_scope and persist_endpoint_state) or schema_baseline_changed
     batch = context.spool.record_capture_batch(
         cycle_id=context.cycle_id,
@@ -406,6 +449,7 @@ def record_cycle_and_watermark(
     update_watermark: bool = True,
 ) -> None:
     """Persist a cycle summary row and optionally update `job_watermarks`."""
+    effective_detail = merge_completeness_detail(context.completeness_detail, detail)
     context.spool.record_cycle(
         cycle_id=cycle_id,
         source_name=source_name,
@@ -419,7 +463,7 @@ def record_cycle_and_watermark(
         error_count=error_count,
         total_wire_bytes=total_wire_bytes,
         completeness_status=completeness_status,
-        detail=detail,
+        detail=effective_detail,
     )
     if update_watermark:
         context.spool.upsert_job_watermark(
@@ -816,6 +860,14 @@ def cooldown_backfill_result(
     )
 
 
+def _resolve_cycle_status(*, blocked: bool, all_errors: bool, is_partial: bool) -> str:
+    if blocked:
+        return "cooldown"
+    if all_errors:
+        return "error"
+    return "partial" if is_partial else "ok"
+
+
 def finalize_job_result(
     context: StreamRunContext,
     *,
@@ -842,16 +894,11 @@ def finalize_job_result(
             detail_notes.append(f"{discovery_label}:{disc_result.error_message}")
 
     is_partial = completeness == "partial" or error_count > 0 or disc_errors > 0 or disc_partial
-    if blocked:
-        status_label = "cooldown"
-    elif (endpoint_results and error_count == len(endpoint_results)) or (
-        not endpoint_results and disc_errors > 0 and disc_ok == 0 and disc_nm == 0
-    ):
-        status_label = "error"
-    elif is_partial:
-        status_label = "partial"
-    else:
-        status_label = "ok"
+    all_errors = bool(
+        (endpoint_results and error_count == len(endpoint_results))
+        or (not endpoint_results and disc_errors > 0 and disc_ok == 0 and disc_nm == 0)
+    )
+    status_label = _resolve_cycle_status(blocked=blocked, all_errors=all_errors, is_partial=is_partial)
 
     final_completeness: CompletenessStatus = "partial" if is_partial else "complete"
     detail_text = "; ".join(detail_notes) if detail_notes else default_detail
@@ -1107,17 +1154,13 @@ class BackfillTracker:
 
     def finalize(self) -> SourceBackfillResult:
         finished_at_utc = self.context.now_utc()
-        if self.blocked:
-            status_label = "cooldown"
-        elif self.request_count > 0 and self.error_count == self.request_count:
-            status_label = "error"
-        elif self.completeness == "partial" or self.error_count > 0:
-            status_label = "partial"
-        else:
-            status_label = "ok"
-        final_completeness: CompletenessStatus = (
-            "partial" if self.completeness == "partial" or self.error_count > 0 else "complete"
+        is_partial = self.completeness == "partial" or self.error_count > 0
+        status_label = _resolve_cycle_status(
+            blocked=self.blocked,
+            all_errors=self.request_count > 0 and self.error_count == self.request_count,
+            is_partial=is_partial,
         )
+        final_completeness: CompletenessStatus = "partial" if is_partial else "complete"
         detail_text = (
             _summarize_detail_notes(self.detail_notes)
             if self.detail_notes
@@ -1176,11 +1219,13 @@ __all__ = [
     "is_cooldown_error",
     "load_cached_json_cursor",
     "load_or_run_discovery",
+    "merge_completeness_detail",
     "paginate_endpoint",
     "parse_int_cursor",
     "parse_optional_float",
     "parse_utc_iso",
     "record_cycle_and_watermark",
+    "record_volatility_observations",
     "resolve_entity_backfill_window",
     "run_ordered_source_jobs",
     "run_workers",

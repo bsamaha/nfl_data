@@ -13,6 +13,7 @@ dependencies = [
     # Time zone database. Windows has none, and polars needs one to return time-zone-aware timestamps.
     "tzdata>=2026.1",
     "numpy>=2.5,<3",
+    "websockets>=14,<16",
 ]
 
 [dependency-groups]

@@ -22,6 +22,16 @@ from .drift import (
     is_empty_payload,
     schema_fingerprint,
 )
+from .runner import (
+    DEFAULT_SOURCE_PLUGINS,
+    StreamCollectorDaemon,
+    StreamDaemonSummary,
+    get_market_streams_status,
+    get_source_plugin,
+    run_backfill,
+    run_capture,
+    run_compact,
+)
 from .transport import (
     CircuitBreakerState,
     DlqWriteRecord,
@@ -36,6 +46,7 @@ from .transport import (
 )
 
 __all__ = [
+    "DEFAULT_SOURCE_PLUGINS",
     "DEFAULT_STREAMS_CATALOG_PATH",
     "DEFAULT_WATCHLIST_CATALOG_PATH",
     "BovadaWatchlistConfig",
@@ -50,6 +61,8 @@ __all__ = [
     "KalshiWatchlistConfig",
     "PolymarketWatchlistConfig",
     "SchemaDrift",
+    "StreamCollectorDaemon",
+    "StreamDaemonSummary",
     "StreamDefaultsConfig",
     "StreamSourceConfig",
     "StreamsCatalog",
@@ -58,10 +71,15 @@ __all__ = [
     "WatchlistCatalog",
     "detect_schema_drift",
     "extract_schema_signature",
+    "get_market_streams_status",
+    "get_source_plugin",
     "is_empty_payload",
     "load_streams_catalog",
     "load_watchlist_catalog",
     "parse_retry_after",
+    "run_backfill",
+    "run_capture",
+    "run_compact",
     "schema_fingerprint",
     "truncate_utf8_snippet",
 ]

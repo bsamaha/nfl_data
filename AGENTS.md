@@ -72,7 +72,7 @@ An NFL-only Bronze / Silver / Gold Medallion data lake (`nflverse`, `ffopportuni
 
 Do not raise these again in a review (historical single-check and column justifications live in `docs/DATA_VERIFICATION.md`):
 
-- Python `>=3.15` and newest package majors are intentional; `typer`, `structlog`, `python-dotenv`, `pyarrow`, `requests`, `httpx`, `tenacity`, and `zstandard` are omitted on purpose.
+- Python `>=3.15`, `websockets>=14,<16` (for Bronze Polymarket CLOB WebSocket streaming), and newest package majors are intentional; `typer`, `structlog`, `python-dotenv`, `pyarrow`, `requests`, `httpx`, `tenacity`, and `zstandard` are omitted on purpose.
 - `bronze/nflverse/clean/` keeps each upstream file as published; `silver/nfl/` unifies schemas across seasons.
 - The lake is local and single-user: manifests and state files are trusted, not path-sanitized outside `NFL_LAKE_ROOT`.
 - `tests/test_rules_for_tests.py` is intentionally blunt; no tests for inputs nothing produces (e.g., Unicode digits).

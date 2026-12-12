@@ -2,7 +2,7 @@
 param(
     [string]$RepoRoot = "",
     [string]$LakeRoot = "",
-    [int]$CaptureMaxAgeMinutes = 30,
+    [int]$CollectorHeartbeatMaxAgeMinutes = 5,
     [int]$CompactMaxAgeMinutes = 90,
     [int]$DailySyncMaxAgeHours = 26,
     [switch]$ActiveGameWindow,
@@ -152,6 +152,148 @@ function Get-MonitoredJobStatus {
     }
 }
 
+function Get-StreamCollectorStatus {
+    param(
+        [Parameter(Mandatory = $true)][string]$HeartbeatPath,
+        [AllowEmptyCollection()][System.Collections.IDictionary]$StatusMap,
+        [Parameter(Mandatory = $true)][DateTime]$NowUtc,
+        [Parameter(Mandatory = $true)][int]$MaxAgeMinutes,
+        [bool]$RequireRunning = $true,
+        [string]$Context = ""
+    )
+    $jobName = "NFLData_StreamCollector"
+    $ctx = if ($Context) { " $Context" } else { "" }
+
+    $jobEntry = if ($null -ne $StatusMap -and $StatusMap.Contains($jobName)) { $StatusMap[$jobName] } else { $null }
+    $jobFailed = $false
+    $jobFinishedUtc = $null
+    $jobFinishedText = "unknown"
+    $jobExitDisplay = "unknown"
+    $jobSucceededDisplay = "unset"
+    if ($null -ne $jobEntry) {
+        $jobProps = $jobEntry.PSObject.Properties
+        $hasSucceeded = ($null -ne $jobProps['succeeded'])
+        $succeededOk = if ($hasSucceeded) { [bool]$jobEntry.succeeded } else { $true }
+        $hasExitCode = ($null -ne $jobProps['exit_code'] -and $null -ne $jobEntry.exit_code)
+        $exitCodeVal = if ($hasExitCode) { [int]$jobEntry.exit_code } else { $null }
+        $exitCodeOk = if ($hasExitCode) { $exitCodeVal -eq 0 } else { $true }
+        $jobFailed = (-not $succeededOk) -or (-not $exitCodeOk)
+        if ($null -ne $jobProps['finished_at_utc'] -and -not [string]::IsNullOrWhiteSpace([string]$jobEntry.finished_at_utc)) {
+            $jobFinishedText = [string]$jobEntry.finished_at_utc
+            $jobFinishedUtc = Parse-UtcTimestamp -Text $jobFinishedText
+        }
+        if ($null -ne $exitCodeVal) { $jobExitDisplay = "$exitCodeVal" }
+        if ($hasSucceeded) { $jobSucceededDisplay = "$succeededOk".ToLowerInvariant() }
+    }
+
+    if (-not (Test-Path -LiteralPath $HeartbeatPath)) {
+        if ($jobFailed) {
+            return [pscustomobject]@{
+                JobName    = $jobName
+                State      = "failed"
+                Alert      = "$jobName latest run failed (succeeded=$jobSucceededDisplay, exit_code=$jobExitDisplay, finished_at=$jobFinishedText) and collector_heartbeat.json is missing."
+                StatusLine = "STATUS: $jobName state=failed collector_state=missing exit_code=$jobExitDisplay finished_at=$jobFinishedText threshold=${MaxAgeMinutes}m$ctx"
+            }
+        }
+        if ($RequireRunning) {
+            return [pscustomobject]@{
+                JobName    = $jobName
+                State      = "missing"
+                Alert      = "$jobName has no recorded heartbeat$ctx (threshold: ${MaxAgeMinutes}m)."
+                StatusLine = "STATUS: $jobName state=missing collector_state=missing threshold=${MaxAgeMinutes}m$ctx"
+            }
+        }
+        return [pscustomobject]@{
+            JobName    = $jobName
+            State      = "off_window_idle"
+            Alert      = $null
+            StatusLine = "STATUS: $jobName state=off_window_idle collector_state=missing threshold=${MaxAgeMinutes}m_in_game_window"
+        }
+    }
+
+    $hbMap = $null
+    try {
+        $hbRaw = [System.IO.File]::ReadAllText($HeartbeatPath, [Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($hbRaw)) { throw "file is empty" }
+        $hbMap = ConvertFrom-JsonToOrderedMap -JsonText $hbRaw
+    } catch {
+        return [pscustomobject]@{
+            JobName    = $jobName
+            State      = "unreadable"
+            Alert      = "$jobName heartbeat file '$HeartbeatPath' is unreadable ($($_.Exception.Message))."
+            StatusLine = "STATUS: $jobName state=unreadable collector_state=unreadable threshold=${MaxAgeMinutes}m$ctx"
+        }
+    }
+
+    $hbState = if ($hbMap.Contains("state") -and -not [string]::IsNullOrWhiteSpace([string]$hbMap["state"])) {
+        ([string]$hbMap["state"]).Trim()
+    } else {
+        "unknown"
+    }
+    $updatedText = if ($hbMap.Contains("updated_at_utc") -and -not [string]::IsNullOrWhiteSpace([string]$hbMap["updated_at_utc"])) {
+        [string]$hbMap["updated_at_utc"]
+    } else {
+        "none"
+    }
+    $updatedUtc = if ($updatedText -ne "none") { Parse-UtcTimestamp -Text $updatedText } else { $null }
+    $ageSeconds = if ($null -ne $updatedUtc) { ($NowUtc - $updatedUtc).TotalSeconds } else { $null }
+    $ageText = if ($null -ne $ageSeconds) { "{0:F0}s" -f $ageSeconds } else { "unknown" }
+    $lastError = if ($hbMap.Contains("last_error") -and -not [string]::IsNullOrWhiteSpace([string]$hbMap["last_error"])) {
+        [string]$hbMap["last_error"]
+    } else {
+        "none"
+    }
+
+    $newerJobFailure = $jobFailed -and ($null -eq $updatedUtc -or ($null -ne $jobFinishedUtc -and $jobFinishedUtc -gt $updatedUtc))
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($hbState -eq "error") {
+        $reasons.Add("collector heartbeat state=error (last_error=$lastError, updated_at=$updatedText)")
+    }
+    if ($newerJobFailure) {
+        $reasons.Add("latest scheduled run failed after last heartbeat (succeeded=$jobSucceededDisplay, exit_code=$jobExitDisplay, finished_at=$jobFinishedText, heartbeat_updated_at=$updatedText)")
+    }
+    if ($RequireRunning) {
+        if ($hbState -ne "running" -and $hbState -ne "error") {
+            $reasons.Add("collector heartbeat state=$hbState$ctx (expected running)")
+        }
+        if ($null -eq $updatedUtc) {
+            $reasons.Add("collector heartbeat has no valid updated_at_utc$ctx")
+        } elseif ($ageSeconds -gt ($MaxAgeMinutes * 60)) {
+            $reasons.Add(("last heartbeat updated {0} ago at {1}{2} (exceeds {3}m threshold)" -f $ageText, $updatedText, $ctx, $MaxAgeMinutes))
+        }
+    }
+
+    if ($reasons.Count -gt 0) {
+        $outState = if ($hbState -eq "error" -or $newerJobFailure) {
+            "failed"
+        } elseif ($hbState -ne "running") {
+            "stopped"
+        } else {
+            "stale"
+        }
+        return [pscustomobject]@{
+            JobName    = $jobName
+            State      = $outState
+            Alert      = "$jobName $($reasons -join '; ')."
+            StatusLine = "STATUS: $jobName state=$outState collector_state=$hbState updated_at=$updatedText age=$ageText threshold=${MaxAgeMinutes}m$ctx"
+        }
+    }
+
+    $outState = if ($RequireRunning) {
+        "healthy"
+    } elseif ($hbState -eq "running") {
+        "off_window_ok"
+    } else {
+        "off_window_idle"
+    }
+    return [pscustomobject]@{
+        JobName    = $jobName
+        State      = $outState
+        Alert      = $null
+        StatusLine = "STATUS: $jobName state=$outState collector_state=$hbState updated_at=$updatedText age=$ageText threshold=${MaxAgeMinutes}m$ctx"
+    }
+}
+
 $ResolvedRepoRoot = Resolve-RepoRoot -RepoRoot $RepoRoot -ScriptRoot $PSScriptRoot
 $ResolvedLakeRoot = Resolve-LakeRoot -LakeRoot $LakeRoot -ResolvedRepoRoot $ResolvedRepoRoot
 $NowUtc = if (-not [string]::IsNullOrWhiteSpace($AsOfUtc)) {
@@ -165,7 +307,9 @@ $InGameWindow = if ($ActiveGameWindow) { $true } elseif ($InactiveGameWindow) { 
     Test-ActiveNflGameWindow -ResolvedRepoRoot $ResolvedRepoRoot -ResolvedLakeRoot $ResolvedLakeRoot -NowUtc $NowUtc
 }
 
-$StatusFilePath = Join-Path (Join-Path $ResolvedLakeRoot "_logs") "job_status.json"
+$LogsDir = Join-Path $ResolvedLakeRoot "_logs"
+$StatusFilePath = Join-Path $LogsDir "job_status.json"
+$CollectorHeartbeatPath = Join-Path $LogsDir "collector_heartbeat.json"
 $alerts = New-Object System.Collections.Generic.List[string]
 $statusMap = [ordered]@{}
 
@@ -182,7 +326,7 @@ if (-not (Test-Path -LiteralPath $StatusFilePath)) {
 }
 
 $monitoredJobs = @(
-    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_BronzeCapture" -MaxAge $CaptureMaxAgeMinutes -Unit "m" -RequirePresenceAndFreshness $InGameWindow -Context "during active NFL game window"),
+    (Get-StreamCollectorStatus -HeartbeatPath $CollectorHeartbeatPath -StatusMap $statusMap -NowUtc $NowUtc -MaxAgeMinutes $CollectorHeartbeatMaxAgeMinutes -RequireRunning $InGameWindow -Context "during active NFL game window"),
     (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_BronzeCompact" -MaxAge $CompactMaxAgeMinutes -Unit "m"),
     (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_DailyBackfillAndSync" -MaxAge $DailySyncMaxAgeHours -Unit "h")
 )

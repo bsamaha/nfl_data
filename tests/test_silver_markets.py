@@ -1666,3 +1666,410 @@ def test_partitioned_utc_date_hardlink_reuse_and_legacy_single_file_migration(tm
     assert migrated.table_rows["market_quote"] == leg_tables["market_quote"].rows
     assert migrated.table_rows["market_orderbook"] == leg_tables["market_orderbook"].rows
     assert markets.verify_silver_markets_tables(legacy_lake, deep=True) == (4, [])
+
+
+def test_polymarket_events_enriches_token_index_per_outcome(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake)
+    resolver = entities.EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+    ts = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)
+
+    payload = [
+        {
+            "id": "poly_ev_enriched",
+            "slug": "nfl-buf-ne-2026-12-06",
+            "title": "Bills vs Patriots",
+            "startTime": "2026-12-06T18:00:00Z",
+            "markets": [
+                {
+                    "conditionId": "c_spread",
+                    "question": "Spread: Bills (-8.5)",
+                    "sportsMarketType": "spreads",
+                    "outcomes": '["Bills", "Patriots"]',
+                    "outcomePrices": '["0.52", "0.48"]',
+                    "clobTokenIds": '["tok_sp_0", "tok_sp_1"]',
+                    "bestBid": 0.51,
+                    "bestAsk": 0.53,
+                    "volumeNum": 5000.0,
+                    "line": -8.5,
+                    "closed": False,
+                },
+                {
+                    "conditionId": "c_total",
+                    "question": "Total: O/U 44.5",
+                    "sportsMarketType": "totals",
+                    "outcomes": '["Over", "Under"]',
+                    "outcomePrices": '["0.50", "0.50"]',
+                    "clobTokenIds": '["tok_tot_0", "tok_tot_1"]',
+                    "bestBid": 0.49,
+                    "bestAsk": 0.51,
+                    "volumeNum": 3000.0,
+                    "line": 44.5,
+                    "closed": False,
+                },
+                {
+                    "conditionId": "c_ml",
+                    "question": "Bills vs Patriots",
+                    "sportsMarketType": "moneyline",
+                    "outcomes": '["Bills", "Patriots"]',
+                    "outcomePrices": '["0.75", "0.25"]',
+                    "clobTokenIds": '["tok_ml_0", "tok_ml_1"]',
+                    "bestBid": 0.74,
+                    "bestAsk": 0.76,
+                    "volumeNum": 8000.0,
+                    "closed": False,
+                },
+                {
+                    "conditionId": "c_prop",
+                    "question": "Josh Allen: Passing Yards O/U 245.5",
+                    "sportsMarketType": "passing_yards",
+                    "outcomes": '["Over", "Under"]',
+                    "outcomePrices": '["0.53", "0.47"]',
+                    "clobTokenIds": '["tok_pr_0", "tok_pr_1"]',
+                    "bestBid": 0.52,
+                    "bestAsk": 0.54,
+                    "volumeNum": 1500.0,
+                    "closed": False,
+                },
+            ],
+        }
+    ]
+    _, _, _, token_index = parsers.parse_polymarket_events(payload, captured_at_utc=ts, resolver=resolver)
+
+    assert token_index["tok_sp_0"]["outcome_index"] == 0
+    assert token_index["tok_sp_0"]["token_side"] == "yes"
+    assert token_index["tok_sp_0"]["selection_key"] == "0:away"
+    assert token_index["tok_sp_0"]["selection_side"] == "away"
+    assert token_index["tok_sp_0"]["team"] == "BUF"
+    assert token_index["tok_sp_0"]["line_value"] == -8.5
+    assert token_index["tok_sp_0"]["market_type"] == "spread"
+
+    assert token_index["tok_sp_1"]["outcome_index"] == 1
+    assert token_index["tok_sp_1"]["token_side"] == "no"
+    assert token_index["tok_sp_1"]["selection_key"] == "1:home"
+    assert token_index["tok_sp_1"]["selection_side"] == "home"
+    assert token_index["tok_sp_1"]["team"] == "NE"
+    assert token_index["tok_sp_1"]["line_value"] == 8.5
+
+    assert token_index["tok_tot_0"]["selection_key"] == "0:over"
+    assert token_index["tok_tot_0"]["line_value"] == 44.5
+    assert token_index["tok_tot_1"]["selection_key"] == "1:under"
+    assert token_index["tok_tot_1"]["line_value"] == 44.5
+    assert token_index["tok_tot_1"]["market_type"] == "total"
+
+    assert token_index["tok_ml_0"]["selection_key"] == "0:away"
+    assert token_index["tok_ml_0"]["team"] == "BUF"
+    assert token_index["tok_ml_0"]["line_value"] is None
+    assert token_index["tok_ml_1"]["selection_key"] == "1:home"
+    assert token_index["tok_ml_1"]["team"] == "NE"
+    assert token_index["tok_ml_1"]["market_type"] == "moneyline"
+
+    assert token_index["tok_pr_0"]["gsis_id"] == "00-0034857"
+    assert token_index["tok_pr_0"]["player_name"] == "Josh Allen"
+    assert token_index["tok_pr_0"]["prop_stat"] == "passing_yards"
+    assert token_index["tok_pr_0"]["game_period"] == "game"
+    assert token_index["tok_pr_0"]["is_alternate"] is False
+    assert token_index["tok_pr_0"]["entity_match_state"] == "matched_team_week"
+    assert token_index["tok_pr_1"]["selection_key"] == "1:under"
+    assert token_index["tok_pr_1"]["line_value"] == 245.5
+
+
+def test_parse_polymarket_ws_batch_handles_events_and_guards(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake)
+    resolver = entities.EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+    ev_ts = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)
+    poly_ev = polymarket_event(
+        "0xsp1",
+        "Spread: Bills (-8.5)",
+        "spreads",
+        '["0.52", "0.48"]',
+        '["tok_yes", "tok_no"]',
+        0.51,
+        0.53,
+        5000.0,
+        line=-8.5,
+    )
+    _, _, _, token_index = parsers.parse_polymarket_events(poly_ev, captured_at_utc=ev_ts, resolver=resolver)
+
+    fallback_ts = datetime(2026, 12, 6, 17, 50, tzinfo=UTC)
+    pre_ms = str(int(datetime(2026, 12, 6, 17, 59, 0, tzinfo=UTC).timestamp() * 1000))
+    kickoff_s = int(BUF_NE_KICKOFF.timestamp())
+    post_iso = datetime(2026, 12, 6, 18, 5, 0, tzinfo=UTC).isoformat()
+
+    envelope = {
+        "schema_version": 1,
+        "source": "polymarket",
+        "flushed_at_utc": fallback_ts.isoformat(),
+        "events": [
+            {"event_type": "new_market", "market": "0xnew", "timestamp": pre_ms},
+            {"event_type": "book", "asset_id": "unknown_tok", "bids": [{"price": "0.5", "size": "10"}], "asks": []},
+            {
+                "event_type": "book",
+                "asset_id": "tok_yes",
+                "market": "0xsp1",
+                "bids": [{"price": "0.51", "size": "50"}, {"price": "0.49", "size": "100"}],
+                "asks": [{"price": "0.53", "size": "40"}],
+                "timestamp": pre_ms,
+            },
+            {
+                "event_type": "book",
+                "asset_id": "tok_no",
+                "market": "0xsp1",
+                "bids": [],
+                "asks": [],
+            },
+            {
+                "event_type": "price_change",
+                "market": "0xsp1",
+                "timestamp": kickoff_s,
+                "price_changes": [
+                    {"asset_id": "tok_yes", "price": "0.54", "best_bid": "0.52", "best_ask": "0.56"},
+                    {"asset_id": "tok_no", "price": "0.0", "best_bid": "0.0", "best_ask": "0.0"},
+                    {"asset_id": "unknown_tok", "price": "0.5"},
+                ],
+            },
+            {
+                "event_type": "price_change",
+                "asset_id": "tok_no",
+                "price": "0.45",
+                "received_at_utc": post_iso,
+            },
+            {
+                "event_type": "best_bid_ask",
+                "asset_id": "tok_yes",
+                "best_bid": "0.60",
+                "best_ask": "0.55",
+                "timestamp": pre_ms,
+            },
+            {
+                "event_type": "last_trade_price",
+                "asset_id": "tok_yes",
+                "price": "0.58",
+                "received_at_utc": post_iso,
+            },
+            {
+                "event_type": "last_trade_price",
+                "asset_id": "tok_yes",
+                "price": "1.25",
+            },
+            {
+                "event_type": "market_resolved",
+                "market": "0xsp1",
+                "assets_ids": ["tok_yes", "tok_no"],
+                "outcomes": ["Bills", "Patriots"],
+                "winning_asset_id": "tok_yes",
+                "timestamp": str(int(datetime(2026, 12, 6, 21, 30, tzinfo=UTC).timestamp() * 1000)),
+            },
+        ],
+    }
+
+    quotes, orderbooks, settlements = markets.parse_polymarket_ws_batch(
+        envelope, fallback_captured_at_utc=fallback_ts, token_index=token_index
+    )
+    assert len(orderbooks) == 2
+    assert orderbooks[0]["token_side"] == "yes"
+    assert orderbooks[0]["is_pre_kickoff"] is True
+    assert abs(orderbooks[0]["midpoint_probability"] - 0.52) < 1e-9
+    assert orderbooks[0]["bid_level_count"] == 2 and orderbooks[0]["ask_level_count"] == 1
+    assert orderbooks[1]["token_side"] == "no"
+    assert orderbooks[1]["captured_at_utc"] == fallback_ts
+    assert orderbooks[1]["midpoint_probability"] is None
+
+    assert len(quotes) == 5
+    book_q, pc_yes_q, pc_zero_q, pc_flat_q, trade_q = quotes
+
+    assert book_q["selection_key"] == "0:away"
+    assert book_q["team"] == "BUF" and book_q["line_value"] == -8.5
+    assert abs(book_q["implied_probability"] - 0.52) < 1e-9
+    assert abs(book_q["decimal_odds"] - (1.0 / 0.52)) < 1e-9
+    assert book_q["is_pre_kickoff"] is True
+
+    assert pc_yes_q["captured_at_utc"] == BUF_NE_KICKOFF
+    assert pc_yes_q["is_pre_kickoff"] is False
+    assert abs(pc_yes_q["implied_probability"] - 0.54) < 1e-9
+
+    assert pc_zero_q["selection_key"] == "1:home"
+    assert pc_zero_q["line_value"] == 8.5
+    assert pc_zero_q["implied_probability"] == 0.0
+    assert pc_zero_q["decimal_odds"] is None
+
+    assert pc_flat_q["captured_at_utc"] == datetime(2026, 12, 6, 18, 5, 0, tzinfo=UTC)
+    assert pc_flat_q["is_pre_kickoff"] is False
+    assert pc_flat_q["implied_probability"] == 0.45
+
+    assert trade_q["implied_probability"] == 0.58
+    assert trade_q["bid_price"] is None and trade_q["ask_price"] is None
+    assert trade_q["is_pre_kickoff"] is False
+
+    assert len(settlements) == 2
+    by_sel = {s["selection_key"]: s for s in settlements}
+    assert by_sel["0:away"]["settlement_value"] == 1.0
+    assert by_sel["1:home"]["settlement_value"] == 0.0
+    assert by_sel["0:away"]["line_value"] == -8.5
+    assert by_sel["1:home"]["line_value"] == 8.5
+
+    single_quotes, _, single_settles = parsers.parse_polymarket_ws_batch(
+        {
+            "event_type": "best_bid_ask",
+            "asset_id": "tok_yes",
+            "best_bid": "0.49",
+            "best_ask": "0.51",
+        },
+        fallback_captured_at_utc=fallback_ts,
+        token_index=token_index,
+    )
+    assert len(single_quotes) == 1 and single_settles == []
+    assert abs(single_quotes[0]["implied_probability"] - 0.5) < 1e-9
+
+    raw_list_quotes, _, raw_settles = parsers.parse_polymarket_ws_batch(
+        [
+            {
+                "event_type": "market_resolved",
+                "assets_ids": ["tok_yes", "tok_no"],
+                "outcomes": ["Bills", "Patriots"],
+                "winning_outcome": "Patriots",
+            }
+        ],
+        fallback_captured_at_utc=fallback_ts,
+        token_index=token_index,
+    )
+    assert raw_list_quotes == []
+    assert {s["selection_key"]: s["settlement_value"] for s in raw_settles} == {"0:away": 0.0, "1:home": 1.0}
+
+
+def test_build_silver_markets_with_polymarket_ws_market_deferred_and_scd2(tmp_path: Path) -> None:
+    inc_lake = store.LakeStore(tmp_path / "inc")
+    full_lake = store.LakeStore(tmp_path / "full")
+    seed_silver_nfl(inc_lake, include_kc_la=False)
+    seed_silver_nfl(full_lake, include_kc_la=False)
+
+    t_ws_early = datetime(2026, 12, 6, 17, 10, tzinfo=UTC)
+    t_gamma = datetime(2026, 12, 6, 17, 15, tzinfo=UTC)
+    t_ws_day2 = datetime(2026, 12, 7, 1, 10, tzinfo=UTC)
+
+    poly_ev = polymarket_event(
+        "0xsp1",
+        "Spread: Bills (-8.5)",
+        "spreads",
+        '["0.52", "0.48"]',
+        '["tok_yes", "tok_no"]',
+        0.51,
+        0.53,
+        5000.0,
+        line=-8.5,
+    )
+    ws_batch_early = {
+        "schema_version": 1,
+        "source": "polymarket",
+        "flushed_at_utc": t_ws_early.isoformat(),
+        "events": [
+            {
+                "event_type": "book",
+                "asset_id": "tok_yes",
+                "market": "0xsp1",
+                "bids": [{"price": "0.50", "size": "100"}],
+                "asks": [{"price": "0.52", "size": "80"}],
+                "timestamp": int(datetime(2026, 12, 6, 17, 5, tzinfo=UTC).timestamp() * 1000),
+            },
+            {
+                "event_type": "best_bid_ask",
+                "asset_id": "tok_yes",
+                "best_bid": "0.50",
+                "best_ask": "0.52",
+                "timestamp": int(datetime(2026, 12, 6, 17, 8, tzinfo=UTC).timestamp() * 1000),
+            },
+            {
+                "event_type": "price_change",
+                "market": "0xsp1",
+                "timestamp": int(datetime(2026, 12, 6, 17, 12, tzinfo=UTC).timestamp() * 1000),
+                "price_changes": [
+                    {"asset_id": "tok_yes", "price": "0.53", "best_bid": "0.52", "best_ask": "0.54"},
+                ],
+            },
+        ],
+    }
+    ws_batch_day2 = {
+        "schema_version": 1,
+        "source": "polymarket",
+        "flushed_at_utc": t_ws_day2.isoformat(),
+        "events": [
+            {
+                "event_type": "last_trade_price",
+                "asset_id": "tok_yes",
+                "price": "0.99",
+                "timestamp": int(datetime(2026, 12, 7, 1, 5, tzinfo=UTC).timestamp() * 1000),
+            },
+            {
+                "event_type": "market_resolved",
+                "market": "0xsp1",
+                "assets_ids": ["tok_yes", "tok_no"],
+                "outcomes": ["Bills", "Patriots"],
+                "winning_asset_id": "tok_yes",
+                "timestamp": int(datetime(2026, 12, 7, 1, 10, tzinfo=UTC).timestamp() * 1000),
+            },
+        ],
+    }
+
+    for lk in (inc_lake, full_lake):
+        sp = StreamSpool(lk)
+        spool_observation(sp, "c_ws_early", "polymarket", "ws_market", ws_batch_early, t_ws_early, job="stream")
+        spool_observation(sp, "c_gamma", "polymarket", "events", poly_ev, t_gamma)
+        compact_market_spool(lk, include_open_hour=True, now_utc=t_gamma + timedelta(minutes=20))
+
+    assert markets.build_silver_markets_tables(inc_lake).published
+    assert (inc_lake.silver_markets_dir / "market_quote" / "quote_2026-12-06.parquet").is_file()
+    assert (inc_lake.silver_markets_dir / "market_orderbook" / "orderbook_2026-12-06.parquet").is_file()
+
+    q_day1 = (
+        read_silver_market_table(inc_lake, "market_quote")
+        .filter(pl.col("selection_key") == "0:away")
+        .sort("captured_at_utc")
+        .to_dicts()
+    )
+    assert len(q_day1) == 3
+    assert q_day1[0]["captured_at_utc"] == datetime(2026, 12, 6, 17, 5, tzinfo=UTC)
+    assert q_day1[0]["last_seen_at_utc"] == datetime(2026, 12, 6, 17, 8, tzinfo=UTC)
+    assert q_day1[0]["observation_count"] == 2
+    assert q_day1[1]["captured_at_utc"] == datetime(2026, 12, 6, 17, 12, tzinfo=UTC)
+    assert q_day1[2]["captured_at_utc"] == t_gamma
+
+    for lk in (inc_lake, full_lake):
+        sp = StreamSpool(lk)
+        spool_observation(sp, "c_ws_day2", "polymarket", "ws_market", ws_batch_day2, t_ws_day2, job="stream")
+        compact_market_spool(lk, include_open_hour=True, now_utc=t_ws_day2 + timedelta(minutes=20))
+
+    assert markets.build_silver_markets_tables(inc_lake).published
+    assert markets.build_silver_markets_tables(full_lake).published
+
+    for tbl in markets.SILVER_MARKET_TABLE_NAMES:
+        assert read_silver_market_table(inc_lake, tbl).equals(read_silver_market_table(full_lake, tbl)), tbl
+
+    settles = read_silver_market_table(inc_lake, "market_settlement").sort("selection_key").to_dicts()
+    assert [(s["selection_key"], s["settlement_value"]) for s in settles] == [("0:away", 1.0), ("1:home", 0.0)]
+
+    expected_files = sum(len(silver_market_table_files(inc_lake, n)) for n in markets.SILVER_MARKET_TABLE_NAMES)
+    assert markets.verify_silver_markets_tables(inc_lake, deep=True) == (expected_files, [])
+    assert all("bronze/streams" not in p.as_posix() for p in store.SILVER_MARKETS_CODE_PATHS())
+
+
+def test_parse_kalshi_orderbook_scales_one_cent_legacy_levels_unconditionally(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake, include_kc_la=False)
+    resolver = entities.EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+    ts = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)
+
+    ob = parsers.parse_kalshi_orderbook(
+        {"orderbook": {"yes": [[1, 100]], "no": [[95, 50]]}},
+        ticker="KXNFLGAME-26DEC06BUFNE-BUF",
+        captured_at_utc=ts,
+        resolver=resolver,
+    )
+    assert ob is not None
+    assert abs(ob["bid_price"] - 0.01) < 1e-9
+    assert abs(ob["ask_price"] - 0.05) < 1e-9
+    assert abs(ob["midpoint_probability"] - 0.03) < 1e-9
+    assert abs(ob["bid_ask_spread"] - 0.04) < 1e-9
+    assert abs(ob["top3_bid_depth_usd"] - 1.0) < 1e-9
+    assert abs(ob["top3_ask_depth_usd"] - 2.5) < 1e-9
+    assert abs(ob["total_book_depth_usd"] - 3.5) < 1e-9

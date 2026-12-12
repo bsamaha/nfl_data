@@ -14,6 +14,7 @@ import pytest
 import yaml
 from conftest import FakeClock, FakeHttpResponse, json_response, make_http_error
 
+from nfl_lake.bronze.streams.cadence import VolatilityBurstTracker
 from nfl_lake.bronze.streams.config import load_streams_catalog, load_watchlist_catalog
 from nfl_lake.bronze.streams.runner import (
     BackfillRunSummary,
@@ -31,9 +32,12 @@ from nfl_lake.bronze.streams.sources.base import (
     capture_endpoint_json,
     save_cached_json_cursor,
 )
-from nfl_lake.bronze.streams.sources.kalshi import KalshiSource
+from nfl_lake.bronze.streams.sources.bovada import BovadaSource
+from nfl_lake.bronze.streams.sources.kalshi import KalshiSource, classify_kalshi_market_tier
 from nfl_lake.bronze.streams.sources.polymarket import (
+    PolymarketSource,
     compute_books_batch_request_key,
+    load_polymarket_ws_token_ids,
     parse_clob_token_ids,
 )
 from nfl_lake.bronze.streams.spool import StreamSpool
@@ -1640,3 +1644,472 @@ def test_kalshi_multipage_settled_backfill_preserves_cursor_on_page2_error_and_a
         assert pm_catalog_after is not None and pm_catalog_after.last_cursor == pm_catalog_before.last_cursor
         snap_state = pm_spool.get_endpoint_state("polymarket", "events", "snapshot_cache")
         assert snap_state is not None and snap_state.last_cursor is None
+
+
+def test_bovada_and_kalshi_volatility_extraction_and_clv_completeness_detail(lake: LakeStore) -> None:
+    router = InMemoryMarketRouter()
+    clock = FakeClock(datetime(2026, 12, 6, 16, 30, 0, tzinfo=UTC))
+    streams = load_streams_catalog(catalog_with_every_source_on(lake))
+    watchlist = load_watchlist_catalog()
+    tracker = VolatilityBurstTracker(streams.defaults.cadence, clock=clock.monotonic)
+
+    router.bovada_payload = [
+        {
+            "events": [
+                {
+                    "id": "evt_kc_lac",
+                    "displayGroups": [
+                        {
+                            "id": "dg_main",
+                            "markets": [
+                                {
+                                    "id": "mkt_spread",
+                                    "outcomes": [
+                                        {
+                                            "id": "out_kc",
+                                            "status": "O",
+                                            "price": {"american": "-110", "handicap": "-3.5"},
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    ]
+
+    with StreamSpool(lake) as spool:
+        transport = HttpTransport(
+            streams,
+            state_store=spool,
+            open_url=router.open_url,
+            clock=clock.monotonic,
+            utc_clock=clock.utc_now,
+            sleep_fn=clock.sleep,
+        )
+        ctx_t90 = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_bovada_clv_90",
+            completeness_detail="clv_anchor:T-90m",
+            volatility_tracker=tracker,
+        )
+        first_res = BovadaSource().run_jobs(ctx_t90, ["snapshot"])
+        assert first_res.cycle_status == "ok"
+        assert not tracker.is_burst_active("bovada", now_monotonic=clock.monotonic())
+
+        batch = spool.load_uncompacted_batch("2026-12-06T16", include_open_hour=True)
+        assert [obs.completeness_detail for obs in batch.observations] == ["clv_anchor:T-90m"]
+        assert [cyc.detail for cyc in batch.cycles] == ["clv_anchor:T-90m"]
+
+        clock.advance(60.0)
+        router.bovada_payload[0]["events"][0]["displayGroups"][0]["markets"][0]["outcomes"][0]["price"]["handicap"] = (
+            "-4.0"
+        )
+        ctx_move = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_bovada_move",
+            volatility_tracker=tracker,
+        )
+        BovadaSource().run_jobs(ctx_move, ["snapshot"])
+        assert tracker.is_burst_active("bovada", now_monotonic=clock.monotonic())
+
+        router.kalshi_series = [{"ticker": "KXNFLGAME", "category": "Sports"}]
+        router.kalshi_open_markets = {
+            "KXNFLGAME": [
+                {
+                    "ticker": "KXNFLGAME-26DEC06KCLAC-KC",
+                    "series_ticker": "KXNFLGAME",
+                    "yes_bid_dollars": "0.50",
+                    "yes_ask_dollars": "0.52",
+                    "close_time": "2026-12-06T18:00:00Z",
+                }
+            ]
+        }
+        kalshi_ctx_1 = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_kalshi_vol_1",
+            volatility_tracker=tracker,
+        )
+        KalshiSource().run_jobs(kalshi_ctx_1, ["snapshot"])
+        assert not tracker.is_burst_active("kalshi", now_monotonic=clock.monotonic())
+
+        clock.advance(60.0)
+        router.kalshi_open_markets["KXNFLGAME"][0]["yes_bid_dollars"] = "0.53"
+        router.kalshi_open_markets["KXNFLGAME"][0]["yes_ask_dollars"] = "0.55"
+        kalshi_ctx_2 = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_kalshi_vol_2",
+            volatility_tracker=tracker,
+        )
+        KalshiSource().run_jobs(kalshi_ctx_2, ["snapshot"])
+        assert tracker.is_burst_active("kalshi", now_monotonic=clock.monotonic())
+
+
+def test_kalshi_tier_scoping_skips_tier3_futures_on_tier1_polls(lake: LakeStore, tmp_path: Path) -> None:
+    now = datetime(2026, 12, 6, 16, 0, 0, tzinfo=UTC)
+    clock = FakeClock(now)
+    router = InMemoryMarketRouter()
+    router.kalshi_series = [
+        {"ticker": "KXNFLGAME", "category": "Sports"},
+        {"ticker": "KXNFLWPMOTY", "category": "Sports"},
+    ]
+    router.kalshi_open_markets = {
+        "KXNFLGAME": [
+            {
+                "ticker": "KXNFLGAME-26DEC06KCLAC-KC",
+                "series_ticker": "KXNFLGAME",
+                "volume_24h_fp": "1200.0",
+                "close_time": "2026-12-06T18:00:00Z",
+            },
+            {
+                "ticker": "KXNFLGAME-27JAN15FUTURE-KC",
+                "series_ticker": "KXNFLGAME",
+                "volume_24h_fp": "9500.0",
+                "close_time": "2027-01-15T18:00:00Z",
+            },
+        ],
+        "KXNFLWPMOTY": [
+            {
+                "ticker": "KXNFLWPMOTY-27-TKELCE87",
+                "series_ticker": "KXNFLWPMOTY",
+                "volume_24h_fp": "8000.0",
+                "close_time": "2027-02-15T18:00:00Z",
+            }
+        ],
+    }
+    watchlist_path = write_watchlist(tmp_path, "wl_kalshi_tiers.yml", kalshi={"snapshot_series_prefixes": []})
+    streams = load_streams_catalog(catalog_with_every_source_on(lake))
+    watchlist = load_watchlist_catalog(watchlist_path)
+
+    assert (
+        classify_kalshi_market_tier(
+            router.kalshi_open_markets["KXNFLGAME"][0],
+            now_utc=now,
+            config=streams.defaults.cadence,
+        )
+        == "tier1"
+    )
+    assert (
+        classify_kalshi_market_tier(
+            router.kalshi_open_markets["KXNFLWPMOTY"][0],
+            now_utc=now,
+            config=streams.defaults.cadence,
+        )
+        == "tier3"
+    )
+
+    with StreamSpool(lake) as spool:
+        transport = HttpTransport(
+            streams,
+            state_store=spool,
+            open_url=router.open_url,
+            clock=clock.monotonic,
+            utc_clock=clock.utc_now,
+            sleep_fn=clock.sleep,
+        )
+        full_ctx = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_kalshi_full",
+        )
+        assert KalshiSource().run_jobs(full_ctx, ["snapshot"]).cycle_status == "ok"
+
+        clock.advance(60.0)
+        before_scoped = len(router.requests)
+        tier1_ctx = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_kalshi_tier1",
+            target_tiers=frozenset({"tier1"}),
+            daemon_mode=True,
+        )
+        scoped_res = KalshiSource().run_jobs(tier1_ctx, ["snapshot", "depth"])
+        assert scoped_res.cycle_status == "ok"
+
+    scoped_reqs = router.requests[before_scoped:]
+    market_series = [
+        r.query.get("series_ticker", [""])[0]
+        for r in scoped_reqs
+        if r.host == "api.elections.kalshi.com" and r.path.endswith("/markets")
+    ]
+    orderbook_tickers = [
+        r.path.split("/")[-2]
+        for r in scoped_reqs
+        if r.host == "api.elections.kalshi.com" and r.path.endswith("/orderbook")
+    ]
+    assert market_series == ["KXNFLGAME"]
+    assert orderbook_tickers == ["KXNFLGAME-26DEC06KCLAC-KC"]
+
+
+def test_polymarket_ws_token_ids_cursor_and_gamma_daemon_throttling(lake: LakeStore) -> None:
+    now = datetime(2026, 12, 6, 16, 0, 0, tzinfo=UTC)
+    clock = FakeClock(now)
+    router = InMemoryMarketRouter()
+    router.polymarket_open_events = [
+        {
+            "id": "pm_today",
+            "slug": "nfl-kc-lac-2026-12-06",
+            "startTime": "2026-12-06T18:00:00Z",
+            "active": True,
+            "closed": False,
+            "markets": [
+                {
+                    "conditionId": "c_today_liq",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "volumeNum": 10000.0,
+                    "bestBid": 0.55,
+                    "bestAsk": 0.56,
+                    "clobTokenIds": ["tok_today_yes", "tok_today_no"],
+                },
+                {
+                    "conditionId": "c_today_thin",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "volumeNum": 0.0,
+                    "bestBid": 0.0,
+                    "bestAsk": 1.0,
+                    "clobTokenIds": ["tok_thin_yes", "tok_thin_no"],
+                },
+            ],
+        },
+        {
+            "id": "pm_day5",
+            "slug": "nfl-buf-ne-2026-12-11",
+            "startTime": "2026-12-11T18:00:00Z",
+            "active": True,
+            "closed": False,
+            "markets": [
+                {
+                    "conditionId": "c_day5",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "volumeNum": 5000.0,
+                    "bestBid": 0.48,
+                    "bestAsk": 0.50,
+                    "clobTokenIds": ["tok_day5_yes", "tok_day5_no"],
+                }
+            ],
+        },
+        {
+            "id": "pm_future",
+            "slug": "pro-football-2026-27-mvp",
+            "endDate": "2027-02-15T00:00:00Z",
+            "active": True,
+            "closed": False,
+            "markets": [
+                {
+                    "conditionId": "c_future",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "volumeNum": 50000.0,
+                    "bestBid": 0.30,
+                    "bestAsk": 0.32,
+                    "clobTokenIds": ["tok_future_yes", "tok_future_no"],
+                }
+            ],
+        },
+    ]
+
+    streams = load_streams_catalog(catalog_with_every_source_on(lake))
+    watchlist = load_watchlist_catalog()
+    with StreamSpool(lake) as spool:
+        assert load_polymarket_ws_token_ids(spool) == ()
+        transport = HttpTransport(
+            streams,
+            state_store=spool,
+            open_url=router.open_url,
+            clock=clock.monotonic,
+            utc_clock=clock.utc_now,
+            sleep_fn=clock.sleep,
+        )
+
+        init_ctx = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_poly_init",
+            target_tiers=frozenset({"tier1"}),
+            daemon_mode=True,
+        )
+        assert PolymarketSource().run_jobs(init_ctx, ["snapshot", "depth"]).cycle_status == "ok"
+
+        cursor_state = spool.get_endpoint_state("polymarket", "events", "snapshot_cache")
+        assert cursor_state is not None and cursor_state.last_cursor is not None
+        cursor_obj = json.loads(cursor_state.last_cursor)
+        assert cursor_obj["ws_token_ids"] == [
+            "tok_day5_no",
+            "tok_day5_yes",
+            "tok_thin_no",
+            "tok_thin_yes",
+            "tok_today_no",
+            "tok_today_yes",
+        ]
+        assert load_polymarket_ws_token_ids(spool) == tuple(cursor_obj["ws_token_ids"])
+        assert load_polymarket_ws_token_ids(spool, lookahead_days=2, now_utc=now) == (
+            "tok_thin_no",
+            "tok_thin_yes",
+            "tok_today_no",
+            "tok_today_yes",
+        )
+
+        clock.advance(300.0)
+        before_throttled = len(router.requests)
+        throttled_ctx = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_poly_throttled",
+            target_tiers=frozenset({"tier1"}),
+            daemon_mode=True,
+        )
+        assert PolymarketSource().run_jobs(throttled_ctx, ["snapshot", "depth"]).cycle_status == "ok"
+        throttled_reqs = router.requests[before_throttled:]
+        assert [r for r in throttled_reqs if r.host == "gamma-api.polymarket.com" and r.path == "/events"] == []
+        assert len([r for r in throttled_reqs if r.host == "clob.polymarket.com" and r.path == "/books"]) == 1
+
+        clock.advance(1501.0)
+        before_refresh = len(router.requests)
+        refresh_ctx = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_poly_refresh",
+            target_tiers=frozenset({"tier1"}),
+            daemon_mode=True,
+        )
+        assert PolymarketSource().run_jobs(refresh_ctx, ["snapshot"]).cycle_status == "ok"
+        assert len([r for r in router.requests[before_refresh:] if r.path == "/events"]) == 1
+
+        clock.advance(3600.0)
+        before_tier2 = len(router.requests)
+        tier2_ctx = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_poly_tier2_throttled",
+            target_tiers=frozenset({"tier2"}),
+            daemon_mode=True,
+        )
+        assert PolymarketSource().run_jobs(tier2_ctx, ["snapshot"]).cycle_status == "ok"
+        assert [r for r in router.requests[before_tier2:] if r.path == "/events"] == []
+
+        clock.advance(3601.0)
+        before_tier2_refresh = len(router.requests)
+        tier2_refresh_ctx = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_poly_tier2_refresh",
+            target_tiers=frozenset({"tier2"}),
+            daemon_mode=True,
+        )
+        assert PolymarketSource().run_jobs(tier2_refresh_ctx, ["snapshot"]).cycle_status == "ok"
+        assert len([r for r in router.requests[before_tier2_refresh:] if r.path == "/events"]) == 1
+
+
+def test_kalshi_legacy_one_cent_bid_ask_scaling_volatility_regression(lake: LakeStore) -> None:
+    clock = FakeClock(datetime(2026, 12, 6, 16, 30, 0, tzinfo=UTC))
+    router = InMemoryMarketRouter()
+    router.kalshi_series = [{"ticker": "KXNFLGAME", "category": "Sports"}]
+    router.kalshi_open_markets = {
+        "KXNFLGAME": [
+            {
+                "ticker": "KXNFLGAME-26DEC06KCLAC-KC",
+                "series_ticker": "KXNFLGAME",
+                "yes_bid": 1,
+                "yes_ask": 3,
+                "close_time": "2026-12-06T18:00:00Z",
+            }
+        ]
+    }
+    streams = load_streams_catalog(catalog_with_every_source_on(lake))
+    watchlist = load_watchlist_catalog()
+    tracker = VolatilityBurstTracker(streams.defaults.cadence, clock=clock.monotonic)
+
+    with StreamSpool(lake) as spool:
+        transport = HttpTransport(
+            streams,
+            state_store=spool,
+            open_url=router.open_url,
+            clock=clock.monotonic,
+            utc_clock=clock.utc_now,
+            sleep_fn=clock.sleep,
+        )
+        ctx_1 = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_kalshi_1c_1",
+            volatility_tracker=tracker,
+        )
+        KalshiSource().run_jobs(ctx_1, ["snapshot"])
+        assert not tracker.is_burst_active("kalshi", now_monotonic=clock.monotonic())
+
+        clock.advance(60.0)
+        router.kalshi_open_markets["KXNFLGAME"][0]["yes_bid"] = 3
+        router.kalshi_open_markets["KXNFLGAME"][0]["yes_ask"] = 5
+        ctx_2 = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_kalshi_1c_2",
+            volatility_tracker=tracker,
+        )
+        KalshiSource().run_jobs(ctx_2, ["snapshot"])
+        assert tracker.is_burst_active("kalshi", now_monotonic=clock.monotonic())

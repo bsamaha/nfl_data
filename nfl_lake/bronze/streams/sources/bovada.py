@@ -15,7 +15,9 @@ from .base import (
     build_custom_url,
     capture_endpoint_json,
     is_cooldown_error,
+    parse_optional_float,
     record_cycle_and_watermark,
+    record_volatility_observations,
 )
 
 
@@ -62,6 +64,62 @@ def _assess_bovada_payload(payload: object) -> CompletenessAssessment:
     return CompletenessAssessment("complete", len(events), f"events={len(events)}")
 
 
+def _bovada_implied_probability(price: Mapping[str, object]) -> float | None:
+    decimal_odds = parse_optional_float(price.get("decimal"))
+    if decimal_odds is not None and decimal_odds >= 1.0:
+        return 1.0 / decimal_odds
+    raw_american = price.get("american")
+    if raw_american is None or isinstance(raw_american, bool):
+        return None
+    text = str(raw_american).strip().upper()
+    if text in {"EVEN", "EV"}:
+        american = 100.0
+    else:
+        american = parse_optional_float(text)
+    if american is None:
+        return None
+    if american >= 100.0:
+        return 100.0 / (100.0 + american)
+    if american <= -100.0:
+        return (-american) / ((-american) + 100.0)
+    return None
+
+
+def _extract_bovada_volatility_observations(
+    payload: object,
+) -> list[tuple[str, float | None, float | None]]:
+    groups = payload if isinstance(payload, list) else ([payload] if isinstance(payload, Mapping) else ())
+    observations: list[tuple[str, float | None, float | None]] = []
+    for group in groups:
+        if not isinstance(group, Mapping):
+            continue
+        raw_events = group.get("events", [group] if "displayGroups" in group else ())
+        if not isinstance(raw_events, list):
+            continue
+        for event in raw_events:
+            if not isinstance(event, Mapping) or not isinstance(display_groups := event.get("displayGroups"), list):
+                continue
+            event_id = str(event.get("id") or "").strip()
+            for dg in display_groups:
+                if not isinstance(dg, Mapping) or not isinstance(markets := dg.get("markets"), list):
+                    continue
+                for market in markets:
+                    if not isinstance(market, Mapping) or not isinstance(outcomes := market.get("outcomes"), list):
+                        continue
+                    market_id = str(market.get("id") or "").strip()
+                    for outcome in outcomes:
+                        if not isinstance(outcome, Mapping) or str(outcome.get("status") or "O").upper() != "O":
+                            continue
+                        if not isinstance(price := outcome.get("price"), Mapping):
+                            continue
+                        line_value = parse_optional_float(price.get("handicap"))
+                        implied_probability = _bovada_implied_probability(price)
+                        if line_value is not None or implied_probability is not None:
+                            out_id = str(outcome.get("id") or outcome.get("description") or "").strip()
+                            observations.append((f"{event_id}:{market_id}:{out_id}", line_value, implied_probability))
+    return observations
+
+
 class BovadaSource:
     """Prematch NFL coupon source plugin for Bovada."""
 
@@ -97,6 +155,12 @@ class BovadaSource:
             assess_payload=_assess_bovada_payload,
             is_empty_valid=True,
         )
+        if endpoint_result.succeeded and not endpoint_result.not_modified and context.volatility_tracker is not None:
+            record_volatility_observations(
+                context,
+                self.source_name,
+                _extract_bovada_volatility_observations(endpoint_result.payload),
+            )
 
         finished_at_utc = context.now_utc()
         not_modified_count = 1 if endpoint_result.not_modified else 0

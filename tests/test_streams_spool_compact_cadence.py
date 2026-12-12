@@ -19,13 +19,23 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from nfl_lake.bronze.streams.cadence import (
+    ClvAnchorTracker,
+    GameKickoffWindow,
+    VolatilityBurstTracker,
+    classify_market_tier,
     compute_snapshot_interval_seconds,
     evaluate_due_jobs,
     find_nearest_upcoming_kickoff,
     is_backfill_due,
+    load_upcoming_kickoffs,
 )
 from nfl_lake.bronze.streams.compact import compact_market_spool
-from nfl_lake.bronze.streams.config import CadenceConfig, load_streams_catalog, load_watchlist_catalog
+from nfl_lake.bronze.streams.config import (
+    CadenceConfig,
+    TieredCadenceConfig,
+    load_streams_catalog,
+    load_watchlist_catalog,
+)
 from nfl_lake.bronze.streams.sources.base import StreamRunContext, record_cycle_and_watermark
 from nfl_lake.bronze.streams.spool import DriftWriteRecord, StreamSpool
 from nfl_lake.bronze.streams.transport import DlqWriteRecord, HttpTransport
@@ -996,3 +1006,118 @@ def test_multithreaded_pooled_spool_writes_and_close(lake: LakeStore) -> None:
     assert summary.uncompacted_observations == worker_count * writes_per_worker
     assert summary.total_known_blobs == worker_count * writes_per_worker
     assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+
+
+def test_load_upcoming_kickoffs_and_three_tier_classification(lake: LakeStore) -> None:
+    now = datetime(2026, 12, 6, 16, 0, 0, tzinfo=UTC)
+    assert load_upcoming_kickoffs(lake, lookahead_days=7, now_utc=now) == ()
+
+    schedules_path = lake.clean_file_path("schedules", "games.parquet")
+    schedules_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "game_id": ["2026_14_BUF_NE", "2026_14_KC_LAC", "2026_16_PHI_DAL"],
+            "season": [2026, 2026, 2026],
+            "week": [14, 14, 16],
+            "home_score": [24, None, None],
+            "gameday": ["2026-12-03", "2026-12-06", "2026-12-20"],
+            "gametime": ["20:15", "13:00", "13:00"],
+        }
+    ).write_parquet(schedules_path)
+
+    sched_windows = load_upcoming_kickoffs(lake, lookahead_days=7, now_utc=now)
+    assert len(sched_windows) == 1
+    assert sched_windows[0].game_id == "2026_14_KC_LAC"
+    assert sched_windows[0].season == 2026
+    assert sched_windows[0].week == 14
+    assert sched_windows[0].kickoff_utc == datetime(2026, 12, 6, 18, 0, 0, tzinfo=UTC)
+
+    lake.silver_nfl_dir.mkdir(parents=True, exist_ok=True)
+    ko_live = now - timedelta(hours=2)
+    ko_tier1 = now + timedelta(hours=3)
+    ko_tier2 = now + timedelta(days=4)
+    ko_far = now + timedelta(days=10)
+    pl.DataFrame(
+        {
+            "game_id": ["g_done", "g_live", "g_t1", "g_t2", "g_far"],
+            "season": [2026, 2026, 2026, 2026, 2026],
+            "week": [14, 14, 14, 15, 16],
+            "home_score": pl.Series([21, None, None, None, None], dtype=pl.Int64),
+            "kickoff_utc": pl.Series(
+                [now - timedelta(days=1), ko_live, ko_tier1, ko_tier2, ko_far],
+                dtype=pl.Datetime("us", "UTC"),
+            ),
+        }
+    ).write_parquet(lake.silver_nfl_dir / "game.parquet")
+
+    silver_windows = load_upcoming_kickoffs(lake, lookahead_days=7, now_utc=now)
+    assert [w.game_id for w in silver_windows] == ["g_live", "g_t1", "g_t2"]
+
+    config = TieredCadenceConfig()
+    assert classify_market_tier(None, now_utc=now, config=config) == "tier3"
+    assert classify_market_tier(ko_live, now_utc=now, config=config) == "tier1"
+    assert classify_market_tier(ko_tier1, now_utc=now, config=config) == "tier1"
+    assert classify_market_tier(now + timedelta(hours=4), now_utc=now, config=config) == "tier1"
+    assert classify_market_tier(ko_tier2, now_utc=now, config=config) == "tier2"
+    assert classify_market_tier(now + timedelta(days=7), now_utc=now, config=config) == "tier2"
+    assert classify_market_tier(ko_far, now_utc=now, config=config) == "tier3"
+    assert classify_market_tier(now - timedelta(hours=5), now_utc=now, config=config) == "tier3"
+
+
+def test_clv_anchor_tracker_single_fire_grace_window_and_stale_skip() -> None:
+    kickoff_dt = datetime(2026, 12, 6, 18, 0, 0, tzinfo=UTC)
+    kickoffs = (GameKickoffWindow(game_id="2026_14_KC_LAC", season=2026, week=14, kickoff_utc=kickoff_dt),)
+    tracker = ClvAnchorTracker(offsets_minutes=(90, 30, 10, 2), grace_window_seconds=180.0)
+
+    assert tracker.evaluate(kickoff_dt - timedelta(minutes=95), kickoffs) == ()
+
+    fired_90 = tracker.evaluate(kickoff_dt - timedelta(minutes=88), kickoffs)
+    assert len(fired_90) == 1
+    assert fired_90[0].offset_minutes == 90
+    assert fired_90[0].completeness_detail == "clv_anchor:T-90m"
+
+    assert tracker.evaluate(kickoff_dt - timedelta(minutes=87), kickoffs) == ()
+
+    assert tracker.evaluate(kickoff_dt - timedelta(minutes=25), kickoffs) == ()
+    assert ("2026_14_KC_LAC", kickoff_dt, 30) in tracker.skipped_anchors
+
+    fired_10 = tracker.evaluate(kickoff_dt - timedelta(minutes=9, seconds=30), kickoffs)
+    assert [e.completeness_detail for e in fired_10] == ["clv_anchor:T-10m"]
+
+    fired_2 = tracker.evaluate(kickoff_dt - timedelta(minutes=1), kickoffs)
+    assert [e.completeness_detail for e in fired_2] == ["clv_anchor:T-2m"]
+    assert ("2026_14_KC_LAC", kickoff_dt, 30) not in tracker.fired_anchors
+
+
+def test_volatility_burst_tracker_probability_line_deltas_and_expiry() -> None:
+    config = TieredCadenceConfig()
+    mono = 1000.0
+    tracker = VolatilityBurstTracker(config, clock=lambda: mono)
+
+    assert not tracker.observe("bovada", "mkt_1", line_value=-3.5, implied_probability=0.515, now_monotonic=mono)
+    assert not tracker.is_burst_active("bovada", now_monotonic=mono)
+    assert tracker.effective_interval_seconds("bovada", 180.0, now_monotonic=mono) == 180.0
+
+    mono += 30.0
+    assert not tracker.observe("bovada", "mkt_1", line_value=-3.5, implied_probability=0.520, now_monotonic=mono)
+    assert tracker.active_burst_count(now_monotonic=mono) == 0
+
+    mono += 10.0
+    assert tracker.observe("bovada", "mkt_1", line_value=-3.5, implied_probability=0.535, now_monotonic=mono)
+    assert tracker.is_burst_active("bovada", now_monotonic=mono)
+    assert tracker.active_burst_count(now_monotonic=mono) == 1
+    assert tracker.effective_interval_seconds("bovada", 180.0, now_monotonic=mono) == 90.0
+
+    assert not tracker.is_burst_active("bovada", now_monotonic=mono + 900.0)
+    assert tracker.active_burst_count(now_monotonic=mono + 900.0) == 0
+    assert tracker.effective_interval_seconds("bovada", 180.0, now_monotonic=mono + 900.0) == 180.0
+
+    mono += 1000.0
+    assert not tracker.observe("kalshi", "KXNFLGAME-1", line_value=44.5, implied_probability=0.50, now_monotonic=mono)
+    assert tracker.observe("kalshi", "KXNFLGAME-1", line_value=45.0, implied_probability=0.50, now_monotonic=mono + 5.0)
+    assert tracker.is_burst_active("kalshi", now_monotonic=mono + 10.0)
+
+    assert not tracker.observe_probability_delta("polymarket", "tok_1", 0.010, now_monotonic=mono + 10.0)
+    assert tracker.observe_probability_delta("polymarket", "tok_1", 0.015, now_monotonic=mono + 10.0)
+    assert tracker.is_burst_active("polymarket", now_monotonic=mono + 20.0)
+    assert tracker.active_burst_count(now_monotonic=mono + 20.0) == 2

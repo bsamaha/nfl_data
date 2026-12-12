@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
-from nfl_lake.bronze.streams.config import KalshiWatchlistConfig
+from nfl_lake.bronze.streams.cadence import (
+    GameKickoffWindow,
+    MarketTier,
+    classify_market_tier,
+    load_upcoming_kickoffs,
+)
+from nfl_lake.bronze.streams.config import KalshiWatchlistConfig, TieredCadenceConfig
 
 from .base import (
     BackfillTracker,
@@ -25,6 +32,7 @@ from .base import (
     paginate_endpoint,
     parse_optional_float,
     parse_utc_iso,
+    record_volatility_observations,
     resolve_entity_backfill_window,
     run_ordered_source_jobs,
     run_workers,
@@ -37,6 +45,10 @@ _MAX_PAGINATION_PAGES = 200
 _MAX_BACKFILL_CANDLESTICKS = 200
 _SERIES_CATALOG_KEY = "catalog"
 _MARKETS_SNAPSHOT_CACHE_KEY = "snapshot_cache"
+_MONTH_MAP = {
+    m: i for i, m in enumerate(("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"), 1)
+}
+_KALSHI_TICKER_DATE_RE = re.compile(r"^KXNFL[A-Z0-9]+-(\d{2})([A-Z]{3})(\d{2})([A-Z]{4,6})?(?:-|$)")
 
 
 def _is_excluded_ticker(ticker: str, watchlist: KalshiWatchlistConfig) -> bool:
@@ -125,6 +137,126 @@ def _extract_mapping_list(payload: object, key: str, *, allow_top_list: bool = F
         else (payload.get(key) if isinstance(payload, Mapping) else None)
     )
     return [item for item in items if isinstance(item, Mapping)] if isinstance(items, list) else []
+
+
+def _build_kickoff_team_lookup(kickoffs: Sequence[GameKickoffWindow]) -> dict[str, list[datetime]]:
+    by_teams: dict[str, list[datetime]] = {}
+    for kickoff in kickoffs:
+        parts = kickoff.game_id.split("_")
+        if len(parts) == 4:
+            away, home = parts[2].strip().upper(), parts[3].strip().upper()
+            if away and home:
+                by_teams.setdefault(f"{away}{home}", []).append(kickoff.kickoff_utc)
+    return by_teams
+
+
+def _parse_ticker_date_and_teams(ticker: str) -> tuple[datetime | None, str | None]:
+    match = _KALSHI_TICKER_DATE_RE.match(ticker.strip().upper())
+    if match is None:
+        return None, None
+    yy, mon, dd, teams_raw = match.groups()
+    month_num = _MONTH_MAP.get(mon)
+    hint_dt: datetime | None = None
+    if month_num is not None:
+        try:
+            hint_dt = datetime(2000 + int(yy), month_num, int(dd), 18, 0, tzinfo=UTC)
+        except ValueError:
+            hint_dt = None
+    return hint_dt, teams_raw
+
+
+def _resolve_kalshi_market_kickoff_utc(
+    entry: Mapping[str, object],
+    kickoff_by_teams: Mapping[str, Sequence[datetime]],
+) -> datetime | None:
+    ticker = str(entry.get("ticker") or "").strip()
+    hint_dt, teams_raw = _parse_ticker_date_and_teams(ticker) if ticker else (None, None)
+    if teams_raw and teams_raw in kickoff_by_teams:
+        candidates = kickoff_by_teams[teams_raw]
+        if hint_dt is not None:
+            for ko in candidates:
+                if abs((ko - hint_dt).total_seconds()) <= 48 * 3600:
+                    return ko
+        if candidates:
+            return candidates[0]
+    explicit_dt = parse_utc_iso(entry.get("expected_expiration_time") or entry.get("close_time"))
+    if explicit_dt is not None:
+        return explicit_dt
+    return hint_dt
+
+
+def classify_kalshi_market_tier(
+    entry: Mapping[str, object],
+    *,
+    now_utc: datetime,
+    config: TieredCadenceConfig,
+    kickoff_by_teams: Mapping[str, Sequence[datetime]] = (),
+) -> MarketTier:
+    """Classify one Kalshi market dict into `tier1`, `tier2`, or `tier3`."""
+    market_dt = _resolve_kalshi_market_kickoff_utc(entry, kickoff_by_teams)
+    return classify_market_tier(market_dt, now_utc=now_utc, config=config)
+
+
+def _kalshi_unit_price(market: Mapping[str, object], dollar_key: str, cent_key: str) -> float | None:
+    dollars = parse_optional_float(market.get(dollar_key))
+    if dollars is not None and 0.0 <= dollars <= 1.0:
+        return dollars
+    cents = parse_optional_float(market.get(cent_key))
+    if cents is None:
+        return None
+    scaled = cents / 100.0
+    return scaled if 0.0 <= scaled <= 1.0 else None
+
+
+def _extract_kalshi_volatility_observations(
+    markets: Sequence[Mapping[str, object]],
+    *,
+    watchlist: KalshiWatchlistConfig,
+    now_utc: datetime,
+    cadence: TieredCadenceConfig,
+    target_tiers: frozenset[str] | None,
+    kickoff_by_teams: Mapping[str, Sequence[datetime]],
+) -> list[tuple[str, float | None, float | None]]:
+    observations: list[tuple[str, float | None, float | None]] = []
+    for market in markets:
+        ticker = str(market.get("ticker") or "").strip()
+        if not ticker or _is_excluded_ticker(ticker, watchlist):
+            continue
+        if target_tiers is not None:
+            tier = classify_kalshi_market_tier(
+                market, now_utc=now_utc, config=cadence, kickoff_by_teams=kickoff_by_teams
+            )
+            if tier not in target_tiers:
+                continue
+        yes_bid = _kalshi_unit_price(market, "yes_bid_dollars", "yes_bid")
+        yes_ask = _kalshi_unit_price(market, "yes_ask_dollars", "yes_ask")
+        last_price = _kalshi_unit_price(market, "last_price_dollars", "last_price")
+        if yes_bid is not None and yes_ask is not None and yes_bid <= yes_ask and (yes_bid > 0.0 or yes_ask < 1.0):
+            implied_probability: float | None = 0.5 * (yes_bid + yes_ask)
+        else:
+            implied_probability = last_price
+        line_value = parse_optional_float(
+            market.get("floor_strike") if market.get("floor_strike") is not None else market.get("cap_strike")
+        )
+        if line_value is None and market.get("strike_value") is not None:
+            line_value = parse_optional_float(market.get("strike_value"))
+        if line_value is None and implied_probability is None:
+            continue
+        observations.append((ticker, line_value, implied_probability))
+    return observations
+
+
+def _append_cached_series_markets(
+    previous_by_series: Mapping[str, Sequence[dict[str, object]]],
+    series_ticker: str,
+    seen_market_tickers: set[str],
+    discovered_markets: list[dict[str, object]],
+) -> None:
+    for prev_entry in previous_by_series.get(series_ticker, ()):
+        m_ticker = str(prev_entry.get("ticker") or "")
+        if m_ticker and m_ticker not in seen_market_tickers:
+            seen_market_tickers.add(m_ticker)
+            discovered_markets.append(prev_entry)
 
 
 def _iter_cached_markets(
@@ -245,6 +377,7 @@ class KalshiSource:
     def _run_snapshot(self, context: StreamRunContext) -> SourceJobResult:
         started_at_utc = context.now_utc()
         wl = context.watchlist.kalshi
+        cadence = context.streams_catalog.defaults.cadence
         series_tickers, discovery_results, discovery_cooldown = self._load_or_discover_series(context)
         if discovery_cooldown is not None:
             return cooldown_job_result(
@@ -252,6 +385,38 @@ class KalshiSource:
             )
 
         snapshot_series = _select_snapshot_series(series_tickers, wl)
+        previous_snapshot = load_cached_json_cursor(
+            context.spool, self.source_name, "markets", _MARKETS_SNAPSHOT_CACHE_KEY
+        )
+        previous_by_series: dict[str, list[dict[str, object]]] = {}
+        for s_ticker, _, entry in _iter_cached_markets(previous_snapshot, wl):
+            previous_by_series.setdefault(s_ticker, []).append(entry)
+
+        kickoff_by_teams: dict[str, list[datetime]] = {}
+        if context.target_tiers is not None or context.volatility_tracker is not None:
+            kickoffs = load_upcoming_kickoffs(
+                context.lake, lookahead_days=cadence.tier2_window_days, now_utc=started_at_utc
+            )
+            kickoff_by_teams = _build_kickoff_team_lookup(kickoffs)
+
+        active_series: list[str] = []
+        skipped_series: list[str] = []
+        if context.target_tiers is not None:
+            for series_ticker in snapshot_series:
+                cached_entries = previous_by_series.get(series_ticker)
+                if cached_entries and all(
+                    classify_kalshi_market_tier(
+                        entry, now_utc=started_at_utc, config=cadence, kickoff_by_teams=kickoff_by_teams
+                    )
+                    not in context.target_tiers
+                    for entry in cached_entries
+                ):
+                    skipped_series.append(series_ticker)
+                else:
+                    active_series.append(series_ticker)
+        else:
+            active_series = snapshot_series
+
         stop_event = threading.Event()
 
         def _fetch_one_series(
@@ -274,22 +439,18 @@ class KalshiSource:
             return series_ticker, results, notes, partial
 
         series_outputs = run_workers(
-            snapshot_series, _fetch_one_series, source_max_workers(context, self.source_name), stop_event
+            active_series, _fetch_one_series, source_max_workers(context, self.source_name), stop_event
         )
-
-        previous_by_series: dict[str, list[dict[str, object]]] = {}
-        if any(s_results and s_results[0].not_modified for _, s_results, _, _ in series_outputs):
-            previous_snapshot = load_cached_json_cursor(
-                context.spool, self.source_name, "markets", _MARKETS_SNAPSHOT_CACHE_KEY
-            )
-            for s_ticker, _, entry in _iter_cached_markets(previous_snapshot, wl):
-                previous_by_series.setdefault(s_ticker, []).append(entry)
 
         endpoint_results: list[CapturedEndpointResult] = []
         discovered_markets: list[dict[str, object]] = []
         seen_market_tickers: set[str] = set()
         page_notes: list[str] = []
         page_partial = False
+        volatility_observations: list[tuple[str, float | None, float | None]] = []
+
+        for skipped_ticker in skipped_series:
+            _append_cached_series_markets(previous_by_series, skipped_ticker, seen_market_tickers, discovered_markets)
 
         for series_ticker, s_results, s_notes, s_partial in series_outputs:
             endpoint_results.extend(s_results)
@@ -297,16 +458,26 @@ class KalshiSource:
                 page_partial = True
             page_notes.extend(s_notes)
             if s_results and s_results[0].not_modified:
-                for prev_entry in previous_by_series.get(series_ticker, ()):
-                    m_ticker = str(prev_entry.get("ticker") or "")
-                    if m_ticker and m_ticker not in seen_market_tickers:
-                        seen_market_tickers.add(m_ticker)
-                        discovered_markets.append(prev_entry)
+                _append_cached_series_markets(
+                    previous_by_series, series_ticker, seen_market_tickers, discovered_markets
+                )
                 continue
             for result in s_results:
                 if not result.succeeded or result.not_modified:
                     continue
-                for market in _extract_mapping_list(result.payload, "markets"):
+                markets_list = _extract_mapping_list(result.payload, "markets")
+                if context.volatility_tracker is not None and markets_list:
+                    volatility_observations.extend(
+                        _extract_kalshi_volatility_observations(
+                            markets_list,
+                            watchlist=wl,
+                            now_utc=started_at_utc,
+                            cadence=cadence,
+                            target_tiers=context.target_tiers,
+                            kickoff_by_teams=kickoff_by_teams,
+                        )
+                    )
+                for market in markets_list:
                     m_ticker = str(market.get("ticker") or "").strip()
                     if not m_ticker or _is_excluded_ticker(m_ticker, wl) or m_ticker in seen_market_tickers:
                         continue
@@ -319,7 +490,13 @@ class KalshiSource:
                     close_time = market.get("close_time") or market.get("expected_expiration_time")
                     if isinstance(close_time, str) and close_time.strip():
                         entry_payload["close_time"] = close_time.strip()
+                    exp_time = market.get("expected_expiration_time")
+                    if isinstance(exp_time, str) and exp_time.strip():
+                        entry_payload["expected_expiration_time"] = exp_time.strip()
                     discovered_markets.append(entry_payload)
+
+        if volatility_observations:
+            record_volatility_observations(context, self.source_name, volatility_observations)
 
         completeness, blocked, cooldown_until_utc, detail_notes = collect_worker_results(endpoint_results)
         if page_partial:
@@ -372,19 +549,42 @@ class KalshiSource:
     def _run_depth(self, context: StreamRunContext) -> SourceJobResult:
         started_at_utc = context.now_utc()
         wl = context.watchlist.kalshi
+        cadence = context.streams_catalog.defaults.cadence
         open_entries, discovery_results, discovery_cooldown = self._load_or_discover_open_markets(context)
         if discovery_cooldown is not None:
             return cooldown_job_result(
                 self.source_name, "depth", discovery_results, discovery_cooldown, "snapshot_autodiscover_cooldown"
             )
 
-        pinned_tickers = list(
-            dict.fromkeys(
-                cleaned
-                for raw in wl.pinned_market_tickers
-                if (cleaned := raw.strip()) and not _is_excluded_ticker(cleaned, wl)
+        kickoff_by_teams: dict[str, list[datetime]] = {}
+        if context.target_tiers is not None:
+            kickoffs = load_upcoming_kickoffs(
+                context.lake, lookahead_days=cadence.tier2_window_days, now_utc=started_at_utc
             )
-        )
+            kickoff_by_teams = _build_kickoff_team_lookup(kickoffs)
+
+        entries_by_ticker = {
+            str(entry.get("ticker") or "").strip(): entry
+            for entry in open_entries
+            if str(entry.get("ticker") or "").strip()
+        }
+
+        pinned_tickers = [
+            cleaned
+            for cleaned in dict.fromkeys(
+                raw.strip()
+                for raw in wl.pinned_market_tickers
+                if raw.strip() and not _is_excluded_ticker(raw.strip(), wl)
+            )
+            if context.target_tiers is None
+            or classify_kalshi_market_tier(
+                entries_by_ticker.get(cleaned, {"ticker": cleaned}),
+                now_utc=started_at_utc,
+                config=cadence,
+                kickoff_by_teams=kickoff_by_teams,
+            )
+            in context.target_tiers
+        ]
         seen = set(pinned_tickers)
 
         has_any_volume_metadata = any(
@@ -408,7 +608,13 @@ class KalshiSource:
                 or (wl.series_prefixes and ticker.startswith(wl.series_prefixes))
             ):
                 continue
-            close_dt = parse_utc_iso(entry.get("close_time"))
+            if context.target_tiers is not None:
+                tier = classify_kalshi_market_tier(
+                    entry, now_utc=started_at_utc, config=cadence, kickoff_by_teams=kickoff_by_teams
+                )
+                if tier not in context.target_tiers:
+                    continue
+            close_dt = parse_utc_iso(entry.get("expected_expiration_time") or entry.get("close_time"))
             if window_end is not None and close_dt is not None and not (window_start <= close_dt <= window_end):
                 continue
             vol_24h = parse_optional_float(entry.get("volume_24h")) or 0.0
@@ -609,4 +815,4 @@ class KalshiSource:
         return tracker.finalize()
 
 
-__all__ = ["KalshiSource"]
+__all__ = ["KalshiSource", "classify_kalshi_market_tier"]

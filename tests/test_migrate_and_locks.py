@@ -935,3 +935,29 @@ def test_migrate_handles_null_raw_path_bak_files_and_snapshot_without_projection
     query_res = run_cli(lake.root_dir, "query", "SELECT count(*) FROM silver.game", "--format", "json")
     assert query_res.exit_code == 0
     assert json.loads(query_res.stdout)[0]["count_star()"] > 0
+
+
+def test_collector_lock_paths_allow_snapshot_while_blocking_migrate(
+    full_medallion_lake: FullMedallionLake, tmp_path: Path
+) -> None:
+    lake = LakeStore(tmp_path / "paths_lake")
+    assert lake.logs_dir == lake.root_dir / "_logs"
+    assert lake.collector_heartbeat_path == lake.root_dir / "_logs" / "collector_heartbeat.json"
+
+    with lake.acquire_lock("collector"):
+        assert lake.is_lock_held("collector")
+        assert "collector" in lake.list_active_lock_resources()
+        with pytest.raises(LakeLocked), lake.acquire_lock("collector"):
+            pass
+    assert not lake.is_lock_held("collector")
+
+    snap_copy = full_medallion_lake.copy_to(tmp_path / "snap_with_collector")
+    with snap_copy.lake.acquire_lock("collector"):
+        snap_record = create_snapshot(snap_copy.lake, name="during_collector")
+        assert snap_record.snapshot_id == "during_collector"
+        assert verify_snapshot(snap_copy.lake, "during_collector").valid
+
+    migrate_copy = full_medallion_lake.copy_to(tmp_path / "migrate_with_collector")
+    _convert_medallion_copy_to_legacy(migrate_copy.lake, include_legacy_snapshot=False)
+    with migrate_copy.lake.acquire_lock("collector"), pytest.raises(LakeLocked):
+        migrate(migrate_copy.lake)

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -134,6 +136,16 @@ def _parse_workers(raw_value: str) -> int:
     except ValueError:
         raise argparse.ArgumentTypeError("workers must be an integer between 1 and 16") from None
     return workers
+
+
+def _parse_positive_float(raw_value: str) -> float:
+    try:
+        value = float(raw_value)
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError
+    except ValueError:
+        raise argparse.ArgumentTypeError("value must be a finite number > 0") from None
+    return value
 
 
 def _exit_with_errors(error_lines: list[str]) -> NoReturn:
@@ -371,6 +383,30 @@ def _cmd_bronze_backfill(args: argparse.Namespace) -> None:
     _exit_on_stream_errors(summary.has_errors, summary.outcomes, "backfill_status", "bronze backfill")
 
 
+def _cmd_bronze_stream(args: argparse.Namespace) -> None:
+    daemon = stream_runner.StreamCollectorDaemon(
+        _open_lake(),
+        streams_catalog_path=args.streams_catalog,
+        watchlist_path=args.watchlist,
+        sources=args.sources,
+        once=args.once,
+        max_seconds=args.max_seconds,
+        dry_run=args.dry_run,
+    )
+    summary = asyncio.run(daemon.run())
+    sources_text = ",".join(summary.sources) or "none"
+    if args.dry_run:
+        print(f"dry run: sources={sources_text} ws_enabled={summary.ws_enabled}")
+        return
+    print(
+        f"{summary.run_id}: state={summary.state} sources={sources_text} "
+        f"rest_cycles={summary.rest_cycles_completed} ws_batches={summary.ws_batches_written} "
+        f"clv_anchors={summary.clv_anchors_fired} clock_jumps={summary.clock_jumps_detected}"
+    )
+    if summary.state == "error":
+        _exit_with_errors([summary.last_error or "bronze stream failed"])
+
+
 def _format_season_list(seasons: list[int]) -> str:
     ordered = sorted(seasons)
     spans: list[str] = []
@@ -520,13 +556,66 @@ def _entry_last_success_utc(entry: dict[str, Any]) -> datetime | None:
     return None
 
 
+def _print_collector_heartbeat_status(lake: store.LakeStore, now: datetime, *, in_game_window: bool) -> None:
+    heartbeat_path = lake.collector_heartbeat_path
+    if not heartbeat_path.is_file():
+        print("stream collector: no heartbeat recorded")
+        if in_game_window:
+            print("  WARN NFLData_StreamCollector heartbeat missing during active game window")
+        return
+    try:
+        hb = json.loads(heartbeat_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(hb, dict):
+            raise TypeError("expected JSON object")
+    except (OSError, ValueError, TypeError) as error:
+        print(f"stream collector: unreadable {heartbeat_path} ({error})")
+        if in_game_window:
+            print("  WARN NFLData_StreamCollector heartbeat unreadable during active game window")
+        return
+
+    state = str(hb.get("state") or "unknown")
+    updated_raw = hb.get("updated_at_utc")
+    updated_dt = _parse_utc_timestamp(updated_raw)
+    updated_text = _fmt_iso(updated_dt, str(updated_raw) if updated_raw else "-")
+    age_seconds = max(0, int((now - updated_dt).total_seconds())) if updated_dt is not None else None
+    age_text = f"{age_seconds}s" if age_seconds is not None else "-"
+    ws_connected = hb.get("ws_connected")
+    raw_sources = hb.get("sources")
+    sources_text = ",".join(str(s) for s in raw_sources) if isinstance(raw_sources, list) and raw_sources else "-"
+    clock_jumps = hb.get("clock_jumps_detected", 0)
+    last_error = hb.get("last_error")
+    error_text = str(last_error) if last_error else "none"
+    print(
+        f"stream collector: state={state} updated_at_utc={updated_text} age={age_text} "
+        f"ws_connected={ws_connected} sources={sources_text} clock_jumps_detected={clock_jumps} "
+        f"last_error={error_text}"
+    )
+    if state == "error":
+        print(f"  WARN NFLData_StreamCollector state=error: {error_text}")
+    if in_game_window:
+        if state != "running":
+            print(f"  WARN NFLData_StreamCollector state={state} during active game window")
+        if updated_dt is None or (now - updated_dt) > timedelta(minutes=5):
+            detail = f" (last update {_format_job_age(now - updated_dt)} ago)" if updated_dt is not None else ""
+            print(
+                f"  WARN NFLData_StreamCollector heartbeat stale during active game window: no update within 5m{detail}"
+            )
+
+
 def _print_scheduled_jobs_status(
     lake: store.LakeStore, nearest_kickoff_utc: datetime | None, *, now_utc: datetime | None = None
 ) -> None:
     status_path = lake.root_dir / "_logs" / "job_status.json"
+    now = now_utc.astimezone(UTC) if now_utc is not None else store.utc_now()
+    in_game_window = (
+        nearest_kickoff_utc is not None
+        and (nearest_kickoff_utc - now) <= timedelta(minutes=90)
+        and (now - nearest_kickoff_utc) <= timedelta(hours=4)
+    )
     print()
     if not status_path.is_file():
         print("scheduled jobs: none recorded")
+        _print_collector_heartbeat_status(lake, now, in_game_window=in_game_window)
         return
     try:
         entries = json.loads(status_path.read_text(encoding="utf-8-sig"))
@@ -534,12 +623,13 @@ def _print_scheduled_jobs_status(
             raise TypeError("expected JSON object")
     except (OSError, ValueError, TypeError) as error:
         print(f"scheduled jobs: unreadable {status_path} ({error})")
+        _print_collector_heartbeat_status(lake, now, in_game_window=in_game_window)
         return
     if not entries:
         print("scheduled jobs: none recorded")
+        _print_collector_heartbeat_status(lake, now, in_game_window=in_game_window)
         return
 
-    now = now_utc.astimezone(UTC) if now_utc is not None else store.utc_now()
     job_names = sorted(str(name) for name in entries)
     job_width = max(len("scheduled_job"), *(len(name) for name in job_names)) + 2
     print("scheduled jobs:")
@@ -561,22 +651,14 @@ def _print_scheduled_jobs_status(
         if exit_code not in (None, 0) and raw_entry.get("succeeded") is not True:
             failed_jobs.append((job_name, exit_code))
 
-    in_game_window = (
-        nearest_kickoff_utc is not None
-        and (nearest_kickoff_utc - now) <= timedelta(minutes=90)
-        and (now - nearest_kickoff_utc) <= timedelta(hours=4)
-    )
-    heartbeat_rules = [("NFLData_DailyBackfillAndSync", timedelta(hours=26), "26h", "")]
-    if in_game_window:
-        heartbeat_rules.append(("NFLData_BronzeCapture", timedelta(minutes=30), "30m", " during active game window"))
-    for name, max_age, window_label, ctx_label in heartbeat_rules:
-        raw = entries.get(name)
-        last_ok = _entry_last_success_utc(raw) if isinstance(raw, dict) else None
-        if last_ok is None or (now - last_ok) > max_age:
-            detail = f" (last success {_format_job_age(now - last_ok)} ago)" if last_ok is not None else ""
-            print(f"  WARN {name} heartbeat stale{ctx_label}: no success within {window_label}{detail}")
+    raw_daily = entries.get("NFLData_DailyBackfillAndSync")
+    last_daily_ok = _entry_last_success_utc(raw_daily) if isinstance(raw_daily, dict) else None
+    if last_daily_ok is None or (now - last_daily_ok) > timedelta(hours=26):
+        detail = f" (last success {_format_job_age(now - last_daily_ok)} ago)" if last_daily_ok is not None else ""
+        print(f"  WARN NFLData_DailyBackfillAndSync heartbeat stale: no success within 26h{detail}")
     for job_name, exit_code in failed_jobs:
         print(f"  WARN {job_name} last run exited with code {exit_code}")
+    _print_collector_heartbeat_status(lake, now, in_game_window=in_game_window)
 
 
 def _print_layer_status(
@@ -1168,7 +1250,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     flag, type=Path, default=None, help=f"Path to {name_lbl} catalog. Default: catalog/{name_lbl}.yml."
                 )
         if sources_help is not None:
-            cmd.add_argument("--sources", type=_parse_source_names, default=None, help=sources_help)
+            cmd.add_argument("--sources", action="extend", type=_parse_source_names, default=None, help=sources_help)
         return cmd
 
     def add_ingest_flags(cmd: argparse.ArgumentParser, *, full: bool = False) -> None:
@@ -1219,6 +1301,19 @@ def _build_parser() -> argparse.ArgumentParser:
         "Run incremental historical backfill for NFL streams.",
         stream_catalog=True,
         sources_help="Comma-separated stream sources. Default: all enabled.",
+    )
+    bronze_stream = add_command(
+        bronze_subs,
+        "stream",
+        _cmd_bronze_stream,
+        "Run persistent hybrid NFL market stream daemon (WebSocket + tiered REST).",
+        dry_run_help="Resolve catalog, sources, and schedule without acquiring locks or collecting.",
+        stream_catalog=True,
+        sources_help="Comma-separated or repeatable stream sources. Default: all enabled.",
+    )
+    bronze_stream.add_argument("--once", action="store_true", help="Run one REST pass across active sources and exit.")
+    bronze_stream.add_argument(
+        "--max-seconds", type=_parse_positive_float, default=None, help="Stop cleanly after N seconds."
     )
 
     silver_build = add_group(

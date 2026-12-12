@@ -29,10 +29,26 @@ function Register-NflTask {
         [Parameter(Mandatory = $true)][string]$Argument,
         [Parameter(Mandatory = $true)][TimeSpan]$TimeLimit,
         [Parameter(Mandatory = $true)][string]$Description,
-        [switch]$WakeToRun
+        [switch]$WakeToRun,
+        [int]$RestartCount = 0,
+        [TimeSpan]$RestartInterval = ([TimeSpan]::Zero)
     )
     $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "//B //Nologo `"$HiddenLauncher`" powershell.exe $Argument" -WorkingDirectory $RepoRoot
-    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit $TimeLimit -WakeToRun:$WakeToRun
+    $settingsParams = @{
+        MultipleInstances         = "IgnoreNew"
+        StartWhenAvailable        = $true
+        AllowStartIfOnBatteries   = $true
+        DontStopIfGoingOnBatteries = $true
+        ExecutionTimeLimit        = $TimeLimit
+    }
+    if ($WakeToRun) {
+        $settingsParams["WakeToRun"] = $true
+    }
+    if ($RestartCount -gt 0) {
+        $settingsParams["RestartCount"] = $RestartCount
+        $settingsParams["RestartInterval"] = $RestartInterval
+    }
+    $settings = New-ScheduledTaskSettingsSet @settingsParams
     Register-ScheduledTask -TaskName $TaskName -Trigger $Trigger -Action $action -Settings $settings -Description $Description -Force | Out-Null
 }
 
@@ -44,12 +60,20 @@ function Format-WrapperArgs {
 
 $TodayMidnight = (Get-Date).Date
 
-$CaptureCmd = '& ".\.venv\Scripts\python.exe" -m nfl_lake bronze capture --auto; exit $LASTEXITCODE'
-Register-NflTask -TaskName "NFLData_BronzeCapture" `
-    -Trigger (New-ScheduledTaskTrigger -Once -At $TodayMidnight -RepetitionInterval (New-TimeSpan -Minutes 10)) `
-    -Argument (Format-WrapperArgs -JobName "NFLData_BronzeCapture" -ScriptText $CaptureCmd) `
-    -TimeLimit (New-TimeSpan -Minutes 9) `
-    -Description "Capture NFL market streams on kickoff-aware cadence"
+Unregister-ScheduledTask -TaskName "NFLData_BronzeCapture" -Confirm:$false -ErrorAction SilentlyContinue
+
+$StreamCmd = '& ".\.venv\Scripts\python.exe" -m nfl_lake bronze stream; exit $LASTEXITCODE'
+$StreamTriggers = @(
+    (New-ScheduledTaskTrigger -AtLogOn),
+    (New-ScheduledTaskTrigger -Once -At $TodayMidnight -RepetitionInterval (New-TimeSpan -Minutes 15))
+)
+Register-NflTask -TaskName "NFLData_StreamCollector" `
+    -Trigger $StreamTriggers `
+    -Argument (Format-WrapperArgs -JobName "NFLData_StreamCollector" -ScriptText $StreamCmd) `
+    -TimeLimit ([TimeSpan]::Zero) `
+    -RestartCount 999 `
+    -RestartInterval (New-TimeSpan -Minutes 1) `
+    -Description "Run persistent hybrid NFL market stream collector daemon with logon and watchdog triggers"
 
 $CompactBuildCmd = @'
 $ErrorActionPreference = "Continue"
@@ -96,7 +120,7 @@ if (-not $SkipHeartbeatTask) {
         -Trigger (New-ScheduledTaskTrigger -Once -At ($TodayMidnight.AddMinutes(2)) -RepetitionInterval (New-TimeSpan -Minutes 15)) `
         -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$HeartbeatScript`" -RepoRoot `"$RepoRoot`" -LakeRoot `"$ResolvedLakeRoot`"" `
         -TimeLimit (New-TimeSpan -Minutes 5) `
-        -Description "Check scheduled capture, compaction, and daily sync job heartbeats"
+        -Description "Check stream collector, compaction, and daily sync job heartbeats"
 }
 
 Write-LakeWriterMarker -LakeRoot $ResolvedLakeRoot -CheckoutRoot $RepoRoot

@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
+from operator import itemgetter
 from typing import Any
 
 from nfl_lake.silver.markets.entities import (
@@ -158,11 +159,20 @@ def shin_devig_two_way(prob_a: float, prob_b: float) -> tuple[float, float]:
 
 
 def _text(mapping: Mapping[str, Any], key: str) -> str:
-    return str(mapping.get(key) or "").strip()
+    val = mapping.get(key)
+    if type(val) is str:
+        return val.strip()
+    return str(val).strip() if val else ""
 
 
 def _safe_float(raw: object, *, unit: bool = False) -> float | None:
-    if raw is None or isinstance(raw, bool):
+    t = type(raw)
+    if t is float:
+        return raw if math.isfinite(raw) and (not unit or 0.0 <= raw <= 1.0) else None
+    if t is int:
+        value = float(raw)
+        return value if (not unit or 0.0 <= value <= 1.0) else None
+    if raw is None or t is bool:
         return None
     try:
         value = float(raw)
@@ -178,9 +188,32 @@ def _clean_bid_ask(raw_bid: object, raw_ask: object) -> tuple[float | None, floa
     return bid, ask, None
 
 
+@lru_cache(maxsize=8192)
+def _parse_utc_str(text: str) -> datetime | None:
+    if ("-" in text or ":" in text) and (dt := _ensure_utc(text)) is not None:
+        return dt
+    try:
+        val = float(text)
+    except ValueError:
+        return _ensure_utc(text)
+    if not math.isfinite(val):
+        return None
+    try:
+        return datetime.fromtimestamp(val / 1000.0 if abs(val) > 1e11 else val, tz=UTC)
+    except OSError, OverflowError, ValueError:
+        return None
+
+
 def _parse_utc(raw: object) -> datetime | None:
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+    t = type(raw)
+    if t is datetime:
+        return raw if raw.tzinfo is UTC else _ensure_utc(raw)
+    if t is str:
+        return _parse_utc_str(text) if (text := raw.strip()) else None
+    if t is int or t is float:
         val = float(raw)
+        if not math.isfinite(val):
+            return None
         try:
             return datetime.fromtimestamp(val / 1000.0 if abs(val) > 1e11 else val, tz=UTC)
         except OSError, OverflowError, ValueError:
@@ -268,11 +301,19 @@ class _EventContext:
             prob, bid, ask, spread, vol, oi = exchange
             dec_odds = (1.0 / prob) if prob is not None and prob > 0.0 else None
             implied = vig_free = prob
+        b = self.base
+        kickoff = self.kickoff_utc
+        captured = self.captured_at_utc
         return {
-            **self.base,
+            "source_name": b["source_name"],
+            "source_event_id": b["source_event_id"],
             "source_market_id": market_id,
             "selection_key": sel_key,
-            "captured_at_utc": self.captured_at_utc,
+            "captured_at_utc": captured,
+            "game_id": b["game_id"],
+            "season": b["season"],
+            "week": b["week"],
+            "kickoff_utc": kickoff,
             "team": team,
             "gsis_id": gsis_id,
             "player_name": player_name,
@@ -292,18 +333,17 @@ class _EventContext:
             "bid_ask_spread": spread,
             "volume_usd": vol,
             "open_interest_contracts": oi,
-            "is_pre_kickoff": None if self.kickoff_utc is None else self.captured_at_utc < self.kickoff_utc,
+            "is_pre_kickoff": None if kickoff is None else captured < kickoff,
         }
 
 
 def _settlement_from_quote(quote: Mapping[str, Any], value: float, settled_at_utc: datetime) -> dict[str, Any]:
-    return {
-        **{k: quote[k] for k in _SETTLEMENT_KEYS},
-        "settlement_source": "exchange_settled",
-        "settlement_value": value,
-        "graded_stat_value": None,
-        "settled_at_utc": settled_at_utc,
-    }
+    row = {k: quote[k] for k in _SETTLEMENT_KEYS}
+    row["settlement_source"] = "exchange_settled"
+    row["settlement_value"] = value
+    row["graded_stat_value"] = None
+    row["settled_at_utc"] = settled_at_utc
+    return row
 
 
 def _parse_book_levels(raw_levels: object, *, scale_cents: bool = False) -> list[tuple[float, float]]:
@@ -311,14 +351,15 @@ def _parse_book_levels(raw_levels: object, *, scale_cents: bool = False) -> list
         return []
     out: list[tuple[float, float]] = []
     for item in raw_levels:
-        if isinstance(item, Mapping):
+        if type(item) is dict or isinstance(item, Mapping):
             p, s = _safe_float(item.get("price")), _safe_float(item.get("size"))
         elif isinstance(item, list) and len(item) >= 2:
             p, s = _safe_float(item[0]), _safe_float(item[1])
         else:
             continue
         if p is not None and s is not None and s > 0.0:
-            p = p / 100.0 if scale_cents and p > 1.0 else p
+            if scale_cents:
+                p /= 100.0
             if 0.0 <= p <= 1.0:
                 out.append((p, s))
     return out
@@ -331,16 +372,36 @@ def _orderbook_row(
     meta: Mapping[str, Any],
     bids: list[tuple[float, float]],
     asks: list[tuple[float, float]],
+    *,
+    kickoff_override: datetime | None = None,
+    has_kickoff_override: bool = False,
 ) -> dict[str, Any]:
-    s_bids, s_asks = sorted(bids, key=lambda x: x[0], reverse=True), sorted(asks, key=lambda x: x[0])
-    bid, ask, spread = _clean_bid_ask(s_bids[0][0] if s_bids else None, s_asks[0][0] if s_asks else None)
-    kickoff = meta.get("kickoff_utc")
+    s_bids = sorted(bids, key=itemgetter(0), reverse=True)
+    s_asks = sorted(asks, key=itemgetter(0))
+    bid = s_bids[0][0] if s_bids else None
+    ask = s_asks[0][0] if s_asks else None
+    if bid is not None and ask is not None:
+        if bid > ask:
+            bid = ask = spread = None
+        else:
+            spread = ask - bid
+    else:
+        spread = None
+    if has_kickoff_override:
+        kickoff = kickoff_override
+    else:
+        raw_ko = meta.get("kickoff_utc")
+        kickoff = raw_ko if isinstance(raw_ko, datetime) and raw_ko.tzinfo is UTC else _parse_utc(raw_ko)
     return {
         "source_name": source_name,
         "source_market_id": source_market_id,
         "token_side": str(meta.get("token_side") or "asset"),
         "captured_at_utc": captured_at_utc,
-        **{k: meta.get(k) for k in ("source_event_id", "game_id", "season", "week", "kickoff_utc")},
+        "source_event_id": meta.get("source_event_id"),
+        "game_id": meta.get("game_id"),
+        "season": meta.get("season"),
+        "week": meta.get("week"),
+        "kickoff_utc": kickoff,
         "bid_price": bid,
         "ask_price": ask,
         "midpoint_probability": 0.5 * (bid + ask) if bid is not None and ask is not None else None,
@@ -398,6 +459,25 @@ def _classify_bovada_market(
 
 
 def _apply_two_way_shin_devig(rows: list[dict[str, Any]]) -> None:
+    if len(rows) == 2:
+        r0, r1 = rows[0], rows[1]
+        s0, s1 = r0["selection_side"], r1["selection_side"]
+        if s0 != s1 and (
+            (s0 in {"over", "under"} and s1 in {"over", "under"} and r0["line_value"] == r1["line_value"])
+            or (
+                s0 in {"home", "away"}
+                and s1 in {"home", "away"}
+                and (
+                    (l0 := r0["line_value"]) is None
+                    and r1["line_value"] is None
+                    or (l0 is not None and (l1 := r1["line_value"]) is not None and abs(l0) == abs(l1))
+                )
+            )
+        ):
+            p0, p1 = r0["implied_probability"], r1["implied_probability"]
+            if p0 is not None and p1 is not None:
+                r0["vig_free_probability"], r1["vig_free_probability"] = shin_devig_two_way(p0, p1)
+        return
     by_line: dict[tuple[str, float | None], list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         side = row["selection_side"]
@@ -662,8 +742,12 @@ def parse_kalshi_orderbook(
     ):
         return None
     # Kalshi returns resting YES bids and resting NO bids; YES asks are implicit `1.0 - NO bid`.
-    yes_bids = _parse_book_levels(book.get("yes_dollars") or book.get("yes"), scale_cents=True)
-    yes_asks = [(1.0 - p, q) for p, q in _parse_book_levels(book.get("no_dollars") or book.get("no"), scale_cents=True)]
+    raw_yes, raw_no = book.get("yes_dollars"), book.get("no_dollars")
+    yes_bids = _parse_book_levels(book.get("yes") if raw_yes is None else raw_yes, scale_cents=raw_yes is None)
+    yes_asks = [
+        (1.0 - p, q)
+        for p, q in _parse_book_levels(book.get("no") if raw_no is None else raw_no, scale_cents=raw_no is None)
+    ]
     _, hint_dt, away_team, home_team, _ = _parse_kalshi_ticker_matchup(ticker)
     game = resolver.resolve_game(away_team, home_team, hint_dt)
     event_id = ticker.rsplit("-", 1)[0] if "-" in ticker else ""
@@ -753,9 +837,6 @@ def parse_polymarket_events(
                 and not ((volume_usd is not None and volume_usd > 0.0) or (last_trade is not None and last_trade > 0.0))
             )
             base_token = {**ctx.base, "source_market_id": source_market_id}
-            for token_idx, token_id in enumerate(tokens):
-                token_index[token_id] = {**base_token, "token_side": "yes" if token_idx == 0 else "no"}
-
             spec = (market_type, prop_stat, game_period, is_alt)
             for idx, outcome_text in enumerate(outcomes):
                 raw_prob = prices[idx] if idx < len(prices) else None
@@ -782,10 +863,54 @@ def parse_polymarket_events(
                 exch = (prob, row_bid, row_ask, row_spread, volume_usd, None)
                 quote = ctx.quote_row(source_market_id, f"{idx}:{side}", spec, side, row_line, entity, exchange=exch)
                 quote_rows.append(quote)
+                if idx < len(tokens):
+                    token_index[tokens[idx]] = {
+                        **base_token,
+                        "token_side": "yes" if idx == 0 else "no",
+                        "outcome_index": idx,
+                        "selection_key": quote["selection_key"],
+                        "team": sel_team,
+                        "gsis_id": gsis_id,
+                        "player_name": player_name,
+                        "entity_match_state": match_state,
+                        "market_type": market_type,
+                        "prop_stat": prop_stat,
+                        "game_period": game_period,
+                        "is_alternate": is_alt,
+                        "selection_side": side,
+                        "line_value": row_line,
+                    }
                 if bool(market.get("closed", False)) and raw_prob in {0.0, 1.0} and idx == 0:
                     closed_at = _parse_utc(market.get("closedTime") or event.get("endDate")) or captured_at_utc
                     settlement_rows.append(_settlement_from_quote(quote, raw_prob, closed_at))
+            for token_idx in range(len(outcomes), len(tokens)):
+                token_index[tokens[token_idx]] = {
+                    **base_token,
+                    "token_side": "yes" if token_idx == 0 else "no",
+                    "outcome_index": token_idx,
+                }
     return event_rows, quote_rows, settlement_rows, token_index
+
+
+def _poly_book_orderbook(
+    book: Mapping[str, Any],
+    *,
+    captured_at_utc: datetime,
+    meta: Mapping[str, Any],
+    asset_id: str,
+) -> dict[str, Any] | None:
+    if not (market_id := str(meta.get("source_market_id") or _text(book, "market") or asset_id).strip()):
+        return None
+    raw_bids = book.get("bids") if book.get("bids") is not None else book.get("buys")
+    raw_asks = book.get("asks") if book.get("asks") is not None else book.get("sells")
+    return _orderbook_row(
+        str(meta.get("source_name") or "polymarket"),
+        market_id,
+        captured_at_utc,
+        meta,
+        _parse_book_levels(raw_bids),
+        _parse_book_levels(raw_asks),
+    )
 
 
 def parse_polymarket_books(
@@ -801,8 +926,229 @@ def parse_polymarket_books(
         if not isinstance(book, Mapping):
             continue
         asset_id = _text(book, "asset_id")
-        meta = token_index.get(asset_id, {})
-        if market_id := str(meta.get("source_market_id") or _text(book, "market") or asset_id).strip():
-            bids, asks = _parse_book_levels(book.get("bids")), _parse_book_levels(book.get("asks"))
-            rows.append(_orderbook_row("polymarket", market_id, captured_at_utc, meta, bids, asks))
+        if (
+            ob := _poly_book_orderbook(
+                book, captured_at_utc=captured_at_utc, meta=token_index.get(asset_id, {}), asset_id=asset_id
+            )
+        ) is not None:
+            rows.append(ob)
     return rows
+
+
+def _resolve_ws_timestamp(raw_ts: object, raw_received: object, fallback_utc: datetime) -> datetime:
+    return _parse_utc(raw_ts) or _parse_utc(raw_received) or fallback_utc
+
+
+def _normalize_ws_meta(
+    meta: Mapping[str, Any], asset_id: str, outer_market: str
+) -> tuple[str, dict[str, Any], datetime | None]:
+    market_id = str(meta.get("source_market_id") or outer_market or asset_id).strip()
+    raw_ko = meta.get("kickoff_utc")
+    kickoff = raw_ko if isinstance(raw_ko, datetime) and raw_ko.tzinfo is UTC else _parse_utc(raw_ko)
+    template = {
+        "source_name": str(meta.get("source_name") or "polymarket"),
+        "source_event_id": meta.get("source_event_id"),
+        "source_market_id": market_id,
+        "selection_key": str(meta.get("selection_key") or meta.get("token_side") or asset_id),
+        "game_id": meta.get("game_id"),
+        "season": meta.get("season"),
+        "week": meta.get("week"),
+        "kickoff_utc": kickoff,
+        "team": meta.get("team"),
+        "gsis_id": meta.get("gsis_id"),
+        "player_name": meta.get("player_name"),
+        "entity_match_state": str(meta.get("entity_match_state") or "not_applicable"),
+        "market_type": str(meta.get("market_type") or "binary_contract"),
+        "prop_stat": meta.get("prop_stat"),
+        "game_period": str(meta.get("game_period") or "game"),
+        "is_alternate": bool(meta.get("is_alternate")) if meta.get("is_alternate") is not None else False,
+        "selection_side": str(meta.get("selection_side") or "other"),
+        "line_value": _safe_float(meta.get("line_value")),
+        "american_odds": None,
+        "volume_usd": None,
+        "open_interest_contracts": None,
+    }
+    return market_id, template, kickoff
+
+
+def _ws_quote_from_template(
+    template: dict[str, Any],
+    kickoff: datetime | None,
+    captured_at_utc: datetime,
+    prob: float | None,
+    bid: float | None,
+    ask: float | None,
+    spread: float | None,
+) -> dict[str, Any]:
+    row = template.copy()
+    row["captured_at_utc"] = captured_at_utc
+    row["decimal_odds"] = (1.0 / prob) if (prob is not None and prob > 0.0) else None
+    row["implied_probability"] = prob
+    row["vig_free_probability"] = prob
+    row["bid_price"] = bid
+    row["ask_price"] = ask
+    row["bid_ask_spread"] = spread
+    row["is_pre_kickoff"] = None if kickoff is None else captured_at_utc < kickoff
+    return row
+
+
+def _ws_settlement_rows(
+    event: Mapping[str, Any],
+    *,
+    settled_at_utc: datetime,
+    token_index: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    raw_assets = _parse_json_list(
+        event.get("assets_ids") if event.get("assets_ids") is not None else event.get("asset_ids")
+    )
+    raw_outcomes = [str(o).strip().lower() for o in _parse_json_list(event.get("outcomes"))]
+    outcome_by_asset = {
+        aid: raw_outcomes[i]
+        for i, raw_aid in enumerate(raw_assets)
+        if i < len(raw_outcomes) and (aid := str(raw_aid).strip())
+    }
+    winning_asset_id = _text(event, "winning_asset_id")
+    winning_outcome = _text(event, "winning_outcome").lower()
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for raw_aid in (*raw_assets, event.get("asset_id"), winning_asset_id):
+        if (aid := str(raw_aid or "").strip()) and aid not in seen:
+            seen.add(aid)
+            candidates.append(aid)
+
+    out: list[dict[str, Any]] = []
+    outer_market = _text(event, "market")
+    for aid in candidates:
+        if (meta := token_index.get(aid)) is None:
+            continue
+        if winning_asset_id:
+            val = 1.0 if aid == winning_asset_id else 0.0
+        elif winning_outcome:
+            outcome_name = outcome_by_asset.get(aid)
+            sel_side = str(meta.get("selection_side") or "").lower()
+            tok_side = str(meta.get("token_side") or "").lower()
+            if outcome_name:
+                val = 1.0 if outcome_name == winning_outcome else 0.0
+            elif sel_side and sel_side != "other":
+                val = 1.0 if sel_side == winning_outcome else 0.0
+            elif tok_side:
+                val = 1.0 if tok_side == winning_outcome else 0.0
+            else:
+                continue
+        else:
+            continue
+        _, template, _ = _normalize_ws_meta(meta, aid, outer_market)
+        out.append(_settlement_from_quote(template, val, settled_at_utc))
+    return out
+
+
+def parse_polymarket_ws_batch(
+    payload: Any,
+    *,
+    fallback_captured_at_utc: datetime,
+    token_index: Mapping[str, Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse a Polymarket CLOB WebSocket `ws_market` envelope or event list into `(quotes, orderbooks, settlements)`."""
+    if isinstance(payload, Mapping) and isinstance(raw_events := payload.get("events"), list):
+        events = raw_events
+    elif isinstance(payload, list):
+        events = payload
+    elif isinstance(payload, Mapping):
+        events = [payload]
+    else:
+        return [], [], []
+
+    fallback_utc = _ensure_utc(fallback_captured_at_utc) or fallback_captured_at_utc
+    quotes: list[dict[str, Any]] = []
+    orderbooks: list[dict[str, Any]] = []
+    settlements: list[dict[str, Any]] = []
+    meta_cache: dict[tuple[str, str], tuple[str, dict[str, Any], datetime | None]] = {}
+
+    def _get_resolved(
+        meta: Mapping[str, Any], asset_id: str, outer_market: str
+    ) -> tuple[str, dict[str, Any], datetime | None]:
+        key = (asset_id, outer_market)
+        if (cached := meta_cache.get(key)) is None:
+            cached = _normalize_ws_meta(meta, asset_id, outer_market)
+            meta_cache[key] = cached
+        return cached
+
+    for event in events:
+        if not isinstance(event, Mapping):
+            continue
+        event_type = (_text(event, "event_type") or _text(event, "type")).lower()
+        if event_type == "new_market":
+            continue
+        raw_ev_ts = event.get("timestamp")
+        raw_ev_rec = event.get("received_at_utc")
+        event_ts = _resolve_ws_timestamp(raw_ev_ts, raw_ev_rec, fallback_utc)
+
+        if event_type == "book":
+            asset_id = _text(event, "asset_id")
+            if (meta := token_index.get(asset_id)) is None:
+                continue
+            market_id, template, kickoff = _get_resolved(meta, asset_id, _text(event, "market"))
+            if not market_id:
+                continue
+            raw_bids = event.get("bids") if event.get("bids") is not None else event.get("buys")
+            raw_asks = event.get("asks") if event.get("asks") is not None else event.get("sells")
+            ob = _orderbook_row(
+                template["source_name"],
+                market_id,
+                event_ts,
+                meta,
+                _parse_book_levels(raw_bids),
+                _parse_book_levels(raw_asks),
+                kickoff_override=kickoff,
+                has_kickoff_override=True,
+            )
+            orderbooks.append(ob)
+            if (prob := ob["midpoint_probability"]) is not None:
+                quotes.append(
+                    _ws_quote_from_template(
+                        template, kickoff, event_ts, prob, ob["bid_price"], ob["ask_price"], ob["bid_ask_spread"]
+                    )
+                )
+        elif event_type in {"price_change", "best_bid_ask"}:
+            changes = event.get("price_changes") if event_type == "price_change" else None
+            items = changes if isinstance(changes, list) and changes else (event,)
+            outer_market = _text(event, "market")
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                asset_id = _text(item, "asset_id")
+                if (meta := token_index.get(asset_id)) is None:
+                    continue
+                market_id, template, kickoff = _get_resolved(meta, asset_id, outer_market)
+                if not market_id:
+                    continue
+                raw_item_ts = item.get("timestamp")
+                item_ts = (
+                    event_ts
+                    if raw_item_ts is None or raw_item_ts == raw_ev_ts
+                    else _resolve_ws_timestamp(raw_item_ts, raw_ev_rec, fallback_utc)
+                )
+                raw_bid = item.get("best_bid") if item.get("best_bid") is not None else item.get("bid")
+                raw_ask = item.get("best_ask") if item.get("best_ask") is not None else item.get("ask")
+                bid, ask, spread = _clean_bid_ask(raw_bid, raw_ask)
+                prob = (
+                    0.5 * (bid + ask)
+                    if (bid is not None and ask is not None)
+                    else _safe_float(item.get("price"), unit=True)
+                )
+                if prob is None and bid is None and ask is None:
+                    continue
+                quotes.append(_ws_quote_from_template(template, kickoff, item_ts, prob, bid, ask, spread))
+        elif event_type == "last_trade_price":
+            asset_id = _text(event, "asset_id")
+            if (meta := token_index.get(asset_id)) is None:
+                continue
+            if (prob := _safe_float(event.get("price"), unit=True)) is None:
+                continue
+            market_id, template, kickoff = _get_resolved(meta, asset_id, _text(event, "market"))
+            if market_id:
+                quotes.append(_ws_quote_from_template(template, kickoff, event_ts, prob, None, None, None))
+        elif event_type == "market_resolved":
+            settlements.extend(_ws_settlement_rows(event, settled_at_utc=event_ts, token_index=token_index))
+
+    return quotes, orderbooks, settlements
