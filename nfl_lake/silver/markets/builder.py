@@ -16,7 +16,7 @@ from typing import Any
 
 import polars as pl
 
-from nfl_lake.platform import store
+from nfl_lake.platform import layer, store
 from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
 from nfl_lake.platform.sql import open_utc_duckdb, sql_path
 from nfl_lake.silver.markets import checks, parsers
@@ -116,27 +116,8 @@ class SilverMarketsBuildFailed(RuntimeError):
 
 
 @dataclass(frozen=True)
-class SilverMarketsBuildSummary(checks.MarketLayerBuildSummary):
+class SilverMarketsBuildSummary(layer.LayerBuildSummary):
     """Result summary returned by `build_silver_markets_tables`."""
-
-
-_LAYER_SPEC = checks.MarketLayerSpec(
-    layer_name="silver/markets",
-    run_id_prefix="mkt",
-    build_command="silver build markets",
-    state_file="manifest/markets_silver_state.json",
-    table_keys=_TABLE_KEYS,
-    load_state_fn=lambda lake: lake.load_markets_silver_state(),
-    save_state_fn=lambda lake, state: lake.save_markets_silver_state(state),
-    save_quality_fn=lambda lake, quality: lake.save_markets_quality_report(quality),
-    recover_publish_fn=store.recover_interrupted_markets_silver_publish,
-    code_hash_fn=store.hash_silver_markets_code,
-    checks_fn=checks.build_silver_markets_checks,
-    error_type=SilverMarketsBuildFailed,
-    summary_type=SilverMarketsBuildSummary,
-    recovery_restores_fn=store.recovery_restores_recorded_markets_silver,
-    partitioned_tables=_PARTITION_PREFIXES,
-)
 
 
 def _collect_bronze_market_inputs(lake: store.LakeStore) -> dict[str, str]:
@@ -153,6 +134,45 @@ def _collect_bronze_market_inputs(lake: store.LakeStore) -> dict[str, str]:
 
 def _collect_silver_nfl_inputs(lake: store.LakeStore) -> dict[str, str]:
     return checks.hash_existing_files(lake, lake.silver_nfl_dir, _SILVER_NFL_INPUT_TABLES)
+
+
+SILVER_MARKETS_LAYER_SPEC = layer.LayerSpec(
+    layer_key="markets_silver",
+    layer_name="silver/markets",
+    state_filename="markets_silver_state.json",
+    report_filename="markets_quality_report.json",
+    build_command="silver build markets",
+    table_heading="silver/markets table",
+    table_keys=_TABLE_KEYS,
+    load_state_fn=lambda lake: lake.load_markets_silver_state(),
+    save_state_fn=lambda lake, state: lake.save_markets_silver_state(state),
+    load_report_fn=lambda lake: lake.load_markets_quality_report(),
+    save_report_fn=lambda lake, quality: lake.save_markets_quality_report(quality),
+    code_sha256_fn=store.hash_silver_markets_code,
+    input_specs=(
+        layer.LayerInputSpec(
+            name="bronze/markets",
+            list_changed=lambda lake, state: store.list_changed_files(
+                _collect_bronze_market_inputs(lake), state.bronze_market_inputs
+            ),
+            has_inputs=lambda lake: bool(_collect_bronze_market_inputs(lake)),
+            snapshot_optional_dir=lambda lake: lake.markets_dir,
+        ),
+        layer.LayerInputSpec(
+            name="silver/nfl",
+            list_changed=lambda lake, state: store.list_changed_files(
+                _collect_silver_nfl_inputs(lake), state.silver_nfl_inputs
+            ),
+        ),
+    ),
+    partitioned_tables=_PARTITION_PREFIXES,
+    forbid_legacy_single_file=True,
+    only_if_primary_inputs_exist=True,
+    damage_check_mode="exists",
+    register_views_in_verify=True,
+    upstream_layer_name="bronze/markets",
+    upstream_file_kind="input",
+)
 
 
 def _extract_kalshi_orderbook_ticker(request_url: str, request_key: str) -> str:
@@ -879,7 +899,7 @@ def _merge_event_frame(existing_ev: pl.DataFrame, delta_ev: pl.DataFrame) -> pl.
 def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False) -> SilverMarketsBuildSummary:
     """Build, validate, diff, and atomically publish `data/silver/markets/` tables."""
 
-    def _stage(staged_dir: Path) -> checks.StagedMarketTables:
+    def _stage(staged_dir: Path) -> layer.StagedLayerTables:
         bronze_inputs, silver_nfl_inputs = _collect_bronze_market_inputs(lake), _collect_silver_nfl_inputs(lake)
         baseline = _try_load_incremental_baseline(lake, bronze_inputs, silver_nfl_inputs)
         table_rows: dict[str, int] = {}
@@ -1010,7 +1030,7 @@ def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False)
                 },
             )
 
-        return checks.StagedMarketTables(
+        return layer.StagedLayerTables(
             table_rows=table_rows,
             table_records=table_records,
             make_state=_make_state,
@@ -1019,43 +1039,46 @@ def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False)
             dirty_view_paths=dirty_view_paths,
         )
 
-    return checks.publish_market_layer(lake, _LAYER_SPEC, stage_to_dir=_stage, dry_run=dry_run)
+    return layer.publish_frame_layer(
+        lake,
+        SILVER_MARKETS_LAYER_SPEC,
+        run_id_prefix="mkt",
+        error_type=SilverMarketsBuildFailed,
+        summary_type=SilverMarketsBuildSummary,
+        stage_to_dir=_stage,
+        checks_fn=checks.build_silver_markets_checks,
+        dry_run=dry_run,
+    )
 
 
 def find_silver_markets_damage(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a concise description if published `silver/markets/` is incomplete or damaged."""
-    return checks.find_market_layer_damage(lake, _LAYER_SPEC, after_recovery=after_recovery)
+    return layer.find_layer_damage(lake, SILVER_MARKETS_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def silver_markets_was_built_by_this_code(state: store.MarketsSilverState) -> bool:
     """True when `markets_silver_state.json` matches the current `silver/markets` code hash."""
-    return state.code_sha256 == store.hash_silver_markets_code()
-
-
-_INPUT_SOURCES = (
-    ("bronze/markets", _collect_bronze_market_inputs, lambda s: s.bronze_market_inputs),
-    ("silver/nfl", _collect_silver_nfl_inputs, lambda s: s.silver_nfl_inputs),
-)
+    return layer.layer_was_built_by_this_code(SILVER_MARKETS_LAYER_SPEC, state)
 
 
 def list_changed_silver_markets_inputs(lake: store.LakeStore, state: store.MarketsSilverState) -> list[str]:
     """Return sorted Bronze/Silver input paths whose disk SHA-256 differs from `state`."""
-    return checks.list_changed_market_layer_inputs(lake, state, _INPUT_SOURCES)
+    return layer.list_changed_layer_inputs(lake, SILVER_MARKETS_LAYER_SPEC, state)
 
 
 def silver_markets_needs_rebuild(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a rebuild reason string when Bronze/Silver inputs, code hash, or published files differ from state."""
-    return checks.market_layer_needs_rebuild(
-        lake,
-        _LAYER_SPEC,
-        _INPUT_SOURCES,
-        after_recovery=after_recovery,
-        only_if_primary_inputs_exist=True,
-    )
+    return layer.layer_needs_rebuild(lake, SILVER_MARKETS_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def verify_silver_markets_tables(
     lake: store.LakeStore, *, deep: bool = False, snapshot: bool = False
 ) -> tuple[int, list[str]]:
     """Verify published `silver/markets/` files and DuckDB checks against `manifest/markets_silver_state.json`."""
-    return checks.verify_market_layer_tables(lake, _LAYER_SPEC, _INPUT_SOURCES, deep=deep, snapshot=snapshot)
+    return layer.verify_layer_tables(
+        lake,
+        SILVER_MARKETS_LAYER_SPEC,
+        deep=deep,
+        snapshot=snapshot,
+        build_checks=lambda _con, _state: checks.build_silver_markets_checks(),
+    )

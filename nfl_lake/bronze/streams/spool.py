@@ -10,9 +10,9 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from compression import zstd
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, field, make_dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -24,51 +24,170 @@ from nfl_lake.platform.store import LakeStore, utc_now
 CompletenessStatus = Literal["complete", "partial"]
 _VALID_COMPLETENESS = frozenset({"complete", "partial"})
 _SQLITE_CHUNK_SIZE = 500
-_FIELD_COERCERS: dict[object, Callable[[Any], Any]] = {"str": str, "int": int, "float": float, "bool": bool}
+_MARKET_TYPES: dict[str, tuple[str, type[Any]]] = {
+    "s": ("TEXT", str),
+    "t": ("TEXT", datetime),
+    "i": ("INTEGER", int),
+    "b": ("INTEGER", int),
+    "d": ("REAL", float),
+    "bool": ("INTEGER", bool),
+    "blob": ("BLOB", bytes),
+}
 
-_DDL_STATEMENTS = (
-    """CREATE TABLE IF NOT EXISTS known_blobs (
-        payload_sha256 TEXT PRIMARY KEY, raw_byte_length INTEGER NOT NULL, zstd_byte_length INTEGER NOT NULL,
-        first_seen_utc TEXT NOT NULL, utc_hour TEXT NOT NULL, source_name TEXT NOT NULL,
-        endpoint_name TEXT NOT NULL, compacted_at_utc TEXT, payload_zstd BLOB)""",
-    "CREATE INDEX IF NOT EXISTS idx_known_blobs_compaction ON known_blobs (compacted_at_utc, utc_hour)",
-    """CREATE TABLE IF NOT EXISTS spooled_observations (
-        observation_id TEXT PRIMARY KEY, cycle_id TEXT NOT NULL, source_name TEXT NOT NULL,
-        endpoint_name TEXT NOT NULL, job_name TEXT NOT NULL, request_url TEXT NOT NULL,
-        request_key TEXT NOT NULL, captured_at_utc TEXT NOT NULL, utc_hour TEXT NOT NULL,
-        http_status INTEGER NOT NULL, not_modified INTEGER NOT NULL, payload_sha256 TEXT,
-        previous_sha256 TEXT, wire_bytes INTEGER NOT NULL, raw_byte_length INTEGER NOT NULL,
-        elapsed_ms REAL NOT NULL, completeness_status TEXT NOT NULL, completeness_detail TEXT,
-        item_count INTEGER NOT NULL, schema_fingerprint TEXT, etag TEXT, last_modified TEXT,
-        compacted INTEGER NOT NULL DEFAULT 0)""",
-    "CREATE INDEX IF NOT EXISTS idx_spooled_observations_compaction ON spooled_observations (compacted, utc_hour)",
-    """CREATE TABLE IF NOT EXISTS spooled_cycles (
-        cycle_id TEXT PRIMARY KEY, source_name TEXT NOT NULL, job_name TEXT NOT NULL,
-        started_at_utc TEXT NOT NULL, finished_at_utc TEXT NOT NULL, utc_hour TEXT NOT NULL,
-        cycle_status TEXT NOT NULL, request_count INTEGER NOT NULL, ok_count INTEGER NOT NULL,
-        not_modified_count INTEGER NOT NULL, error_count INTEGER NOT NULL, total_wire_bytes INTEGER NOT NULL,
-        completeness_status TEXT NOT NULL, detail TEXT, compacted INTEGER NOT NULL DEFAULT 0)""",
-    "CREATE INDEX IF NOT EXISTS idx_spooled_cycles_compaction ON spooled_cycles (compacted, utc_hour)",
-    """CREATE TABLE IF NOT EXISTS spooled_backfill (
-        backfill_id TEXT PRIMARY KEY, source_name TEXT NOT NULL, entity_key TEXT NOT NULL,
-        endpoint_name TEXT NOT NULL, window_start_utc TEXT NOT NULL, window_end_utc TEXT NOT NULL,
-        captured_at_utc TEXT NOT NULL, utc_hour TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
-        completeness_status TEXT NOT NULL, item_count INTEGER NOT NULL, cursor_value TEXT,
-        compacted INTEGER NOT NULL DEFAULT 0)""",
-    "CREATE INDEX IF NOT EXISTS idx_spooled_backfill_compaction ON spooled_backfill (compacted, utc_hour)",
-    """CREATE TABLE IF NOT EXISTS spooled_dlq (
-        dlq_id TEXT PRIMARY KEY, cycle_id TEXT, source_name TEXT NOT NULL, endpoint_name TEXT NOT NULL,
-        request_url TEXT NOT NULL, captured_at_utc TEXT NOT NULL, utc_hour TEXT NOT NULL,
-        error_kind TEXT NOT NULL, http_status INTEGER, error_message TEXT NOT NULL,
-        body_snippet TEXT NOT NULL, compacted INTEGER NOT NULL DEFAULT 0)""",
-    "CREATE INDEX IF NOT EXISTS idx_spooled_dlq_compaction ON spooled_dlq (compacted, utc_hour)",
-    """CREATE TABLE IF NOT EXISTS spooled_drift (
-        drift_id TEXT PRIMARY KEY, cycle_id TEXT NOT NULL, source_name TEXT NOT NULL,
-        endpoint_name TEXT NOT NULL, detected_at_utc TEXT NOT NULL, utc_hour TEXT NOT NULL,
-        previous_fingerprint TEXT, current_fingerprint TEXT NOT NULL, added_paths_json TEXT NOT NULL,
-        removed_paths_json TEXT NOT NULL, type_changes_json TEXT NOT NULL,
-        compacted INTEGER NOT NULL DEFAULT 0)""",
-    "CREATE INDEX IF NOT EXISTS idx_spooled_drift_compaction ON spooled_drift (compacted, utc_hour)",
+
+def _parse_market_columns(spec_text: str) -> tuple[tuple[str, str, bool], ...]:
+    cols: list[tuple[str, str, bool]] = []
+    for token in spec_text.split():
+        nullable = token.endswith("?")
+        clean = token[:-1] if nullable else token
+        col_name, _, type_code = clean.partition(":")
+        cols.append((col_name, type_code or "s", nullable))
+    return tuple(cols)
+
+
+@dataclass(frozen=True, slots=True)
+class MarketTableSpec:
+    """Declarative schema specification for one Bronze market stream table."""
+
+    table_key: str
+    sqlite_table: str
+    primary_key: str
+    id_prefix: str | None
+    utc_hour_column: str
+    uncompacted_where: str
+    order_by: str
+    index_columns: str
+    columns: tuple[tuple[str, str, bool], ...]
+    row_class: type[Any]
+    extra_sqlite_columns: tuple[str, ...] = ()
+
+    @property
+    def column_names(self) -> tuple[str, ...]:
+        return tuple(col_name for col_name, _, _ in self.columns)
+
+    def sqlite_ddl(self) -> tuple[str, str]:
+        col_defs = [
+            f"{col_name} {_MARKET_TYPES[type_code][0]} PRIMARY KEY"
+            if col_name == self.primary_key
+            else f"{col_name} {_MARKET_TYPES[type_code][0]}{'' if nullable else ' NOT NULL'}"
+            for col_name, type_code, nullable in self.columns
+        ]
+        col_defs.extend(self.extra_sqlite_columns)
+        return (
+            f"CREATE TABLE IF NOT EXISTS {self.sqlite_table} ({', '.join(col_defs)})",
+            f"CREATE INDEX IF NOT EXISTS idx_{self.sqlite_table}_compaction ON {self.sqlite_table} ({self.index_columns})",
+        )
+
+
+def _make_market_spec(
+    table_key: str,
+    sqlite_table: str,
+    row_class_name: str,
+    columns_spec: str,
+    *,
+    id_prefix: str | None,
+    utc_hour_column: str,
+    order_by: str,
+    is_blob_table: bool = False,
+) -> MarketTableSpec:
+    cols = _parse_market_columns(columns_spec)
+    dc_fields: list[Any] = [
+        (
+            col_name,
+            (_MARKET_TYPES[type_code][1] | None) if nullable else _MARKET_TYPES[type_code][1],
+            field(default=None),
+        )
+        if col_name == "payload_zstd"
+        else (col_name, (_MARKET_TYPES[type_code][1] | None) if nullable else _MARKET_TYPES[type_code][1])
+        for col_name, type_code, nullable in cols
+    ]
+    row_cls = make_dataclass(row_class_name, dc_fields, frozen=True, slots=True)
+    return MarketTableSpec(
+        table_key=table_key,
+        sqlite_table=sqlite_table,
+        primary_key=cols[0][0],
+        id_prefix=id_prefix,
+        utc_hour_column=utc_hour_column,
+        uncompacted_where="compacted_at_utc IS NULL" if is_blob_table else "compacted = 0",
+        order_by=order_by,
+        index_columns="compacted_at_utc, utc_hour" if is_blob_table else "compacted, utc_hour",
+        columns=cols,
+        row_class=row_cls,
+        extra_sqlite_columns=("compacted_at_utc TEXT",) if is_blob_table else ("compacted INTEGER NOT NULL DEFAULT 0",),
+    )
+
+
+MARKET_TABLE_SPECS: dict[str, MarketTableSpec] = {
+    spec.table_key: spec
+    for spec in (
+        _make_market_spec(
+            "observations",
+            "spooled_observations",
+            "SpooledObservationRow",
+            "observation_id cycle_id source_name endpoint_name job_name request_url request_key "
+            "captured_at_utc:t utc_hour http_status:i not_modified:bool payload_sha256? previous_sha256? "
+            "wire_bytes:b raw_byte_length:b elapsed_ms:d completeness_status completeness_detail? "
+            "item_count:b schema_fingerprint? etag? last_modified?",
+            id_prefix="obs",
+            utc_hour_column="captured_at_utc",
+            order_by="captured_at_utc, observation_id",
+        ),
+        _make_market_spec(
+            "blobs",
+            "known_blobs",
+            "KnownBlobRow",
+            "payload_sha256 raw_byte_length:b zstd_byte_length:b first_seen_utc:t utc_hour "
+            "source_name endpoint_name payload_zstd:blob?",
+            id_prefix=None,
+            utc_hour_column="first_seen_utc",
+            order_by="first_seen_utc, payload_sha256",
+            is_blob_table=True,
+        ),
+        _make_market_spec(
+            "cycles",
+            "spooled_cycles",
+            "SpooledCycleRow",
+            "cycle_id source_name job_name started_at_utc:t finished_at_utc:t utc_hour cycle_status "
+            "request_count:b ok_count:b not_modified_count:b error_count:b total_wire_bytes:b "
+            "completeness_status detail?",
+            id_prefix="cyc",
+            utc_hour_column="finished_at_utc",
+            order_by="finished_at_utc, cycle_id",
+        ),
+        _make_market_spec(
+            "backfill",
+            "spooled_backfill",
+            "SpooledBackfillRow",
+            "backfill_id source_name entity_key endpoint_name window_start_utc:t window_end_utc:t "
+            "captured_at_utc:t utc_hour payload_sha256 completeness_status item_count:b cursor_value?",
+            id_prefix="bf",
+            utc_hour_column="captured_at_utc",
+            order_by="captured_at_utc, backfill_id",
+        ),
+        _make_market_spec(
+            "dlq",
+            "spooled_dlq",
+            "SpooledDlqRow",
+            "dlq_id cycle_id? source_name endpoint_name request_url captured_at_utc:t utc_hour "
+            "error_kind http_status:i? error_message body_snippet",
+            id_prefix="dlq",
+            utc_hour_column="captured_at_utc",
+            order_by="captured_at_utc, dlq_id",
+        ),
+        _make_market_spec(
+            "drift",
+            "spooled_drift",
+            "SpooledDriftRow",
+            "drift_id cycle_id source_name endpoint_name detected_at_utc:t utc_hour "
+            "previous_fingerprint? current_fingerprint added_paths_json removed_paths_json type_changes_json",
+            id_prefix="drift",
+            utc_hour_column="detected_at_utc",
+            order_by="detected_at_utc, drift_id",
+        ),
+    )
+}
+
+_STATE_DDL_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS endpoint_state (
         source_name TEXT NOT NULL, endpoint_name TEXT NOT NULL, request_key TEXT NOT NULL,
         last_payload_sha256 TEXT, etag TEXT, last_modified TEXT, last_schema_fingerprint TEXT,
@@ -83,6 +202,11 @@ _DDL_STATEMENTS = (
         source_name TEXT NOT NULL, job_name TEXT NOT NULL, last_run_at_utc TEXT NOT NULL,
         last_success_at_utc TEXT, last_completeness_status TEXT NOT NULL,
         PRIMARY KEY (source_name, job_name))""",
+)
+
+_DDL_STATEMENTS = (
+    *(stmt for spec in MARKET_TABLE_SPECS.values() for stmt in spec.sqlite_ddl()),
+    *_STATE_DDL_STATEMENTS,
 )
 
 
@@ -151,30 +275,6 @@ def _mkdir_concurrent_safe(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _drift_row_values(
-    drift_id: str,
-    cycle_id: str,
-    source_name: str,
-    endpoint_name: str,
-    detected_iso: str,
-    utc_hour: str,
-    drift: DriftWriteRecord,
-) -> dict[str, object]:
-    return {
-        "drift_id": drift_id,
-        "cycle_id": cycle_id,
-        "source_name": source_name,
-        "endpoint_name": endpoint_name,
-        "detected_at_utc": detected_iso,
-        "utc_hour": utc_hour,
-        "previous_fingerprint": drift.previous_fingerprint,
-        "current_fingerprint": drift.current_fingerprint,
-        "added_paths_json": drift.added_paths_json,
-        "removed_paths_json": drift.removed_paths_json,
-        "type_changes_json": drift.type_changes_json,
-    }
-
-
 @dataclass(frozen=True, slots=True)
 class BlobWriteResult:
     """Result of content-addressed Zstd blob storage."""
@@ -234,121 +334,19 @@ class JobWatermarkRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class SpooledObservationRow:
-    observation_id: str
-    cycle_id: str
-    source_name: str
-    endpoint_name: str
-    job_name: str
-    request_url: str
-    request_key: str
-    captured_at_utc: datetime
-    utc_hour: str
-    http_status: int
-    not_modified: bool
-    payload_sha256: str | None
-    previous_sha256: str | None
-    wire_bytes: int
-    raw_byte_length: int
-    elapsed_ms: float
-    completeness_status: str
-    completeness_detail: str | None
-    item_count: int
-    schema_fingerprint: str | None
-    etag: str | None
-    last_modified: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class KnownBlobRow:
-    payload_sha256: str
-    raw_byte_length: int
-    zstd_byte_length: int
-    first_seen_utc: datetime
-    utc_hour: str
-    source_name: str
-    endpoint_name: str
-    payload_zstd: bytes | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SpooledCycleRow:
-    cycle_id: str
-    source_name: str
-    job_name: str
-    started_at_utc: datetime
-    finished_at_utc: datetime
-    utc_hour: str
-    cycle_status: str
-    request_count: int
-    ok_count: int
-    not_modified_count: int
-    error_count: int
-    total_wire_bytes: int
-    completeness_status: str
-    detail: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class SpooledBackfillRow:
-    backfill_id: str
-    source_name: str
-    entity_key: str
-    endpoint_name: str
-    window_start_utc: datetime
-    window_end_utc: datetime
-    captured_at_utc: datetime
-    utc_hour: str
-    payload_sha256: str
-    completeness_status: str
-    item_count: int
-    cursor_value: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class SpooledDlqRow:
-    dlq_id: str
-    cycle_id: str | None
-    source_name: str
-    endpoint_name: str
-    request_url: str
-    captured_at_utc: datetime
-    utc_hour: str
-    error_kind: str
-    http_status: int | None
-    error_message: str
-    body_snippet: str
-
-
-@dataclass(frozen=True, slots=True)
-class SpooledDriftRow:
-    drift_id: str
-    cycle_id: str
-    source_name: str
-    endpoint_name: str
-    detected_at_utc: datetime
-    utc_hour: str
-    previous_fingerprint: str | None
-    current_fingerprint: str
-    added_paths_json: str
-    removed_paths_json: str
-    type_changes_json: str
-
-
-@dataclass(frozen=True, slots=True)
 class UncompactedSpoolBatch:
     """Snapshot of eligible uncompacted rows ready for Parquet compaction."""
 
-    observations: tuple[SpooledObservationRow, ...]
-    blobs: tuple[KnownBlobRow, ...]
-    cycles: tuple[SpooledCycleRow, ...]
-    backfill: tuple[SpooledBackfillRow, ...]
-    dlq: tuple[SpooledDlqRow, ...]
-    drift: tuple[SpooledDriftRow, ...]
+    observations: tuple[Any, ...] = ()
+    blobs: tuple[Any, ...] = ()
+    cycles: tuple[Any, ...] = ()
+    backfill: tuple[Any, ...] = ()
+    dlq: tuple[Any, ...] = ()
+    drift: tuple[Any, ...] = ()
 
     @property
     def is_empty(self) -> bool:
-        return not (self.observations or self.blobs or self.cycles or self.backfill or self.dlq or self.drift)
+        return not any(getattr(self, key) for key in MARKET_TABLE_SPECS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,16 +379,6 @@ class SpoolStatusSummary:
     total_known_blobs: int
     sources: dict[str, SourceSpoolSummary]
     circuit_breakers: tuple[CircuitBreakerState, ...]
-
-
-_UNCOMPACTED_SPECS: tuple[tuple[str, type[Any], str, str, str], ...] = (
-    ("observations", SpooledObservationRow, "spooled_observations", "compacted = 0", "captured_at_utc, observation_id"),
-    ("blobs", KnownBlobRow, "known_blobs", "compacted_at_utc IS NULL", "first_seen_utc, payload_sha256"),
-    ("cycles", SpooledCycleRow, "spooled_cycles", "compacted = 0", "finished_at_utc, cycle_id"),
-    ("backfill", SpooledBackfillRow, "spooled_backfill", "compacted = 0", "captured_at_utc, backfill_id"),
-    ("dlq", SpooledDlqRow, "spooled_dlq", "compacted = 0", "captured_at_utc, dlq_id"),
-    ("drift", SpooledDriftRow, "spooled_drift", "compacted = 0", "detected_at_utc, drift_id"),
-)
 
 
 class StreamSpool:
@@ -651,14 +639,9 @@ class StreamSpool:
         """Persist a source-wide HTTP 403 cooldown on `(source_name, endpoint_name)`."""
         with self._write_transaction() as connection:
             connection.execute(
-                """INSERT INTO circuit_breakers (
-                    source_name, endpoint_name, state, consecutive_failures,
-                    open_until_utc, cooldown_until_utc, last_error, updated_at_utc
-                ) VALUES (?, ?, 'closed', 0, NULL, ?, ?, ?)
-                ON CONFLICT(source_name, endpoint_name) DO UPDATE SET
-                    cooldown_until_utc = excluded.cooldown_until_utc,
-                    last_error = excluded.last_error,
-                    updated_at_utc = excluded.updated_at_utc""",
+                "INSERT INTO circuit_breakers (source_name, endpoint_name, state, consecutive_failures, open_until_utc, cooldown_until_utc, last_error, updated_at_utc) "
+                "VALUES (?, ?, 'closed', 0, NULL, ?, ?, ?) ON CONFLICT(source_name, endpoint_name) DO UPDATE SET "
+                "cooldown_until_utc = excluded.cooldown_until_utc, last_error = excluded.last_error, updated_at_utc = excluded.updated_at_utc",
                 (
                     source_name,
                     endpoint_name,
@@ -678,25 +661,22 @@ class StreamSpool:
 
     def upsert_circuit_breaker(self, record: CircuitBreakerState) -> None:
         """Insert or update a circuit breaker state row."""
+        r = record
         with self._write_transaction() as connection:
             connection.execute(
-                """INSERT INTO circuit_breakers (
-                    source_name, endpoint_name, state, consecutive_failures,
-                    open_until_utc, cooldown_until_utc, last_error, updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source_name, endpoint_name) DO UPDATE SET
-                    state = excluded.state, consecutive_failures = excluded.consecutive_failures,
-                    open_until_utc = excluded.open_until_utc, cooldown_until_utc = excluded.cooldown_until_utc,
-                    last_error = excluded.last_error, updated_at_utc = excluded.updated_at_utc""",
+                "INSERT INTO circuit_breakers (source_name, endpoint_name, state, consecutive_failures, open_until_utc, cooldown_until_utc, last_error, updated_at_utc) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_name, endpoint_name) DO UPDATE SET "
+                "state = excluded.state, consecutive_failures = excluded.consecutive_failures, open_until_utc = excluded.open_until_utc, "
+                "cooldown_until_utc = excluded.cooldown_until_utc, last_error = excluded.last_error, updated_at_utc = excluded.updated_at_utc",
                 (
-                    record.source_name,
-                    record.endpoint_name,
-                    record.state,
-                    record.consecutive_failures,
-                    _format_optional_sqlite_utc(record.open_until_utc),
-                    _format_optional_sqlite_utc(record.cooldown_until_utc),
-                    record.last_error,
-                    _format_sqlite_utc(record.updated_at_utc),
+                    r.source_name,
+                    r.endpoint_name,
+                    r.state,
+                    r.consecutive_failures,
+                    _format_optional_sqlite_utc(r.open_until_utc),
+                    _format_optional_sqlite_utc(r.cooldown_until_utc),
+                    r.last_error,
+                    _format_sqlite_utc(r.updated_at_utc),
                 ),
             )
 
@@ -743,205 +723,90 @@ class StreamSpool:
         return entry
 
     @staticmethod
-    def _insert_spooled_in_tx(connection: sqlite3.Connection, table: str, values: Mapping[str, object]) -> None:
-        cols = ", ".join(values)
-        placeholders = ", ".join("?" for _ in values)
+    def _insert_market_row_in_tx(
+        connection: sqlite3.Connection, spec: MarketTableSpec, serialized: Sequence[object]
+    ) -> None:
+        cols = ", ".join(spec.column_names)
+        placeholders = ", ".join("?" for _ in spec.columns)
+        extra_col = "compacted_at_utc" if spec.table_key == "blobs" else "compacted"
+        extra_val = "NULL" if spec.table_key == "blobs" else "0"
         connection.execute(
-            f"INSERT INTO {table} ({cols}, compacted) VALUES ({placeholders}, 0)", tuple(values.values())
+            f"INSERT INTO {spec.sqlite_table} ({cols}, {extra_col}) VALUES ({placeholders}, {extra_val})",
+            tuple(serialized),
         )
 
-    def _insert_spooled(self, table: str, values: Mapping[str, object]) -> None:
-        with self._write_transaction() as connection:
-            self._insert_spooled_in_tx(connection, table, values)
+    def record_row(
+        self,
+        table_key: str,
+        values: Mapping[str, object],
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> str:
+        """Validate, serialize, and insert one row into a spooled market stream table."""
+        spec = MARKET_TABLE_SPECS[table_key]
+        if (completeness := values.get("completeness_status")) is not None:
+            _validate_completeness(str(completeness))
+        row_id = str(values.get(spec.primary_key) or f"{spec.id_prefix}_{uuid.uuid4().hex}")
+        utc_hour = values.get("utc_hour")
+        if utc_hour is None:
+            hour_source = values.get(spec.utc_hour_column)
+            if not isinstance(hour_source, datetime):
+                raise TypeError(f"{table_key}.{spec.utc_hour_column} must be a datetime")
+            utc_hour = _utc_hour_key(hour_source)
+        unexpected = set(values) - set(spec.column_names)
+        if unexpected:
+            raise TypeError(f"unexpected field(s) for {table_key}: {sorted(unexpected)}")
+        serialized: list[object] = []
+        for col_name, type_code, nullable in spec.columns:
+            if col_name == spec.primary_key:
+                serialized.append(row_id)
+                continue
+            if col_name == "utc_hour":
+                serialized.append(utc_hour)
+                continue
+            raw = values.get(col_name)
+            if raw is None:
+                if not nullable:
+                    raise TypeError(f"missing required field {table_key}.{col_name}")
+                serialized.append(None)
+            elif type_code == "t":
+                if not isinstance(raw, datetime):
+                    raise TypeError(f"{table_key}.{col_name} must be a datetime")
+                serialized.append(_format_sqlite_utc(raw))
+            elif type_code == "bool":
+                serialized.append(1 if raw else 0)
+            elif type_code == "blob":
+                if not isinstance(raw, (bytes, bytearray, memoryview)):
+                    raise TypeError(f"{table_key}.{col_name} must be bytes-like")
+                serialized.append(sqlite3.Binary(bytes(raw)))
+            else:
+                serialized.append(raw)
+        if connection is None:
+            with self._write_transaction() as tx:
+                self._insert_market_row_in_tx(tx, spec, serialized)
+        else:
+            self._insert_market_row_in_tx(connection, spec, serialized)
+        return row_id
 
     def record_dlq(self, entry: DlqWriteRecord) -> None:
         """Append a dead-letter error record with bounded body snippet to `spooled_dlq`."""
-        captured_utc = ensure_utc(entry.captured_at_utc)
-        self._insert_spooled(
-            "spooled_dlq",
-            {
-                "dlq_id": f"dlq_{uuid.uuid4().hex}",
-                "cycle_id": entry.cycle_id,
-                "source_name": entry.source_name,
-                "endpoint_name": entry.endpoint_name,
-                "request_url": entry.request_url,
-                "captured_at_utc": _format_sqlite_utc(captured_utc),
-                "utc_hour": _utc_hour_key(captured_utc),
-                "error_kind": entry.error_kind,
-                "http_status": entry.http_status,
-                "error_message": entry.error_message,
-                "body_snippet": entry.body_snippet,
-            },
-        )
+        self.record_row("dlq", asdict(entry))
 
-    def record_observation(
-        self,
-        *,
-        cycle_id: str,
-        source_name: str,
-        endpoint_name: str,
-        job_name: str,
-        request_url: str,
-        request_key: str,
-        captured_at_utc: datetime,
-        http_status: int,
-        not_modified: bool,
-        payload_sha256: str | None,
-        previous_sha256: str | None,
-        wire_bytes: int,
-        raw_byte_length: int,
-        elapsed_ms: float,
-        completeness_status: CompletenessStatus,
-        completeness_detail: str | None = None,
-        item_count: int = 0,
-        schema_fingerprint: str | None = None,
-        etag: str | None = None,
-        last_modified: str | None = None,
-        observation_id: str | None = None,
-    ) -> str:
+    def record_observation(self, **kwargs: Any) -> str:
         """Append a captured HTTP observation or 304 heartbeat to `spooled_observations`."""
-        return self.record_capture_batch(
-            cycle_id=cycle_id,
-            source_name=source_name,
-            endpoint_name=endpoint_name,
-            job_name=job_name,
-            request_url=request_url,
-            request_key=request_key,
-            captured_at_utc=captured_at_utc,
-            http_status=http_status,
-            not_modified=not_modified,
-            payload_sha256=payload_sha256,
-            previous_sha256=previous_sha256,
-            wire_bytes=wire_bytes,
-            raw_byte_length=raw_byte_length,
-            elapsed_ms=elapsed_ms,
-            completeness_status=completeness_status,
-            completeness_detail=completeness_detail,
-            item_count=item_count,
-            schema_fingerprint=schema_fingerprint,
-            etag=etag,
-            last_modified=last_modified,
-            observation_id=observation_id,
-            persist_endpoint_state=False,
-        ).observation_id
+        return self.record_capture_batch(**kwargs, persist_endpoint_state=False).observation_id
 
-    def record_cycle(
-        self,
-        *,
-        cycle_id: str,
-        source_name: str,
-        job_name: str,
-        started_at_utc: datetime,
-        finished_at_utc: datetime,
-        cycle_status: str,
-        request_count: int,
-        ok_count: int,
-        not_modified_count: int,
-        error_count: int,
-        total_wire_bytes: int,
-        completeness_status: CompletenessStatus,
-        detail: str | None = None,
-    ) -> str:
+    def record_cycle(self, **values: object) -> str:
         """Record a polling cycle summary in `spooled_cycles`."""
-        _validate_completeness(completeness_status)
-        finished_utc = ensure_utc(finished_at_utc)
-        self._insert_spooled(
-            "spooled_cycles",
-            {
-                "cycle_id": cycle_id,
-                "source_name": source_name,
-                "job_name": job_name,
-                "started_at_utc": _format_sqlite_utc(started_at_utc),
-                "finished_at_utc": _format_sqlite_utc(finished_utc),
-                "utc_hour": _utc_hour_key(finished_utc),
-                "cycle_status": cycle_status,
-                "request_count": request_count,
-                "ok_count": ok_count,
-                "not_modified_count": not_modified_count,
-                "error_count": error_count,
-                "total_wire_bytes": total_wire_bytes,
-                "completeness_status": completeness_status,
-                "detail": detail,
-            },
-        )
-        return cycle_id
+        return self.record_row("cycles", values)
 
-    def record_backfill(
-        self,
-        *,
-        source_name: str,
-        entity_key: str,
-        endpoint_name: str,
-        window_start_utc: datetime,
-        window_end_utc: datetime,
-        captured_at_utc: datetime,
-        payload_sha256: str,
-        completeness_status: CompletenessStatus,
-        item_count: int,
-        cursor_value: str | None = None,
-        backfill_id: str | None = None,
-    ) -> str:
+    def record_backfill(self, **values: object) -> str:
         """Record an incremental historical backfill capture in `spooled_backfill`."""
-        _validate_completeness(completeness_status)
-        record_id = backfill_id or f"bf_{uuid.uuid4().hex}"
-        captured_utc = ensure_utc(captured_at_utc)
-        self._insert_spooled(
-            "spooled_backfill",
-            {
-                "backfill_id": record_id,
-                "source_name": source_name,
-                "entity_key": entity_key,
-                "endpoint_name": endpoint_name,
-                "window_start_utc": _format_sqlite_utc(window_start_utc),
-                "window_end_utc": _format_sqlite_utc(window_end_utc),
-                "captured_at_utc": _format_sqlite_utc(captured_utc),
-                "utc_hour": _utc_hour_key(captured_utc),
-                "payload_sha256": payload_sha256,
-                "completeness_status": completeness_status,
-                "item_count": item_count,
-                "cursor_value": cursor_value,
-            },
-        )
-        return record_id
+        return self.record_row("backfill", values)
 
-    def record_drift(
-        self,
-        *,
-        cycle_id: str,
-        source_name: str,
-        endpoint_name: str,
-        detected_at_utc: datetime,
-        previous_fingerprint: str | None,
-        current_fingerprint: str,
-        added_paths_json: str,
-        removed_paths_json: str,
-        type_changes_json: str,
-        drift_id: str | None = None,
-    ) -> str:
+    def record_drift(self, **values: object) -> str:
         """Record a structural JSON schema drift event in `spooled_drift`."""
-        record_id = drift_id or f"drift_{uuid.uuid4().hex}"
-        detected_utc = ensure_utc(detected_at_utc)
-        drift = DriftWriteRecord(
-            previous_fingerprint,
-            current_fingerprint,
-            added_paths_json,
-            removed_paths_json,
-            type_changes_json,
-            record_id,
-        )
-        self._insert_spooled(
-            "spooled_drift",
-            _drift_row_values(
-                record_id,
-                cycle_id,
-                source_name,
-                endpoint_name,
-                _format_sqlite_utc(detected_utc),
-                _utc_hour_key(detected_utc),
-                drift,
-            ),
-        )
-        return record_id
+        return self.record_row("drift", values)
 
     def get_endpoint_state(self, source_name: str, endpoint_name: str, request_key: str) -> EndpointStateRecord | None:
         """Load the persisted state row for `(source_name, endpoint_name, request_key)`."""
@@ -1069,6 +934,7 @@ class StreamSpool:
             and (state_schema_fingerprint is not None or state_schema_json is not None)
         )
 
+        blob_meta = {"source_name": source_name, "endpoint_name": endpoint_name, "captured_at_utc": captured_utc}
         with self._write_lock:
             with self._write_transaction() as connection:
                 if payload_bytes is not None and compressed_payload is not None and effective_sha is not None:
@@ -1081,21 +947,18 @@ class StreamSpool:
                         endpoint_name,
                         captured_utc,
                     )
-                self._insert_spooled_in_tx(
-                    connection,
-                    "spooled_observations",
+                self.record_row(
+                    "observations",
                     {
+                        **blob_meta,
                         "observation_id": obs_id,
                         "cycle_id": cycle_id,
-                        "source_name": source_name,
-                        "endpoint_name": endpoint_name,
                         "job_name": job_name,
                         "request_url": request_url,
                         "request_key": request_key,
-                        "captured_at_utc": captured_iso,
                         "utc_hour": utc_hour,
                         "http_status": http_status,
-                        "not_modified": 1 if not_modified else 0,
+                        "not_modified": not_modified,
                         "payload_sha256": effective_sha,
                         "previous_sha256": previous_sha256,
                         "wire_bytes": wire_bytes,
@@ -1108,14 +971,21 @@ class StreamSpool:
                         "etag": etag,
                         "last_modified": last_modified,
                     },
+                    connection=connection,
                 )
                 if drift is not None and drift_id is not None:
-                    self._insert_spooled_in_tx(
-                        connection,
-                        "spooled_drift",
-                        _drift_row_values(
-                            drift_id, cycle_id, source_name, endpoint_name, captured_iso, utc_hour, drift
-                        ),
+                    self.record_row(
+                        "drift",
+                        {
+                            **asdict(drift),
+                            "drift_id": drift_id,
+                            "cycle_id": cycle_id,
+                            "source_name": source_name,
+                            "endpoint_name": endpoint_name,
+                            "detected_at_utc": captured_utc,
+                            "utc_hour": utc_hour,
+                        },
+                        connection=connection,
                     )
                 if persist_endpoint_state:
                     self._upsert_endpoint_state_in_tx(
@@ -1135,14 +1005,9 @@ class StreamSpool:
                     )
                 if write_shared_schema and schema_scope_key is not None:
                     connection.execute(
-                        """INSERT INTO endpoint_state (
-                            source_name, endpoint_name, request_key, last_payload_sha256, etag,
-                            last_modified, last_schema_fingerprint, last_schema_json, last_captured_at_utc, last_cursor
-                        ) VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL)
-                        ON CONFLICT(source_name, endpoint_name, request_key) DO UPDATE SET
-                            last_schema_fingerprint = excluded.last_schema_fingerprint,
-                            last_schema_json = excluded.last_schema_json,
-                            last_captured_at_utc = excluded.last_captured_at_utc""",
+                        "INSERT INTO endpoint_state (source_name, endpoint_name, request_key, last_payload_sha256, etag, last_modified, last_schema_fingerprint, last_schema_json, last_captured_at_utc, last_cursor) "
+                        "VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL) ON CONFLICT(source_name, endpoint_name, request_key) DO UPDATE SET "
+                        "last_schema_fingerprint = excluded.last_schema_fingerprint, last_schema_json = excluded.last_schema_json, last_captured_at_utc = excluded.last_captured_at_utc",
                         (
                             source_name,
                             endpoint_name,
@@ -1240,45 +1105,34 @@ class StreamSpool:
         operator = "<=" if include_open_hour else "<"
         with self._read_connection() as connection:
             if connection is None:
-                return UncompactedSpoolBatch((), (), (), (), (), ())
+                return UncompactedSpoolBatch()
             return UncompactedSpoolBatch(
                 **{
-                    attr: _load_uncompacted_rows(connection, row_cls, table, where, order_by, cutoff_utc_hour, operator)
-                    for attr, row_cls, table, where, order_by in _UNCOMPACTED_SPECS
+                    key: _load_uncompacted_rows(connection, spec, cutoff_utc_hour, operator)
+                    for key, spec in MARKET_TABLE_SPECS.items()
                 }
             )
 
-    def mark_compacted(
-        self,
-        *,
-        compacted_at_utc: datetime,
-        blob_shas: Sequence[str],
-        observation_ids: Sequence[str],
-        cycle_ids: Sequence[str],
-        backfill_ids: Sequence[str],
-        dlq_ids: Sequence[str],
-        drift_ids: Sequence[str],
-    ) -> None:
+    def mark_compacted(self, *, compacted_at_utc: datetime, ids_by_table: Mapping[str, Sequence[str]]) -> None:
         """Atomically mark compacted blobs (retaining `known_blobs` rows) and delete compacted spool rows."""
         compacted_iso = _format_sqlite_utc(compacted_at_utc)
         with self._write_transaction() as connection:
-            for chunk in _chunked(blob_shas):
+            for chunk in _chunked(ids_by_table.get("blobs", ())):
                 placeholders = ",".join("?" for _ in chunk)
                 connection.execute(
                     f"UPDATE known_blobs SET compacted_at_utc = ?, payload_zstd = NULL "
                     f"WHERE payload_sha256 IN ({placeholders})",
                     (compacted_iso, *chunk),
                 )
-            for table_name, id_col, ids in (
-                ("spooled_observations", "observation_id", observation_ids),
-                ("spooled_cycles", "cycle_id", cycle_ids),
-                ("spooled_backfill", "backfill_id", backfill_ids),
-                ("spooled_dlq", "dlq_id", dlq_ids),
-                ("spooled_drift", "drift_id", drift_ids),
-            ):
-                for chunk in _chunked(ids):
+            for key, spec in MARKET_TABLE_SPECS.items():
+                if key == "blobs":
+                    continue
+                for chunk in _chunked(ids_by_table.get(key, ())):
                     placeholders = ",".join("?" for _ in chunk)
-                    connection.execute(f"DELETE FROM {table_name} WHERE {id_col} IN ({placeholders})", tuple(chunk))
+                    connection.execute(
+                        f"DELETE FROM {spec.sqlite_table} WHERE {spec.primary_key} IN ({placeholders})",
+                        tuple(chunk),
+                    )
 
     def get_status_summary(self) -> SpoolStatusSummary:
         """Return aggregate and per-source spool backlog, circuit breaker, cooldown, and watermark status."""
@@ -1287,10 +1141,9 @@ class StreamSpool:
                 return SpoolStatusSummary(0, 0, 0, 0, 0, 0, 0, {}, ())
 
             counts = {
-                name: _count_by_source(connection, f"spooled_{name}", "compacted = 0")
-                for name in ("observations", "cycles", "backfill", "dlq", "drift")
+                key: _count_by_source(connection, spec.sqlite_table, spec.uncompacted_where)
+                for key, spec in MARKET_TABLE_SPECS.items()
             }
-            counts["blobs"] = _count_by_source(connection, "known_blobs", "compacted_at_utc IS NULL")
             total_known_blobs = int(connection.execute("SELECT count(*) FROM known_blobs").fetchall()[0][0])
 
             latest_obs: dict[str, datetime] = {}
@@ -1345,42 +1198,37 @@ class StreamSpool:
             )
 
 
-def _coerce_spool_field(value: Any, field_type: object, label: str) -> Any:
-    coercer = _FIELD_COERCERS.get(field_type)
-    if coercer is not None:
-        return coercer(value)
-    if field_type == "datetime":
+def _coerce_spool_field(value: Any, type_code: str, nullable: bool, label: str) -> Any:
+    if value is None:
+        if type_code == "t":
+            raise ValueError(f"missing required UTC timestamp in {label}")
+        if nullable:
+            return None
+        raise ValueError(f"missing required value in {label}")
+    if type_code == "t":
         if (parsed := _parse_sqlite_utc(value)) is None:
             raise ValueError(f"missing required UTC timestamp in {label}")
         return parsed
-    if value is not None:
-        if field_type == "int | None":
-            return int(value)
-        if field_type == "bytes | None":
-            return bytes(value)
-    return value
+    return _MARKET_TYPES[type_code][1](value)
 
 
 def _load_uncompacted_rows(
     connection: sqlite3.Connection,
-    row_cls: type[Any],
-    table_name: str,
-    where_clause: str,
-    order_by: str,
+    spec: MarketTableSpec,
     cutoff_utc_hour: str,
     operator: str,
 ) -> tuple[Any, ...]:
-    cls_fields = fields(row_cls)
-    cols = ", ".join(f.name for f in cls_fields)
+    cols = ", ".join(spec.column_names)
     raw_rows = connection.execute(
-        f"SELECT {cols} FROM {table_name} WHERE {where_clause} AND utc_hour {operator} ? ORDER BY {order_by}",
+        f"SELECT {cols} FROM {spec.sqlite_table} WHERE {spec.uncompacted_where} AND utc_hour {operator} ? "
+        f"ORDER BY {spec.order_by}",
         (cutoff_utc_hour,),
     ).fetchall()
     return tuple(
-        row_cls(
+        spec.row_class(
             *(
-                _coerce_spool_field(val, f.type, f"{table_name}.{f.name}")
-                for f, val in zip(cls_fields, row, strict=True)
+                _coerce_spool_field(val, type_code, nullable, f"{spec.sqlite_table}.{col_name}")
+                for (col_name, type_code, nullable), val in zip(spec.columns, row, strict=True)
             )
         )
         for row in raw_rows

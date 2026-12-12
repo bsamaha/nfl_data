@@ -875,7 +875,7 @@ def test_market_layers_handle_corrupt_state_json_and_after_recovery(tmp_path: Pa
     q_path.unlink()
     assert markets.find_silver_markets_damage(lake) is not None
     assert markets.find_silver_markets_damage(lake, after_recovery=True) is None
-    assert store.recover_interrupted_markets_silver_publish(lake) is not None
+    assert store.recover_interrupted_layer_publish(lake, "markets_silver") is not None
     assert q_path.read_bytes() == q_orig
     assert markets.find_silver_markets_damage(lake) is None
 
@@ -885,7 +885,7 @@ def test_market_layers_handle_corrupt_state_json_and_after_recovery(tmp_path: Pa
     sig_path.unlink()
     assert find_market_signals_damage(lake) is not None
     assert find_market_signals_damage(lake, after_recovery=True) is None
-    assert store.recover_interrupted_market_signals_publish(lake) is not None
+    assert store.recover_interrupted_layer_publish(lake, "market_signals") is not None
     assert sig_path.read_bytes() == sig_orig
     assert find_market_signals_damage(lake) is None
 

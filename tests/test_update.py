@@ -35,7 +35,7 @@ from nfl_lake.platform.store import (
     LakeStore,
     compute_file_sha256,
     hash_files_sha256,
-    recover_interrupted_core_publish,
+    recover_interrupted_layer_publish,
     sha256_cache_path,
     use_sha256_cache,
 )
@@ -900,7 +900,7 @@ def test_partial_failure_attaches_summary_with_run_id_and_notes(upstream, lake):
     assert len(summary.notes) == 1 and str(stale_pid) in summary.notes[0]
     assert run_record["published_files"] == [GAMES_FILE_ID]
     assert run_record["notes"] == summary.notes
-    assert recover_interrupted_core_publish(lake) is None
+    assert recover_interrupted_layer_publish(lake, "core") is None
 
 
 def test_source_error_after_recovery_still_persists_notes_in_runs_jsonl(tmp_path, lake):

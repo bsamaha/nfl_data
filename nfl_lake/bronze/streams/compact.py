@@ -7,7 +7,6 @@ import re
 import shutil
 import uuid
 from collections import defaultdict
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -16,108 +15,33 @@ from typing import Any
 import polars as pl
 
 from nfl_lake.bronze.streams.config import ensure_utc
-from nfl_lake.bronze.streams.spool import StreamSpool
+from nfl_lake.bronze.streams.spool import MARKET_TABLE_SPECS, StreamSpool
 from nfl_lake.platform.store import LakeStore, replace_with_retry, utc_now
 
 _SAFE_SOURCE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 _UTC_HOUR_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}$")
 _EPHEMERAL_STATE_RETENTION = timedelta(hours=24)
 
-OBSERVATIONS_SCHEMA = {
-    "observation_id": pl.String,
-    "cycle_id": pl.String,
-    "source_name": pl.String,
-    "endpoint_name": pl.String,
-    "job_name": pl.String,
-    "request_url": pl.String,
-    "request_key": pl.String,
-    "captured_at_utc": pl.Datetime("us", "UTC"),
-    "utc_hour": pl.String,
-    "http_status": pl.Int32,
-    "not_modified": pl.Boolean,
-    "payload_sha256": pl.String,
-    "previous_sha256": pl.String,
-    "wire_bytes": pl.Int64,
-    "raw_byte_length": pl.Int64,
-    "elapsed_ms": pl.Float64,
-    "completeness_status": pl.String,
-    "completeness_detail": pl.String,
-    "item_count": pl.Int64,
-    "schema_fingerprint": pl.String,
-    "etag": pl.String,
-    "last_modified": pl.String,
+_POLARS_MARKET_TYPES: dict[str, pl.DataType] = {
+    "s": pl.String,
+    "t": pl.Datetime("us", "UTC"),
+    "i": pl.Int32,
+    "b": pl.Int64,
+    "d": pl.Float64,
+    "bool": pl.Boolean,
+    "blob": pl.Binary,
 }
 
-BLOBS_SCHEMA = {
-    "payload_sha256": pl.String,
-    "raw_byte_length": pl.Int64,
-    "zstd_byte_length": pl.Int64,
-    "first_seen_utc": pl.Datetime("us", "UTC"),
-    "utc_hour": pl.String,
-    "source_name": pl.String,
-    "endpoint_name": pl.String,
-    "payload_zstd": pl.Binary,
+MARKET_PARQUET_SCHEMAS: dict[str, dict[str, pl.DataType]] = {
+    key: {col_name: _POLARS_MARKET_TYPES[type_code] for col_name, type_code, _ in spec.columns}
+    for key, spec in MARKET_TABLE_SPECS.items()
 }
-
-CYCLES_SCHEMA = {
-    "cycle_id": pl.String,
-    "source_name": pl.String,
-    "job_name": pl.String,
-    "started_at_utc": pl.Datetime("us", "UTC"),
-    "finished_at_utc": pl.Datetime("us", "UTC"),
-    "utc_hour": pl.String,
-    "cycle_status": pl.String,
-    "request_count": pl.Int64,
-    "ok_count": pl.Int64,
-    "not_modified_count": pl.Int64,
-    "error_count": pl.Int64,
-    "total_wire_bytes": pl.Int64,
-    "completeness_status": pl.String,
-    "detail": pl.String,
-}
-
-BACKFILL_SCHEMA = {
-    "backfill_id": pl.String,
-    "source_name": pl.String,
-    "entity_key": pl.String,
-    "endpoint_name": pl.String,
-    "window_start_utc": pl.Datetime("us", "UTC"),
-    "window_end_utc": pl.Datetime("us", "UTC"),
-    "captured_at_utc": pl.Datetime("us", "UTC"),
-    "utc_hour": pl.String,
-    "payload_sha256": pl.String,
-    "completeness_status": pl.String,
-    "item_count": pl.Int64,
-    "cursor_value": pl.String,
-}
-
-DLQ_SCHEMA = {
-    "dlq_id": pl.String,
-    "cycle_id": pl.String,
-    "source_name": pl.String,
-    "endpoint_name": pl.String,
-    "request_url": pl.String,
-    "captured_at_utc": pl.Datetime("us", "UTC"),
-    "utc_hour": pl.String,
-    "error_kind": pl.String,
-    "http_status": pl.Int32,
-    "error_message": pl.String,
-    "body_snippet": pl.String,
-}
-
-DRIFT_SCHEMA = {
-    "drift_id": pl.String,
-    "cycle_id": pl.String,
-    "source_name": pl.String,
-    "endpoint_name": pl.String,
-    "detected_at_utc": pl.Datetime("us", "UTC"),
-    "utc_hour": pl.String,
-    "previous_fingerprint": pl.String,
-    "current_fingerprint": pl.String,
-    "added_paths_json": pl.String,
-    "removed_paths_json": pl.String,
-    "type_changes_json": pl.String,
-}
+OBSERVATIONS_SCHEMA = MARKET_PARQUET_SCHEMAS["observations"]
+BLOBS_SCHEMA = MARKET_PARQUET_SCHEMAS["blobs"]
+CYCLES_SCHEMA = MARKET_PARQUET_SCHEMAS["cycles"]
+BACKFILL_SCHEMA = MARKET_PARQUET_SCHEMAS["backfill"]
+DLQ_SCHEMA = MARKET_PARQUET_SCHEMAS["dlq"]
+DRIFT_SCHEMA = MARKET_PARQUET_SCHEMAS["drift"]
 
 
 @dataclass(frozen=True)
@@ -201,17 +125,9 @@ def compact_market_spool(
             compacted_hours: set[str] = set()
             table_row_counts: dict[str, int] = {}
 
-            table_specs: tuple[tuple[str, Sequence[Any], dict[str, pl.DataType]], ...] = (
-                ("observations", batch.observations, OBSERVATIONS_SCHEMA),
-                ("blobs", batch.blobs, BLOBS_SCHEMA),
-                ("cycles", batch.cycles, CYCLES_SCHEMA),
-                ("backfill", batch.backfill, BACKFILL_SCHEMA),
-                ("dlq", batch.dlq, DLQ_SCHEMA),
-                ("drift", batch.drift, DRIFT_SCHEMA),
-            )
-
             try:
-                for table_name, rows, schema in table_specs:
+                for table_name, schema in MARKET_PARQUET_SCHEMAS.items():
+                    rows = getattr(batch, table_name)
                     if not rows:
                         continue
                     table_row_counts[table_name] = len(rows)
@@ -249,12 +165,10 @@ def compact_market_spool(
 
                 spool.mark_compacted(
                     compacted_at_utc=current_utc,
-                    blob_shas=[row.payload_sha256 for row in batch.blobs],
-                    observation_ids=[row.observation_id for row in batch.observations],
-                    cycle_ids=[row.cycle_id for row in batch.cycles],
-                    backfill_ids=[row.backfill_id for row in batch.backfill],
-                    dlq_ids=[row.dlq_id for row in batch.dlq],
-                    drift_ids=[row.drift_id for row in batch.drift],
+                    ids_by_table={
+                        key: [getattr(row, spec.primary_key) for row in getattr(batch, key)]
+                        for key, spec in MARKET_TABLE_SPECS.items()
+                    },
                 )
                 spool.prune_ephemeral_endpoint_state(current_utc - _EPHEMERAL_STATE_RETENTION)
 

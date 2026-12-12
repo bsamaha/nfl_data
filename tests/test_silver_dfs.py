@@ -24,6 +24,7 @@ from nfl_lake.platform.store import (
     LakeStore,
     compute_file_sha256,
     create_snapshot,
+    recover_interrupted_layer_publish,
     sha256_cache_path,
     verify_snapshot,
 )
@@ -42,7 +43,6 @@ from nfl_lake.silver.dfs import (
 from nfl_lake.silver.dfs.lineups import count_lineup_csv_bytes, count_lineup_csv_entries
 from nfl_lake.silver.dfs.state import (
     load_dfs_silver_state,
-    recover_interrupted_silver_dfs_publish,
     save_dfs_silver_state,
     silver_dfs_backup_dir,
     silver_dfs_dir,
@@ -491,18 +491,22 @@ def test_state_recovery_damage_and_rebuild_paths(tmp_path: Path) -> None:
     stale = state.model_copy(update={"code_sha256": "0" * 64})
     save_dfs_silver_state(lake, stale)
     assert not silver_dfs_was_built_by_this_code(stale) and silver_dfs_needs_rebuild(lake) is not None
+    assert verify_silver_dfs_tables(lake)[1]
+    assert verify_silver_dfs_tables(lake, snapshot=True)[1] == []
     save_dfs_silver_state(lake, state)
 
     teams_p = lake.bronze_dir / "stat_api/nfl/teams.parquet"
     teams_orig = teams_p.read_bytes()
     teams_p.write_bytes(teams_orig + b" ")
     assert silver_dfs_needs_rebuild(lake) is not None
+    assert verify_silver_dfs_tables(lake)[1]
     teams_p.write_bytes(teams_orig)
 
     game_p = lake.silver_nfl_dir / "game.parquet"
     game_orig = game_p.read_bytes()
     game_p.write_bytes(game_orig + b" ")
     assert silver_dfs_needs_rebuild(lake) is not None
+    assert verify_silver_dfs_tables(lake)[1]
     game_p.write_bytes(game_orig)
 
     w_p = dfs_dir / "dfs_weather.parquet"
@@ -513,16 +517,16 @@ def test_state_recovery_damage_and_rebuild_paths(tmp_path: Path) -> None:
 
     shutil.move(dfs_dir, bak_dir)
     assert find_silver_dfs_damage(lake) is not None
-    assert recover_interrupted_silver_dfs_publish(lake) is not None
+    assert recover_interrupted_layer_publish(lake, "dfs_silver") is not None
     assert not bak_dir.exists() and verify_silver_dfs_tables(lake)[1] == []
 
     shutil.copytree(dfs_dir, bak_dir)
     assert find_silver_dfs_damage(lake) is not None and find_silver_dfs_damage(lake, after_recovery=True) is None
-    assert recover_interrupted_silver_dfs_publish(lake) is not None and not bak_dir.exists()
+    assert recover_interrupted_layer_publish(lake, "dfs_silver") is not None and not bak_dir.exists()
 
     shutil.copytree(dfs_dir, bak_dir)
     w_p.unlink()
-    assert recover_interrupted_silver_dfs_publish(lake) is not None
+    assert recover_interrupted_layer_publish(lake, "dfs_silver") is not None
     assert not bak_dir.exists() and w_p.is_file() and verify_silver_dfs_tables(lake)[1] == []
 
 
