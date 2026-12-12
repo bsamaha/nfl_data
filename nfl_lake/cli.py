@@ -204,6 +204,7 @@ def _handle_cli_errors() -> Iterator[None]:
         _exit_with_errors([str(error), f"nothing was published; the {layer_name} layer is unchanged"])
     except (
         store.LakeLocked,
+        store.LakeWriterMismatch,
         batch_source.SourceError,
         ValueError,
         KeyError,
@@ -1068,6 +1069,7 @@ def _try_unlink(path: Path) -> bool:
 
 def _cmd_unlock(args: argparse.Namespace) -> None:
     lake = _open_lake()
+    lake.require_writer_checkout()
     if args.resource is not None:
         lake.lock_takeover_path(args.resource).unlink(missing_ok=True)
         lock_file = lake.lock_path(args.resource)

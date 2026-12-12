@@ -21,6 +21,13 @@ function Resolve-LakeRoot {
     return Resolve-NormalizedPath -PathText $raw
 }
 
+function Write-LakeWriterMarker {
+    param([Parameter(Mandatory = $true)][string]$LakeRoot, [Parameter(Mandatory = $true)][string]$CheckoutRoot)
+    New-Item -ItemType Directory -Force -Path $LakeRoot | Out-Null
+    $marker = [ordered]@{ checkout = (Resolve-NormalizedPath -PathText $CheckoutRoot) } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText((Join-Path $LakeRoot "_writer.json"), $marker)
+}
+
 function ConvertTo-EncodedPowerShell {
     param([Parameter(Mandatory = $true)][string]$ScriptText)
     return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ScriptText))
