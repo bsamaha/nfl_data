@@ -810,8 +810,8 @@ class PolymarketSource:
                         "job_name": "backfill",
                         "query_params": {
                             "token_id": task[0],
-                            "startTs": task[1],
-                            "endTs": end_ts,
+                            "start": task[1],
+                            "end": end_ts,
                             "fidelity": wl.prices_history_fidelity,
                         },
                         "request_key": f"prices_history:{task[0]}",

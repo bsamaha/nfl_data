@@ -94,7 +94,7 @@ def test_repo_streams_watchlist_and_vocabulary_include_ws_and_tiered_cadence():
     assert streams.defaults.cadence.volatility_burst_interval_seconds == 90
 
     polymarket = streams.get_source("polymarket")
-    assert polymarket.enabled is False
+    assert polymarket.enabled is True
     assert streams.get_source("kalshi").enabled is False
     assert polymarket.endpoints["ws_market"].method == "WS"
     assert polymarket.endpoints["ws_market"].base_url_key == "clob_ws"
