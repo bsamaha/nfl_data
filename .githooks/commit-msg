@@ -1,0 +1,40 @@
+#!/bin/sh
+# Runs on every commit message in a clone where `git config core.hooksPath .githooks` has been set.
+# A commit whose message fails a check is not made, and the check says what to add.
+
+if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
+    exit 0
+fi
+
+# git leaves comment lines out of the commit, and the diff that `git commit -v` puts under a scissors line.
+message="$(sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1")"
+
+case "$message" in
+    "fixup! "* | "squash! "*) exit 0 ;;
+esac
+
+if ! printf '%s\n' "$message" | grep -q '^Checked:'; then
+    echo "commit-msg: add a line starting 'Checked:' that names what you ran." >&2
+    exit 1
+fi
+if ! printf '%s\n' "$message" | grep -qi '^Co-Authored-By:'; then
+    echo "commit-msg: add a line starting 'Co-Authored-By:' that names the agent and model." >&2
+    exit 1
+fi
+
+staged_test_names() {
+    git diff --cached --no-color --no-ext-diff -U0 -- tests/ |
+        sed -n -E "s/^[$1][[:space:]]*(async[[:space:]]+)?def[[:space:]]+(test_[A-Za-z0-9_]*).*/\2/p" |
+        sort -u
+}
+added="$(staged_test_names +)"
+unnamed=""
+for name in $(staged_test_names -); do
+    if ! printf '%s\n' "$added" | grep -qxF -e "$name" && ! printf '%s\n' "$message" | grep -qwF -e "$name"; then
+        unnamed="$unnamed $name"
+    fi
+done
+if [ -n "$unnamed" ]; then
+    echo "commit-msg: this commit removes these tests, so name each one in the message and say why:$unnamed" >&2
+    exit 1
+fi
