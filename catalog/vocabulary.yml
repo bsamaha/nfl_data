@@ -613,6 +613,7 @@ python_audit:
     - bronze.streams.runner
     - bronze.streams.spool
     - bronze.streams.transport
+    - bronze.streams.websocket
     - bronze.streams.sources.__init__
     - bronze.streams.sources.base
     - bronze.streams.sources.bovada

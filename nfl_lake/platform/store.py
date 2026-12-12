@@ -786,6 +786,7 @@ class LakeStore:
         self.snapshots_dir = self.root_dir / "snapshots"
         self.manifest_dir = self.root_dir / "manifest"
         self.locks_dir = self.root_dir / "_locks"
+        self.logs_dir = self.root_dir / "_logs"
         self.writer_marker_path = self.root_dir / "_writer.json"
         self.staging_dir = self.root_dir / "_staging"
         self.silver_nfl_backup_dir = self.root_dir / "_silver_nfl_backup"
@@ -821,6 +822,10 @@ class LakeStore:
     @property
     def projections_backup_dir(self) -> Path:
         return self.gold_projections_backup_dir
+
+    @property
+    def collector_heartbeat_path(self) -> Path:
+        return self.logs_dir / "collector_heartbeat.json"
 
     def _require_writable(self) -> None:
         if self.read_only:

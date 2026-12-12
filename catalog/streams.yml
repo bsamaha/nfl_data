@@ -21,6 +21,18 @@ defaults:
     gameday_window_hours: 24
     fallback_interval_seconds: 1800
     backfill_interval_seconds: 86400
+    tier1_window_hours: 4.0
+    tier1_bovada_interval_seconds: 180
+    tier1_kalshi_interval_seconds: 300
+    tier1_polymarket_gamma_interval_seconds: 1800
+    tier2_window_days: 7
+    tier2_polymarket_gamma_interval_seconds: 7200
+    tier3_futures_interval_seconds: 21600
+    clv_anchor_offsets_minutes: [90, 30, 10, 2]
+    volatility_probability_delta: 0.015
+    volatility_line_delta: 0.5
+    volatility_burst_duration_seconds: 900
+    volatility_burst_interval_seconds: 90
 
 sources:
   bovada:
@@ -73,12 +85,22 @@ sources:
     base_url: "https://gamma-api.polymarket.com"
     secondary_base_urls:
       clob: "https://clob.polymarket.com"
+      clob_ws: "wss://ws-subscriptions-clob.polymarket.com"
       data_api: "https://data-api.polymarket.com"
     rate_limit_rps: 8.0
     burst_capacity: 8
     max_workers: 4
     headers:
       Accept: "application/json"
+    websocket:
+      url: "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+      ping_interval_seconds: 10.0
+      flush_interval_seconds: 5.0
+      immediate_flush_probability_delta: 0.01
+      reconnect_base_seconds: 1.0
+      reconnect_max_seconds: 60.0
+      max_subscriptions_per_conn: 500
+      custom_feature_enabled: true
     endpoints:
       events:
         path: "/events"
@@ -88,6 +110,10 @@ sources:
         method: "POST"
         base_url_key: "clob"
         batch_size: 200
+      ws_market:
+        path: "/ws/market"
+        method: "WS"
+        base_url_key: "clob_ws"
       prices_history:
         path: "/v2/prices-history"
         method: "GET"

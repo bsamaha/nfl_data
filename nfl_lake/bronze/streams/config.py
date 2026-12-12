@@ -35,6 +35,12 @@ def _require_http_url(url: str, field_name: str) -> None:
         raise ValueError(f"{field_name} must be an http:// or https:// URL, got {url!r}")
 
 
+def _require_websocket_url(url: str, field_name: str) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"ws", "wss"} or not parsed.netloc:
+        raise ValueError(f"{field_name} must be a ws:// or wss:// URL, got {url!r}")
+
+
 class CadenceConfig(_StrictModel):
     """Kickoff-aware polling cadence settings in seconds, minutes, and hours."""
 
@@ -46,6 +52,29 @@ class CadenceConfig(_StrictModel):
     gameday_window_hours: int = Field(24, ge=1)
     fallback_interval_seconds: int = Field(1800, ge=60)
     backfill_interval_seconds: int = Field(86400, ge=300)
+
+
+class TieredCadenceConfig(CadenceConfig):
+    """Three-tier kickoff cadence, CLV anchor, and volatility burst settings."""
+
+    tier1_window_hours: float = Field(4.0, gt=0)
+    tier1_bovada_interval_seconds: int = Field(180, ge=30)
+    tier1_kalshi_interval_seconds: int = Field(300, ge=30)
+    tier1_polymarket_gamma_interval_seconds: int = Field(1800, ge=60)
+    tier2_window_days: int = Field(7, ge=1)
+    tier2_polymarket_gamma_interval_seconds: int = Field(7200, ge=60)
+    tier3_futures_interval_seconds: int = Field(21600, ge=300)
+    clv_anchor_offsets_minutes: tuple[int, ...] = (90, 30, 10, 2)
+    volatility_probability_delta: float = Field(0.015, gt=0, le=1.0)
+    volatility_line_delta: float = Field(0.5, gt=0)
+    volatility_burst_duration_seconds: int = Field(900, ge=60)
+    volatility_burst_interval_seconds: int = Field(90, ge=30)
+
+    @model_validator(mode="after")
+    def _validate_clv_offsets(self) -> TieredCadenceConfig:
+        if any(offset <= 0 for offset in self.clv_anchor_offsets_minutes):
+            raise ValueError("clv_anchor_offsets_minutes entries must be > 0")
+        return self
 
 
 class StreamDefaultsConfig(_StrictModel):
@@ -61,7 +90,7 @@ class StreamDefaultsConfig(_StrictModel):
     circuit_breaker_cooldown_seconds: int = Field(600, ge=30)
     dlq_snippet_bytes: int = Field(2048, ge=128)
     max_response_bytes: int = Field(33554432, ge=1024)
-    cadence: CadenceConfig = Field(default_factory=CadenceConfig)
+    cadence: TieredCadenceConfig = Field(default_factory=TieredCadenceConfig)
 
     @model_validator(mode="after")
     def _validate_backoff_bounds(self) -> StreamDefaultsConfig:
@@ -71,10 +100,10 @@ class StreamDefaultsConfig(_StrictModel):
 
 
 class EndpointConfig(_StrictModel):
-    """Definition of one HTTP endpoint under a configured stream source."""
+    """Definition of one HTTP or WebSocket endpoint under a configured stream source."""
 
     path: str = Field(min_length=1)
-    method: Literal["GET", "POST"] = "GET"
+    method: Literal["GET", "POST", "WS"] = "GET"
     base_url_key: str | None = None
     batch_size: int | None = Field(default=None, ge=1)
     params: dict[str, str | int | bool] = Field(default_factory=dict)
@@ -86,8 +115,28 @@ class EndpointConfig(_StrictModel):
         return self
 
 
+class WebSocketConfig(_StrictModel):
+    """WebSocket connection, coalescing, and reconnect settings for a stream source."""
+
+    url: str = Field(min_length=1)
+    ping_interval_seconds: float = Field(10.0, gt=0)
+    flush_interval_seconds: float = Field(5.0, gt=0)
+    immediate_flush_probability_delta: float = Field(0.01, gt=0, le=1.0)
+    reconnect_base_seconds: float = Field(1.0, gt=0)
+    reconnect_max_seconds: float = Field(60.0, gt=0)
+    max_subscriptions_per_conn: int = Field(500, ge=1)
+    custom_feature_enabled: bool = True
+
+    @model_validator(mode="after")
+    def _validate_websocket(self) -> WebSocketConfig:
+        _require_websocket_url(self.url, "websocket.url")
+        if self.reconnect_max_seconds < self.reconnect_base_seconds:
+            raise ValueError("reconnect_max_seconds must be >= reconnect_base_seconds")
+        return self
+
+
 class StreamSourceConfig(_StrictModel):
-    """Per-source rate limits, HTTP overrides, and endpoint definitions."""
+    """Per-source rate limits, HTTP overrides, WebSocket settings, and endpoint definitions."""
 
     enabled: bool = True
     base_url: str = Field(min_length=1)
@@ -101,17 +150,29 @@ class StreamSourceConfig(_StrictModel):
     circuit_breaker_cooldown_seconds: int | None = Field(default=None, ge=30)
     headers: dict[str, str] = Field(default_factory=dict)
     endpoints: dict[str, EndpointConfig] = Field(default_factory=dict)
+    websocket: WebSocketConfig | None = None
 
     @model_validator(mode="after")
     def _validate_urls_and_endpoints(self) -> StreamSourceConfig:
         _require_http_url(self.base_url, "base_url")
-        for key, url in self.secondary_base_urls.items():
-            _require_http_url(url, f"secondary_base_urls[{key!r}]")
         for endpoint_name, endpoint in self.endpoints.items():
             if endpoint.base_url_key is not None and endpoint.base_url_key not in self.secondary_base_urls:
                 raise ValueError(
                     f"endpoint {endpoint_name!r} references unknown base_url_key {endpoint.base_url_key!r}"
                 )
+        ws_keys = {
+            ep.base_url_key for ep in self.endpoints.values() if ep.method == "WS" and ep.base_url_key is not None
+        }
+        non_ws_keys = {
+            ep.base_url_key for ep in self.endpoints.values() if ep.method != "WS" and ep.base_url_key is not None
+        }
+        for key, url in self.secondary_base_urls.items():
+            if key in ws_keys and key in non_ws_keys:
+                raise ValueError(f"secondary_base_urls[{key!r}] cannot be shared between WS and HTTP endpoints")
+            if key in ws_keys:
+                _require_websocket_url(url, f"secondary_base_urls[{key!r}]")
+            else:
+                _require_http_url(url, f"secondary_base_urls[{key!r}]")
         return self
 
     def base_url_for_endpoint(self, endpoint_name: str) -> str:
@@ -233,6 +294,9 @@ class PolymarketWatchlistConfig(_StrictModel):
     prices_history_fidelity: int = Field(60, ge=1)
     backfill_lookback_days: int = Field(7, ge=1)
     data_api_version: str = "v2"
+    ws_lookahead_days: int = Field(7, ge=1)
+    gamma_rest_tier1_interval_seconds: int = Field(1800, ge=60)
+    gamma_rest_tier2_interval_seconds: int = Field(7200, ge=60)
 
 
 class WatchlistCatalog(_StrictModel):

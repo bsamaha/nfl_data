@@ -23,10 +23,13 @@ from pydantic import ValidationError
 from nfl_lake.bronze.streams.config import (
     CadenceConfig,
     EndpointConfig,
+    PolymarketWatchlistConfig,
     StreamDefaultsConfig,
     StreamsCatalog,
     StreamSourceConfig,
+    TieredCadenceConfig,
     WatchlistCatalog,
+    WebSocketConfig,
     load_streams_catalog,
     load_watchlist_catalog,
 )
@@ -814,3 +817,109 @@ def test_extract_schema_signature_max_array_items_bounds_scan_and_preserves_homo
     for invalid_limit in (0, -1, True, False):
         with pytest.raises(ValueError):
             extract_schema_signature([1, 2], max_array_items=invalid_limit)
+
+
+def test_websocket_tiered_cadence_and_ws_transport_rejection() -> None:
+    ws_cfg = WebSocketConfig(url="wss://ws-subscriptions-clob.polymarket.com/ws/market")
+    assert ws_cfg.ping_interval_seconds == 10.0
+    assert ws_cfg.flush_interval_seconds == 5.0
+    assert ws_cfg.immediate_flush_probability_delta == 0.01
+    assert ws_cfg.reconnect_base_seconds == 1.0
+    assert ws_cfg.reconnect_max_seconds == 60.0
+    assert ws_cfg.max_subscriptions_per_conn == 500
+    assert ws_cfg.custom_feature_enabled is True
+    assert WebSocketConfig(url="ws://localhost:8080/ws").url == "ws://localhost:8080/ws"
+
+    for bad_ws in (
+        {"url": "https://example.test/ws"},
+        {"url": "ftp://example.test/ws"},
+        {"url": "wss://"},
+        {"url": "wss://example.test/ws", "reconnect_base_seconds": 10.0, "reconnect_max_seconds": 5.0},
+        {"url": "wss://example.test/ws", "immediate_flush_probability_delta": 0.0},
+        {"url": "wss://example.test/ws", "immediate_flush_probability_delta": 1.5},
+        {"url": "wss://example.test/ws", "unexpected": 1},
+    ):
+        with pytest.raises(ValidationError):
+            WebSocketConfig.model_validate(bad_ws)
+
+    tiered = TieredCadenceConfig()
+    assert isinstance(tiered, CadenceConfig)
+    assert tiered.catalog_interval_seconds == 21600
+    assert tiered.clv_anchor_offsets_minutes == (90, 30, 10, 2)
+    with pytest.raises(ValidationError):
+        TieredCadenceConfig(clv_anchor_offsets_minutes=(90, 0))
+    with pytest.raises(ValidationError):
+        TieredCadenceConfig.model_validate({"extra_field": 1})
+    with pytest.raises(ValidationError):
+        PolymarketWatchlistConfig(ws_lookahead_days=0)
+
+    ws_source = StreamSourceConfig(
+        base_url="https://api.example.test",
+        secondary_base_urls={"ws_feed": "wss://ws.example.test"},
+        rate_limit_rps=5.0,
+        endpoints={"ws_market": EndpointConfig(path="/ws/market", method="WS", base_url_key="ws_feed")},
+        websocket=ws_cfg,
+    )
+    assert ws_source.resolve_endpoint_url("ws_market") == "wss://ws.example.test/ws/market"
+
+    for bad_secondary in (
+        {"ws_feed": "https://not-ws.example.test"},
+        {"http_feed": "wss://ws-for-http.example.test"},
+        {"unused": "wss://unreferenced-ws.example.test"},
+        {"ws_feed": "ftp://bad-scheme.example.test"},
+    ):
+        endpoints = (
+            {"ws_market": EndpointConfig(path="/ws", method="WS", base_url_key="ws_feed")}
+            if "ws_feed" in bad_secondary
+            else {
+                "items": EndpointConfig(
+                    path="/items", method="GET", base_url_key="http_feed" if "http_feed" in bad_secondary else None
+                )
+            }
+        )
+        with pytest.raises(ValidationError):
+            StreamSourceConfig(
+                base_url="https://api.example.test",
+                secondary_base_urls=bad_secondary,
+                rate_limit_rps=5.0,
+                endpoints=endpoints,
+            )
+
+    with pytest.raises(ValidationError):
+        StreamSourceConfig(
+            base_url="https://api.example.test",
+            secondary_base_urls={"shared": "wss://ws.example.test"},
+            rate_limit_rps=5.0,
+            endpoints={
+                "ws_ep": EndpointConfig(path="/ws", method="WS", base_url_key="shared"),
+                "http_ep": EndpointConfig(path="/http", method="GET", base_url_key="shared"),
+            },
+        )
+
+    ws_catalog = StreamsCatalog.model_validate(
+        {
+            "defaults": {"user_agent": "test/1.0"},
+            "sources": {
+                "alpha": {
+                    "enabled": True,
+                    "base_url": "https://api.example.test",
+                    "secondary_base_urls": {"ws_feed": "wss://ws.example.test"},
+                    "rate_limit_rps": 5.0,
+                    "endpoints": {
+                        "ws_market": {"path": "/ws/market", "method": "WS", "base_url_key": "ws_feed"},
+                    },
+                }
+            },
+        }
+    )
+    clock = FakeClock()
+    open_url, requests = make_opener(lambda idx, req: FakeHttpResponse(b"{}"))
+    transport = make_transport(ws_catalog, open_url, clock)
+    with pytest.raises(ValueError):
+        transport.request("alpha", "ws_market")
+    assert requests == []
+
+    shipped_transport = make_transport(load_streams_catalog(), open_url, clock)
+    with pytest.raises(ValueError):
+        shipped_transport.request("polymarket", "ws_market")
+    assert requests == []
