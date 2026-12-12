@@ -580,7 +580,7 @@ class HttpTransport:
             source_name: _TokenBucket(source.rate_limit_rps, source.burst_capacity, clock, sleep_fn)
             for source_name, source in streams_catalog.sources.items()
         }
-        self._probe_lock = threading.Lock()
+        self._probe_cond = threading.Condition()
         self._half_open_in_flight: set[tuple[str, str]] = set()
 
     @property
@@ -606,28 +606,29 @@ class HttpTransport:
     def _begin_circuit_check(
         self, source_name: str, endpoint_name: str, now_utc: datetime
     ) -> tuple[bool, CircuitBreakerState | None]:
-        cooldown_until = self._state_store.get_source_cooldown_until(source_name)
-        if cooldown_until is not None:
-            cooldown_utc = ensure_utc(cooldown_until)
-            if now_utc < cooldown_utc:
-                raise TransportError(
-                    f"source {source_name!r} is in Cloudflare 403 cooldown until {cooldown_utc.isoformat()}",
-                    source_name=source_name,
-                    endpoint_name=endpoint_name,
-                    error_kind="source_cooldown",
-                    cooldown_until_utc=cooldown_utc,
-                )
-
-        breaker = self._state_store.get_circuit_breaker(source_name, endpoint_name)
-        if breaker is None:
-            return False, None
-
         probe_key = (source_name, endpoint_name)
-        if breaker.state in {"open", "half_open"}:
+        current_utc = now_utc
+        while True:
+            cooldown_until = self._state_store.get_source_cooldown_until(source_name)
+            if cooldown_until is not None:
+                cooldown_utc = ensure_utc(cooldown_until)
+                if current_utc < cooldown_utc:
+                    raise TransportError(
+                        f"source {source_name!r} is in Cloudflare 403 cooldown until {cooldown_utc.isoformat()}",
+                        source_name=source_name,
+                        endpoint_name=endpoint_name,
+                        error_kind="source_cooldown",
+                        cooldown_until_utc=cooldown_utc,
+                    )
+
+            breaker = self._state_store.get_circuit_breaker(source_name, endpoint_name)
+            if breaker is None or breaker.state not in {"open", "half_open"}:
+                return False, breaker
+
             if (
                 breaker.state == "open"
                 and breaker.open_until_utc is not None
-                and now_utc < ensure_utc(breaker.open_until_utc)
+                and current_utc < ensure_utc(breaker.open_until_utc)
             ):
                 raise TransportError(
                     f"circuit breaker open for {source_name}.{endpoint_name} until {breaker.open_until_utc.isoformat()}",
@@ -635,21 +636,31 @@ class HttpTransport:
                     endpoint_name=endpoint_name,
                     error_kind="circuit_open",
                 )
-            with self._probe_lock:
+
+            with self._probe_cond:
                 if probe_key in self._half_open_in_flight:
+                    self._probe_cond.wait()
+                    current_utc = self._now_utc()
+                    continue
+                breaker = self._state_store.get_circuit_breaker(source_name, endpoint_name)
+                if breaker is None or breaker.state not in {"open", "half_open"}:
+                    return False, breaker
+                if (
+                    breaker.state == "open"
+                    and breaker.open_until_utc is not None
+                    and current_utc < ensure_utc(breaker.open_until_utc)
+                ):
                     raise TransportError(
-                        f"half-open canary probe already in flight for {source_name}.{endpoint_name}",
+                        f"circuit breaker open for {source_name}.{endpoint_name} until {breaker.open_until_utc.isoformat()}",
                         source_name=source_name,
                         endpoint_name=endpoint_name,
                         error_kind="circuit_open",
                     )
                 self._half_open_in_flight.add(probe_key)
-            if breaker.state == "open":
-                breaker = replace(breaker, state="half_open", updated_at_utc=now_utc)
-                self._state_store.upsert_circuit_breaker(breaker)
-            return True, breaker
-
-        return False, breaker
+                if breaker.state == "open":
+                    breaker = replace(breaker, state="half_open", updated_at_utc=current_utc)
+                    self._state_store.upsert_circuit_breaker(breaker)
+                return True, breaker
 
     def _record_success(
         self,
@@ -985,8 +996,9 @@ class HttpTransport:
             raise AssertionError("unreachable")
         finally:
             if was_half_open:
-                with self._probe_lock:
+                with self._probe_cond:
                     self._half_open_in_flight.discard(probe_key)
+                    self._probe_cond.notify_all()
 
     def _handle_not_modified(
         self,

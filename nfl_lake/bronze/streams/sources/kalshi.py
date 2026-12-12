@@ -39,10 +39,12 @@ from .base import (
     save_cached_json_cursor,
     source_max_workers,
     summarize_endpoint_results,
+    update_endpoint_cursor,
 )
 
 _MAX_PAGINATION_PAGES = 200
 _MAX_BACKFILL_CANDLESTICKS = 200
+_SETTLED_OVERLAP_SECONDS = 900
 _SERIES_CATALOG_KEY = "catalog"
 _MARKETS_SNAPSHOT_CACHE_KEY = "snapshot_cache"
 _MONTH_MAP = {
@@ -257,6 +259,17 @@ def _append_cached_series_markets(
         if m_ticker and m_ticker not in seen_market_tickers:
             seen_market_tickers.add(m_ticker)
             discovered_markets.append(prev_entry)
+
+
+def _parse_kalshi_settled_ts(market: Mapping[str, object]) -> int | None:
+    for key in ("settlement_ts", "close_time", "expiration_time"):
+        raw = market.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            return int(val / 1000.0 if abs(val) > 1e11 else val)
+        if (parsed := parse_utc_iso(raw)) is not None:
+            return int(parsed.timestamp())
+    return None
 
 
 def _iter_cached_markets(
@@ -678,26 +691,28 @@ class KalshiSource:
         end_ts = int(window_end_utc.timestamp())
         end_ts_str = str(end_ts)
         default_start_utc = window_end_utc - timedelta(days=wl.backfill_lookback_days)
+        default_start_ts = int(default_start_utc.timestamp())
 
         tracker = BackfillTracker(context, self.source_name, started_at_utc, window_end_utc, discovery_results)
         stop_event = threading.Event()
         max_workers = source_max_workers(context, self.source_name)
 
-        series_tasks = [
-            (series_ticker, window[1], window[0])
-            for series_ticker in series_tickers
-            if (
-                window := resolve_entity_backfill_window(
-                    context.spool,
-                    self.source_name,
-                    "markets",
-                    f"backfill:settled:{series_ticker}",
-                    default_start_utc=default_start_utc,
-                    end_ts=end_ts,
-                )
+        series_tasks: list[tuple[str, datetime, int]] = []
+        for series_ticker in series_tickers:
+            window = resolve_entity_backfill_window(
+                context.spool,
+                self.source_name,
+                "markets",
+                f"backfill:settled:{series_ticker}",
+                default_start_utc=default_start_utc,
+                end_ts=end_ts,
             )
-            is not None
-        ]
+            if window is None:
+                continue
+            query_min_settled_ts = max(default_start_ts, window[0] - _SETTLED_OVERLAP_SECONDS)
+            series_tasks.append(
+                (series_ticker, datetime.fromtimestamp(query_min_settled_ts, tz=UTC), query_min_settled_ts)
+            )
 
         def _fetch_settled_series(
             task: tuple[str, datetime, int],
@@ -719,33 +734,48 @@ class KalshiSource:
                 max_pages=_MAX_PAGINATION_PAGES,
                 repeat_note=f"repeating_settled_cursor:{series_ticker}",
                 truncated_note=f"settled_pagination_truncated:{series_ticker}",
-                first_page_cursor=end_ts_str,
                 schema_scope_key="markets",
                 stop_event=stop_event,
             )
             return series_ticker, series_start_utc, results, notes, partial
 
         settled_markets: list[tuple[str, str]] = []
+        settled_markets_by_series: dict[str, set[str]] = {}
+        settled_closed_ts: dict[tuple[str, str], int] = {}
+        settled_ok_series: set[str] = set()
         seen_pairs: set[tuple[str, str]] = set()
         for series_ticker, series_start_utc, steps, notes, partial in run_workers(
             series_tasks, _fetch_settled_series, max_workers, stop_event
         ):
+            series_succeeded = bool(steps) and not partial
             for step in steps:
                 if not tracker.record_step("markets", series_ticker, series_start_utc, step, end_ts_str):
+                    series_succeeded = False
                     break
+                if step.completeness_status == "partial":
+                    series_succeeded = False
                 if step.not_modified:
                     continue
                 for market in _extract_mapping_list(step.payload, "markets"):
                     m_ticker = str(market.get("ticker") or "").strip()
                     pair = (series_ticker, m_ticker)
-                    if m_ticker and not _is_excluded_ticker(m_ticker, wl) and pair not in seen_pairs:
-                        seen_pairs.add(pair)
-                        settled_markets.append(pair)
+                    if m_ticker and not _is_excluded_ticker(m_ticker, wl):
+                        settled_markets_by_series.setdefault(series_ticker, set()).add(m_ticker)
+                        if (closed_ts := _parse_kalshi_settled_ts(market)) is not None:
+                            prev_closed = settled_closed_ts.get(pair)
+                            if prev_closed is None or closed_ts > prev_closed:
+                                settled_closed_ts[pair] = closed_ts
+                        if pair not in seen_pairs:
+                            seen_pairs.add(pair)
+                            settled_markets.append(pair)
+            if series_succeeded and any(not step.not_modified for step in steps):
+                settled_ok_series.add(series_ticker)
             if partial:
                 tracker.completeness = "partial"
             tracker.detail_notes.extend(notes)
 
         if not tracker.blocked:
+            open_markets: list[tuple[str, str]] = []
             snapshot_cache = load_cached_json_cursor(
                 context.spool, self.source_name, "markets", _MARKETS_SNAPSHOT_CACHE_KEY
             )
@@ -753,23 +783,37 @@ class KalshiSource:
                 pair = (s_ticker, m_ticker)
                 if pair not in seen_pairs:
                     seen_pairs.add(pair)
-                    settled_markets.append(pair)
+                    open_markets.append(pair)
 
             settled_by_ticker = {m_ticker: s_ticker for s_ticker, m_ticker in settled_markets}
             pinned_pairs: list[tuple[str, str]] = []
+            pinned_tickers: set[str] = set()
             for pinned_ticker in wl.pinned_market_tickers:
                 cleaned = pinned_ticker.strip()
                 if not cleaned or _is_excluded_ticker(cleaned, wl):
                     continue
+                pinned_tickers.add(cleaned)
                 matched_series = settled_by_ticker.get(cleaned) or (
                     cleaned.split("-", 1)[0] if "-" in cleaned else (series_tickers[0] if series_tickers else "")
                 )
                 if matched_series:
                     pinned_pairs.append((matched_series, cleaned))
-            ordered_markets = list(dict.fromkeys([*pinned_pairs, *sorted(settled_markets)]))
 
-            candle_tasks: list[tuple[str, str, int, datetime]] = []
+            priority_prefixes = wl.snapshot_series_prefixes
+            sorted_settled = sorted(
+                settled_markets,
+                key=lambda pair: (
+                    0 if (priority_prefixes and pair[0].startswith(priority_prefixes)) else 1,
+                    pair[0],
+                    pair[1],
+                ),
+            )
+            ordered_markets = list(dict.fromkeys([*pinned_pairs, *sorted_settled, *sorted(open_markets)]))
+
+            already_complete_pairs: set[tuple[str, str]] = set()
+            eligible_tasks: list[tuple[str, str, int, datetime]] = []
             for series_ticker, market_ticker in ordered_markets:
+                pair = (series_ticker, market_ticker)
                 window = resolve_entity_backfill_window(
                     context.spool,
                     self.source_name,
@@ -777,13 +821,20 @@ class KalshiSource:
                     f"candlesticks:{series_ticker}:{market_ticker}",
                     default_start_utc=default_start_utc,
                     end_ts=end_ts,
+                    closed_ts=settled_closed_ts.get(pair),
+                    is_pinned=market_ticker in pinned_tickers,
                 )
                 if window is None:
+                    already_complete_pairs.add(pair)
                     continue
-                candle_tasks.append((series_ticker, market_ticker, window[0], window[1]))
-                if len(candle_tasks) >= _MAX_BACKFILL_CANDLESTICKS:
-                    break
+                eligible_tasks.append((series_ticker, market_ticker, window[0], window[1]))
 
+            candle_tasks = eligible_tasks[:_MAX_BACKFILL_CANDLESTICKS]
+            if len(eligible_tasks) > len(candle_tasks):
+                tracker.completeness = "partial"
+                tracker.detail_notes.append(f"candlesticks_truncated:{len(candle_tasks)}/{len(eligible_tasks)}")
+
+            before_candle_results = len(tracker.results)
             tracker.record_batch(
                 candle_tasks,
                 endpoint_name="candlesticks",
@@ -811,6 +862,38 @@ class KalshiSource:
                 max_workers=max_workers,
                 stop_event=stop_event,
             )
+
+            candle_results = tracker.results[before_candle_results:]
+            failed_candle_keys = {
+                res.entity_key for res in candle_results if res.endpoint_name == "candlesticks" and not res.succeeded
+            }
+            succeeded_candle_keys = {
+                res.entity_key for res in candle_results if res.endpoint_name == "candlesticks" and res.succeeded
+            }
+            selected_candle_pairs = {(task[0], task[1]) for task in candle_tasks}
+            for series_ticker in sorted(settled_ok_series):
+                markets_in_series = settled_markets_by_series.get(series_ticker, ())
+                series_complete = True
+                for m_ticker in markets_in_series:
+                    pair = (series_ticker, m_ticker)
+                    if pair in already_complete_pairs:
+                        continue
+                    entity_key = f"{series_ticker}:{m_ticker}"
+                    if pair not in selected_candle_pairs or entity_key in failed_candle_keys:
+                        series_complete = False
+                        break
+                    if (tracker.blocked or stop_event.is_set()) and entity_key not in succeeded_candle_keys:
+                        series_complete = False
+                        break
+                if series_complete:
+                    update_endpoint_cursor(
+                        context.spool,
+                        self.source_name,
+                        "markets",
+                        f"backfill:settled:{series_ticker}",
+                        end_ts_str,
+                        captured_at_utc=window_end_utc,
+                    )
 
         return tracker.finalize()
 

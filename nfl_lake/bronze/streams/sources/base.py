@@ -18,6 +18,7 @@ from nfl_lake.bronze.streams.drift import (
     detect_schema_drift,
     extract_schema_signature,
     is_empty_payload,
+    merge_schema_signatures,
     schema_fingerprint,
 )
 from nfl_lake.bronze.streams.spool import CompletenessStatus, DriftWriteRecord, EndpointStateRecord, StreamSpool
@@ -339,7 +340,10 @@ def capture_endpoint_json(
             if baseline_fp is None or current_fingerprint != baseline_fp:
                 if baseline_parsed is not None:
                     schema_drift = detect_schema_drift(
-                        baseline_parsed, current_signature, is_empty_valid=is_empty_valid
+                        baseline_parsed,
+                        current_signature,
+                        is_empty_valid=is_empty_valid,
+                        allow_partial_subset=separate_schema_scope,
                     )
                     if schema_drift.has_drift:
                         type_changes = {
@@ -354,10 +358,20 @@ def capture_endpoint_json(
                             type_changes_json=json.dumps(type_changes, sort_keys=True, separators=(",", ":")),
                         )
                 if not (is_empty_valid and is_empty_payload(payload)):
-                    stored_fingerprint = current_fingerprint
-                    stored_schema_json = json.dumps(current_signature, sort_keys=True, separators=(",", ":"))
-                    stored_parsed = current_signature
-                    schema_baseline_changed = True
+                    next_signature = (
+                        merge_schema_signatures(baseline_parsed, current_signature)
+                        if separate_schema_scope and baseline_parsed is not None
+                        else current_signature
+                    )
+                    if not separate_schema_scope or baseline_parsed is None or next_signature != baseline_parsed:
+                        stored_fingerprint = (
+                            current_fingerprint
+                            if next_signature is current_signature
+                            else schema_fingerprint(next_signature)
+                        )
+                        stored_schema_json = json.dumps(next_signature, sort_keys=True, separators=(",", ":"))
+                        stored_parsed = next_signature
+                        schema_baseline_changed = True
 
         assessment = assess_payload(payload)
         http_status, wire_bytes, raw_byte_length = response.http_status, response.wire_bytes, response.raw_byte_length
@@ -411,6 +425,7 @@ def capture_endpoint_json(
         state_schema_parsed=stored_parsed if write_state_schema else None,
         last_cursor=cursor_to_store,
         schema_scope_key=schema_scope_key,
+        merge_schema_baseline=separate_schema_scope,
     )
     final_sha = batch.blob_result.payload_sha256 if batch.blob_result is not None else payload_sha
     return _result(
@@ -657,7 +672,7 @@ def resolve_entity_backfill_window(
     """Compute the next incremental `(start_ts, start_utc)` backfill window from cached cursor state."""
     state = spool.get_endpoint_state(source_name, endpoint_name, request_key)
     prev_end_ts = parse_int_cursor(state.last_cursor if state is not None else None)
-    if not is_pinned and prev_end_ts is not None and closed_ts is not None and closed_ts < prev_end_ts:
+    if not is_pinned and prev_end_ts is not None and closed_ts is not None and closed_ts <= prev_end_ts:
         return None
     default_start_ts = int(default_start_utc.timestamp())
     if prev_end_ts is None:

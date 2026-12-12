@@ -25,6 +25,7 @@ param(
     [string]$ChecksFile = "",
     [string]$AfterPromote = "uv sync",
     [string]$TaskNamePattern = "NFLData_*",
+    [string[]]$PersistentTaskNames = @("NFLData_StreamCollector"),
     [int]$TaskWaitMinutes = 40
 )
 
@@ -185,8 +186,15 @@ if (-not [string]::IsNullOrWhiteSpace($TaskNamePattern)) {
 }
 $promoted = $false
 $afterExit = 0
+$stoppedPersistentTasks = @()
 try {
     foreach ($task in $pausedTasks) { Disable-ScheduledTask -TaskName $task.TaskName | Out-Null }
+    foreach ($task in $pausedTasks) {
+        if (($PersistentTaskNames -contains $task.TaskName) -and ($task.State -eq "Running")) {
+            Stop-ScheduledTask -TaskName $task.TaskName -ErrorAction SilentlyContinue | Out-Null
+            $stoppedPersistentTasks += $task
+        }
+    }
     $deadline = (Get-Date).AddMinutes($TaskWaitMinutes)
     while ($pausedTasks.Count -gt 0 -and @(Get-ScheduledTask -TaskName $TaskNamePattern | Where-Object { $_.State -eq "Running" }).Count -gt 0) {
         if ((Get-Date) -gt $deadline) { throw "a scheduled job was still running after $TaskWaitMinutes minutes" }
@@ -206,6 +214,9 @@ try {
     Write-PromotionLog -Text "refused $($candidate.Substring(0, 7)): $($_.Exception.Message)"
 } finally {
     foreach ($task in $pausedTasks) { Enable-ScheduledTask -TaskName $task.TaskName | Out-Null }
+    foreach ($task in $stoppedPersistentTasks) {
+        Start-ScheduledTask -TaskName $task.TaskName -ErrorAction SilentlyContinue | Out-Null
+    }
 }
 
 Invoke-Git -WorkingDir $RepoRoot -GitArgs @("worktree", "remove", "--force", $candidateDir) | Out-Null

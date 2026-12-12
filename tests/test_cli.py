@@ -622,31 +622,27 @@ def test_status_warns_on_stale_job_heartbeats_and_nonzero_exit(make_cli, upstrea
 def test_bronze_stream_dry_run_and_bad_args(cli, lake, tmp_path):
     dry_default = cli("bronze", "stream", "--dry-run")
     assert command_succeeded(dry_default), dry_default.output
-    assert "sources=bovada" in dry_default.stdout
-    assert "ws_enabled=False" in dry_default.stdout
+    assert "sources=bovada,polymarket" in dry_default.stdout
+    assert "ws_enabled=True" in dry_default.stdout
     assert not lake.collector_heartbeat_path.exists()
     assert not lake.is_lock_held("collector")
 
     custom_catalog = yaml.safe_load((REPO_ROOT / "catalog" / "streams.yml").read_text(encoding="utf-8"))
-    custom_catalog["sources"]["polymarket"]["enabled"] = True
-    custom_path = tmp_path / "streams_poly.yml"
+    custom_catalog["sources"]["polymarket"]["enabled"] = False
+    custom_path = tmp_path / "streams_bovada_only.yml"
     custom_path.write_text(yaml.safe_dump(custom_catalog, sort_keys=False), encoding="utf-8")
 
-    dry_repeat = cli(
+    dry_bovada_only = cli(
         "bronze",
         "stream",
         "--streams-catalog",
         str(custom_path),
-        "--sources",
-        "bovada",
-        "--sources",
-        "polymarket",
         "--once",
         "--dry-run",
     )
-    assert command_succeeded(dry_repeat), dry_repeat.output
-    assert "sources=bovada,polymarket" in dry_repeat.stdout
-    assert "ws_enabled=True" in dry_repeat.stdout
+    assert command_succeeded(dry_bovada_only), dry_bovada_only.output
+    assert "sources=bovada" in dry_bovada_only.stdout
+    assert "ws_enabled=False" in dry_bovada_only.stdout
 
     assert command_refused(cli("bronze", "stream", "--max-seconds", "0"), exit_code=2)
     assert command_refused(cli("bronze", "stream", "--max-seconds", "-5"), exit_code=2)
