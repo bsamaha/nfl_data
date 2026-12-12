@@ -65,34 +65,19 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from nfl_lake.platform.sql import resolve_max_threads
+from nfl_lake.platform.sql import resolve_max_threads, split_names
 
 logger = logging.getLogger("nfl_lake")
 
 _INGEST_MANIFEST_FIELDS = frozenset(
-    {
-        "dataset",
-        "filename",
-        "season",
-        "clean_rows",
-        "raw_rows",
-        "set_aside_rows",
-        "deduped_rows",
-        "columns",
-        "contract",
-        "clean_sha256",
-        "set_aside_sha256",
-        "raw_sha256",
-        "raw_size",
-        "raw_path",
-        "upstream_updated_at",
-        "upstream_built_at",
-        "published_at",
-        "run_id",
-    }
+    split_names(
+        "dataset filename season clean_rows raw_rows set_aside_rows deduped_rows columns contract "
+        "clean_sha256 set_aside_sha256 raw_sha256 raw_size raw_path upstream_updated_at upstream_built_at "
+        "published_at run_id"
+    )
 )
 _RUN_RECORD_FIELDS = frozenset(
-    {"run_id", "status", "finished_at", "targeted", "fetched", "published", "skipped", "refreshed", "errors"}
+    split_names("run_id status finished_at targeted fetched published skipped refreshed errors")
 )
 _SNAPSHOT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", re.ASCII)
 _MAX_SNAPSHOT_ID_LENGTH = 128
@@ -167,37 +152,40 @@ def _same_root(first: Path, second: Path) -> bool:
     return first == second or first.resolve() == second.resolve()
 
 
-def _load_sha256_cache_entries(db_path: Path) -> dict[str, tuple[int, int, str]]:
+def _digest_paths_parallel(paths: Sequence[Path]) -> list[str]:
+    workers = resolve_max_threads(len(paths), default_cap=16)
+    if workers <= 1:
+        return [_digest_file_sha256(p) for p in paths]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_digest_file_sha256, paths))
+
+
+def _query_sha256_cache(db_path: Path, sql: str, params: tuple = ()) -> list[tuple]:
     if not db_path.is_file():
-        return {}
-    connection = sqlite3.connect(str(db_path), timeout=5.0)
+        return []
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
-        connection.execute("PRAGMA query_only = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
-        rows = connection.execute("SELECT rel_path, st_size, st_mtime_ns, sha256 FROM sha256_cache").fetchall()
-        return {str(rel): (int(sz), int(mt), str(sha)) for rel, sz, mt, sha in rows}
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return conn.execute(sql, params).fetchall()
     except sqlite3.Error:
-        return {}
+        return []
     finally:
-        connection.close()
+        conn.close()
+
+
+def _load_sha256_cache_entries(db_path: Path) -> dict[str, tuple[int, int, str]]:
+    rows = _query_sha256_cache(db_path, "SELECT rel_path, st_size, st_mtime_ns, sha256 FROM sha256_cache")
+    return {str(rel): (int(sz), int(mt), str(sha)) for rel, sz, mt, sha in rows}
 
 
 def _lookup_sha256_cache_entry(db_path: Path, rel_path: str, st_size: int, st_mtime_ns: int) -> str | None:
-    if not db_path.is_file():
-        return None
-    connection = sqlite3.connect(str(db_path), timeout=5.0)
-    try:
-        connection.execute("PRAGMA query_only = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
-        rows = connection.execute(
-            "SELECT sha256 FROM sha256_cache WHERE rel_path = ? AND st_size = ? AND st_mtime_ns = ?",
-            (rel_path, st_size, st_mtime_ns),
-        ).fetchall()
-        return str(rows[0][0]) if rows else None
-    except sqlite3.Error:
-        return None
-    finally:
-        connection.close()
+    rows = _query_sha256_cache(
+        db_path,
+        "SELECT sha256 FROM sha256_cache WHERE rel_path = ? AND st_size = ? AND st_mtime_ns = ?",
+        (rel_path, st_size, st_mtime_ns),
+    )
+    return str(rows[0][0]) if rows else None
 
 
 def _remove_corrupt_cache_db(db_path: Path) -> None:
@@ -318,13 +306,7 @@ def hash_files_sha256(
     effective_read_only = read_only or (ctx is not None and ctx.read_only)
 
     if effective_bypass or effective_root is None:
-        workers = resolve_max_threads(len(unique_paths), default_cap=16)
-        if workers == 1:
-            digests = [_digest_file_sha256(path) for path in unique_paths]
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                digests = list(pool.map(_digest_file_sha256, unique_paths))
-        return dict(zip(unique_paths, digests, strict=True))
+        return dict(zip(unique_paths, _digest_paths_parallel(unique_paths), strict=True))
 
     resolved_root = effective_root.resolve()
     use_session = ctx is not None and ctx.lake_root is not None and ctx.lake_root == resolved_root
@@ -351,13 +333,7 @@ def hash_files_sha256(
             misses.append((path, rel_path, stat_size, stat_mtime_ns))
 
     if misses:
-        miss_paths = [item[0] for item in misses]
-        workers = resolve_max_threads(len(miss_paths), default_cap=16)
-        if workers == 1:
-            miss_digests = [_digest_file_sha256(path) for path in miss_paths]
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                miss_digests = list(pool.map(_digest_file_sha256, miss_paths))
+        miss_digests = _digest_paths_parallel([item[0] for item in misses])
         updates: dict[str, tuple[int, int, str]] = {}
         for (path, rel_path, stat_size, stat_mtime_ns), digest in zip(misses, miss_digests, strict=True):
             results[path] = digest
@@ -942,84 +918,72 @@ class LakeStore:
         )
 
     def load_core_state(self) -> CoreState | None:
-        """The record of the published Silver NFL build, or None when Silver NFL tables have not been built."""
         return self._load_state("core_state.json", CoreState, "silver build nfl")
 
     def save_core_state(self, core_state: CoreState) -> None:
         self._save_manifest_model("core_state.json", core_state)
 
     def load_quality_report(self) -> QualityReport | None:
-        """The quality report of the published Silver NFL build, or None when there is none."""
         return self._load_quality_report("quality_report.json", "silver build nfl")
 
     def save_quality_report(self, quality_report: QualityReport) -> None:
         self._save_manifest_model("quality_report.json", quality_report)
 
     def load_features_state(self) -> FeaturesState | None:
-        """The record of the published Gold feature build, or None when Gold feature tables have not been built."""
         return self._load_state("features_state.json", FeaturesState, "gold build features")
 
     def save_features_state(self, features_state: FeaturesState) -> None:
         self._save_manifest_model("features_state.json", features_state)
 
     def load_features_quality_report(self) -> QualityReport | None:
-        """The quality report of the published Gold feature build, or None when there is none."""
         return self._load_quality_report("features_quality_report.json", "gold build features")
 
     def save_features_quality_report(self, quality_report: QualityReport) -> None:
         self._save_manifest_model("features_quality_report.json", quality_report)
 
     def load_projections_state(self) -> ProjectionsState | None:
-        """The record of the published Gold projection build, or None when Gold projection tables have not been built."""
         return self._load_state("projections_state.json", ProjectionsState, "gold build projections")
 
     def save_projections_state(self, projections_state: ProjectionsState) -> None:
         self._save_manifest_model("projections_state.json", projections_state)
 
     def load_projections_quality_report(self) -> QualityReport | None:
-        """The quality report of the published Gold projection build, or None when there is none."""
         return self._load_quality_report("projections_quality_report.json", "gold build projections")
 
     def save_projections_quality_report(self, quality_report: QualityReport) -> None:
         self._save_manifest_model("projections_quality_report.json", quality_report)
 
     def load_markets_silver_state(self) -> MarketsSilverState | None:
-        """The record of the published Silver markets build, or None when Silver markets have not been built."""
         return self._load_state("markets_silver_state.json", MarketsSilverState, "silver build markets")
 
     def save_markets_silver_state(self, state: MarketsSilverState) -> None:
         self._save_manifest_model("markets_silver_state.json", state)
 
     def load_markets_quality_report(self) -> QualityReport | None:
-        """The quality report of the published Silver markets build, or None when absent."""
         return self._load_quality_report("markets_quality_report.json", "silver build markets")
 
     def save_markets_quality_report(self, quality_report: QualityReport) -> None:
         self._save_manifest_model("markets_quality_report.json", quality_report)
 
     def load_market_signals_state(self) -> MarketSignalsState | None:
-        """The record of the published Gold market signals build, or None when not yet built."""
         return self._load_state("market_signals_state.json", MarketSignalsState, "gold build market-signals")
 
     def save_market_signals_state(self, state: MarketSignalsState) -> None:
         self._save_manifest_model("market_signals_state.json", state)
 
     def load_market_signals_quality_report(self) -> QualityReport | None:
-        """The quality report of the published Gold market signals build, or None when absent."""
         return self._load_quality_report("market_signals_quality_report.json", "gold build market-signals")
 
     def save_market_signals_quality_report(self, quality_report: QualityReport) -> None:
         self._save_manifest_model("market_signals_quality_report.json", quality_report)
 
     def load_dfs_silver_state(self) -> DfsSilverState | None:
-        """The record of the published Silver DFS build, or None when Silver DFS has not been built."""
         return self._load_state("dfs_silver_state.json", DfsSilverState, "silver build dfs")
 
     def save_dfs_silver_state(self, state: DfsSilverState) -> None:
         self._save_manifest_model("dfs_silver_state.json", state)
 
     def load_dfs_quality_report(self) -> QualityReport | None:
-        """The quality report of the published Silver DFS build, or None when absent."""
         return self._load_quality_report("dfs_quality_report.json", "silver build dfs")
 
     def save_dfs_quality_report(self, quality_report: QualityReport) -> None:
@@ -1272,67 +1236,41 @@ class _LayerSpec:
     load_report: Callable[[LakeStore], QualityReport | None]
 
 
+def _layer_spec(key: str, lpath: str, cmd: str, st: str, rpt: str) -> _LayerSpec:
+    return _LayerSpec(
+        lpath,
+        f"_{lpath.replace('/', '_')}_backup",
+        f"{st}.json",
+        f"{rpt}.json",
+        cmd,
+        lpath.replace("/", "_"),
+        lambda lake: getattr(lake, f"load_{st}")(),
+        lambda lake: getattr(lake, f"load_{rpt}")(),
+    )
+
+
 _LAYER_SPECS: dict[str, _LayerSpec] = {
-    "core": _LayerSpec(
-        "silver/nfl",
-        "_silver_nfl_backup",
-        "core_state.json",
-        "quality_report.json",
-        "silver build nfl",
-        "silver_nfl",
-        lambda lake: lake.load_core_state(),
-        lambda lake: lake.load_quality_report(),
-    ),
-    "features": _LayerSpec(
-        "gold/features",
-        "_gold_features_backup",
-        "features_state.json",
-        "features_quality_report.json",
-        "gold build features",
-        "gold_features",
-        lambda lake: lake.load_features_state(),
-        lambda lake: lake.load_features_quality_report(),
-    ),
-    "projections": _LayerSpec(
-        "gold/projections",
-        "_gold_projections_backup",
-        "projections_state.json",
-        "projections_quality_report.json",
-        "gold build projections",
-        "gold_projections",
-        lambda lake: lake.load_projections_state(),
-        lambda lake: lake.load_projections_quality_report(),
-    ),
-    "markets_silver": _LayerSpec(
-        "silver/markets",
-        "_silver_markets_backup",
-        "markets_silver_state.json",
-        "markets_quality_report.json",
-        "silver build markets",
-        "silver_markets",
-        lambda lake: lake.load_markets_silver_state(),
-        lambda lake: lake.load_markets_quality_report(),
-    ),
-    "market_signals": _LayerSpec(
-        "gold/market_signals",
-        "_gold_market_signals_backup",
-        "market_signals_state.json",
-        "market_signals_quality_report.json",
-        "gold build market-signals",
-        "gold_market_signals",
-        lambda lake: lake.load_market_signals_state(),
-        lambda lake: lake.load_market_signals_quality_report(),
-    ),
-    "dfs_silver": _LayerSpec(
-        "silver/dfs",
-        "_silver_dfs_backup",
-        "dfs_silver_state.json",
-        "dfs_quality_report.json",
-        "silver build dfs",
-        "silver_dfs",
-        lambda lake: lake.load_dfs_silver_state(),
-        lambda lake: lake.load_dfs_quality_report(),
-    ),
+    row[0]: _layer_spec(*row)
+    for row in (
+        ("core", "silver/nfl", "silver build nfl", "core_state", "quality_report"),
+        ("features", "gold/features", "gold build features", "features_state", "features_quality_report"),
+        (
+            "projections",
+            "gold/projections",
+            "gold build projections",
+            "projections_state",
+            "projections_quality_report",
+        ),
+        ("markets_silver", "silver/markets", "silver build markets", "markets_silver_state", "markets_quality_report"),
+        (
+            "market_signals",
+            "gold/market_signals",
+            "gold build market-signals",
+            "market_signals_state",
+            "market_signals_quality_report",
+        ),
+        ("dfs_silver", "silver/dfs", "silver build dfs", "dfs_silver_state", "dfs_quality_report"),
+    )
 }
 
 
@@ -1482,6 +1420,19 @@ def _snapshot_id_collides(lake: LakeStore, snapshot_id: str) -> bool:
     return any(entry.name.lower() == lowered for entry in lake.snapshots_dir.iterdir())
 
 
+def _iter_safe_parquet_files(lake: LakeStore, layer_dir: Path) -> dict[str, Path]:
+    if _is_reparse_link(layer_dir):
+        raise ValueError(f"cannot create snapshot: {lake.relative_posix_path(layer_dir)}/ is a symlink or junction")
+    found: dict[str, Path] = {}
+    if layer_dir.is_dir():
+        for path in sorted(layer_dir.rglob("*")):
+            if _is_reparse_link(path):
+                raise ValueError(f"cannot create snapshot: {lake.relative_posix_path(path)} is a symlink or junction")
+            if path.is_file() and path.suffix == ".parquet":
+                found[lake.relative_posix_path(path)] = path
+    return found
+
+
 def _scan_and_verify_parquet_layer(
     lake: LakeStore,
     layer_dir: Path,
@@ -1491,20 +1442,10 @@ def _scan_and_verify_parquet_layer(
     bypass_cache: bool = False,
 ) -> tuple[dict[str, str], list[Path]]:
     layer_rel = lake.relative_posix_path(layer_dir)
-    if _is_reparse_link(layer_dir):
-        raise ValueError(f"cannot create snapshot: {layer_rel}/ is a symlink or junction")
-    actual_files: dict[str, Path] = {}
-    if layer_dir.is_dir():
-        for path in sorted(layer_dir.rglob("*")):
-            if _is_reparse_link(path):
-                raise ValueError(f"cannot create snapshot: {lake.relative_posix_path(path)} is a symlink or junction")
-            if path.is_file() and path.suffix == ".parquet":
-                actual_files[lake.relative_posix_path(path)] = path
-
+    actual_files = _iter_safe_parquet_files(lake, layer_dir)
     ordered_expected: list[tuple[str, str | None, Path]] = []
     for rel_path, expected_sha256 in sorted(expected_hashes.items()):
-        file_path = actual_files.get(rel_path)
-        if file_path is None:
+        if (file_path := actual_files.get(rel_path)) is None:
             raise ValueError(f"cannot create snapshot: {rel_path} is missing from {layer_rel}/")
         ordered_expected.append((rel_path, expected_sha256, file_path))
 
@@ -1613,9 +1554,9 @@ def _collect_bronze_market_watermarks(lake: LakeStore) -> dict[str, dict[str, ob
     """Summarize market stream watermarks and blob counts from spool SQLite and compacted partitions."""
     by_source: dict[str, dict[str, object]] = {}
 
-    def _source_entry(source_name: str) -> dict[str, object]:
+    def _entry(src: str) -> dict[str, object]:
         return by_source.setdefault(
-            source_name,
+            src,
             {
                 "latest_observation_utc": None,
                 "latest_cycle_utc": None,
@@ -1629,75 +1570,73 @@ def _collect_bronze_market_watermarks(lake: LakeStore) -> dict[str, dict[str, ob
         )
 
     if lake.markets_spool_db_path.is_file():
-        connection = sqlite3.connect(str(lake.markets_spool_db_path), timeout=5.0)
+        conn = sqlite3.connect(str(lake.markets_spool_db_path), timeout=5.0)
         try:
-            connection.execute("PRAGMA query_only = ON")
-            tables = {
-                row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-            }
-            if "spooled_observations" in tables:
-                for source_name, latest_obs in connection.execute(
-                    "SELECT source_name, MAX(captured_at_utc) FROM spooled_observations GROUP BY source_name"
-                ).fetchall():
-                    if isinstance(source_name, str) and source_name:
-                        _source_entry(source_name)["latest_observation_utc"] = latest_obs
-            if "spooled_cycles" in tables:
-                for source_name, latest_cycle in connection.execute(
-                    "SELECT source_name, MAX(COALESCE(finished_at_utc, started_at_utc)) "
-                    "FROM spooled_cycles GROUP BY source_name"
-                ).fetchall():
-                    if isinstance(source_name, str) and source_name:
-                        _source_entry(source_name)["latest_cycle_utc"] = latest_cycle
+            conn.execute("PRAGMA query_only = ON")
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+            for tbl, col, sql in (
+                (
+                    "spooled_observations",
+                    "latest_observation_utc",
+                    "SELECT source_name, MAX(captured_at_utc) FROM spooled_observations GROUP BY source_name",
+                ),
+                (
+                    "spooled_cycles",
+                    "latest_cycle_utc",
+                    "SELECT source_name, MAX(COALESCE(finished_at_utc, started_at_utc)) FROM spooled_cycles GROUP BY source_name",
+                ),
+            ):
+                if tbl in tables:
+                    for src, val in conn.execute(sql).fetchall():
+                        if isinstance(src, str) and src:
+                            _entry(src)[col] = val
             if "job_watermarks" in tables:
-                for source_name, job_name, last_run, last_success, last_status in connection.execute(
-                    "SELECT source_name, job_name, last_run_at_utc, last_success_at_utc, last_completeness_status "
-                    "FROM job_watermarks ORDER BY source_name, job_name"
+                job_watermarks_by_src: dict[str, dict[str, dict[str, object]]] = {}
+                for src, job, lr, ls, st in conn.execute(
+                    "SELECT source_name, job_name, last_run_at_utc, last_success_at_utc, last_completeness_status FROM job_watermarks ORDER BY source_name, job_name"
                 ).fetchall():
-                    if isinstance(source_name, str) and source_name:
-                        watermarks = _source_entry(source_name)["job_watermarks"]
-                        assert isinstance(watermarks, dict)
-                        watermarks[str(job_name)] = {
-                            "last_run_at_utc": last_run,
-                            "last_success_at_utc": last_success,
-                            "last_completeness_status": last_status,
+                    if isinstance(src, str) and src:
+                        job_watermarks_by_src.setdefault(src, {})[str(job)] = {
+                            "last_run_at_utc": lr,
+                            "last_success_at_utc": ls,
+                            "last_completeness_status": st,
                         }
+                for src, jw in job_watermarks_by_src.items():
+                    _entry(src)["job_watermarks"] = jw
             if "known_blobs" in tables:
-                for source_name, total_blobs, uncompacted_blobs in connection.execute(
-                    "SELECT source_name, COUNT(*), SUM(CASE WHEN compacted_at_utc IS NULL THEN 1 ELSE 0 END) "
-                    "FROM known_blobs GROUP BY source_name"
+                for src, tot, uncomp in conn.execute(
+                    "SELECT source_name, COUNT(*), SUM(CASE WHEN compacted_at_utc IS NULL THEN 1 ELSE 0 END) FROM known_blobs GROUP BY source_name"
                 ).fetchall():
-                    if isinstance(source_name, str) and source_name:
-                        entry = _source_entry(source_name)
-                        entry["known_blob_count"] = int(total_blobs or 0)
-                        entry["spooled_blob_count"] = int(uncompacted_blobs or 0)
+                    if isinstance(src, str) and src:
+                        e = _entry(src)
+                        e["known_blob_count"], e["spooled_blob_count"] = int(tot or 0), int(uncomp or 0)
         finally:
-            connection.close()
+            conn.close()
 
     if lake.markets_dir.is_dir():
-        compacted_hours: dict[str, set[str]] = {}
-        for table_dir in sorted(p for p in lake.markets_dir.iterdir() if p.is_dir() and not p.name.startswith("_")):
-            for hr_dir in sorted(table_dir.glob("source=*/dt=*/hr=*")):
+        hours_by_src: dict[str, set[str]] = {}
+        blob_files_by_src: dict[str, int] = {}
+        for tdir in sorted(p for p in lake.markets_dir.iterdir() if p.is_dir() and not p.name.startswith("_")):
+            for hr_dir in sorted(tdir.glob("source=*/dt=*/hr=*")):
                 if not hr_dir.is_dir():
                     continue
-                parquet_count = sum(1 for p in hr_dir.iterdir() if p.is_file() and p.suffix == ".parquet")
-                if not parquet_count:
-                    continue
-                source_name = hr_dir.parent.parent.name.removeprefix("source=")
-                if not source_name:
-                    continue
-                dt_value = hr_dir.parent.name.removeprefix("dt=")
-                hr_value = hr_dir.name.removeprefix("hr=")
-                compacted_hours.setdefault(source_name, set()).add(f"{dt_value}T{hr_value}")
-                if table_dir.name == "blobs":
-                    entry = _source_entry(source_name)
-                    entry["compacted_blob_files"] = int(entry["compacted_blob_files"]) + parquet_count
-        for source_name, hours in compacted_hours.items():
-            sorted_hours = sorted(hours)
-            entry = _source_entry(source_name)
-            entry["compacted_hours"] = sorted_hours
-            entry["latest_compacted_hour"] = sorted_hours[-1] if sorted_hours else None
+                n_pq = sum(1 for p in hr_dir.iterdir() if p.is_file() and p.suffix == ".parquet")
+                if n_pq and (src := hr_dir.parent.parent.name.removeprefix("source=")):
+                    hours_by_src.setdefault(src, set()).add(
+                        f"{hr_dir.parent.name.removeprefix('dt=')}T{hr_dir.name.removeprefix('hr=')}"
+                    )
+                    if tdir.name == "blobs":
+                        blob_files_by_src[src] = blob_files_by_src.get(src, 0) + n_pq
+        for src, hours in hours_by_src.items():
+            sorted_h = sorted(hours)
+            e = _entry(src)
+            e["compacted_hours"], e["latest_compacted_hour"] = (
+                sorted_h,
+                (sorted_h[-1] if sorted_h else None),
+            )
+            e["compacted_blob_files"] = blob_files_by_src.get(src, 0)
 
-    return {source_name: by_source[source_name] for source_name in sorted(by_source)}
+    return {src: by_source[src] for src in sorted(by_source)}
 
 
 def _collect_optional_snapshot_layer(
@@ -1728,13 +1667,7 @@ def _collect_optional_snapshot_layer(
             f"record; run {spec.build_command} first"
         )
     if allow_raw_parquets_without_state and layer_dir.is_dir():
-        parquet_files = []
-        for path in sorted(layer_dir.rglob("*")):
-            if _is_reparse_link(path):
-                raise ValueError(f"cannot create snapshot: {lake.relative_posix_path(path)} is a symlink or junction")
-            if path.is_file() and path.suffix == ".parquet":
-                parquet_files.append(path)
-        return None, parquet_files, [], False
+        return None, list(_iter_safe_parquet_files(lake, layer_dir).values()), [], False
     return None, [], [], False
 
 
@@ -1777,66 +1710,66 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             lake, core_spec, core_state.tables, bypass_cache=True
         )
 
+        def _check_extra_stale(
+            state_obj: FeaturesState | ProjectionsState,
+            upstream_stale: list[str],
+            extra_rel: str,
+            layer_lbl: str,
+            up_lbl: str,
+            cmd: str,
+        ) -> None:
+            extra_p = lake.root_dir / extra_rel
+            extra_cur = (
+                {extra_rel: compute_file_sha256(extra_p, lake_root=lake.root_dir, bypass_cache=True)}
+                if extra_p.is_file()
+                else {}
+            )
+            if stale := [
+                *upstream_stale,
+                *list_changed_extra_inputs(lake, state_obj.extra_inputs, extra_cur, bypass_cache=True),
+            ]:
+                raise ValueError(
+                    f"cannot create snapshot: {layer_lbl} is behind {up_lbl} ({', '.join(stale)}); run {cmd} first"
+                )
+
         features_state, features_files, features_manifests, include_features_report = _collect_optional_snapshot_layer(
             lake, "features", reject_untracked_without_state=True, bypass_cache=True
         )
         assert features_state is None or isinstance(features_state, FeaturesState)
         if features_state is not None:
-            features_extra_current = (
-                {
-                    "silver/dfs/dfs_game_line.parquet": compute_file_sha256(
-                        dfs_game_line_path, lake_root=lake.root_dir, bypass_cache=True
-                    )
-                }
-                if (dfs_game_line_path := lake.silver_dfs_dir / "dfs_game_line.parquet").is_file()
-                else {}
+            _check_extra_stale(
+                features_state,
+                list_changed_core_inputs(lake, features_state),
+                "silver/dfs/dfs_game_line.parquet",
+                "gold/features/",
+                "silver/nfl/",
+                "gold build features",
             )
-            if stale := [
-                *list_changed_core_inputs(lake, features_state),
-                *list_changed_extra_inputs(
-                    lake, features_state.extra_inputs, features_extra_current, bypass_cache=True
-                ),
-            ]:
-                raise ValueError(
-                    f"cannot create snapshot: gold/features/ is behind silver/nfl/ ({', '.join(stale)}); "
-                    "run gold build features first"
-                )
 
+        miss_feat_err = (
+            "cannot create snapshot: gold/projections/ is present without manifest/features_state.json; run gold build features and gold build projections first"
+            if features_state is None
+            else None
+        )
         projections_state, projections_files, projections_manifests, include_projections_report = (
             _collect_optional_snapshot_layer(
                 lake,
                 "projections",
                 reject_untracked_without_state=True,
-                missing_prerequisite_error=(
-                    "cannot create snapshot: gold/projections/ is present without manifest/features_state.json; "
-                    "run gold build features and gold build projections first"
-                    if features_state is None
-                    else None
-                ),
+                missing_prerequisite_error=miss_feat_err,
                 bypass_cache=True,
             )
         )
         assert projections_state is None or isinstance(projections_state, ProjectionsState)
         if projections_state is not None:
-            projections_extra_current = (
-                {
-                    "silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(
-                        roster_path, lake_root=lake.root_dir, bypass_cache=True
-                    )
-                }
-                if (roster_path := lake.silver_dfs_dir / "dfs_pregame_roster.parquet").is_file()
-                else {}
+            _check_extra_stale(
+                projections_state,
+                list_changed_features_inputs(lake, projections_state),
+                "silver/dfs/dfs_pregame_roster.parquet",
+                "gold/projections/",
+                "gold/features/",
+                "gold build projections",
             )
-            if stale := [
-                *list_changed_features_inputs(lake, projections_state),
-                *list_changed_extra_inputs(
-                    lake, projections_state.extra_inputs, projections_extra_current, bypass_cache=True
-                ),
-            ]:
-                raise ValueError(
-                    f"cannot create snapshot: gold/projections/ is behind gold/features/ ({', '.join(stale)}); "
-                    "run gold build projections first"
-                )
 
         _, silver_markets_files, markets_manifests, _ = _collect_optional_snapshot_layer(
             lake, "markets_silver", allow_raw_parquets_without_state=True, bypass_cache=True
@@ -1896,7 +1829,7 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             if not snapshot_id:
                 raise ValueError("could not allocate a unique snapshot id")
 
-        source_files: list[Path] = [
+        source_files = [
             *silver_nfl_files,
             *silver_markets_files,
             *silver_dfs_files,
@@ -1913,11 +1846,11 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             *signals_manifests,
         ]
         for manifest_name in manifest_names:
-            if manifest_name == "quality_report.json" and not include_quality_report:
-                continue
-            manifest_path = lake.manifest_dir / manifest_name
-            if manifest_path.is_file():
-                source_files.append(manifest_path)
+            if (
+                not (manifest_name == "quality_report.json" and not include_quality_report)
+                and (mp := lake.manifest_dir / manifest_name).is_file()
+            ):
+                source_files.append(mp)
 
         staged_dir = lake.staging_dir / f"snap_{created_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
         shutil.rmtree(staged_dir, ignore_errors=True)
@@ -1930,16 +1863,14 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 dst_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src_path, dst_path)
                 copied_paths.append((rel_posix, dst_path))
-            digests = hash_files_sha256([dst_path for _, dst_path in copied_paths], bypass_cache=True)
-            entries = [
-                SnapshotFileEntry(
-                    relative_path=rel_posix,
-                    size_bytes=dst_path.stat().st_size,
-                    sha256=digests[dst_path],
-                )
-                for rel_posix, dst_path in copied_paths
-            ]
-            entries.sort(key=lambda entry: entry.relative_path)
+            digests = hash_files_sha256([dst for _, dst in copied_paths], bypass_cache=True)
+            entries = sorted(
+                (
+                    SnapshotFileEntry(relative_path=rel, size_bytes=dst.stat().st_size, sha256=digests[dst])
+                    for rel, dst in copied_paths
+                ),
+                key=lambda entry: entry.relative_path,
+            )
             record = SnapshotRecord(
                 snapshot_id=snapshot_id,
                 created_at=format_utc_iso(created_at),
@@ -1982,12 +1913,13 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         ),
     ):
         if missing and state is not None:
+            layer_lbl = spec.layer_path if spec.layer_path == "silver/nfl" else spec.layer_path.split("/")[-1]
             logger.warning(
                 "snapshot %s holds no %s: manifest/%s is not the one %s run %s wrote",
                 snapshot_id,
                 label,
                 spec.report_filename,
-                spec.layer_path if spec.layer_path == "silver/nfl" else spec.layer_path.split("/")[-1],
+                layer_lbl,
                 state.run_id,
             )
     return record

@@ -639,14 +639,9 @@ class StreamSpool:
         """Persist a source-wide HTTP 403 cooldown on `(source_name, endpoint_name)`."""
         with self._write_transaction() as connection:
             connection.execute(
-                """INSERT INTO circuit_breakers (
-                    source_name, endpoint_name, state, consecutive_failures,
-                    open_until_utc, cooldown_until_utc, last_error, updated_at_utc
-                ) VALUES (?, ?, 'closed', 0, NULL, ?, ?, ?)
-                ON CONFLICT(source_name, endpoint_name) DO UPDATE SET
-                    cooldown_until_utc = excluded.cooldown_until_utc,
-                    last_error = excluded.last_error,
-                    updated_at_utc = excluded.updated_at_utc""",
+                "INSERT INTO circuit_breakers (source_name, endpoint_name, state, consecutive_failures, open_until_utc, cooldown_until_utc, last_error, updated_at_utc) "
+                "VALUES (?, ?, 'closed', 0, NULL, ?, ?, ?) ON CONFLICT(source_name, endpoint_name) DO UPDATE SET "
+                "cooldown_until_utc = excluded.cooldown_until_utc, last_error = excluded.last_error, updated_at_utc = excluded.updated_at_utc",
                 (
                     source_name,
                     endpoint_name,
@@ -666,25 +661,22 @@ class StreamSpool:
 
     def upsert_circuit_breaker(self, record: CircuitBreakerState) -> None:
         """Insert or update a circuit breaker state row."""
+        r = record
         with self._write_transaction() as connection:
             connection.execute(
-                """INSERT INTO circuit_breakers (
-                    source_name, endpoint_name, state, consecutive_failures,
-                    open_until_utc, cooldown_until_utc, last_error, updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source_name, endpoint_name) DO UPDATE SET
-                    state = excluded.state, consecutive_failures = excluded.consecutive_failures,
-                    open_until_utc = excluded.open_until_utc, cooldown_until_utc = excluded.cooldown_until_utc,
-                    last_error = excluded.last_error, updated_at_utc = excluded.updated_at_utc""",
+                "INSERT INTO circuit_breakers (source_name, endpoint_name, state, consecutive_failures, open_until_utc, cooldown_until_utc, last_error, updated_at_utc) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_name, endpoint_name) DO UPDATE SET "
+                "state = excluded.state, consecutive_failures = excluded.consecutive_failures, open_until_utc = excluded.open_until_utc, "
+                "cooldown_until_utc = excluded.cooldown_until_utc, last_error = excluded.last_error, updated_at_utc = excluded.updated_at_utc",
                 (
-                    record.source_name,
-                    record.endpoint_name,
-                    record.state,
-                    record.consecutive_failures,
-                    _format_optional_sqlite_utc(record.open_until_utc),
-                    _format_optional_sqlite_utc(record.cooldown_until_utc),
-                    record.last_error,
-                    _format_sqlite_utc(record.updated_at_utc),
+                    r.source_name,
+                    r.endpoint_name,
+                    r.state,
+                    r.consecutive_failures,
+                    _format_optional_sqlite_utc(r.open_until_utc),
+                    _format_optional_sqlite_utc(r.cooldown_until_utc),
+                    r.last_error,
+                    _format_sqlite_utc(r.updated_at_utc),
                 ),
             )
 
@@ -942,6 +934,7 @@ class StreamSpool:
             and (state_schema_fingerprint is not None or state_schema_json is not None)
         )
 
+        blob_meta = {"source_name": source_name, "endpoint_name": endpoint_name, "captured_at_utc": captured_utc}
         with self._write_lock:
             with self._write_transaction() as connection:
                 if payload_bytes is not None and compressed_payload is not None and effective_sha is not None:
@@ -957,14 +950,12 @@ class StreamSpool:
                 self.record_row(
                     "observations",
                     {
+                        **blob_meta,
                         "observation_id": obs_id,
                         "cycle_id": cycle_id,
-                        "source_name": source_name,
-                        "endpoint_name": endpoint_name,
                         "job_name": job_name,
                         "request_url": request_url,
                         "request_key": request_key,
-                        "captured_at_utc": captured_utc,
                         "utc_hour": utc_hour,
                         "http_status": http_status,
                         "not_modified": not_modified,
@@ -1014,14 +1005,9 @@ class StreamSpool:
                     )
                 if write_shared_schema and schema_scope_key is not None:
                     connection.execute(
-                        """INSERT INTO endpoint_state (
-                            source_name, endpoint_name, request_key, last_payload_sha256, etag,
-                            last_modified, last_schema_fingerprint, last_schema_json, last_captured_at_utc, last_cursor
-                        ) VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL)
-                        ON CONFLICT(source_name, endpoint_name, request_key) DO UPDATE SET
-                            last_schema_fingerprint = excluded.last_schema_fingerprint,
-                            last_schema_json = excluded.last_schema_json,
-                            last_captured_at_utc = excluded.last_captured_at_utc""",
+                        "INSERT INTO endpoint_state (source_name, endpoint_name, request_key, last_payload_sha256, etag, last_modified, last_schema_fingerprint, last_schema_json, last_captured_at_utc, last_cursor) "
+                        "VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL) ON CONFLICT(source_name, endpoint_name, request_key) DO UPDATE SET "
+                        "last_schema_fingerprint = excluded.last_schema_fingerprint, last_schema_json = excluded.last_schema_json, last_captured_at_utc = excluded.last_captured_at_utc",
                         (
                             source_name,
                             endpoint_name,

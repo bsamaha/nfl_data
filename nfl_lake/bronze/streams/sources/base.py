@@ -1003,6 +1003,7 @@ class BackfillTracker:
     ) -> bool:
         self.request_count += 1
         self.total_wire_bytes += result.wire_bytes
+        base = (self.source_name, endpoint_name, entity_key, window_start_utc, self.window_end_utc)
         if not result.succeeded:
             self.error_count += 1
             self.completeness = "partial"
@@ -1010,11 +1011,7 @@ class BackfillTracker:
                 self.detail_notes.append(result.error_message)
             self.results.append(
                 BackfillEndpointResult(
-                    self.source_name,
-                    endpoint_name,
-                    entity_key,
-                    window_start_utc,
-                    self.window_end_utc,
+                    *base,
                     None,
                     result.wire_bytes,
                     "partial",
@@ -1053,11 +1050,7 @@ class BackfillTracker:
             self.written_backfill_rows += 1
             self.results.append(
                 BackfillEndpointResult(
-                    self.source_name,
-                    endpoint_name,
-                    entity_key,
-                    window_start_utc,
-                    self.window_end_utc,
+                    *base,
                     result.payload_sha256,
                     result.wire_bytes,
                     result.completeness_status,

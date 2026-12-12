@@ -1141,8 +1141,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     def add_group(target, name: str, dest: str, help_text: str):
-        group_parser = target.add_parser(name, help=help_text, allow_abbrev=False)
-        return group_parser.add_subparsers(dest=dest, required=True)
+        return target.add_parser(name, help=help_text, allow_abbrev=False).add_subparsers(dest=dest, required=True)
 
     def add_command(
         target,
@@ -1164,10 +1163,7 @@ def _build_parser() -> argparse.ArgumentParser:
         if stream_catalog:
             for flag, name_lbl in (("--streams-catalog", "streams"), ("--watchlist", "watchlist")):
                 cmd.add_argument(
-                    flag,
-                    type=Path,
-                    default=None,
-                    help=f"Path to the {name_lbl} catalog. Default: catalog/{name_lbl}.yml.",
+                    flag, type=Path, default=None, help=f"Path to {name_lbl} catalog. Default: catalog/{name_lbl}.yml."
                 )
         if sources_help is not None:
             cmd.add_argument("--sources", type=_parse_source_names, default=None, help=sources_help)
@@ -1195,9 +1191,9 @@ def _build_parser() -> argparse.ArgumentParser:
             bronze_subs,
             "ingest",
             _cmd_bronze_ingest,
-            "Fetch changed upstream batch datasets, apply clean contracts, and publish passing datasets.",
+            "Fetch changed upstream batch datasets and publish.",
             uses_catalog=True,
-            dry_run_help="Show what would be fetched and published, and change nothing.",
+            dry_run_help="Preview fetches without publishing.",
         ),
         full=True,
     )
@@ -1205,22 +1201,22 @@ def _build_parser() -> argparse.ArgumentParser:
         bronze_subs,
         "capture",
         _cmd_bronze_capture,
-        "Capture NFL market streams into the SQLite spool on kickoff-aware cadence or for an explicit job.",
+        "Capture NFL market streams into the SQLite spool.",
         stream_catalog=True,
-        sources_help="Comma-separated stream sources (e.g. bovada,kalshi,polymarket). Default: all enabled.",
+        sources_help="Comma-separated stream sources. Default: all enabled.",
     )
-    capture_mode_group = bronze_capture.add_mutually_exclusive_group(required=True)
-    capture_mode_group.add_argument("--auto", action="store_true", help="Run kickoff-aware due capture jobs.")
-    capture_mode_group.add_argument("--job", choices=("catalog", "snapshot", "depth"), help="Explicit capture job.")
+    capture_mode = bronze_capture.add_mutually_exclusive_group(required=True)
+    capture_mode.add_argument("--auto", action="store_true", help="Run kickoff-aware due capture jobs.")
+    capture_mode.add_argument("--job", choices=("catalog", "snapshot", "depth"), help="Explicit capture job.")
     bronze_compact = add_command(bronze_subs, "compact", _cmd_bronze_compact, "Compact closed spool hours to Parquet.")
     bronze_compact.add_argument("--include-open-hour", action="store_true", help="Include the current open UTC hour.")
     add_command(
         bronze_subs,
         "backfill",
         _cmd_bronze_backfill,
-        "Run incremental historical backfill for configured NFL market streams.",
+        "Run incremental historical backfill for NFL streams.",
         stream_catalog=True,
-        sources_help="Comma-separated stream sources (e.g. kalshi,polymarket). Default: all enabled.",
+        sources_help="Comma-separated stream sources. Default: all enabled.",
     )
 
     silver_build = add_group(
@@ -1265,10 +1261,10 @@ def _build_parser() -> argparse.ArgumentParser:
         markets_subs,
         "refresh",
         _cmd_markets_refresh,
-        "Capture a fresh market snapshot, compact including the current open UTC hour, and rebuild Silver and Gold markets.",
-        dry_run_help="Preview Silver and Gold market rebuilds without capturing, compacting, or publishing.",
+        "Capture, compact open hour, and rebuild Silver/Gold markets.",
+        dry_run_help="Preview Silver/Gold market rebuilds without publishing.",
         stream_catalog=True,
-        sources_help="Comma-separated stream source names to capture before rebuilding. Default: bovada.",
+        sources_help="Comma-separated stream sources to capture. Default: bovada.",
     )
 
     add_ingest_flags(
@@ -1276,104 +1272,75 @@ def _build_parser() -> argparse.ArgumentParser:
             subparsers,
             "sync",
             _cmd_sync,
-            "Run bronze ingest, then silver build nfl (and gold build features / projections when initialized) when inputs "
-            "changed or tables need repair.",
+            "Run bronze ingest, then silver/gold rebuilds when inputs changed or damaged.",
             uses_catalog=True,
-            dry_run_help="Show what bronze ingest, silver build nfl, gold build features, and gold build projections "
-            "would do, and change nothing.",
+            dry_run_help="Preview sync without changing anything.",
         )
     )
 
     status_parser = add_command(
-        subparsers,
-        "status",
-        _cmd_status,
-        "Show batch dataset freshness, Silver/Gold build freshness, and Bronze market stream health.",
-        uses_catalog=True,
+        subparsers, "status", _cmd_status, "Show batch dataset, Silver/Gold, and stream health.", uses_catalog=True
     )
     status_parser.add_argument(
-        "--streams-catalog", type=Path, default=None, help="Path to the streams catalog. Default: catalog/streams.yml."
+        "--streams-catalog", type=Path, default=None, help="Path to streams catalog. Default: catalog/streams.yml."
     )
 
     verify_parser = add_command(
-        subparsers,
-        "verify",
-        _cmd_verify,
-        "Re-check every published clean file and (when built, unless --datasets is given) Silver NFL and Gold tables.",
-        uses_catalog=True,
+        subparsers, "verify", _cmd_verify, "Re-check published clean files and Silver/Gold tables.", uses_catalog=True
     )
     verify_parser.add_argument(
-        "--datasets",
-        type=_parse_dataset_names,
-        help="Comma-separated dataset names (skips Silver/Gold checks). Default: every dataset and Silver/Gold.",
+        "--datasets", type=_parse_dataset_names, help="Comma-separated datasets (skips Silver/Gold checks)."
     )
     verify_parser.add_argument(
-        "--deep",
-        action="store_true",
-        help="Also re-hash every clean file, set-aside file, raw snapshot, and published Silver/Gold file.",
+        "--deep", action="store_true", help="Also re-hash clean, set-aside, raw, and Silver/Gold files."
     )
-    verify_parser.add_argument("--snapshot", help="Frozen snapshot ID to verify instead of the live lake.")
+    verify_parser.add_argument("--snapshot", help="Frozen snapshot ID to verify instead of live lake.")
 
     query_parser = add_command(
-        subparsers,
-        "query",
-        _cmd_query,
-        "Run a read-only SQL SELECT query against the lake's silver, gold, bronze_nflverse, "
-        "bronze_nflverse_set_aside, and bronze_markets views.",
+        subparsers, "query", _cmd_query, "Run read-only SQL SELECT across silver, gold, and bronze views."
     )
-    query_source_group = query_parser.add_mutually_exclusive_group(required=True)
-    query_source_group.add_argument("sql", nargs="?", help="Inline SQL query to run.")
-    query_source_group.add_argument("--file", type=Path, help="Path to a SQL file to run.")
-    add_query_output_args(query_parser, "Frozen snapshot ID to query instead of the live lake.")
+    q_src = query_parser.add_mutually_exclusive_group(required=True)
+    q_src.add_argument("sql", nargs="?", help="Inline SQL query to run.")
+    q_src.add_argument("--file", type=Path, help="Path to a SQL file to run.")
+    add_query_output_args(query_parser, "Frozen snapshot ID to query instead of live lake.")
 
     profile_parser = add_command(
-        subparsers,
-        "profile",
-        _cmd_profile,
-        "Profile per-season coverage, null rates, numeric summary stats, and distinct counts for a lake table.",
+        subparsers, "profile", _cmd_profile, "Profile coverage, nulls, stats, and distinct counts for a table."
     )
     profile_parser.add_argument("table", help="Table name (e.g. silver.game, bronze_nflverse.pbp, or game).")
     profile_parser.add_argument("columns", nargs="*", help="Columns to profile. Default: all columns.")
-    add_query_output_args(profile_parser, "Frozen snapshot ID to profile instead of the live lake.")
+    add_query_output_args(profile_parser, "Frozen snapshot ID to profile instead of live lake.")
 
-    snapshot_subs = add_group(
+    snap_subs = add_group(
         subparsers, "snapshot", "snapshot_command", "Create, list, or verify frozen consumer snapshots."
     )
-    snapshot_create = add_command(
-        snapshot_subs,
-        "create",
-        _cmd_snapshot_create,
-        "Create an immutable lean snapshot of silver/, gold/, and allowlisted manifests.",
+    snap_create = add_command(
+        snap_subs, "create", _cmd_snapshot_create, "Create an immutable lean snapshot of silver/, gold/, and manifests."
     )
-    snapshot_create.add_argument("--name", help="Snapshot identifier. Default: generated UTC timestamp ID.")
-    snapshot_create.add_argument("--note", help="Optional note stored in snapshot.json.")
-    add_command(snapshot_subs, "list", _cmd_snapshot_list, "List frozen consumer snapshots.")
-    snapshot_verify = add_command(
-        snapshot_subs, "verify", _cmd_snapshot_verify, "Verify a snapshot's manifest and file checksums."
+    snap_create.add_argument("--name", help="Snapshot identifier. Default: generated UTC timestamp ID.")
+    snap_create.add_argument("--note", help="Optional note stored in snapshot.json.")
+    add_command(snap_subs, "list", _cmd_snapshot_list, "List frozen consumer snapshots.")
+    snap_verify = add_command(
+        snap_subs, "verify", _cmd_snapshot_verify, "Verify a snapshot's manifest and file checksums."
     )
-    snapshot_verify.add_argument("snapshot_id", help="Snapshot identifier to verify.")
+    snap_verify.add_argument("snapshot_id", help="Snapshot identifier to verify.")
 
     add_command(
         subparsers,
         "migrate",
         _cmd_migrate,
-        "Migrate a legacy flat lake directory layout and its snapshots into the Medallion layout.",
-        dry_run_help="Preview planned moves and manifest rewrites without changing anything on disk.",
+        "Migrate legacy flat layout and snapshots to Medallion layout.",
+        dry_run_help="Preview planned moves and manifest rewrites.",
     )
 
     unlock_parser = add_command(
-        subparsers,
-        "unlock",
-        _cmd_unlock,
-        "Clear a per-resource lock (or all locks) left behind by a killed command. Only use when none is running.",
+        subparsers, "unlock", _cmd_unlock, "Clear a per-resource lock (or all locks) left by a killed command."
     )
-    unlock_scope_group = unlock_parser.add_mutually_exclusive_group()
-    unlock_scope_group.add_argument(
-        "--resource",
-        help="Lock resource name to clear (e.g. nflverse, bovada, kalshi, polymarket, compact, silver_nfl, "
-        "silver_markets, silver_dfs, gold_features, gold_projections, gold_market_signals, snapshot, migrate).",
+    unlock_scope = unlock_parser.add_mutually_exclusive_group()
+    unlock_scope.add_argument(
+        "--resource", help="Lock resource name to clear (e.g. nflverse, bovada, silver_nfl, snapshot, migrate)."
     )
-    unlock_scope_group.add_argument(
+    unlock_scope.add_argument(
         "--all", action="store_true", help="Clear all lock files under _locks/ and any legacy .lake.lock."
     )
     return parser

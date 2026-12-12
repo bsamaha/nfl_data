@@ -12,39 +12,14 @@ from pathlib import Path
 
 import duckdb
 
-NFL_FRANCHISE_CODES = (
-    "ARI",
-    "ATL",
-    "BAL",
-    "BUF",
-    "CAR",
-    "CHI",
-    "CIN",
-    "CLE",
-    "DAL",
-    "DEN",
-    "DET",
-    "GB",
-    "HOU",
-    "IND",
-    "JAX",
-    "KC",
-    "LA",
-    "LAC",
-    "LV",
-    "MIA",
-    "MIN",
-    "NE",
-    "NO",
-    "NYG",
-    "NYJ",
-    "PHI",
-    "PIT",
-    "SEA",
-    "SF",
-    "TB",
-    "TEN",
-    "WAS",
+
+def split_names(names: str) -> tuple[str, ...]:
+    """Split whitespace-separated column or identifier names into an immutable tuple."""
+    return tuple(names.split())
+
+
+NFL_FRANCHISE_CODES = split_names(
+    "ARI ATL BAL BUF CAR CHI CIN CLE DAL DEN DET GB HOU IND JAX KC LA LAC LV MIA MIN NE NO NYG NYJ PHI PIT SEA SF TB TEN WAS"
 )
 # First season in which every cross-source identity holds with no exception (section 6 of docs/DATA_VERIFICATION.md).
 STRICT_MIN_SEASON = 2016

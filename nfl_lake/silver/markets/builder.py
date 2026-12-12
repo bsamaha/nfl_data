@@ -752,23 +752,20 @@ def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False)
         partitions_by_table: dict[str, dict[str, store.MarketPartitionRecord]] = {}
         known_file_rows: dict[Path, int] = {}
 
+        def _stage_chunked(stage_fn: Any, arg_for: Any) -> None:
+            for name in _CHUNKED_TABLES:
+                rec, part_meta = stage_fn(lake, staged_dir, name, *arg_for(name), known_file_rows)
+                table_rows[name], table_records[name], partitions_by_table[name] = rec.rows, rec, part_meta
+
         if baseline is not None:
-            poly_token_index = baseline.poly_token_index
-            new_obs = baseline.new_obs
+            poly_token_index, new_obs = baseline.poly_token_index, baseline.new_obs
             delta_frames = (
                 _parse_bronze_markets(lake, poly_token_index, obs_paths=new_obs)
                 if new_obs
                 else {name: pl.DataFrame(schema=schema) for name, schema in _TABLE_SCHEMAS.items()}
             )
             event_df = _merge_event_frame(baseline.single_frames["market_event"], delta_frames["market_event"])
-            for name in _CHUNKED_TABLES:
-                rec, part_meta = _stage_incremental_partitioned_table(
-                    lake, staged_dir, name, baseline.partitioned[name], delta_frames[name], known_file_rows
-                )
-                table_rows[name] = rec.rows
-                table_records[name] = rec
-                partitions_by_table[name] = part_meta
-
+            _stage_chunked(_stage_incremental_partitioned_table, lambda n: (baseline.partitioned[n], delta_frames[n]))
             affected_gids = (
                 delta_frames["market_quote"]
                 .filter(_BOVADA_PRE_GAME_EXPR & pl.col("game_id").is_not_null())
@@ -799,11 +796,7 @@ def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False)
             poly_token_index = {}
             frames = _parse_bronze_markets(lake, poly_token_index)
             event_df = frames["market_event"]
-            for name in _CHUNKED_TABLES:
-                rec, part_meta = _stage_partitioned_frame(lake, staged_dir, name, frames[name], known_file_rows)
-                table_rows[name] = rec.rows
-                table_records[name] = rec
-                partitions_by_table[name] = part_meta
+            _stage_chunked(_stage_partitioned_frame, lambda n: (frames[n],))
             settle_df = _merge_settlement_frames(
                 frames["market_settlement"], (_grade_bovada_settlements(lake, frames["market_quote"]),)
             )

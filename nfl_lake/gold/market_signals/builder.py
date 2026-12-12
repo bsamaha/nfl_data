@@ -12,6 +12,7 @@ import polars as pl
 
 from nfl_lake.platform import layer, store
 from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
+from nfl_lake.platform.sql import split_names
 from nfl_lake.silver.markets import checks
 
 GOLD_MARKET_SIGNAL_TABLE_NAMES: tuple[str, ...] = ("market_slate_signals",)
@@ -291,12 +292,11 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
                 "bovada_alternate_line_count": len({float(r["line_value"]) for r in alts}),
                 "bovada_max_alternate_line_value": float(top_alt["line_value"]) if top_alt else None,
                 "bovada_max_alternate_implied_probability": float(top_imp) if top_imp is not None else None,
-                "kalshi_latest_probability": kal_p,
-                "kalshi_latest_bid_ask_spread": kal_sp,
-                "kalshi_latest_volume_usd": kal_v,
-                "polymarket_latest_probability": poly_p,
-                "polymarket_latest_bid_ask_spread": poly_sp,
-                "polymarket_latest_volume_usd": poly_v,
+                **{
+                    f"{src}_latest_{sfx}": val
+                    for src, vals in (("kalshi", (kal_p, kal_sp, kal_v)), ("polymarket", (poly_p, poly_sp, poly_v)))
+                    for sfx, val in zip(("probability", "bid_ask_spread", "volume_usd"), vals, strict=True)
+                },
                 "consensus_vig_free_probability": sum(contrib) / len(contrib) if contrib else None,
                 "cross_source_probability_spread": max(contrib) - min(contrib) if contrib else None,
                 "contributing_source_count": len(contrib),
@@ -310,43 +310,28 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
 
 def build_market_signals_checks() -> tuple[checks.DataCheck, ...]:
     """Return publish-time DuckDB data quality checks for `gold/market_signals/`."""
-    prob_text = (
+    prob_cols = split_names(
         "bovada_opening_vig_free_probability bovada_latest_vig_free_probability "
         "bovada_max_alternate_implied_probability kalshi_latest_probability "
         "polymarket_latest_probability consensus_vig_free_probability"
     )
-    prob_cols = prob_text.split()
     spread_cols = (
         "cross_source_probability_spread",
         "kalshi_latest_bid_ask_spread",
         "polymarket_latest_bid_ask_spread",
     )
-    table = "gold_market_signals.market_slate_signals"
+    t = "gold_market_signals.market_slate_signals"
+    q_pre = f"SELECT game_id, entity_scope, entity_key, prop_stat, first_captured_at_utc, latest_captured_at_utc, kickoff_utc FROM {t} WHERE kickoff_utc IS NULL OR first_captured_at_utc IS NULL OR latest_captured_at_utc IS NULL OR latest_captured_at_utc >= kickoff_utc OR first_captured_at_utc > latest_captured_at_utc"
+    q_prob = f"SELECT game_id, entity_key, prop_stat, bovada_latest_vig_free_probability, kalshi_latest_probability, polymarket_latest_probability, consensus_vig_free_probability FROM {t} WHERE {' OR '.join(checks.bad_unit_float_sql(c, tolerance=0.0) for c in prob_cols)}"
+    q_sp = f"SELECT game_id, entity_key, prop_stat, observation_count, contributing_source_count, cross_source_probability_spread FROM {t} WHERE observation_count < 1 OR bovada_alternate_line_count < 0 OR contributing_source_count < 0 OR {' OR '.join(checks.bad_unit_float_sql(c, tolerance=0.0) for c in spread_cols)}"
     return (
-        checks.build_unique_key_check("market_signals_unique_non_null_key", table, _TABLE_KEYS["market_slate_signals"]),
+        checks.build_unique_key_check("market_signals_unique_non_null_key", t, _TABLE_KEYS["market_slate_signals"]),
+        checks.DataCheck("market_signals_strict_pre_kickoff", "error", "Signals strictly precede kickoff_utc.", q_pre),
         checks.DataCheck(
-            "market_signals_strict_pre_kickoff",
-            "error",
-            "Every signal row strictly precedes kickoff_utc with first_captured_at_utc <= latest_captured_at_utc.",
-            f"SELECT game_id, entity_scope, entity_key, prop_stat, first_captured_at_utc, latest_captured_at_utc, kickoff_utc FROM {table} "
-            "WHERE kickoff_utc IS NULL OR first_captured_at_utc IS NULL OR latest_captured_at_utc IS NULL "
-            "OR latest_captured_at_utc >= kickoff_utc OR first_captured_at_utc > latest_captured_at_utc",
+            "market_signals_valid_probabilities", "error", "Signal probabilities finite and in [0, 1].", q_prob
         ),
         checks.DataCheck(
-            "market_signals_valid_probabilities",
-            "error",
-            "All probabilities in market_slate_signals are finite and in [0.0, 1.0].",
-            f"SELECT game_id, entity_key, prop_stat, bovada_latest_vig_free_probability, kalshi_latest_probability, "
-            f"polymarket_latest_probability, consensus_vig_free_probability FROM {table} "
-            f"WHERE {' OR '.join(checks.bad_unit_float_sql(c, tolerance=0.0) for c in prob_cols)}",
-        ),
-        checks.DataCheck(
-            "market_signals_valid_spreads_and_counts",
-            "error",
-            "Observation counts, alternate line counts, and spreads are non-negative and bounded.",
-            f"SELECT game_id, entity_key, prop_stat, observation_count, contributing_source_count, cross_source_probability_spread FROM {table} "
-            "WHERE observation_count < 1 OR bovada_alternate_line_count < 0 OR contributing_source_count < 0 "
-            f"OR {' OR '.join(checks.bad_unit_float_sql(c, tolerance=0.0) for c in spread_cols)}",
+            "market_signals_valid_spreads_and_counts", "error", "Counts and spreads non-negative and bounded.", q_sp
         ),
     )
 
