@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import stat
@@ -31,6 +32,7 @@ from nfl_lake.platform.store import (
     compute_file_sha256,
     create_snapshot,
     list_snapshots,
+    sha256_cache_path,
     snapshot_store,
     validate_snapshot_id,
     verify_snapshot,
@@ -597,3 +599,29 @@ def test_legacy_full_snapshot_with_bronze_on_disk_verifies_datasets_and_queries(
         "json",
     )
     assert code == 0 and err == "" and json.loads(out)[0]["n"] > 0
+
+
+def test_create_snapshot_and_verify_deep_bypass_sha256_cache_on_silent_corruption(mirrored_lake: IngestedLake, run_cli):
+    lake_root, catalog_path = mirrored_lake.lake.root_dir, mirrored_lake.catalog_path
+    lake = LakeStore(lake_root)
+    assert run_cli(lake_root, "status", "--catalog", str(catalog_path))[0] == 0
+    assert sha256_cache_path(lake_root).is_file()
+
+    game_path = lake.core_dir / "game.parquet"
+    orig_bytes = game_path.read_bytes()
+    orig_sha = compute_file_sha256(game_path, lake_root=lake_root)
+    st = game_path.stat()
+    game_path.write_bytes(orig_bytes[:-1] + bytes([orig_bytes[-1] ^ 0xFF]))
+    os.utime(game_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    assert compute_file_sha256(game_path, lake_root=lake_root) == orig_sha
+    with pytest.raises(ValueError):
+        create_snapshot(lake, name="silent_corrupt")
+    assert not (lake.snapshots_dir / "silent_corrupt").exists()
+    _assert_cli_fails(run_cli, lake_root, "verify", "--catalog", str(catalog_path), "--deep")
+
+    game_path.write_bytes(orig_bytes)
+    os.utime(game_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    created = create_snapshot(lake, name="restored_snap")
+    assert created.snapshot_id == "restored_snap" and verify_snapshot(lake, "restored_snap").valid
+    assert run_cli(lake_root, "verify", "--catalog", str(catalog_path), "--deep")[0] == 0

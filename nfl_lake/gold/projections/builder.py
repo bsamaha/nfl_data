@@ -28,7 +28,7 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -101,6 +101,8 @@ _MIN_QUANTILE_BIN_RESIDUALS = 60
 _QUANTILE_LEVELS = (0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
 _QUANTILE_SUFFIXES = ("p10", "p25", "p50", "p75", "p90", "p95")
 _FALLBACK_Z = np.array([-1.282, -1.0, -0.5, 0.0, 0.674, 1.282, 1.645], dtype=np.float64)
+_UNSET_TIMESTAMP_US = np.iinfo(np.int64).min
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 
 _STAGE2_COMMON_COLUMNS = (
     "draftkings_offense_points_ewma",
@@ -336,17 +338,190 @@ def _sigmoid(z: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(z, -35.0, 35.0)))
 
 
-def _cum_nan_stats(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    valid = ~np.isnan(X)
-    return np.cumsum(valid, axis=0), np.cumsum(np.where(valid, X, 0.0), axis=0)
+def _solve_spd(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    try:
+        chol = np.linalg.cholesky(a)
+    except np.linalg.LinAlgError:
+        return np.linalg.solve(a, b)
+    n = len(b)
+    z = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        z[i] = (b[i] - float(chol[i, :i] @ z[:i])) / float(chol[i, i])
+    x = np.empty(n, dtype=np.float64)
+    for i in range(n - 1, -1, -1):
+        x[i] = (z[i] - float(chol[i + 1 :, i] @ x[i + 1 :])) / float(chol[i, i])
+    return x
 
 
-def _mean_from_cum(cum_valid: np.ndarray, cum_sum: np.ndarray, end: int) -> np.ndarray:
-    if end <= 0:
-        return np.zeros(cum_sum.shape[1], dtype=np.float64)
-    counts = cum_valid[end - 1]
-    sums = cum_sum[end - 1]
-    return np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
+class ExpandingRidgeFitter:
+    """Incremental cumulative sufficient-statistics Ridge fitter with Cholesky solves across expanding cutoffs."""
+
+    def __init__(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        *,
+        row_seasons: np.ndarray | None = None,
+        half_life_seasons: float | None = None,
+        std_floor: np.ndarray | None = None,
+    ) -> None:
+        x_arr = np.asarray(X, dtype=np.float64)
+        self._y = np.asarray(y, dtype=np.float64)
+        n_rows, n_features = x_arr.shape
+        self._n_rows = n_rows
+        self._n_features = n_features
+        valid = ~np.isnan(x_arr)
+        if n_rows > 0 and n_features > 0:
+            has_any = valid.any(axis=0)
+            first_idx = np.argmax(valid, axis=0)
+            self._x0 = np.where(has_any, x_arr[first_idx, np.arange(n_features)], 0.0)
+        else:
+            self._x0 = np.zeros(n_features, dtype=np.float64)
+        self._z = np.where(valid, x_arr - self._x0, 0.0)
+        self._u = (~valid).astype(np.float64)
+        self._std_floor = None if std_floor is None else np.asarray(std_floor, dtype=np.float64)
+        if row_seasons is not None and half_life_seasons is not None:
+            self._base_season = float(PROJECTION_MIN_SEASON)
+            self._half_life = float(half_life_seasons)
+            self._base_weights: np.ndarray | None = np.power(
+                0.5, (self._base_season - np.asarray(row_seasons, dtype=np.float64)) / self._half_life
+            )
+        else:
+            self._base_season = 0.0
+            self._half_life = 0.0
+            self._base_weights = None
+        self._reset_state()
+
+    def _reset_state(self) -> None:
+        p = self._n_features
+        self._cursor = 0
+        self._any_missing = False
+        self._valid_count = np.zeros(p, dtype=np.int64)
+        self._valid_sum = np.zeros(p, dtype=np.float64)
+        self._w_sum = 0.0
+        self._wy_sum = 0.0
+        self._zw = np.zeros(p, dtype=np.float64)
+        self._uw = np.zeros(p, dtype=np.float64)
+        self._gram_zz = np.zeros((p, p), dtype=np.float64)
+        self._cross_zu = np.zeros((p, p), dtype=np.float64)
+        self._miss_uu = np.zeros((p, p), dtype=np.float64)
+        self._zy = np.zeros(p, dtype=np.float64)
+        self._uy = np.zeros(p, dtype=np.float64)
+
+    def _advance_to(self, end: int) -> None:
+        if end < self._cursor:
+            self._reset_state()
+        if end == self._cursor:
+            return
+        start = self._cursor
+        z_new = self._z[start:end]
+        u_new = self._u[start:end]
+        y_new = self._y[start:end]
+        delta_n = end - start
+        has_missing = bool(np.any(u_new))
+        if has_missing:
+            self._any_missing = True
+            self._valid_count += delta_n - u_new.sum(axis=0).astype(np.int64)
+        else:
+            self._valid_count += delta_n
+        self._valid_sum += z_new.sum(axis=0)
+
+        if self._base_weights is None:
+            self._w_sum = float(end)
+            self._wy_sum += float(y_new.sum())
+            self._gram_zz += z_new.T @ z_new
+            self._zy += z_new.T @ y_new
+            if has_missing:
+                self._cross_zu += z_new.T @ u_new
+                self._miss_uu += u_new.T @ u_new
+                self._uy += u_new.T @ y_new
+        else:
+            w_new = self._base_weights[start:end]
+            wy_new = w_new * y_new
+            zw_new = z_new.T * w_new
+            self._w_sum += float(w_new.sum())
+            self._wy_sum += float(wy_new.sum())
+            self._zw += zw_new.sum(axis=1)
+            self._gram_zz += zw_new @ z_new
+            self._zy += z_new.T @ wy_new
+            if has_missing:
+                uw_new = u_new.T * w_new
+                self._uw += uw_new.sum(axis=1)
+                self._cross_zu += zw_new @ u_new
+                self._miss_uu += uw_new @ u_new
+                self._uy += u_new.T @ wy_new
+        self._cursor = end
+
+    def fit_prefix(
+        self,
+        end: int,
+        *,
+        l2_per_row: float,
+        min_l2: float,
+        target_season: float | None = None,
+        compute_train_pred: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self._advance_to(end)
+        p = self._n_features
+        has_valid = self._valid_count > 0
+        d_hat = np.where(has_valid, self._valid_sum / np.maximum(self._valid_count, 1), 0.0)
+        col_means = np.where(has_valid, self._x0 + d_hat, 0.0)
+
+        if self._base_weights is not None:
+            if target_season is None:
+                raise ValueError("target_season is required when row_seasons weighting is enabled")
+            alpha = 0.5 ** ((float(target_season) - self._base_season) / self._half_life)
+            sw = alpha * self._w_sum
+            mu_hat = np.where(has_valid, (self._zw + d_hat * self._uw) / self._w_sum, 0.0)
+        else:
+            alpha = 1.0
+            sw = float(end)
+            mu_hat = d_hat
+
+        l2 = max(min_l2, l2_per_row * sw)
+        if self._any_missing:
+            xtx_raw = (
+                self._gram_zz
+                + self._cross_zu * d_hat[None, :]
+                + self._cross_zu.T * d_hat[:, None]
+                + self._miss_uu * np.outer(d_hat, d_hat)
+            )
+            rhs_raw = self._zy + d_hat * self._uy
+        else:
+            xtx_raw = self._gram_zz
+            rhs_raw = self._zy
+
+        if alpha != 1.0:
+            xtx_raw = alpha * xtx_raw
+            rhs_raw = alpha * rhs_raw
+
+        centered_gram = xtx_raw - sw * np.outer(mu_hat, mu_hat)
+        centered_gram = 0.5 * (centered_gram + centered_gram.T)
+        centered_rhs = rhs_raw - mu_hat * (alpha * self._wy_sum)
+
+        std = np.sqrt(np.maximum(0.0, np.diag(centered_gram) / sw))
+        sigma = np.where(std > 1e-8, np.maximum(std, self._std_floor) if self._std_floor is not None else std, 1.0)
+
+        a_mat = centered_gram / np.outer(sigma, sigma)
+        a_mat[np.diag_indices(p)] += l2
+        b_vec = centered_rhs / sigma
+
+        w_slope = _solve_spd(a_mat, b_vec)
+        w_intercept = (alpha * self._wy_sum) / (sw + 1e-6)
+        w = np.empty(p + 1, dtype=np.float64)
+        w[0] = w_intercept
+        w[1:] = w_slope
+        mean = np.where(has_valid, self._x0 + mu_hat, 0.0)
+
+        if compute_train_pred:
+            beta = w_slope / sigma
+            offset = w_intercept - float(np.dot(mu_hat, beta))
+            raw_tr = offset + self._z[:end] @ beta
+            if self._any_missing:
+                raw_tr = raw_tr + self._u[:end] @ (d_hat * beta)
+        else:
+            raw_tr = np.empty(0, dtype=np.float64)
+        return w, mean, sigma, raw_tr, col_means
 
 
 def _standardize_design(
@@ -404,7 +579,7 @@ def _fit_logistic_ridge(
         grad = Xd.T @ (prob - y) + reg * w
         hess = (Xd.T * wt) @ Xd
         hess[diag_idx] += reg
-        step = np.linalg.solve(hess, grad)
+        step = _solve_spd(hess, grad)
         slope = float(np.dot(grad, step))
         if slope <= 1e-12:
             break
@@ -419,29 +594,6 @@ def _fit_logistic_ridge(
         if float(np.max(np.abs(alpha * step))) < 1e-7:
             break
     return w, mean, std
-
-
-def _fit_ridge(
-    X: np.ndarray,
-    y: np.ndarray,
-    l2: float,
-    *,
-    weights: np.ndarray | None = None,
-    std_floor: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    p = X.shape[1]
-    Xd, mean, std = _standardize_design(X, weights=weights, std_floor=std_floor)
-    if weights is None:
-        xtx = Xd.T @ Xd
-        xty = Xd.T @ y
-    else:
-        xtx = (Xd.T * weights) @ Xd
-        xty = Xd.T @ (weights * y)
-    reg = np.full(p + 1, l2, dtype=np.float64)
-    reg[0] = 1e-6
-    xtx[np.diag_indices(p + 1)] += reg
-    w = np.linalg.solve(xtx, xty)
-    return w, mean, std, w[0] + Xd[:, 1:] @ w[1:]
 
 
 def _predict_linear(X: np.ndarray, w: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
@@ -663,22 +815,48 @@ def _build_feature_matrix(features: dict[str, np.ndarray], spec: str, *trailing:
 
 
 def _fill_as_of_dt(
-    out: list[datetime | None],
+    out_us: np.ndarray,
     indices: np.ndarray,
-    ko_list: list[datetime],
+    ko_us: np.ndarray,
     played: np.ndarray,
-    week_as_of: datetime,
-    build_as_of: datetime,
+    week_as_of_us: int,
+    build_as_of_us: int,
 ) -> None:
-    for i in indices:
-        ii = int(i)
-        ko_dt = ko_list[ii]
-        if not played[ii] and ko_dt > build_as_of:
-            out[ii] = build_as_of
-        elif not played[ii] and week_as_of >= ko_dt:
-            out[ii] = ko_dt - timedelta(seconds=1)
-        else:
-            out[ii] = week_as_of
+    ko = ko_us[indices]
+    unplayed = ~played[indices]
+    out_us[indices] = np.where(
+        unplayed & (ko > build_as_of_us),
+        build_as_of_us,
+        np.where(unplayed & (week_as_of_us >= ko), ko - 1_000_000, week_as_of_us),
+    )
+
+
+def _group_indices_by_season_week(
+    indices: np.ndarray, seasons: np.ndarray, weeks: np.ndarray
+) -> tuple[list[tuple[int, int]], dict[tuple[int, int], np.ndarray]]:
+    if len(indices) == 0:
+        return [], {}
+    s_sub = seasons[indices]
+    w_sub = weeks[indices]
+    order = np.lexsort((indices, w_sub, s_sub))
+    sorted_idx = indices[order]
+    s_sorted = s_sub[order]
+    w_sorted = w_sub[order]
+    splits = np.flatnonzero((s_sorted[1:] != s_sorted[:-1]) | (w_sorted[1:] != w_sorted[:-1])) + 1
+    starts = np.concatenate((np.array([0], dtype=np.intp), splits))
+    ends = np.concatenate((splits, np.array([len(sorted_idx)], dtype=np.intp)))
+    keys = [(int(s_sorted[st]), int(w_sorted[st])) for st, en in zip(starts, ends, strict=True)]
+    groups = {key: sorted_idx[st:en] for key, st, en in zip(keys, starts, ends, strict=True)}
+    return keys, groups
+
+
+def _as_of_series(as_of_us: np.ndarray, out_idx: np.ndarray) -> pl.Series:
+    vals = as_of_us[out_idx]
+    if np.any(vals == _UNSET_TIMESTAMP_US):
+        return pl.Series([None if v == _UNSET_TIMESTAMP_US else int(v) for v in vals], dtype=pl.Int64).cast(
+            pl.Datetime("us", "UTC")
+        )
+    return pl.Series(vals, dtype=pl.Int64).cast(pl.Datetime("us", "UTC"))
 
 
 def _reconcile_team_points(
@@ -713,7 +891,7 @@ def _run_walk_forward_frames(
     p_season = pf_df["season"].to_numpy()
     p_week = pf_df["week"].to_numpy()
     p_gtype = pf_df["game_type"].fill_null("REG").to_numpy()
-    p_ko_sec = pf_df["kickoff_utc"].dt.epoch("s").to_numpy()
+    p_ko_us = pf_df["kickoff_utc"].dt.epoch("us").to_numpy()
     p_played = pf_df["is_played"].fill_null(False).to_numpy()
     p_pos = pf_df["classic_position"].to_numpy()
     p_active = pf_df["on_active_roster"].fill_null(False).to_numpy()
@@ -826,13 +1004,15 @@ def _run_walk_forward_frames(
         )
     }
     p_local_idx = np.empty(n_p, dtype=np.int64)
+    pos_rows_by_pos: dict[str, np.ndarray] = {}
     pos_s1: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-    pos_s2: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    pos_s2: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     pos_X2: dict[str, np.ndarray] = {}
     pos_X2_masked: dict[str, np.ndarray] = {}
     pos_s2_std_floor: dict[str, np.ndarray] = {}
     for pos in _SKILL_POSITIONS:
         pos_rows = np.flatnonzero(p_pos == pos)
+        pos_rows_by_pos[pos] = pos_rows
         p_local_idx[pos_rows] = np.arange(len(pos_rows), dtype=np.int64)
         pos_cols = [raw_stage2_cols[c][pos_rows] for c in (*_STAGE2_COMMON_COLUMNS, *_STAGE2_EXTRA_BY_POSITION[pos])]
         pos_snap = snapshot_features[pos_rows]
@@ -842,10 +1022,8 @@ def _run_walk_forward_frames(
         s1_local = np.flatnonzero(p_played[pos_rows] & p_eligible[pos_rows])
         s2_local = np.flatnonzero(p_played[pos_rows] & (p_snapped[pos_rows] > 0.5))
         s1_global, s2_global = pos_rows[s1_local], pos_rows[s2_local]
-        X2_tr_all = X2_sub[s2_local]
-        cum_v, cum_s = _cum_nan_stats(X2_tr_all)
-        pos_s1[pos] = (p_ko_sec[s1_global], X_stage1[s1_global], p_snapped[s1_global])
-        pos_s2[pos] = (p_ko_sec[s2_global], X2_tr_all, p_y[s2_global], cum_v, cum_s)
+        pos_s1[pos] = (p_ko_us[s1_global], X_stage1[s1_global], p_snapped[s1_global])
+        pos_s2[pos] = (p_ko_us[s2_global], X2_sub[s2_local], p_y[s2_global])
         pos_X2[pos] = X2_sub
         pos_s2_std_floor[pos] = np.concatenate(
             [np.zeros(X2_sub.shape[1] - n_snapshot_cols), np.full(n_snapshot_cols, _REGIME_STD_FLOOR)]
@@ -853,7 +1031,7 @@ def _run_walk_forward_frames(
 
     t_season = tf_df["season"].to_numpy()
     t_week = tf_df["week"].to_numpy()
-    t_ko_sec = tf_df["kickoff_utc"].dt.epoch("s").to_numpy()
+    t_ko_us = tf_df["kickoff_utc"].dt.epoch("us").to_numpy()
     t_played = tf_df["is_played"].fill_null(False).to_numpy()
     t_y = _col_float(tf_df, "realized_draftkings_dst_points", 0.0)
     t_imp = _col_float(tf_df, "team_implied_total")
@@ -874,10 +1052,9 @@ def _run_walk_forward_frames(
             *(_col_float(tf_df, c) for c in _DST_RAW_COLUMNS),
         ]
     )
-    t_pl_idx = np.where(t_played)[0]
-    t_pl_ko = t_ko_sec[t_pl_idx]
+    t_pl_idx = np.flatnonzero(t_played)
+    t_pl_ko = t_ko_us[t_pl_idx]
     t_pl_X = X_dst_all[t_pl_idx]
-    t_pl_cum_v, t_pl_cum_s = _cum_nan_stats(t_pl_X)
     t_pl_y = t_y[t_pl_idx]
     t_pl_imp = t_imp[t_pl_idx]
     t_pl_season = t_season[t_pl_idx].astype(np.float64)
@@ -891,25 +1068,29 @@ def _run_walk_forward_frames(
     target_t_mask = (t_season >= PROJECTION_MIN_SEASON) | (~t_played)
     target_p_mask = (p_season >= PROJECTION_MIN_SEASON) | (~p_played)
 
-    t_week_rows: dict[tuple[int, int], list[int]] = {}
-    for i in np.where(target_t_mask)[0]:
-        t_week_rows.setdefault((int(t_season[i]), int(t_week[i])), []).append(int(i))
-    p_week_pos_rows: dict[tuple[int, int, str], list[int]] = {}
-    p_week_team_rows: dict[tuple[int, int, int], list[int]] = {}
-    for i in np.where(target_p_mask)[0]:
-        sw = (int(p_season[i]), int(p_week[i]))
-        p_week_pos_rows.setdefault((sw[0], sw[1], str(p_pos[i])), []).append(int(i))
-        p_week_team_rows.setdefault((sw[0], sw[1], int(p_team_idx[i])), []).append(int(i))
+    target_t_idx = np.flatnonzero(target_t_mask)
+    target_p_idx = np.flatnonzero(target_p_mask)
+    sw_pairs, week_t_idx = _group_indices_by_season_week(target_t_idx, t_season, t_week)
+    week_min_ko_us = {sw: int(t_ko_us[idx].min()) for sw, idx in week_t_idx.items()}
 
-    sw_pairs = sorted(t_week_rows)
-    week_t_idx = {sw: np.array(t_week_rows[sw], dtype=np.int64) for sw in sw_pairs}
-    week_min_ko_sec = {sw: int(t_ko_sec[idx].min()) for sw, idx in week_t_idx.items()}
-    week_pos_idx = {
-        (sw[0], sw[1], pos): np.array(rows, dtype=np.int64)
-        for sw in sw_pairs
-        for pos in _SKILL_POSITIONS
-        if (rows := p_week_pos_rows.get((sw[0], sw[1], pos)))
-    }
+    week_pos_idx: dict[tuple[int, int, str], np.ndarray] = {}
+    for pos in _SKILL_POSITIONS:
+        pos_rows = pos_rows_by_pos[pos]
+        pos_target = pos_rows[target_p_mask[pos_rows]]
+        _, pos_groups = _group_indices_by_season_week(pos_target, p_season, p_week)
+        for sw, idx in pos_groups.items():
+            week_pos_idx[(sw[0], sw[1], pos)] = idx
+
+    team_p_rows: dict[int, np.ndarray] = {}
+    if len(target_p_idx) > 0:
+        pt_sub = p_team_idx[target_p_idx]
+        pt_order = np.argsort(pt_sub, kind="stable")
+        sorted_p_by_team = target_p_idx[pt_order]
+        pt_sorted = pt_sub[pt_order]
+        pt_splits = np.flatnonzero(pt_sorted[1:] != pt_sorted[:-1]) + 1
+        pt_starts = np.concatenate((np.array([0], dtype=np.intp), pt_splits))
+        pt_ends = np.concatenate((pt_splits, np.array([len(sorted_p_by_team)], dtype=np.intp)))
+        team_p_rows = {int(pt_sorted[st]): sorted_p_by_team[st:en] for st, en in zip(pt_starts, pt_ends, strict=True)}
 
     pred_p_play = np.zeros(n_p, dtype=np.float64)
     pred_cond = np.zeros(n_p, dtype=np.float64)
@@ -920,7 +1101,7 @@ def _run_walk_forward_frames(
     pred_pts_masked = np.zeros(n_p, dtype=np.float64) if metrics_out is not None else None
     pred_q = np.zeros((n_p, len(_QUANTILE_LEVELS)), dtype=np.float64)
     pred_sd = np.zeros(n_p, dtype=np.float64)
-    p_as_of_dt: list[datetime | None] = [None] * n_p
+    p_as_of_us = np.full(n_p, _UNSET_TIMESTAMP_US, dtype=np.int64)
 
     team_implied_skill = np.full(n_t, np.nan, dtype=np.float64)
     team_proj_skill = np.zeros(n_t, dtype=np.float64)
@@ -928,37 +1109,37 @@ def _run_walk_forward_frames(
     pred_dst = np.zeros(n_t, dtype=np.float64)
     pred_dst_q = np.zeros((n_t, len(_QUANTILE_LEVELS)), dtype=np.float64)
     pred_dst_sd = np.zeros(n_t, dtype=np.float64)
-    t_as_of_dt: list[datetime | None] = [None] * n_t
+    t_as_of_us = np.full(n_t, _UNSET_TIMESTAMP_US, dtype=np.int64)
 
-    t_ko_list = tf_df["kickoff_utc"].to_list()
-    p_ko_list = pf_df["kickoff_utc"].to_list()
     build_as_of = (live_as_of_utc or utc_now()).replace(microsecond=0)
+    build_as_of_us = (build_as_of - _EPOCH_UTC) // timedelta(microseconds=1)
     for sw in sw_pairs:
         t_idx = week_t_idx[sw]
-        week_as_of = min(t_ko_list[int(i)] for i in t_idx) - timedelta(seconds=1)
-        _fill_as_of_dt(t_as_of_dt, t_idx, t_ko_list, t_played, week_as_of, build_as_of)
+        week_as_of_us = week_min_ko_us[sw] - 1_000_000
+        _fill_as_of_dt(t_as_of_us, t_idx, t_ko_us, t_played, week_as_of_us, build_as_of_us)
         for pos in _SKILL_POSITIONS:
             te_idx = week_pos_idx.get((sw[0], sw[1], pos))
             if te_idx is not None:
-                _fill_as_of_dt(p_as_of_dt, te_idx, p_ko_list, p_played, week_as_of, build_as_of)
+                _fill_as_of_dt(p_as_of_us, te_idx, p_ko_us, p_played, week_as_of_us, build_as_of_us)
 
     def _run_skill_stage12(pos: str) -> dict[tuple[int, int], tuple[float, float, np.ndarray, np.ndarray]]:
         ko1, X1_all, y1_all = pos_s1[pos]
-        ko2, X2_tr_all, y2_all, cum_v, cum_s = pos_s2[pos]
+        ko2, X2_tr_all, y2_all = pos_s2[pos]
         X2_sub = pos_X2[pos]
         X2_sub_m = pos_X2_masked.get(pos)
         s2_floor = pos_s2_std_floor[pos]
+        s2_fitter = ExpandingRidgeFitter(X2_tr_all, y2_all, std_floor=s2_floor)
         last_w1: np.ndarray | None = None
         scales: dict[tuple[int, int], tuple[float, float, np.ndarray, np.ndarray]] = {}
         for sw in sw_pairs:
             te_idx = week_pos_idx.get((sw[0], sw[1], pos))
             if te_idx is None:
                 continue
-            min_ko_sec = week_min_ko_sec[sw]
+            min_ko_us = week_min_ko_us[sw]
             te_elig = p_eligible[te_idx]
             te_loc = p_local_idx[te_idx]
 
-            e1 = int(np.searchsorted(ko1, min_ko_sec, side="left"))
+            e1 = int(np.searchsorted(ko1, min_ko_us, side="left"))
             if e1 >= _MIN_TRAIN_ROWS and 0.0 < float(y1_all[:e1].mean()) < 1.0:
                 w1, m1, s1 = _fit_logistic_ridge(
                     X1_all[:e1],
@@ -981,14 +1162,10 @@ def _run_walk_forward_frames(
                     pred_p_play_masked[te_idx] = np.where(p_active[te_idx], fallback_rate, 0.0)
             pred_p_play[te_idx] = np.clip(p_hat, 0.0, 1.0)
 
-            e2 = int(np.searchsorted(ko2, min_ko_sec, side="left"))
+            e2 = int(np.searchsorted(ko2, min_ko_us, side="left"))
             if e2 >= _MIN_TRAIN_ROWS:
-                col_means = _mean_from_cum(cum_v, cum_s, e2)
-                X2_tr = np.where(np.isnan(X2_tr_all[:e2]), col_means, X2_tr_all[:e2])
+                w2, m2, s2, raw_tr, col_means = s2_fitter.fit_prefix(e2, l2_per_row=_STAGE2_L2_PER_ROW, min_l2=2.0)
                 X2_te = np.where(np.isnan(X2_sub[te_loc]), col_means, X2_sub[te_loc])
-                w2, m2, s2, raw_tr = _fit_ridge(
-                    X2_tr, y2_all[:e2], max(2.0, _STAGE2_L2_PER_ROW * e2), std_floor=s2_floor
-                )
                 mu_tr = np.maximum(0.0, raw_tr)
                 mu_te = np.where(te_elig, np.maximum(0.0, _predict_linear(X2_te, w2, m2, s2)), 0.0)
                 if pred_cond_masked is not None and X2_sub_m is not None:
@@ -1009,18 +1186,21 @@ def _run_walk_forward_frames(
 
     def _run_dst_track() -> None:
         oos_dst_by_bin = [np.empty(0, dtype=np.float64) for _ in range(len(_DST_QUANTILE_BIN_EDGES) + 1)]
+        dst_fitter = ExpandingRidgeFitter(
+            t_pl_X,
+            t_pl_y,
+            row_seasons=t_pl_season,
+            half_life_seasons=_DST_HALF_LIFE_SEASONS,
+        )
         for sw in sw_pairs:
             season = sw[0]
             t_idx = week_t_idx[sw]
-            t_end = int(np.searchsorted(t_pl_ko, week_min_ko_sec[sw], side="left"))
+            t_end = int(np.searchsorted(t_pl_ko, week_min_ko_us[sw], side="left"))
             if t_end >= _MIN_TRAIN_ROWS:
-                d_means = _mean_from_cum(t_pl_cum_v, t_pl_cum_s, t_end)
-                Xd_tr = np.where(np.isnan(t_pl_X[:t_end]), d_means, t_pl_X[:t_end])
-                Xd_te = np.where(np.isnan(X_dst_all[t_idx]), d_means, X_dst_all[t_idx])
-                t_w = np.power(0.5, (season - t_pl_season[:t_end]) / _DST_HALF_LIFE_SEASONS)
-                wd, md, sd, dst_tr_hat = _fit_ridge(
-                    Xd_tr, t_pl_y[:t_end], max(5.0, _DST_L2_PER_ROW * float(t_w.sum())), weights=t_w
+                wd, md, sd, dst_tr_hat, d_means = dst_fitter.fit_prefix(
+                    t_end, l2_per_row=_DST_L2_PER_ROW, min_l2=5.0, target_season=season
                 )
+                Xd_te = np.where(np.isnan(X_dst_all[t_idx]), d_means, X_dst_all[t_idx])
                 dst_te_hat = _predict_linear(Xd_te, wd, md, sd)
                 dc0, dc1, dfb_mu, dfb_z = _fit_scale_and_residuals(t_pl_y[:t_end], dst_tr_hat, min_sigma=1.0)
             else:
@@ -1070,9 +1250,8 @@ def _run_walk_forward_frames(
 
     def _reconcile_all_weeks() -> None:
         for sw in sw_pairs:
-            season, week = sw
             t_idx = week_t_idx[sw]
-            t_end = int(np.searchsorted(t_pl_ko, week_min_ko_sec[sw], side="left"))
+            t_end = int(np.searchsorted(t_pl_ko, week_min_ko_us[sw], side="left"))
             vegas_line = _fit_vegas_team_skill_line(t_pl_imp[:t_end], t_pl_skill[:t_end])
             for ti in t_idx:
                 ti_int = int(ti)
@@ -1081,10 +1260,9 @@ def _run_walk_forward_frames(
                 if vegas_line is not None and not math.isnan(imp_val):
                     target_skill = max(0.0, vegas_line[0] + vegas_line[1] * imp_val)
                     team_implied_skill[ti_int] = target_skill
-                p_list = p_week_team_rows.get((season, week, ti_int))
-                if not p_list:
+                p_rows = team_p_rows.get(ti_int)
+                if p_rows is None or len(p_rows) == 0:
                     continue
-                p_rows = np.array(p_list, dtype=np.int64)
                 is_qb = p_pos[p_rows] == "QB"
                 row_factors, final_pts, raw_sum = _reconcile_team_points(
                     pred_p_play[p_rows] * pred_cond[p_rows], is_qb, target_skill
@@ -1126,20 +1304,20 @@ def _run_walk_forward_frames(
             for fut in q_futs:
                 fut.result()
 
-    t_out_idx = np.where(target_t_mask)[0]
-    p_out_idx = np.where(target_p_mask)[0]
+    t_out_idx = np.flatnonzero(target_t_mask)
+    p_out_idx = np.flatnonzero(target_p_mask)
 
     def _header_cols(
         sub: pl.DataFrame,
         out_idx: np.ndarray,
-        as_of_dt: Sequence[datetime | None],
+        as_of_us: np.ndarray,
         cast_specs: Sequence[tuple[str, pl.DataType]],
         entity_type: str,
     ) -> dict[str, pl.Series]:
         return {
             "projection_run_id": pl.Series([projection_run_id] * len(out_idx), dtype=pl.String),
             "model_id": pl.Series([model_id] * len(out_idx), dtype=pl.String),
-            "projection_as_of_utc": pl.Series([as_of_dt[int(i)] for i in out_idx], dtype=pl.Datetime("us", "UTC")),
+            "projection_as_of_utc": _as_of_series(as_of_us, out_idx),
             **{col: sub[col].cast(dtype) for col, dtype in cast_specs},
             "pool_entity_type": pl.Series([entity_type] * len(out_idx), dtype=pl.String),
         }
@@ -1150,7 +1328,7 @@ def _run_walk_forward_frames(
             **_header_cols(
                 team_sub,
                 t_out_idx,
-                t_as_of_dt,
+                t_as_of_us,
                 (
                     ("game_id", pl.String),
                     ("team", pl.String),
@@ -1191,7 +1369,7 @@ def _run_walk_forward_frames(
             **_header_cols(
                 player_sub,
                 p_out_idx,
-                p_as_of_dt,
+                p_as_of_us,
                 (
                     ("game_id", pl.String),
                     ("gsis_id", pl.String),

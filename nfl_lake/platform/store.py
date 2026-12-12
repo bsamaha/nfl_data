@@ -43,6 +43,7 @@ Layer code fingerprints also track `catalog/draftkings.yml` and `catalog/draftki
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import hashlib
 import json
@@ -52,15 +53,19 @@ import re
 import shutil
 import socket
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from nfl_lake.platform.sql import resolve_max_threads
 
 logger = logging.getLogger("nfl_lake")
 
@@ -97,6 +102,36 @@ _WINDOWS_RESERVED_STEMS = frozenset(
 _LOCK_RESOURCE_PATTERN = re.compile(r"^[a-z0-9_]+$")
 _SNAPSHOT_MANIFEST_FILES = ("core_state.json", "ingest_manifest.json", "quality_report.json")
 _PACKAGE_DIR = Path(__file__).resolve().parent.parent
+_SHA256_CACHE_SUBDIR = "_cache"
+_SHA256_CACHE_FILENAME = "sha256_cache.sqlite"
+_SHA256_CACHE_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS sha256_cache ("
+    "rel_path TEXT PRIMARY KEY, "
+    "st_size INTEGER NOT NULL, "
+    "st_mtime_ns INTEGER NOT NULL, "
+    "sha256 TEXT NOT NULL)"
+)
+_SHA256_CACHE_UPSERT_SQL = (
+    "INSERT INTO sha256_cache (rel_path, st_size, st_mtime_ns, sha256) VALUES (?, ?, ?, ?) "
+    "ON CONFLICT(rel_path) DO UPDATE SET "
+    "st_size = excluded.st_size, st_mtime_ns = excluded.st_mtime_ns, sha256 = excluded.sha256"
+)
+_SHA256_DB_LOCK = threading.Lock()
+
+
+@dataclass
+class _Sha256CacheContext:
+    lake_root: Path | None
+    bypass_cache: bool
+    read_only: bool
+    lock: threading.Lock
+    entries: dict[str, tuple[int, int, str]]
+    dirty: dict[str, tuple[int, int, str]]
+
+
+_ACTIVE_SHA256_CACHE: contextvars.ContextVar[_Sha256CacheContext | None] = contextvars.ContextVar(
+    "_ACTIVE_SHA256_CACHE", default=None
+)
 
 LakeRelativePath = str
 Sha256Hex = str
@@ -106,9 +141,238 @@ class LakeLocked(RuntimeError):
     pass
 
 
-def compute_file_sha256(file_path: Path) -> str:
+def sha256_cache_path(lake_root: Path) -> Path:
+    return Path(lake_root) / _SHA256_CACHE_SUBDIR / _SHA256_CACHE_FILENAME
+
+
+def _digest_file_sha256(file_path: Path) -> str:
     with open(file_path, "rb") as file_handle:
         return hashlib.file_digest(file_handle, "sha256").hexdigest()
+
+
+def _resolve_cache_rel_path(file_path: Path, lake_root: Path) -> str | None:
+    try:
+        rel_posix = file_path.relative_to(lake_root).as_posix()
+    except ValueError:
+        try:
+            rel_posix = file_path.resolve().relative_to(lake_root.resolve()).as_posix()
+        except ValueError:
+            return None
+    if not rel_posix or rel_posix.startswith(f"{_SHA256_CACHE_SUBDIR}/"):
+        return None
+    return rel_posix
+
+
+def _same_root(first: Path, second: Path) -> bool:
+    return first == second or first.resolve() == second.resolve()
+
+
+def _load_sha256_cache_entries(db_path: Path) -> dict[str, tuple[int, int, str]]:
+    if not db_path.is_file():
+        return {}
+    connection = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("PRAGMA busy_timeout = 5000")
+        rows = connection.execute("SELECT rel_path, st_size, st_mtime_ns, sha256 FROM sha256_cache").fetchall()
+        return {str(rel): (int(sz), int(mt), str(sha)) for rel, sz, mt, sha in rows}
+    except sqlite3.Error:
+        return {}
+    finally:
+        connection.close()
+
+
+def _lookup_sha256_cache_entry(db_path: Path, rel_path: str, st_size: int, st_mtime_ns: int) -> str | None:
+    if not db_path.is_file():
+        return None
+    connection = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("PRAGMA busy_timeout = 5000")
+        rows = connection.execute(
+            "SELECT sha256 FROM sha256_cache WHERE rel_path = ? AND st_size = ? AND st_mtime_ns = ?",
+            (rel_path, st_size, st_mtime_ns),
+        ).fetchall()
+        return str(rows[0][0]) if rows else None
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+
+
+def _remove_corrupt_cache_db(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+
+
+def _upsert_sha256_cache_entries(db_path: Path, entries: Mapping[str, tuple[int, int, str]]) -> None:
+    if not entries:
+        return
+    rows = [(rel, sz, mt, sha) for rel, (sz, mt, sha) in entries.items()]
+    with _SHA256_DB_LOCK:
+        for attempt in range(2):
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(str(db_path), timeout=5.0)
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+                connection.execute("PRAGMA synchronous = NORMAL")
+                connection.execute("PRAGMA busy_timeout = 5000")
+                connection.execute(_SHA256_CACHE_SCHEMA_SQL)
+                connection.executemany(_SHA256_CACHE_UPSERT_SQL, rows)
+                connection.commit()
+                return
+            except sqlite3.DatabaseError:
+                connection.close()
+                if attempt == 0:
+                    _remove_corrupt_cache_db(db_path)
+                    continue
+                raise
+            finally:
+                with contextlib.suppress(sqlite3.Error):
+                    connection.close()
+
+
+@contextlib.contextmanager
+def use_sha256_cache(
+    lake_root: Path | None = None,
+    *,
+    bypass_cache: bool = False,
+    read_only: bool = False,
+) -> Iterator[None]:
+    """Scope `_cache/sha256_cache.sqlite` stat-cache lookups or `bypass_cache=True` overrides cleanly."""
+    resolved_root = Path(lake_root).resolve() if lake_root is not None else None
+    entries: dict[str, tuple[int, int, str]] = {}
+    if not bypass_cache and resolved_root is not None and resolved_root.is_dir():
+        entries = _load_sha256_cache_entries(sha256_cache_path(resolved_root))
+    ctx = _Sha256CacheContext(
+        lake_root=resolved_root,
+        bypass_cache=bypass_cache,
+        read_only=read_only,
+        lock=threading.Lock(),
+        entries=entries,
+        dirty={},
+    )
+    token = _ACTIVE_SHA256_CACHE.set(ctx)
+    try:
+        yield
+    finally:
+        _ACTIVE_SHA256_CACHE.reset(token)
+        if not bypass_cache and not read_only and resolved_root is not None and ctx.dirty and resolved_root.is_dir():
+            _upsert_sha256_cache_entries(sha256_cache_path(resolved_root), ctx.dirty)
+
+
+def compute_file_sha256(
+    file_path: Path,
+    *,
+    lake_root: Path | None = None,
+    bypass_cache: bool = False,
+    read_only: bool = False,
+) -> str:
+    ctx = _ACTIVE_SHA256_CACHE.get()
+    if bypass_cache or (ctx is not None and ctx.bypass_cache):
+        return _digest_file_sha256(file_path)
+    effective_root = Path(lake_root) if lake_root is not None else (ctx.lake_root if ctx is not None else None)
+    if effective_root is None:
+        return _digest_file_sha256(file_path)
+    effective_read_only = read_only or (ctx is not None and ctx.read_only)
+    rel_path = _resolve_cache_rel_path(file_path, effective_root)
+    if rel_path is None:
+        return _digest_file_sha256(file_path)
+    st = file_path.stat()
+    stat_size, stat_mtime_ns = int(st.st_size), int(st.st_mtime_ns)
+    if ctx is not None and ctx.lake_root is not None and _same_root(effective_root, ctx.lake_root):
+        with ctx.lock:
+            cached = ctx.entries.get(rel_path)
+            if cached is not None and cached[0] == stat_size and cached[1] == stat_mtime_ns:
+                return cached[2]
+        digest = _digest_file_sha256(file_path)
+        entry = (stat_size, stat_mtime_ns, digest)
+        with ctx.lock:
+            ctx.entries[rel_path] = entry
+            if not effective_read_only:
+                ctx.dirty[rel_path] = entry
+        return digest
+    db_path = sha256_cache_path(effective_root)
+    if (cached_sha := _lookup_sha256_cache_entry(db_path, rel_path, stat_size, stat_mtime_ns)) is not None:
+        return cached_sha
+    digest = _digest_file_sha256(file_path)
+    if not effective_read_only and effective_root.is_dir():
+        _upsert_sha256_cache_entries(db_path, {rel_path: (stat_size, stat_mtime_ns, digest)})
+    return digest
+
+
+def hash_files_sha256(
+    paths: Sequence[Path],
+    *,
+    lake_root: Path | None = None,
+    bypass_cache: bool = False,
+    read_only: bool = False,
+) -> dict[Path, str]:
+    """Compute SHA-256 digests for `paths`, consulting `_cache/sha256_cache.sqlite` and bounded worker threads."""
+    unique_paths = list(dict.fromkeys(paths))
+    if not unique_paths:
+        return {}
+    ctx = _ACTIVE_SHA256_CACHE.get()
+    effective_bypass = bypass_cache or (ctx is not None and ctx.bypass_cache)
+    effective_root = Path(lake_root) if lake_root is not None else (ctx.lake_root if ctx is not None else None)
+    effective_read_only = read_only or (ctx is not None and ctx.read_only)
+
+    if effective_bypass or effective_root is None:
+        workers = resolve_max_threads(len(unique_paths), default_cap=16)
+        if workers == 1:
+            digests = [_digest_file_sha256(path) for path in unique_paths]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                digests = list(pool.map(_digest_file_sha256, unique_paths))
+        return dict(zip(unique_paths, digests, strict=True))
+
+    resolved_root = effective_root.resolve()
+    use_session = ctx is not None and ctx.lake_root is not None and ctx.lake_root == resolved_root
+    if use_session:
+        assert ctx is not None
+        with ctx.lock:
+            cached_entries = dict(ctx.entries)
+    else:
+        cached_entries = _load_sha256_cache_entries(sha256_cache_path(resolved_root))
+
+    results: dict[Path, str] = {}
+    misses: list[tuple[Path, str | None, int, int]] = []
+    for path in unique_paths:
+        rel_path = _resolve_cache_rel_path(path, resolved_root)
+        if rel_path is None:
+            misses.append((path, None, 0, 0))
+            continue
+        st = path.stat()
+        stat_size, stat_mtime_ns = int(st.st_size), int(st.st_mtime_ns)
+        cached = cached_entries.get(rel_path)
+        if cached is not None and cached[0] == stat_size and cached[1] == stat_mtime_ns:
+            results[path] = cached[2]
+        else:
+            misses.append((path, rel_path, stat_size, stat_mtime_ns))
+
+    if misses:
+        miss_paths = [item[0] for item in misses]
+        workers = resolve_max_threads(len(miss_paths), default_cap=16)
+        if workers == 1:
+            miss_digests = [_digest_file_sha256(path) for path in miss_paths]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                miss_digests = list(pool.map(_digest_file_sha256, miss_paths))
+        updates: dict[str, tuple[int, int, str]] = {}
+        for (path, rel_path, stat_size, stat_mtime_ns), digest in zip(misses, miss_digests, strict=True):
+            results[path] = digest
+            if rel_path is not None:
+                updates[rel_path] = (stat_size, stat_mtime_ns, digest)
+        if updates:
+            if use_session:
+                assert ctx is not None
+                with ctx.lock:
+                    ctx.entries.update(updates)
+                    if not effective_read_only:
+                        ctx.dirty.update(updates)
+            elif not effective_read_only and resolved_root.is_dir():
+                _upsert_sha256_cache_entries(sha256_cache_path(resolved_root), updates)
+    return results
 
 
 def _hash_relative_files(package_dir: Path, file_paths: Sequence[Path]) -> str:
@@ -288,6 +552,15 @@ class ProjectionsState(_CoreRecord):
     numpy_version: str = ""
 
 
+class MarketPartitionRecord(_CoreRecord):
+    dt: str
+    filename: str
+    row_count: int = Field(ge=0)
+    min_captured_at_utc: str
+    max_captured_at_utc: str
+    sha256: Sha256Hex
+
+
 class MarketsSilverState(_CoreRecord):
     """What `manifest/markets_silver_state.json` holds: one Silver markets build, its Bronze/Silver NFL inputs, and tables."""
 
@@ -296,6 +569,7 @@ class MarketsSilverState(_CoreRecord):
     bronze_market_inputs: dict[LakeRelativePath, Sha256Hex]
     silver_nfl_inputs: dict[LakeRelativePath, Sha256Hex]
     tables: dict[str, CoreTableRecord]
+    partitions: dict[str, dict[str, MarketPartitionRecord]] = Field(default_factory=dict)
     code_sha256: Sha256Hex = ""
 
 
@@ -533,6 +807,8 @@ class LakeStore:
         self.gold_projections_backup_dir = self.root_dir / "_gold_projections_backup"
         self.gold_market_signals_backup_dir = self.root_dir / "_gold_market_signals_backup"
         self.quarantine_dir = self.root_dir / "_quarantine"
+        self.cache_dir = self.root_dir / _SHA256_CACHE_SUBDIR
+        self.sha256_cache_path = self.cache_dir / _SHA256_CACHE_FILENAME
 
     @property
     def core_dir(self) -> Path:
@@ -961,12 +1237,18 @@ def publish_layer(
             logger.warning("post-publish step for %s/ failed (%s)", layer_name, error.strerror or error)
 
 
-def _holds_recorded_tables(folder: Path, layer_rel_prefix: str, tables: dict[str, CoreTableRecord]) -> bool:
+def _holds_recorded_tables(
+    folder: Path,
+    layer_rel_prefix: str,
+    tables: dict[str, CoreTableRecord],
+    *,
+    bypass_cache: bool = False,
+) -> bool:
     for table_record in tables.values():
         for rel_path, recorded_sha256 in table_record.files.items():
             try:
                 relative_file = Path(rel_path).relative_to(layer_rel_prefix)
-                if compute_file_sha256(folder / relative_file) != recorded_sha256:
+                if compute_file_sha256(folder / relative_file, bypass_cache=bypass_cache) != recorded_sha256:
                     return False
             except OSError, ValueError:
                 return False
@@ -1135,16 +1417,10 @@ def _recovery_restores_recorded_layer(lake: LakeStore, layer_key: str) -> bool:
     if state is None:
         return False
     recorded = {rel_path for table in state.tables.values() for rel_path in table.files}
-    try:
-        backup_folders = {backup_dir} | {
-            backup_dir / Path(rel_path).relative_to(spec.layer_path).parent for rel_path in recorded
-        }
-    except ValueError:
-        return False
     backup_files = {
         lake.relative_posix_path(layer_dir / path.relative_to(backup_dir))
-        for folder in backup_folders
-        for path in folder.glob("*.parquet")
+        for path in backup_dir.rglob("*.parquet")
+        if path.is_file()
     }
     return backup_files <= recorded and (not layer_dir.exists() or not _holds_recorded_layer(lake, layer_dir, spec))
 
@@ -1225,14 +1501,23 @@ def list_changed_extra_inputs(
     lake: LakeStore,
     recorded_extra_inputs: Mapping[str, str],
     current_extra_inputs: Mapping[str, str] | None = None,
+    *,
+    bypass_cache: bool = False,
 ) -> list[str]:
     """Extra input files whose disk SHA-256 differs from `recorded_extra_inputs`."""
     if current_extra_inputs is None:
-        current = {
-            rel_path: compute_file_sha256(file_path)
+        existing = [
+            (rel_path, file_path)
             for rel_path in recorded_extra_inputs
             if (file_path := lake.root_dir / rel_path).is_file()
-        }
+        ]
+        digests = hash_files_sha256(
+            [file_path for _, file_path in existing],
+            lake_root=lake.root_dir,
+            bypass_cache=bypass_cache,
+            read_only=lake.read_only,
+        )
+        current = {rel_path: digests[file_path] for rel_path, file_path in existing}
     else:
         current = dict(current_extra_inputs)
     return list_changed_files(current, dict(recorded_extra_inputs))
@@ -1267,6 +1552,8 @@ def _scan_and_verify_parquet_layer(
     layer_dir: Path,
     expected_hashes: dict[str, str | None],
     manifest_label: str,
+    *,
+    bypass_cache: bool = False,
 ) -> tuple[dict[str, str], list[Path]]:
     layer_rel = lake.relative_posix_path(layer_dir)
     if _is_reparse_link(layer_dir):
@@ -1279,16 +1566,39 @@ def _scan_and_verify_parquet_layer(
             if path.is_file() and path.suffix == ".parquet":
                 actual_files[lake.relative_posix_path(path)] = path
 
-    actual_hashes: dict[str, str] = {}
-    verified_paths: list[Path] = []
+    ordered_expected: list[tuple[str, str | None, Path]] = []
     for rel_path, expected_sha256 in sorted(expected_hashes.items()):
         file_path = actual_files.get(rel_path)
         if file_path is None:
             raise ValueError(f"cannot create snapshot: {rel_path} is missing from {layer_rel}/")
-        try:
-            actual_sha256 = compute_file_sha256(file_path)
-        except OSError as error:
-            raise ValueError(f"cannot create snapshot: {rel_path} cannot be read ({type(error).__name__})") from error
+        ordered_expected.append((rel_path, expected_sha256, file_path))
+
+    try:
+        digests = hash_files_sha256(
+            [file_path for _, _, file_path in ordered_expected],
+            lake_root=lake.root_dir,
+            bypass_cache=bypass_cache,
+            read_only=lake.read_only,
+        )
+    except OSError:
+        digests = {}
+        for rel_path, _, file_path in ordered_expected:
+            try:
+                digests[file_path] = compute_file_sha256(
+                    file_path,
+                    lake_root=lake.root_dir,
+                    bypass_cache=bypass_cache,
+                    read_only=lake.read_only,
+                )
+            except OSError as error:
+                raise ValueError(
+                    f"cannot create snapshot: {rel_path} cannot be read ({type(error).__name__})"
+                ) from error
+
+    actual_hashes: dict[str, str] = {}
+    verified_paths: list[Path] = []
+    for rel_path, expected_sha256, file_path in ordered_expected:
+        actual_sha256 = digests[file_path]
         if expected_sha256 is not None and actual_sha256 != expected_sha256:
             raise ValueError(f"cannot create snapshot: {rel_path} does not match {manifest_label}")
         actual_hashes[rel_path] = actual_sha256
@@ -1304,6 +1614,8 @@ def _validate_published_layer_matches_state(
     lake: LakeStore,
     spec: _LayerSpec,
     tables: dict[str, CoreTableRecord],
+    *,
+    bypass_cache: bool = False,
 ) -> list[Path]:
     layer_dir = lake.root_dir / spec.layer_path
     manifest_rel = f"manifest/{spec.state_filename}"
@@ -1337,7 +1649,9 @@ def _validate_published_layer_matches_state(
             f"cannot create snapshot: {spec.layer_path}/ contains no parquet files; run {spec.build_command} first"
         )
 
-    _, verified_paths = _scan_and_verify_parquet_layer(lake, layer_dir, expected_hashes, manifest_rel)
+    _, verified_paths = _scan_and_verify_parquet_layer(
+        lake, layer_dir, expected_hashes, manifest_rel, bypass_cache=bypass_cache
+    )
     return verified_paths
 
 
@@ -1458,6 +1772,7 @@ def _collect_optional_snapshot_layer(
     reject_untracked_without_state: bool = False,
     allow_raw_parquets_without_state: bool = False,
     missing_prerequisite_error: str | None = None,
+    bypass_cache: bool = False,
 ) -> tuple[_PublishedLayerState | None, list[Path], list[str], bool]:
     spec = _LAYER_SPECS[layer_key]
     layer_dir = lake.root_dir / spec.layer_path
@@ -1467,7 +1782,7 @@ def _collect_optional_snapshot_layer(
     if state is not None:
         if missing_prerequisite_error is not None:
             raise ValueError(missing_prerequisite_error)
-        parquet_files = _validate_published_layer_matches_state(lake, spec, state.tables)
+        parquet_files = _validate_published_layer_matches_state(lake, spec, state.tables, bypass_cache=bypass_cache)
         report = spec.load_report(lake)
         include_report = report is not None and report.run_id == state.run_id
         manifest_names = [spec.state_filename, *([spec.report_filename] if include_report else [])]
@@ -1497,7 +1812,7 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         raise ValueError(f"lake directory not found: {lake.root_dir}")
 
     created_at = utc_now()
-    with lake.acquire_lock("snapshot"):
+    with lake.acquire_lock("snapshot"), use_sha256_cache(lake.root_dir, bypass_cache=True):
         lock_resources = ("nflverse", *(spec.lock_resource for spec in _LAYER_SPECS.values()))
         if active_locks := [resource for resource in lock_resources if lake.is_lock_held(resource)]:
             raise LakeLocked(
@@ -1523,21 +1838,29 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         core_state = lake.load_core_state()
         if core_state is None:
             raise ValueError("cannot create snapshot: manifest/core_state.json is missing; run silver build nfl first")
-        silver_nfl_files = _validate_published_layer_matches_state(lake, core_spec, core_state.tables)
+        silver_nfl_files = _validate_published_layer_matches_state(
+            lake, core_spec, core_state.tables, bypass_cache=True
+        )
 
         features_state, features_files, features_manifests, include_features_report = _collect_optional_snapshot_layer(
-            lake, "features", reject_untracked_without_state=True
+            lake, "features", reject_untracked_without_state=True, bypass_cache=True
         )
         assert features_state is None or isinstance(features_state, FeaturesState)
         if features_state is not None:
             features_extra_current = (
-                {"silver/dfs/dfs_game_line.parquet": compute_file_sha256(dfs_game_line_path)}
+                {
+                    "silver/dfs/dfs_game_line.parquet": compute_file_sha256(
+                        dfs_game_line_path, lake_root=lake.root_dir, bypass_cache=True
+                    )
+                }
                 if (dfs_game_line_path := lake.silver_dfs_dir / "dfs_game_line.parquet").is_file()
                 else {}
             )
             if stale := [
                 *list_changed_core_inputs(lake, features_state),
-                *list_changed_extra_inputs(lake, features_state.extra_inputs, features_extra_current),
+                *list_changed_extra_inputs(
+                    lake, features_state.extra_inputs, features_extra_current, bypass_cache=True
+                ),
             ]:
                 raise ValueError(
                     f"cannot create snapshot: gold/features/ is behind silver/nfl/ ({', '.join(stale)}); "
@@ -1555,18 +1878,25 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                     if features_state is None
                     else None
                 ),
+                bypass_cache=True,
             )
         )
         assert projections_state is None or isinstance(projections_state, ProjectionsState)
         if projections_state is not None:
             projections_extra_current = (
-                {"silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(roster_path)}
+                {
+                    "silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(
+                        roster_path, lake_root=lake.root_dir, bypass_cache=True
+                    )
+                }
                 if (roster_path := lake.silver_dfs_dir / "dfs_pregame_roster.parquet").is_file()
                 else {}
             )
             if stale := [
                 *list_changed_features_inputs(lake, projections_state),
-                *list_changed_extra_inputs(lake, projections_state.extra_inputs, projections_extra_current),
+                *list_changed_extra_inputs(
+                    lake, projections_state.extra_inputs, projections_extra_current, bypass_cache=True
+                ),
             ]:
                 raise ValueError(
                     f"cannot create snapshot: gold/projections/ is behind gold/features/ ({', '.join(stale)}); "
@@ -1574,12 +1904,14 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 )
 
         _, silver_markets_files, markets_manifests, _ = _collect_optional_snapshot_layer(
-            lake, "markets_silver", allow_raw_parquets_without_state=True
+            lake, "markets_silver", allow_raw_parquets_without_state=True, bypass_cache=True
         )
         _, silver_dfs_files, dfs_manifests, _ = _collect_optional_snapshot_layer(
-            lake, "dfs_silver", reject_untracked_without_state=True
+            lake, "dfs_silver", reject_untracked_without_state=True, bypass_cache=True
         )
-        _, gold_market_signals_files, signals_manifests, _ = _collect_optional_snapshot_layer(lake, "market_signals")
+        _, gold_market_signals_files, signals_manifests, _ = _collect_optional_snapshot_layer(
+            lake, "market_signals", bypass_cache=True
+        )
 
         if not (lake.manifest_dir / "ingest_manifest.json").is_file():
             raise ValueError(
@@ -1596,10 +1928,10 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 expected_set_aside[sa_rel] = entry.get("set_aside_sha256") or None
 
         actual_clean_hashes, _ = _scan_and_verify_parquet_layer(
-            lake, lake.clean_dir, expected_clean, "manifest/ingest_manifest.json"
+            lake, lake.clean_dir, expected_clean, "manifest/ingest_manifest.json", bypass_cache=True
         )
         actual_set_aside_hashes, _ = _scan_and_verify_parquet_layer(
-            lake, lake.set_aside_dir, expected_set_aside, "manifest/ingest_manifest.json"
+            lake, lake.set_aside_dir, expected_set_aside, "manifest/ingest_manifest.json", bypass_cache=True
         )
         if stale_clean := list_changed_files(actual_clean_hashes, core_state.clean_inputs):
             raise ValueError(
@@ -1656,19 +1988,22 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
         shutil.rmtree(staged_dir, ignore_errors=True)
         try:
             staged_dir.mkdir(parents=True, exist_ok=True)
-            entries: list[SnapshotFileEntry] = []
+            copied_paths: list[tuple[str, Path]] = []
             for src_path in source_files:
                 rel_posix = lake.relative_posix_path(src_path)
                 dst_path = staged_dir / rel_posix
                 dst_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src_path, dst_path)
-                entries.append(
-                    SnapshotFileEntry(
-                        relative_path=rel_posix,
-                        size_bytes=dst_path.stat().st_size,
-                        sha256=compute_file_sha256(dst_path),
-                    )
+                copied_paths.append((rel_posix, dst_path))
+            digests = hash_files_sha256([dst_path for _, dst_path in copied_paths], bypass_cache=True)
+            entries = [
+                SnapshotFileEntry(
+                    relative_path=rel_posix,
+                    size_bytes=dst_path.stat().st_size,
+                    sha256=digests[dst_path],
                 )
+                for rel_posix, dst_path in copied_paths
+            ]
             entries.sort(key=lambda entry: entry.relative_path)
             record = SnapshotRecord(
                 snapshot_id=snapshot_id,
@@ -1781,6 +2116,7 @@ def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
         elif path.is_file() and rel_posix != "snapshot.json":
             actual_files[rel_posix] = path
 
+    present_entries: list[tuple[SnapshotFileEntry, Path]] = []
     for entry in record.files:
         file_path = actual_files.get(entry.relative_path)
         if file_path is None:
@@ -1790,9 +2126,17 @@ def verify_snapshot(lake: LakeStore, snapshot_id: str) -> SnapshotVerification:
                 else:
                     errors.append(f"{entry.relative_path}: missing file in snapshot")
             continue
+        present_entries.append((entry, file_path))
+
+    try:
+        digests = hash_files_sha256([file_path for _, file_path in present_entries], bypass_cache=True)
+    except OSError:
+        digests = {}
+
+    for entry, file_path in present_entries:
         try:
             actual_size = file_path.stat().st_size
-            actual_sha256 = compute_file_sha256(file_path)
+            actual_sha256 = digests.get(file_path) or compute_file_sha256(file_path, bypass_cache=True)
         except OSError as error:
             errors.append(f"{entry.relative_path}: file cannot be read ({type(error).__name__})")
             continue

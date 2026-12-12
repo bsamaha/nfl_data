@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import json
+import contextlib
 import os
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -177,7 +178,8 @@ def test_cli_silver_gold_markets_and_snapshot_roundtrip(tmp_path: Path, monkeypa
     assert not (lake.silver_markets_dir / "market_quote").exists()
     assert not (lake.silver_markets_dir / "market_quote.parquet").exists()
     cli_main(["silver", "build", "markets"])
-    assert sorted((lake.silver_markets_dir / "market_quote").glob("market_quote_*.parquet"))
+    assert (lake.silver_markets_dir / "market_quote").is_dir()
+    assert any((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
     assert not (lake.silver_markets_dir / "market_quote.parquet").exists()
 
     cli_main(["gold", "build", "market-signals", "--dry-run"])
@@ -356,21 +358,20 @@ def test_market_signals_tracks_only_market_quote_and_verifies_code_and_upstream_
     state = lake.load_market_signals_state()
     assert state is not None
     expected_quote_inputs = {
-        lake.relative_posix_path(pq)
-        for pq in sorted((lake.silver_markets_dir / "market_quote").glob("market_quote_*.parquet"))
+        lake.relative_posix_path(p) for p in sorted((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
     }
     assert expected_quote_inputs == {
-        "silver/markets/market_quote/market_quote_2026-12-05.parquet",
-        "silver/markets/market_quote/market_quote_2026-12-06.parquet",
+        "silver/markets/market_quote/quote_2026-12-05.parquet",
+        "silver/markets/market_quote/quote_2026-12-06.parquet",
     }
     assert set(state.markets_silver_inputs) == expected_quote_inputs
 
-    unused_targets = [
+    unused_paths = [
         lake.silver_markets_dir / "market_event.parquet",
         *sorted((lake.silver_markets_dir / "market_orderbook").glob("*.parquet")),
     ]
-    assert unused_targets
-    for unused_path in unused_targets:
+    assert unused_paths
+    for unused_path in unused_paths:
         pl.read_parquet(unused_path).write_parquet(unused_path, compression="uncompressed")
     assert market_signals.market_signals_needs_rebuild(lake) is None
     assert market_signals.verify_market_signals_tables(lake, deep=False) == (1, [])
@@ -381,7 +382,7 @@ def test_market_signals_tracks_only_market_quote_and_verifies_code_and_upstream_
     assert market_signals.verify_market_signals_tables(lake, deep=False, snapshot=True) == (1, [])
     lake.save_market_signals_state(state)
 
-    q_path = min((lake.silver_markets_dir / "market_quote").glob("market_quote_*.parquet"))
+    q_path = min((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
     pl.read_parquet(q_path).write_parquet(q_path, compression="uncompressed")
     assert market_signals.market_signals_needs_rebuild(lake) is not None
     checked_q, errors_q = market_signals.verify_market_signals_tables(lake, deep=False)
@@ -408,7 +409,7 @@ def test_status_reports_upstream_staleness_with_code_mismatch_for_market_layers(
     sig_state = lake.load_market_signals_state()
     assert sig_state is not None
     lake.save_market_signals_state(sig_state.model_copy(update={"code_sha256": "0" * 64}))
-    q_path = min((lake.silver_markets_dir / "market_quote").glob("market_quote_*.parquet"))
+    q_path = min((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
     pl.read_parquet(q_path).write_parquet(q_path, compression="uncompressed")
 
     catalog_path = tmp_path / "datasets.yml"
@@ -421,7 +422,7 @@ def test_status_reports_upstream_staleness_with_code_mismatch_for_market_layers(
     assert any("--dry-run" in line for line in mkt_lines)
 
     sig_lines = [line for line in status.stdout.splitlines() if line.startswith("gold/market_signals")]
-    assert any("silver/markets" in line and "input" in line and "market_quote_" in line for line in sig_lines)
+    assert any("silver/markets" in line and "input" in line and q_path.name in line for line in sig_lines)
     assert any("--dry-run" in line for line in sig_lines)
 
 
@@ -655,23 +656,27 @@ def test_gold_market_signals_stat_cache_and_deep_tamper_detection(tmp_path: Path
     _seed_two_timestamp_lake(lake)
     assert build_silver_markets_tables(lake, dry_run=False).published
 
-    q_part = lake.silver_markets_dir / "market_quote" / "market_quote_2026-12-06.parquet"
+    q_part = lake.silver_markets_dir / "market_quote" / "quote_2026-12-06.parquet"
     pl.read_parquet(q_part).write_parquet(q_part, compression="uncompressed")
 
-    stat_cache = lake.root_dir / "_cache" / "gold_market_signals" / "silver_input_stats.json"
+    stat_cache = store.sha256_cache_path(lake.root_dir)
+    stat_cache.unlink(missing_ok=True)
     assert market_signals.build_market_signals_tables(lake, dry_run=True).dry_run
     assert not stat_cache.exists()
 
     assert market_signals.build_market_signals_tables(lake, dry_run=False).published
     assert stat_cache.is_file()
+    q_rel = lake.relative_posix_path(q_part)
+    with contextlib.closing(sqlite3.connect(str(stat_cache), timeout=5.0)) as conn:
+        cached_rows = conn.execute("SELECT rel_path, sha256 FROM sha256_cache WHERE rel_path = ?", (q_rel,)).fetchall()
+    assert len(cached_rows) == 1
+
     stat_cache.unlink()
     assert market_signals.verify_market_signals_tables(lake, deep=False) == (1, [])
     assert not stat_cache.exists()
 
     assert market_signals.build_market_signals_tables(lake, dry_run=False).published
-    cached = json.loads(stat_cache.read_text(encoding="utf-8"))
-    q_rel = lake.relative_posix_path(q_part)
-    assert q_rel in cached and set(cached[q_rel]) == {"size", "mtime_ns", "sha256"}
+    assert stat_cache.is_file()
 
     orig_stat = q_part.stat()
     pl.read_parquet(q_part).with_columns(
@@ -689,3 +694,24 @@ def test_gold_market_signals_stat_cache_and_deep_tamper_detection(tmp_path: Path
     checked_deep, errors_deep = market_signals.verify_market_signals_tables(lake, deep=True)
     assert checked_deep == 1
     assert len(errors_deep) == 1 and q_rel in errors_deep[0]
+
+
+def test_gold_market_signals_partitioned_single_file_parity_and_refresh_dry_run(tmp_path: Path, run_cli) -> None:
+    part_lake = store.LakeStore(tmp_path / "part")
+    _seed_two_timestamp_lake(part_lake)
+    assert build_silver_markets_tables(part_lake, dry_run=False).published
+    assert len(sorted((part_lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))) == 2
+    assert market_signals.build_market_signals_tables(part_lake, dry_run=False).published
+    part_df = pl.read_parquet(part_lake.gold_market_signals_dir / "market_slate_signals.parquet")
+
+    refresh_dry = run_cli(part_lake.root_dir, "markets", "refresh", "--dry-run")
+    assert refresh_dry.exit_code == 0
+    assert any("gold/market_signals" in line for line in refresh_dry.stdout.splitlines())
+
+    single_lake = store.LakeStore(tmp_path / "single")
+    single_lake.silver_markets_dir.mkdir(parents=True, exist_ok=True)
+    quote_parts = sorted((part_lake.silver_markets_dir / "market_quote").glob("*.parquet"))
+    pl.read_parquet(quote_parts).write_parquet(single_lake.silver_markets_dir / "market_quote.parquet")
+    assert market_signals.build_market_signals_tables(single_lake, dry_run=False).published
+    single_df = pl.read_parquet(single_lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    assert single_df.equals(part_df)

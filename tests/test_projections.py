@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import polars.testing as pl_testing
 import pytest
@@ -21,6 +22,7 @@ from nfl_lake.gold.projections.builder import (
     MODEL_ID,
     PROJECTION_MIN_SEASON,
     PROJECTION_TABLE_NAMES,
+    ExpandingRidgeFitter,
     ProjectionsBuildFailed,
     build_projection_tables,
     find_projections_damage,
@@ -1424,3 +1426,95 @@ def test_no_pytest_xdist_worker_references_in_nfl_lake():
             offenders.append(f"{module_path.relative_to(package_dir.parent).as_posix()}:{lineno}")
     assert not offenders
     assert _find_xdist_worker_refs('worker = os.environ.get("PYTEST_XDIST_WORKER")\n') == [1]
+
+
+def _dense_naive_ridge(
+    x_raw: np.ndarray,
+    y: np.ndarray,
+    l2_per_row: float,
+    min_l2: float,
+    *,
+    weights: np.ndarray | None = None,
+    std_floor: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    counts = np.sum(~np.isnan(x_raw), axis=0)
+    sums = np.nansum(x_raw, axis=0)
+    col_means = np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
+    x_imp = np.where(np.isnan(x_raw), col_means, x_raw)
+    n, p = x_imp.shape
+    xd = np.empty((n, p + 1), dtype=np.float64)
+    xd[:, 0] = 1.0
+    if weights is None:
+        sw = float(n)
+        mean = x_imp.mean(axis=0)
+        std = x_imp.std(axis=0)
+        std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
+        xd[:, 1:] = (x_imp - mean) / std
+        xtx = xd.T @ xd
+        xty = xd.T @ y
+    else:
+        sw = float(weights.sum())
+        mean = (weights @ x_imp) / sw
+        diff = x_imp - mean
+        std = np.sqrt((weights @ (diff * diff)) / sw)
+        std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
+        xd[:, 1:] = diff / std
+        xtx = (xd.T * weights) @ xd
+        xty = xd.T @ (weights * y)
+    reg = np.full(p + 1, max(min_l2, l2_per_row * sw), dtype=np.float64)
+    reg[0] = 1e-6
+    xtx[np.diag_indices(p + 1)] += reg
+    w = np.linalg.solve(xtx, xty)
+    return w, mean, std, w[0] + xd[:, 1:] @ w[1:], col_means
+
+
+def test_expanding_ridge_incremental_cholesky_matches_dense_naive_ridge():
+    rng = np.random.default_rng(42)
+    n_rows, n_features = 260, 24
+    x = rng.normal(loc=12.0, scale=4.5, size=(n_rows, n_features))
+    x[:, 0] = 7.5
+    x[:90, 1] = np.nan
+    for col in range(2, n_features - 2):
+        nan_mask = rng.random(n_rows) < 0.14
+        x[nan_mask, col] = np.nan
+    x_test = rng.normal(loc=12.0, scale=4.5, size=(32, n_features))
+    x_test[rng.random(x_test.shape) < 0.2] = np.nan
+
+    true_beta = rng.normal(0.0, 0.4, size=n_features)
+    y_skill = np.maximum(0.0, 8.0 + np.where(np.isnan(x), 12.0, x) @ true_beta + rng.normal(0.0, 2.5, size=n_rows))
+    std_floor = np.concatenate([np.zeros(n_features - 3), np.full(3, 0.25)])
+
+    skill_fitter = ExpandingRidgeFitter(x, y_skill, std_floor=std_floor)
+    for cutoff in (25, 45, 80, 110, 155, 210, 260):
+        w_inc, m_inc, s_inc, raw_inc, cm_inc = skill_fitter.fit_prefix(cutoff, l2_per_row=0.025, min_l2=2.0)
+        w_ref, m_ref, s_ref, raw_ref, cm_ref = _dense_naive_ridge(
+            x[:cutoff], y_skill[:cutoff], 0.025, 2.0, std_floor=std_floor
+        )
+        np.testing.assert_allclose(cm_inc, cm_ref, atol=1e-10, rtol=0.0)
+        np.testing.assert_allclose(m_inc, m_ref, atol=1e-10, rtol=0.0)
+        np.testing.assert_allclose(s_inc, s_ref, atol=1e-10, rtol=0.0)
+        np.testing.assert_allclose(w_inc, w_ref, atol=1e-10, rtol=0.0)
+        np.testing.assert_allclose(raw_inc, raw_ref, atol=1e-10, rtol=0.0)
+        te_inc = w_inc[0] + ((np.where(np.isnan(x_test), cm_inc, x_test) - m_inc) / s_inc) @ w_inc[1:]
+        te_ref = w_ref[0] + ((np.where(np.isnan(x_test), cm_ref, x_test) - m_ref) / s_ref) @ w_ref[1:]
+        np.testing.assert_allclose(te_inc, te_ref, atol=1e-10, rtol=0.0)
+
+    row_seasons = np.repeat(np.arange(2016, 2026), 26).astype(np.float64)
+    y_dst = 6.5 + np.where(np.isnan(x), 12.0, x) @ (0.25 * true_beta) + rng.normal(0.0, 3.0, size=n_rows)
+    dst_fitter = ExpandingRidgeFitter(x, y_dst, row_seasons=row_seasons, half_life_seasons=4.0)
+    for cutoff, target_season in ((30, 2018), (78, 2019), (130, 2021), (182, 2023), (234, 2025), (260, 2026)):
+        weights = np.power(0.5, (target_season - row_seasons[:cutoff]) / 4.0)
+        w_inc, m_inc, s_inc, raw_inc, cm_inc = dst_fitter.fit_prefix(
+            cutoff, l2_per_row=0.12, min_l2=5.0, target_season=target_season
+        )
+        w_ref, m_ref, s_ref, raw_ref, cm_ref = _dense_naive_ridge(
+            x[:cutoff], y_dst[:cutoff], 0.12, 5.0, weights=weights
+        )
+        np.testing.assert_allclose(cm_inc, cm_ref, atol=1e-10, rtol=0.0)
+        np.testing.assert_allclose(m_inc, m_ref, atol=1e-10, rtol=0.0)
+        np.testing.assert_allclose(s_inc, s_ref, atol=1e-10, rtol=0.0)
+        np.testing.assert_allclose(w_inc, w_ref, atol=1e-10, rtol=0.0)
+        np.testing.assert_allclose(raw_inc, raw_ref, atol=1e-10, rtol=0.0)
+        te_inc = w_inc[0] + ((np.where(np.isnan(x_test), cm_inc, x_test) - m_inc) / s_inc) @ w_inc[1:]
+        te_ref = w_ref[0] + ((np.where(np.isnan(x_test), cm_ref, x_test) - m_ref) / s_ref) @ w_ref[1:]
+        np.testing.assert_allclose(te_inc, te_ref, atol=1e-10, rtol=0.0)

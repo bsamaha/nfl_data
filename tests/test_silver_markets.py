@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
+import sqlite3
 from collections import defaultdict
 from compression import zstd
 from datetime import UTC, datetime, timedelta
@@ -12,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
-from conftest import spool_observation
+from conftest import relative_checksums_under, spool_observation
 
 from nfl_lake.bronze.streams.compact import compact_market_spool
 from nfl_lake.bronze.streams.spool import StreamSpool
@@ -30,9 +32,10 @@ _KC_LA_KICKOFF = datetime(2026, 12, 4, 1, 15, tzinfo=UTC)
 
 
 def silver_market_table_files(lake: store.LakeStore, table_name: str) -> list[Path]:
-    if table_name in {"market_quote", "market_orderbook"}:
+    prefixes = {"market_quote": "quote", "market_orderbook": "orderbook"}
+    if table_name in prefixes:
         table_dir = lake.silver_markets_dir / table_name
-        return sorted(table_dir.glob(f"{table_name}_*.parquet")) if table_dir.is_dir() else []
+        return sorted(table_dir.glob(f"{prefixes[table_name]}_*.parquet")) if table_dir.is_dir() else []
     path = lake.silver_markets_dir / f"{table_name}.parquet"
     return [path] if path.is_file() else []
 
@@ -41,6 +44,19 @@ def read_silver_market_table(lake: store.LakeStore, table_name: str) -> pl.DataF
     files = silver_market_table_files(lake, table_name)
     assert files, table_name
     return pl.read_parquet(files)
+
+
+def _can_hardlink(directory: Path) -> bool:
+    probe_a, probe_b = directory / "_link_probe_a", directory / "_link_probe_b"
+    probe_a.write_bytes(b"ok")
+    try:
+        os.link(probe_a, probe_b)
+        return True
+    except OSError:
+        return False
+    finally:
+        probe_b.unlink(missing_ok=True)
+        probe_a.unlink(missing_ok=True)
 
 
 def seed_silver_nfl(lake: store.LakeStore, *, include_kc_la: bool = True) -> None:
@@ -367,11 +383,12 @@ def test_build_silver_markets_end_to_end_and_code_hash_isolation(tmp_path: Path)
 
     summary = markets.build_silver_markets_tables(lake, dry_run=False)
     assert summary.published and not summary.check_report.errors
-    assert all(silver_market_table_files(lake, n) for n in markets.SILVER_MARKET_TABLE_NAMES)
-    assert (lake.silver_markets_dir / "market_quote" / "market_quote_2026-12-03.parquet").is_file()
-    assert (lake.silver_markets_dir / "market_orderbook" / "market_orderbook_2026-12-03.parquet").is_file()
-    assert not (lake.silver_markets_dir / "market_quote.parquet").exists()
-    assert not (lake.silver_markets_dir / "market_orderbook.parquet").exists()
+    for single_tbl in ("market_event", "market_settlement"):
+        assert (lake.silver_markets_dir / f"{single_tbl}.parquet").is_file()
+        assert not (lake.silver_markets_dir / single_tbl).exists()
+    for part_tbl, prefix in (("market_quote", "quote"), ("market_orderbook", "orderbook")):
+        assert not (lake.silver_markets_dir / f"{part_tbl}.parquet").exists()
+        assert (lake.silver_markets_dir / part_tbl / f"{prefix}_2026-12-03.parquet").is_file()
     expected_file_count = sum(len(silver_market_table_files(lake, n)) for n in markets.SILVER_MARKET_TABLE_NAMES)
     assert markets.find_silver_markets_damage(lake) is None and markets.silver_markets_needs_rebuild(lake) is None
     assert markets.verify_silver_markets_tables(lake, deep=True) == (expected_file_count, [])
@@ -389,17 +406,15 @@ def test_build_silver_markets_end_to_end_and_code_hash_isolation(tmp_path: Path)
     assert by_sel["over:275.5"]["settlement_value"] == 1.0 and by_sel["over:275.5"]["graded_stat_value"] == 285.0
     assert by_sel["under:275.5"]["settlement_value"] == 0.0
 
-    first_hashes = {
-        lake.relative_posix_path(pq): store.compute_file_sha256(pq)
-        for n in markets.SILVER_MARKET_TABLE_NAMES
-        for pq in silver_market_table_files(lake, n)
-    }
+    first_hashes = relative_checksums_under(lake.silver_markets_dir)
+    q_part_path = lake.silver_markets_dir / "market_quote" / "quote_2026-12-03.parquet"
+    q_stat_before = os.stat(q_part_path)
     markets.build_silver_markets_tables(lake, dry_run=False)
-    assert {
-        lake.relative_posix_path(pq): store.compute_file_sha256(pq)
-        for n in markets.SILVER_MARKET_TABLE_NAMES
-        for pq in silver_market_table_files(lake, n)
-    } == first_hashes
+    assert relative_checksums_under(lake.silver_markets_dir) == first_hashes
+    q_stat_after = os.stat(q_part_path)
+    if _can_hardlink(tmp_path):
+        assert q_stat_after.st_ino == q_stat_before.st_ino
+    assert q_stat_after.st_mtime_ns == q_stat_before.st_mtime_ns
 
     with connect_lake(lake.root_dir) as con:
         assert con.execute("SELECT COUNT(*) FROM silver.market_event").fetchall()[0][0] >= 3
@@ -822,7 +837,7 @@ def test_silver_markets_detects_untracked_parquet_and_row_count_tampering(tmp_pa
     spool_observation(spool, "c1", "bovada", "coupon", _sample_bovada_payload(), t_pre, items=2)
     compact_market_spool(lake, include_open_hour=True, now_utc=t_pre + timedelta(minutes=30))
     assert markets.build_silver_markets_tables(lake, dry_run=False).published
-    assert (lake.silver_markets_dir / "market_orderbook" / "market_orderbook_empty.parquet").is_file()
+    assert (lake.silver_markets_dir / "market_orderbook" / "orderbook_empty.parquet").is_file()
     expected_file_count = sum(len(silver_market_table_files(lake, n)) for n in markets.SILVER_MARKET_TABLE_NAMES)
 
     for rel_extra in (
@@ -902,12 +917,9 @@ def test_market_layers_handle_corrupt_state_json_and_after_recovery(tmp_path: Pa
     nested = lake.silver_markets_dir / "nested" / "orphan.parquet"
     nested.parent.mkdir(parents=True, exist_ok=True)
     pl.DataFrame({"probe": [1]}).write_parquet(nested)
-    for tbl in markets.SILVER_MARKET_TABLE_NAMES:
-        target = lake.silver_markets_dir / tbl
-        if target.is_dir():
-            shutil.rmtree(target)
-        else:
-            (lake.silver_markets_dir / f"{tbl}.parquet").unlink()
+    for pq in sorted(lake.silver_markets_dir.rglob("*.parquet")):
+        if pq != nested:
+            pq.unlink()
     assert markets.find_silver_markets_damage(lake) is not None
     assert markets.silver_markets_needs_rebuild(lake) is not None
     checked_no_state, errors_no_state = markets.verify_silver_markets_tables(lake, deep=False)
@@ -1110,7 +1122,7 @@ def test_silver_markets_ignores_backfill_reuses_baseline_without_new_obs_and_ver
     sidecar = json.loads((lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.json").read_text("utf-8"))
     assert sidecar["build_mode"] == "incremental"
     assert sidecar["parsed_observation_files"] == 0
-    assert (lake.silver_markets_dir / "market_orderbook" / "market_orderbook_empty.parquet").is_file()
+    assert (lake.silver_markets_dir / "market_orderbook" / "orderbook_empty.parquet").is_file()
     assert markets.verify_silver_markets_tables(lake, deep=False) == (expected_file_count, [])
 
     state_after = lake.load_markets_silver_state()
@@ -1162,7 +1174,7 @@ def test_scd2_associativity_multi_day_out_of_order_and_empty_orderbook_transitio
         _compact_at(lk, d1_h1)
 
     assert markets.build_silver_markets_tables(inc_lake).published
-    assert (inc_lake.silver_markets_dir / "market_orderbook" / "market_orderbook_empty.parquet").is_file()
+    assert (inc_lake.silver_markets_dir / "market_orderbook" / "orderbook_empty.parquet").is_file()
 
     for lk in (inc_lake, full_lake):
         sp = StreamSpool(lk)
@@ -1198,8 +1210,8 @@ def test_scd2_associativity_multi_day_out_of_order_and_empty_orderbook_transitio
     assert markets.build_silver_markets_tables(inc_lake).published
     sidecar = json.loads((inc_lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.json").read_text("utf-8"))
     assert sidecar["build_mode"] == "incremental"
-    assert not (inc_lake.silver_markets_dir / "market_orderbook" / "market_orderbook_empty.parquet").exists()
-    assert (inc_lake.silver_markets_dir / "market_orderbook" / "market_orderbook_2026-12-04.parquet").is_file()
+    assert not (inc_lake.silver_markets_dir / "market_orderbook" / "orderbook_empty.parquet").exists()
+    assert (inc_lake.silver_markets_dir / "market_orderbook" / "orderbook_2026-12-04.parquet").is_file()
 
     extra_blob = inc_lake.markets_dir / "blobs" / "source=kalshi" / "dt=2026-12-04" / "hr=02" / "part-extra.parquet"
     extra_blob.parent.mkdir(parents=True, exist_ok=True)
@@ -1314,7 +1326,7 @@ def test_incremental_hardlinks_untouched_historical_partitions(tmp_path: Path) -
     compact_market_spool(lake, include_open_hour=True, now_utc=d1 + timedelta(minutes=15))
     assert markets.build_silver_markets_tables(lake).published
 
-    d1_part = lake.silver_markets_dir / "market_quote" / "market_quote_2026-12-03.parquet"
+    d1_part = lake.silver_markets_dir / "market_quote" / "quote_2026-12-03.parquet"
     assert d1_part.is_file()
     d1_stat = d1_part.stat()
     d1_ino = d1_stat.st_ino
@@ -1334,7 +1346,7 @@ def test_incremental_hardlinks_untouched_historical_partitions(tmp_path: Path) -
     summary = markets.build_silver_markets_tables(lake)
     assert summary.published
 
-    d2_part = lake.silver_markets_dir / "market_quote" / "market_quote_2026-12-04.parquet"
+    d2_part = lake.silver_markets_dir / "market_quote" / "quote_2026-12-04.parquet"
     assert d1_part.is_file() and d2_part.is_file()
     sidecar = json.loads((lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.json").read_text("utf-8"))
     assert sidecar["build_mode"] == "incremental"
@@ -1366,22 +1378,25 @@ def test_bronze_stat_cache_hits_and_verify_deep_catches_same_size_same_mtime_tam
     obs_pq = min((lake.markets_dir / "observations").rglob("*.parquet"))
     pl.read_parquet(obs_pq).write_parquet(obs_pq, compression="uncompressed")
 
-    stat_cache = lake.root_dir / "_cache" / "silver_markets" / "bronze_input_stats.json"
+    stat_cache = store.sha256_cache_path(lake.root_dir)
     assert markets.build_silver_markets_tables(lake, dry_run=True).dry_run
     assert not stat_cache.exists()
 
     assert markets.build_silver_markets_tables(lake, dry_run=False).published
     assert stat_cache.is_file()
+    obs_rel = lake.relative_posix_path(obs_pq)
+    with contextlib.closing(sqlite3.connect(str(stat_cache), timeout=5.0)) as conn:
+        cached_rows = conn.execute(
+            "SELECT rel_path, sha256 FROM sha256_cache WHERE rel_path = ?", (obs_rel,)
+        ).fetchall()
+    assert len(cached_rows) == 1
+
     stat_cache.unlink()
     assert markets.verify_silver_markets_tables(lake, deep=False)[1] == []
     assert not stat_cache.exists()
 
     assert markets.build_silver_markets_tables(lake, dry_run=False).published
     assert stat_cache.is_file()
-    cached_entries = json.loads(stat_cache.read_text(encoding="utf-8"))
-    obs_rel = lake.relative_posix_path(obs_pq)
-    assert obs_rel in cached_entries
-    assert set(cached_entries[obs_rel]) == {"size", "mtime_ns", "sha256"}
 
     orig_stat = obs_pq.stat()
     pl.read_parquet(obs_pq).with_columns(pl.lit("c2").alias("cycle_id")).write_parquet(
@@ -1407,7 +1422,7 @@ def test_partitioned_snapshot_create_verify_and_query_with_empty_orderbook(tmp_p
     spool_observation(spool, "c1", "bovada", "coupon", _sample_bovada_payload(), t1, items=2)
     compact_market_spool(lake, include_open_hour=True, now_utc=t1 + timedelta(minutes=15))
     assert markets.build_silver_markets_tables(lake).published
-    assert (lake.silver_markets_dir / "market_orderbook" / "market_orderbook_empty.parquet").is_file()
+    assert (lake.silver_markets_dir / "market_orderbook" / "orderbook_empty.parquet").is_file()
 
     lake.save_ingest_manifest({})
     core_tables = {
@@ -1454,7 +1469,7 @@ def test_corrupt_published_partition_recovers_cleanly_on_rebuild(tmp_path: Path)
     assert markets.build_silver_markets_tables(lake).published
     orig_df = read_silver_market_table(lake, "market_quote")
 
-    q_part = lake.silver_markets_dir / "market_quote" / "market_quote_2026-12-03.parquet"
+    q_part = lake.silver_markets_dir / "market_quote" / "quote_2026-12-03.parquet"
     q_part.write_bytes(b"NOT_A_PARQUET_FILE")
     assert markets.build_silver_markets_tables(lake).published
     assert read_silver_market_table(lake, "market_quote").equals(orig_df)
@@ -1537,3 +1552,117 @@ def test_out_of_order_late_arrival_inside_collapsed_interval_matches_full_rebuil
     assert [r["captured_at_utc"] for r in post_over] == [t_1000, t_1002, t_1005]
     assert [r["american_odds"] for r in post_over] == [-110, -115, -110]
     assert [r["observation_count"] for r in post_over] == [1, 1, 1]
+
+
+def test_partitioned_utc_date_hardlink_reuse_and_legacy_single_file_migration(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path / "part")
+    seed_silver_nfl(lake)
+    t_day1 = datetime(2026, 12, 3, 23, 55, tzinfo=UTC)
+    t_day2 = datetime(2026, 12, 4, 0, 5, tzinfo=UTC)
+
+    sp1 = StreamSpool(lake)
+    spool_observation(sp1, "c1", "bovada", "coupon", _sample_bovada_payload(), t_day1, items=2)
+    spool_observation(
+        sp1,
+        "c2",
+        "kalshi",
+        "orderbook",
+        {"orderbook_fp": {"yes_dollars": [["0.80", "50"]], "no_dollars": [["0.19", "60"]]}},
+        t_day1,
+        "depth",
+        "https://example.invalid/markets/KXNFLGAME-26DEC06BUFNE-BUF/orderbook",
+    )
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_day1 + timedelta(minutes=30))
+    first = markets.build_silver_markets_tables(lake)
+    assert first.published
+
+    q_day1_path = lake.silver_markets_dir / "market_quote" / "quote_2026-12-03.parquet"
+    ob_day1_path = lake.silver_markets_dir / "market_orderbook" / "orderbook_2026-12-03.parquet"
+    assert q_day1_path.is_file() and ob_day1_path.is_file()
+    q_day1_stat = os.stat(q_day1_path)
+    ob_day1_stat = os.stat(ob_day1_path)
+
+    state1 = lake.load_markets_silver_state()
+    assert state1 is not None
+    assert sorted(state1.partitions["market_quote"]) == ["2026-12-03"]
+    assert state1.partitions["market_quote"]["2026-12-03"].row_count == state1.tables["market_quote"].rows
+    assert state1.partitions["market_quote"]["2026-12-03"].min_captured_at_utc == t_day1.isoformat()
+    assert state1.partitions["market_quote"]["2026-12-03"].max_captured_at_utc == t_day1.isoformat()
+
+    sp2 = StreamSpool(lake)
+    spool_observation(
+        sp2,
+        "c3",
+        "kalshi",
+        "markets",
+        {"markets": [kalshi_market("KXNFLGAME-26DEC06BUFNE-BUF", "Buffalo at New England Winner", "0.82", "0.84")]},
+        t_day2,
+    )
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_day2 + timedelta(minutes=30))
+    second = markets.build_silver_markets_tables(lake)
+    assert second.published
+    q_day2_path = lake.silver_markets_dir / "market_quote" / "quote_2026-12-04.parquet"
+    assert q_day2_path.is_file()
+
+    if _can_hardlink(tmp_path):
+        assert os.stat(q_day1_path).st_ino == q_day1_stat.st_ino
+        assert os.stat(ob_day1_path).st_ino == ob_day1_stat.st_ino
+    assert os.stat(q_day1_path).st_mtime_ns == q_day1_stat.st_mtime_ns
+    assert os.stat(ob_day1_path).st_mtime_ns == ob_day1_stat.st_mtime_ns
+    assert second.table_changes["market_quote"].rows_before == state1.tables["market_quote"].rows
+    assert second.table_changes["market_quote"].added_rows == 1
+    assert second.table_changes["market_quote"].removed_rows == 0
+    assert second.table_changes["market_orderbook"].unchanged
+
+    q_day2_df = pl.read_parquet(q_day2_path)
+    assert q_day2_df.height == 1
+    assert markets.verify_silver_markets_tables(lake, deep=True) == (5, [])
+
+    orphan_part = lake.silver_markets_dir / "market_quote" / "quote_2099-01-01.parquet"
+    pl.DataFrame({"probe": [1]}).write_parquet(orphan_part)
+    assert markets.find_silver_markets_damage(lake) is not None
+    orphan_part.unlink()
+
+    legacy_lake = store.LakeStore(tmp_path / "legacy")
+    seed_silver_nfl(legacy_lake)
+    sp_leg = StreamSpool(legacy_lake)
+    spool_observation(sp_leg, "c1", "bovada", "coupon", _sample_bovada_payload(), t_day1, items=2)
+    spool_observation(
+        sp_leg,
+        "c2",
+        "kalshi",
+        "orderbook",
+        {"orderbook_fp": {"yes_dollars": [["0.80", "50"]], "no_dollars": [["0.19", "60"]]}},
+        t_day1,
+        "depth",
+        "https://example.invalid/markets/KXNFLGAME-26DEC06BUFNE-BUF/orderbook",
+    )
+    compact_market_spool(legacy_lake, include_open_hour=True, now_utc=t_day1 + timedelta(minutes=30))
+    assert markets.build_silver_markets_tables(legacy_lake).published
+
+    leg_state = legacy_lake.load_markets_silver_state()
+    assert leg_state is not None
+    leg_tables = dict(leg_state.tables)
+    for part_tbl in ("market_quote", "market_orderbook"):
+        part_files = sorted((legacy_lake.silver_markets_dir / part_tbl).glob("*.parquet"))
+        combined_df = pl.read_parquet(part_files)
+        single_out = legacy_lake.silver_markets_dir / f"{part_tbl}.parquet"
+        combined_df.write_parquet(single_out, compression="zstd")
+        shutil.rmtree(legacy_lake.silver_markets_dir / part_tbl)
+        single_rel = legacy_lake.relative_posix_path(single_out)
+        leg_tables[part_tbl] = store.CoreTableRecord(
+            rows=combined_df.height, files={single_rel: store.compute_file_sha256(single_out)}
+        )
+    legacy_lake.save_markets_silver_state(leg_state.model_copy(update={"tables": leg_tables, "partitions": {}}))
+    assert markets.find_silver_markets_damage(legacy_lake) is None
+    assert markets.silver_markets_needs_rebuild(legacy_lake) is not None
+
+    migrated = markets.build_silver_markets_tables(legacy_lake)
+    assert migrated.published
+    assert not (legacy_lake.silver_markets_dir / "market_quote.parquet").exists()
+    assert not (legacy_lake.silver_markets_dir / "market_orderbook.parquet").exists()
+    assert (legacy_lake.silver_markets_dir / "market_quote" / "quote_2026-12-03.parquet").is_file()
+    assert (legacy_lake.silver_markets_dir / "market_orderbook" / "orderbook_2026-12-03.parquet").is_file()
+    assert migrated.table_rows["market_quote"] == leg_tables["market_quote"].rows
+    assert migrated.table_rows["market_orderbook"] == leg_tables["market_orderbook"].rows
+    assert markets.verify_silver_markets_tables(legacy_lake, deep=True) == (4, [])

@@ -43,6 +43,7 @@ from nfl_lake.gold.features.builder import (
     verify_feature_tables,
 )
 from nfl_lake.platform.changes import TableChange, format_table_change
+from nfl_lake.platform.sql import ExecutionBudget, use_execution_budget
 from nfl_lake.platform.store import (
     LakeLocked,
     LakeStore,
@@ -2465,3 +2466,207 @@ def test_features_extra_inputs_manifest_staleness_verify_snapshot_and_status(
     assert build_feature_tables(lake).published
     dfs_line_path.unlink()
     assert features_needs_rebuild(lake) is not None and verify_feature_tables(lake)[1]
+
+
+def _play_inodes(lake: LakeStore, seasons: tuple[int, ...] = (2015, 2016, 2025)) -> dict[int, int]:
+    return {season: os.stat(lake.core_dir / "play" / f"play_{season}.parquet").st_ino for season in seasons}
+
+
+def _play_checksums(lake: LakeStore, seasons: tuple[int, ...] = (2015, 2016, 2025)) -> dict[int, str]:
+    return {season: compute_file_sha256(lake.core_dir / "play" / f"play_{season}.parquet") for season in seasons}
+
+
+def _full_rebuild_play_checksums(clean_dir: Path, full_root: Path) -> dict[int, str]:
+    full_lake = LakeStore(full_root)
+    shutil.copytree(clean_dir, full_lake.clean_dir)
+    assert build_silver_nfl_tables(full_lake).published
+    return _play_checksums(full_lake)
+
+
+def test_play_tables_reuse_unchanged_seasons_and_rebuild_only_affected_seasons(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake = league_build.copy_to(tmp_path / "inc").lake
+    initial_inodes = _play_inodes(lake)
+
+    rewrite_clean(
+        lake,
+        "schedules",
+        "games.parquet",
+        pl.when(pl.col("season") == 2025)
+        .then(pl.lit("Alternate Referee"))
+        .otherwise(pl.col("referee"))
+        .alias("referee"),
+    )
+    dry_summary = build_silver_nfl_tables(lake, dry_run=True)
+    assert dry_summary.changes is not None
+    assert _play_inodes(lake) == initial_inodes
+    assert build_silver_nfl_tables(lake).published
+    assert _play_inodes(lake) == initial_inodes
+
+    rewrite_clean(
+        lake,
+        "pbp",
+        "play_by_play_2025.parquet",
+        pl.when((pl.col("posteam") == "DET") & (pl.col("play_id") == 1.0))
+        .then(pl.lit("Indoors Temp: 70° F, Wind: Calm 0 mph"))
+        .otherwise(pl.col("weather"))
+        .alias("weather"),
+    )
+    assert build_silver_nfl_tables(lake).published
+    after_pbp_inodes = _play_inodes(lake)
+    assert (after_pbp_inodes[2015], after_pbp_inodes[2016]) == (initial_inodes[2015], initial_inodes[2016])
+    assert after_pbp_inodes[2025] != initial_inodes[2025]
+    assert _play_checksums(lake) == _full_rebuild_play_checksums(lake.clean_dir, tmp_path / "full_pbp")
+
+    pbp_2016 = pl.read_parquet(lake.clean_file_path("pbp", "play_by_play_2016.parquet")).filter(
+        pl.col("play_type").is_in(["pass", "run"])
+    )
+    n_part = pbp_2016.height
+    write_clean(
+        lake,
+        "pbp_participation",
+        "pbp_participation_2016.parquet",
+        pl.DataFrame(
+            {
+                "nflverse_game_id": pbp_2016["game_id"],
+                "play_id": pbp_2016["play_id"].cast(pl.Float64),
+                "offense_formation": ["SHOTGUN"] * n_part,
+                "offense_personnel": [
+                    "1 RB, 1 TE, 3 WR" if idx % 2 == 0 else "1 RB, 2 TE, 2 WR" for idx in range(n_part)
+                ],
+                "defenders_in_box": [6] * n_part,
+                "defense_personnel": ["4 DL, 2 LB, 5 DB"] * n_part,
+                "number_of_pass_rushers": [4] * n_part,
+                "n_offense": [11] * n_part,
+                "n_defense": [11] * n_part,
+                "offense_players": ["00-PLAY1"] * n_part,
+                "defense_players": ["00-DEF1"] * n_part,
+                "ngs_air_yards": [5.0] * n_part,
+                "time_to_throw": [2.5] * n_part,
+                "was_pressure": [False] * n_part,
+                "route": ["SLANT"] * n_part,
+                "defense_man_zone_type": ["ZONE_COVERAGE"] * n_part,
+                "defense_coverage_type": ["COVER_3"] * n_part,
+            }
+        ),
+    )
+    assert build_silver_nfl_tables(lake).published
+    after_part_add_inodes = _play_inodes(lake)
+    assert (after_part_add_inodes[2015], after_part_add_inodes[2025]) == (
+        after_pbp_inodes[2015],
+        after_pbp_inodes[2025],
+    )
+    assert after_part_add_inodes[2016] != after_pbp_inodes[2016]
+
+    rewrite_clean(
+        lake,
+        "pbp_participation",
+        "pbp_participation_2016.parquet",
+        pl.lit("PISTOL").alias("offense_formation"),
+    )
+    assert build_silver_nfl_tables(lake).published
+    after_part_inodes = _play_inodes(lake)
+    assert (after_part_inodes[2015], after_part_inodes[2025]) == (
+        after_part_add_inodes[2015],
+        after_part_add_inodes[2025],
+    )
+    assert after_part_inodes[2016] != after_part_add_inodes[2016]
+    assert _play_checksums(lake) == _full_rebuild_play_checksums(lake.clean_dir, tmp_path / "full_part")
+
+    rewrite_clean(
+        lake,
+        "ftn_charting",
+        "ftn_charting_2025.parquet",
+        pl.lit("R").alias("starting_hash"),
+    )
+    assert build_silver_nfl_tables(lake).published
+    after_ftn_inodes = _play_inodes(lake)
+    assert (after_ftn_inodes[2015], after_ftn_inodes[2016]) == (after_part_inodes[2015], after_part_inodes[2016])
+    assert after_ftn_inodes[2025] != after_part_inodes[2025]
+    assert _play_checksums(lake) == _full_rebuild_play_checksums(lake.clean_dir, tmp_path / "full_ftn")
+
+    state = lake.load_core_state()
+    assert state is not None
+    lake.save_core_state(state.model_copy(update={"code_sha256": "0" * 64}))
+    assert build_silver_nfl_tables(lake).published
+    after_code_inodes = _play_inodes(lake)
+    assert all(after_code_inodes[s] != after_ftn_inodes[s] for s in (2015, 2016, 2025))
+    assert _play_checksums(lake) == _full_rebuild_play_checksums(lake.clean_dir, tmp_path / "full_code")
+
+    (lake.core_dir / "play" / "play_2015.parquet").write_bytes(b"corrupted")
+    assert build_silver_nfl_tables(lake).published
+    after_repair_inodes = _play_inodes(lake)
+    assert (after_repair_inodes[2016], after_repair_inodes[2025]) == (after_code_inodes[2016], after_code_inodes[2025])
+    assert after_repair_inodes[2015] != after_code_inodes[2015]
+    assert _play_checksums(lake) == _full_rebuild_play_checksums(lake.clean_dir, tmp_path / "full_repair")
+
+
+@pytest.mark.parametrize(
+    ("column", "expr"),
+    [
+        (
+            "stadium",
+            pl.when((pl.col("season") == 2025) & (pl.col("home_team") == "BAL"))
+            .then(pl.lit("Updated BAL Stadium"))
+            .otherwise(pl.col("stadium")),
+        ),
+        (
+            "stadium_id",
+            pl.when((pl.col("season") == 2025) & (pl.col("home_team") == "BAL"))
+            .then(pl.lit("BAL99"))
+            .otherwise(pl.col("stadium_id")),
+        ),
+        (
+            "roof",
+            pl.when((pl.col("season") == 2025) & (pl.col("home_team") == "ARI") & (pl.col("week") >= 3))
+            .then(pl.lit("dome"))
+            .otherwise(pl.col("roof")),
+        ),
+        (
+            "surface",
+            pl.when((pl.col("season") == 2025) & (pl.col("home_team") == "BAL"))
+            .then(pl.lit("a_turf"))
+            .otherwise(pl.col("surface")),
+        ),
+        (
+            "temp",
+            pl.when((pl.col("season") == 2025) & (pl.col("home_team") == "BAL"))
+            .then(pl.lit(72))
+            .otherwise(pl.col("temp")),
+        ),
+        (
+            "wind",
+            pl.when((pl.col("season") == 2025) & (pl.col("home_team") == "BAL"))
+            .then(pl.lit(12))
+            .otherwise(pl.col("wind")),
+        ),
+    ],
+    ids=["stadium", "stadium_id", "roof", "surface", "temp", "wind"],
+)
+def test_play_tables_rebuild_affected_season_on_each_game_venue_weather_column(
+    league_build: LeagueBuild, tmp_path: Path, column: str, expr: pl.Expr
+):
+    lake = league_build.copy_to(tmp_path / "inc").lake
+    before_inodes = _play_inodes(lake)
+    rewrite_clean(lake, "schedules", "games.parquet", expr.alias(column))
+
+    assert build_silver_nfl_tables(lake).published
+    after_inodes = _play_inodes(lake)
+    assert (after_inodes[2015], after_inodes[2016]) == (before_inodes[2015], before_inodes[2016])
+    assert after_inodes[2025] != before_inodes[2025]
+    assert _play_checksums(lake) == _full_rebuild_play_checksums(lake.clean_dir, tmp_path / "full")
+
+
+def test_play_tables_parallel_rebuild_matches_sequential_bit_for_bit(league_build: LeagueBuild, tmp_path: Path):
+    lake_seq = LakeStore(tmp_path / "seq")
+    lake_par = LakeStore(tmp_path / "par")
+    shutil.copytree(league_build.lake.clean_dir, lake_seq.clean_dir)
+    shutil.copytree(league_build.lake.clean_dir, lake_par.clean_dir)
+
+    with use_execution_budget(ExecutionBudget(max_threads=1, duckdb_threads=1), inherit=False):
+        assert build_silver_nfl_tables(lake_seq).published
+    with use_execution_budget(ExecutionBudget(max_threads=3, duckdb_threads=1), inherit=False):
+        assert build_silver_nfl_tables(lake_par).published
+
+    assert _play_checksums(lake_par) == _play_checksums(lake_seq)
