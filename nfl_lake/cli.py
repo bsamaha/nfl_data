@@ -36,6 +36,7 @@ from .platform.sql import open_utc_duckdb, sql_path
 from .silver import dfs as silver_dfs
 from .silver import markets as silver_markets
 from .silver.dfs import state as silver_dfs_state
+from .silver.markets import checks as silver_market_checks
 from .silver.nfl import checks as nfl_checks
 from .silver.nfl import core as silver_nfl
 
@@ -884,7 +885,7 @@ def _cmd_markets_refresh(args: argparse.Namespace) -> None:
     _print_build_summary(
         silver_markets.build_silver_markets_tables(lake, dry_run=args.dry_run), "silver/markets", "silver/markets table"
     )
-    if args.dry_run and not (lake.silver_markets_dir / "market_quote.parquet").is_file():
+    if args.dry_run and not silver_market_checks.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote"):
         print("dry run: gold/market_signals would build after silver/markets publishes")
         return
     _print_build_summary(

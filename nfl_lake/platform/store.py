@@ -552,6 +552,15 @@ class ProjectionsState(_CoreRecord):
     numpy_version: str = ""
 
 
+class MarketPartitionRecord(_CoreRecord):
+    dt: str
+    filename: str
+    row_count: int = Field(ge=0)
+    min_captured_at_utc: str
+    max_captured_at_utc: str
+    sha256: Sha256Hex
+
+
 class MarketsSilverState(_CoreRecord):
     """What `manifest/markets_silver_state.json` holds: one Silver markets build, its Bronze/Silver NFL inputs, and tables."""
 
@@ -560,6 +569,7 @@ class MarketsSilverState(_CoreRecord):
     bronze_market_inputs: dict[LakeRelativePath, Sha256Hex]
     silver_nfl_inputs: dict[LakeRelativePath, Sha256Hex]
     tables: dict[str, CoreTableRecord]
+    partitions: dict[str, dict[str, MarketPartitionRecord]] = Field(default_factory=dict)
     code_sha256: Sha256Hex = ""
 
 
@@ -1407,16 +1417,10 @@ def _recovery_restores_recorded_layer(lake: LakeStore, layer_key: str) -> bool:
     if state is None:
         return False
     recorded = {rel_path for table in state.tables.values() for rel_path in table.files}
-    try:
-        backup_folders = {backup_dir} | {
-            backup_dir / Path(rel_path).relative_to(spec.layer_path).parent for rel_path in recorded
-        }
-    except ValueError:
-        return False
     backup_files = {
         lake.relative_posix_path(layer_dir / path.relative_to(backup_dir))
-        for folder in backup_folders
-        for path in folder.glob("*.parquet")
+        for path in backup_dir.rglob("*.parquet")
+        if path.is_file()
     }
     return backup_files <= recorded and (not layer_dir.exists() or not _holds_recorded_layer(lake, layer_dir, spec))
 
