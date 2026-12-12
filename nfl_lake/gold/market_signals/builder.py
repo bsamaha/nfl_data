@@ -16,7 +16,6 @@ from nfl_lake.silver.markets import checks
 
 GOLD_MARKET_SIGNAL_TABLE_NAMES: tuple[str, ...] = ("market_slate_signals",)
 _TABLE_KEYS = {"market_slate_signals": ("game_id", "entity_scope", "entity_key", "prop_stat")}
-_SILVER_MARKETS_INPUT_TABLES = ("market_quote.parquet",)
 _MAX_LIQUID_EXCHANGE_SPREAD = 0.08
 _BINARY_PROP_STATS = frozenset(
     {"anytime_td", "two_plus_tds", "three_plus_tds", "four_plus_tds", "first_td", "last_td", "team_first_td"}
@@ -124,7 +123,7 @@ def _when_chain(pairs: Sequence[tuple[pl.Expr, pl.Expr]], default: pl.Expr, alia
 
 
 def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
-    if not (quote_path := lake.silver_markets_dir / "market_quote.parquet").is_file():
+    if not (quote_files := checks.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote")):
         return pl.DataFrame(schema=_SIGNALS_SCHEMA)
 
     team_ok, is_alt, mtype = _non_empty("team"), pl.col("is_alternate").fill_null(False), pl.col("market_type")
@@ -135,7 +134,7 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
     )
     ts_col = pl.col("captured_at_utc")
     bucketed = (
-        pl.scan_parquet(quote_path)
+        pl.scan_parquet(quote_files)
         .select(_QUOTE_SCAN_COLUMNS)
         .filter(
             pl.col("is_pre_kickoff").eq(True).fill_null(False)
@@ -178,15 +177,17 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
         .otherwise(pl.col("selection_side").is_in(["over", "yes"]))
     )
     exch_elig = (pl.col("source_name") != "bovada") & ~pl.col("_alt") & exch_side_ok & has_prob
-    part_cols = [*bucket_cols, "source_name", "_alt", "_exch_elig"]
+    elig_lf = bucketed.filter((pl.col("source_name") == "bovada") | exch_elig)
+    group_cols = [*bucket_cols, "source_name", "_alt"]
+    ts_bounds_lf = elig_lf.group_by(group_cols).agg(
+        ts_col.min().alias("_min_ts"),
+        ts_col.max().alias("_max_ts"),
+    )
     boundary_lf = (
-        bucketed.with_columns(exch_elig.alias("_exch_elig"))
+        elig_lf.join(ts_bounds_lf, on=group_cols, how="inner")
         .filter(
-            (
-                (pl.col("source_name") == "bovada")
-                & ((ts_col == ts_col.min().over(part_cols)) | (ts_col == ts_col.max().over(part_cols)))
-            )
-            | (pl.col("_exch_elig") & (ts_col == ts_col.max().over(part_cols)))
+            ((pl.col("source_name") == "bovada") & ((ts_col == pl.col("_min_ts")) | (ts_col == pl.col("_max_ts"))))
+            | ((pl.col("source_name") != "bovada") & (ts_col == pl.col("_max_ts")))
         )
         .select(_BOUNDARY_COLUMNS)
     )
@@ -369,7 +370,9 @@ _LAYER_SPEC = checks.MarketLayerSpec(
 
 
 def _collect_silver_markets_inputs(lake: store.LakeStore) -> dict[str, str]:
-    return checks.hash_existing_files(lake, lake.silver_markets_dir, _SILVER_MARKETS_INPUT_TABLES)
+    paths = checks.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote")
+    digests = store.hash_files_sha256(paths, lake_root=lake.root_dir, read_only=lake.read_only)
+    return {lake.relative_posix_path(path): digests[path] for path in paths}
 
 
 def build_market_signals_tables(lake: store.LakeStore, *, dry_run: bool = False) -> MarketSignalsBuildSummary:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from compression import zstd
 from datetime import UTC, datetime, timedelta
@@ -23,6 +24,7 @@ from nfl_lake.platform.store import (
     LakeStore,
     compute_file_sha256,
     create_snapshot,
+    sha256_cache_path,
     verify_snapshot,
 )
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary, audit_python_models
@@ -37,7 +39,7 @@ from nfl_lake.silver.dfs import (
     silver_dfs_needs_rebuild,
     verify_silver_dfs_tables,
 )
-from nfl_lake.silver.dfs.lineups import count_lineup_csv_entries
+from nfl_lake.silver.dfs.lineups import count_lineup_csv_bytes, count_lineup_csv_entries
 from nfl_lake.silver.dfs.state import (
     load_dfs_silver_state,
     recover_interrupted_silver_dfs_publish,
@@ -636,3 +638,83 @@ def test_snapshot_includes_silver_dfs_and_status_reports_stale_inputs_with_code_
     dfs_lines = [line for line in status.stdout.splitlines() if "silver/dfs" in line]
     assert any("bronze/stat_api/nfl/teams.parquet" in line for line in dfs_lines)
     assert any("--dry-run" in line for line in dfs_lines)
+
+
+def test_silver_dfs_damage_verify_hashes_and_stat_cache(tmp_path: Path, run_cli) -> None:
+    lake = _seed_and_build(tmp_path)
+    dfs_dir = silver_dfs_dir(lake)
+    w_path = dfs_dir / "dfs_weather.parquet"
+    w_orig = w_path.read_bytes()
+
+    pl.read_parquet(w_path).with_columns(pl.lit(99.0).alias("temperature")).write_parquet(w_path)
+    assert find_silver_dfs_damage(lake) is None
+    assert find_silver_dfs_damage(lake, verify_hashes=True) is not None
+    assert verify_silver_dfs_tables(lake, deep=True)[1]
+    w_path.write_bytes(w_orig)
+    assert find_silver_dfs_damage(lake, verify_hashes=True) is None
+
+    assert silver_dfs_needs_rebuild(lake) is None
+    db_path = sha256_cache_path(lake.root_dir)
+    assert db_path.is_file()
+
+    teams_path = lake.bronze_dir / "stat_api" / "nfl" / "teams.parquet"
+    teams_orig = teams_path.read_bytes()
+    st = teams_path.stat()
+    teams_path.write_bytes(b" " * len(teams_orig))
+    os.utime(teams_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert compute_file_sha256(teams_path, lake_root=lake.root_dir) == hashlib.sha256(teams_orig).hexdigest()
+    assert silver_dfs_needs_rebuild(lake) is None
+
+    os.utime(teams_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    assert silver_dfs_needs_rebuild(lake) is not None
+    teams_path.write_bytes(teams_orig)
+    os.utime(teams_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert silver_dfs_needs_rebuild(lake) is None
+
+    catalog_path = tmp_path / "datasets.yml"
+    catalog_path.write_text(yaml.safe_dump({"default_repo": "example/repo", "datasets": {}}), encoding="utf-8")
+    status = run_cli(lake.root_dir, "status", "--catalog", str(catalog_path))
+    assert status.exit_code == 0 and "silver/dfs" in status.stdout
+
+
+def test_count_lineup_csv_newline_scan_and_polars_fallback_parity(tmp_path: Path) -> None:
+    def _polars_expected(raw: bytes) -> int:
+        if not raw or not raw.strip():
+            return 0
+        has_blank = b"\n\n" in raw or b"\r\n\r\n" in raw
+        cols = None if has_blank else [0]
+        df = pl.read_csv(raw, columns=cols, infer_schema_length=0, encoding="utf8-lossy", truncate_ragged_lines=True)
+        return df.filter(~pl.all_horizontal(pl.all().is_null())).height if has_blank else df.height
+
+    row_escaped = '1,"alpha ""bravo"", charlie",100\n'
+    large_rows = "".join(f'{i},"Player {i} (id: {i}, salary: 5000, fpts: 10.0, own: 5%)",{i}\n' for i in range(6000))
+    samples = [
+        b"",
+        b"   \n \t\r\n",
+        f"{_CLASSIC_HDR}\n".encode(),
+        f"{_CLASSIC_HDR}\r\n".encode(),
+        _CLASSIC_HDR.encode(),
+        f"{_CLASSIC_HDR}\n1,a\n2,b\n".encode(),
+        f"{_CLASSIC_HDR}\r\n1,a\r\n2,b".encode(),
+        f"a,b,c\n{row_escaped}{row_escaped}".encode(),
+        f"{_CLASSIC_HDR}\n\n1,a\n\n2,b\n\n".encode(),
+        f"{_CLASSIC_HDR}\r\n\r\n1,a\r\n\r\n".encode(),
+        f"{_CLASSIC_HDR}\n   \n1,a\n".encode(),
+        b'h1,h2\n"multi\nline",1\n"plain",2\n',
+        b"h1,h2\r1,2\r3,4\r",
+        f"{_CLASSIC_HDR}\n{large_rows}".encode(),
+    ]
+    for index, raw in enumerate(samples):
+        compressed = zstd.compress(raw)
+        path = tmp_path / f"sample_{index}.csv.zst"
+        path.write_bytes(compressed)
+        expected = _polars_expected(raw)
+        assert count_lineup_csv_bytes(compressed) == expected
+        assert count_lineup_csv_entries(path) == expected
+
+    malformed = zstd.compress(b'h1,h2\n"unclosed,2\n"next",3\n')
+    malformed_path = tmp_path / "malformed.csv.zst"
+    malformed_path.write_bytes(malformed)
+    for fn in (lambda: count_lineup_csv_bytes(malformed), lambda: count_lineup_csv_entries(malformed_path)):
+        with pytest.raises(pl.exceptions.ComputeError):
+            fn()
