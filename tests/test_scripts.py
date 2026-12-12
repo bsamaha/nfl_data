@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from nfl_lake.platform.store import LakeStore, LakeWriterMismatch
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 PS_BASE = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
@@ -259,6 +261,26 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
     assert "state=failed" in _parse_status_lines(off_window_fail_proc.stdout)["NFLData_BronzeCapture"]
 
 
+def test_writer_marker_written_when_jobs_are_installed_lets_only_that_checkout_take_a_lock(tmp_path):
+    lake = LakeStore(tmp_path / "lake")
+
+    def write_marker_for(checkout: Path) -> None:
+        write_marker = (
+            f". '{SCRIPTS_DIR / '_job_common.ps1'}'; "
+            f"Write-LakeWriterMarker -LakeRoot '{lake.root_dir}' -CheckoutRoot '{checkout}'"
+        )
+        subprocess.run([*PS_BASE, "-Command", write_marker], cwd=REPO_ROOT, check=True, timeout=60)
+
+    write_marker_for(tmp_path / "another_checkout")
+    with pytest.raises(LakeWriterMismatch):
+        lake.acquire_lock()
+    assert not lake.locks_dir.exists()
+
+    write_marker_for(REPO_ROOT)
+    with lake.acquire_lock():
+        assert lake.lock_path().exists()
+
+
 def _environment_without_git_variables() -> dict[str, str]:
     """A commit hook exports GIT_DIR and GIT_INDEX_FILE, which would point these commands at the real repo."""
     return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
@@ -370,9 +392,11 @@ def test_promote_checks_write_to_a_scratch_copy_of_the_lake(tmp_path):
     live_table = tmp_path / "lake" / "silver" / "table.txt"
     live_table.parent.mkdir(parents=True)
     live_table.write_text("live\n", encoding="utf-8")
+    (tmp_path / "lake" / "_writer.json").write_text('{"checkout": "the release checkout"}', encoding="utf-8")
     overwrite_the_table = (
         "$table = Join-Path $env:NFL_LAKE_ROOT 'silver/table.txt'; "
         "if ((Get-Content -LiteralPath $table) -ne 'live') { exit 4 }; "
+        "if (Test-Path -LiteralPath (Join-Path $env:NFL_LAKE_ROOT '_writer.json')) { exit 5 }; "
         "Set-Content -LiteralPath $table -Value overwritten"
     )
 

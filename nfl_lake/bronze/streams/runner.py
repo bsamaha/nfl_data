@@ -260,6 +260,7 @@ def _open_stream_env(
 ) -> Iterator[tuple[_StreamRunEnv, tuple[str, ...], datetime]]:
     if lake.read_only:
         raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
+    lake.require_writer_checkout()
     effective_utc_clock = (lambda: ensure_utc(now_utc)) if now_utc is not None else utc_clock
     started_at_utc = ensure_utc(effective_utc_clock())
     run_id = f"{run_prefix}_{started_at_utc:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"

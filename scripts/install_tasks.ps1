@@ -98,3 +98,5 @@ if (-not $SkipHeartbeatTask) {
         -TimeLimit (New-TimeSpan -Minutes 5) `
         -Description "Check scheduled capture, compaction, and daily sync job heartbeats"
 }
+
+Write-LakeWriterMarker -LakeRoot $ResolvedLakeRoot -CheckoutRoot $RepoRoot
