@@ -310,6 +310,46 @@ def test_lock_of_an_exited_process_is_cleared_and_a_running_one_is_kept(lake: La
     assert not lake.lock_path().exists()
 
 
+WRITING_COMMANDS = (
+    ("bronze", "ingest"),
+    ("sync",),
+    ("bronze", "capture", "--job", "snapshot"),
+    ("bronze", "backfill"),
+    ("bronze", "compact"),
+    ("silver", "build", "nfl"),
+    ("silver", "build", "markets", "--dry-run"),
+    ("gold", "build", "features"),
+    ("markets", "refresh"),
+    ("snapshot", "create"),
+    ("migrate",),
+    ("unlock",),
+)
+
+
+def test_only_the_checkout_named_in_the_writer_marker_writes_the_lake(cli, upstream, lake, tmp_path):
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
+    lake.root_dir.mkdir()
+    lake.writer_marker_path.write_text(json.dumps({"checkout": str(tmp_path / "another_checkout")}))
+
+    for command in WRITING_COMMANDS:
+        refused = cli(*command)
+        assert command_refused(refused), (command, refused.output)
+        assert [path.name for path in lake.root_dir.rglob("*")] == [lake.writer_marker_path.name], command
+    reading = cli("status")
+    assert command_succeeded(reading), reading.output
+
+    lake.writer_marker_path.write_text(json.dumps({"checkout": str(REPO_ROOT.resolve()).upper()}))
+    assert command_succeeded(cli("bronze", "ingest"))
+    assert (lake.clean_dir / "stats" / STATS_FILENAME).exists()
+
+    lake.lock_path().write_text("{}")
+    lake.writer_marker_path.write_text("{}")
+    assert command_refused(cli("unlock")) and lake.lock_path().exists()
+    lake.writer_marker_path.unlink()
+    assert command_succeeded(cli("unlock")) and not lake.lock_path().exists()
+    assert command_succeeded(cli("bronze", "ingest"))
+
+
 @pytest.mark.skipif(os.name != "nt", reason="a process's start time is recorded on Windows only")
 def test_lock_whose_process_id_went_to_another_program_is_cleared(lake: LakeStore):
     with lake.acquire_lock():

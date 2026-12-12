@@ -260,6 +260,7 @@ def _open_stream_env(
 ) -> Iterator[tuple[_StreamRunEnv, tuple[str, ...], datetime]]:
     if lake.read_only:
         raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
+    lake.require_writer_checkout()
     effective_utc_clock = (lambda: ensure_utc(now_utc)) if now_utc is not None else utc_clock
     started_at_utc = ensure_utc(effective_utc_clock())
     run_id = f"{run_prefix}_{started_at_utc:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
@@ -529,9 +530,10 @@ def get_market_streams_status(
             src_cfg = streams_catalog.sources.get(source_name)
             src_spool = spool_summary.sources.get(source_name)
             latest_compacted_hour, compacted_obs_files = _scan_compacted_observations(lake, source_name)
+            enabled = src_cfg is not None and src_cfg.enabled
             sources_status[source_name] = MarketSourceStatus(
                 source_name=source_name,
-                enabled=src_cfg.enabled if src_cfg is not None else False,
+                enabled=enabled,
                 latest_observation_utc=src_spool.latest_observation_utc if src_spool else None,
                 latest_compacted_hour=latest_compacted_hour,
                 compacted_observation_files=compacted_obs_files,
@@ -543,10 +545,9 @@ def get_market_streams_status(
                 uncompacted_drift=src_spool.uncompacted_drift if src_spool else 0,
                 cooldown_until_utc=src_spool.cooldown_until_utc if src_spool else None,
                 open_circuit_breakers=src_spool.open_circuit_breakers if src_spool else 0,
-                due_jobs=cadence_eval.due_jobs_by_source.get(source_name, ()),
-                backfill_due=is_backfill_due(
-                    spool, source_name, streams_catalog.defaults.cadence, now_utc=checked_at_utc
-                ),
+                due_jobs=cadence_eval.due_jobs_by_source.get(source_name, ()) if enabled else (),
+                backfill_due=enabled
+                and is_backfill_due(spool, source_name, streams_catalog.defaults.cadence, now_utc=checked_at_utc),
                 job_watermarks=src_spool.job_watermarks if src_spool else {},
             )
 

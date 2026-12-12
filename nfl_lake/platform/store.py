@@ -28,6 +28,7 @@
 <root>/manifest/listing_cache.json                                             cached GitHub release pages with ETags
 <root>/manifest/runs.jsonl                                                     one line per ingest run
 <root>/_locks/<resource>.lock                                                  per-resource PID lock
+<root>/_writer.json                                                            the one checkout allowed to write
 <root>/_staging/<run_id>/                                                      per-run staging directory
 <root>/_silver_nfl_backup/                                                     previous Silver NFL tables during swap
 <root>/_silver_markets_backup/                                                 previous Silver markets during swap
@@ -124,6 +125,10 @@ Sha256Hex = str
 
 class LakeLocked(RuntimeError):
     pass
+
+
+class LakeWriterMismatch(RuntimeError):
+    """The lake's `_writer.json` names another checkout as the only one that may write it."""
 
 
 def sha256_cache_path(lake_root: Path) -> Path:
@@ -470,6 +475,12 @@ class _CoreRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
+class WriterMarker(_CoreRecord):
+    """What `_writer.json` at the lake root holds: the folder of the one checkout whose code may write the lake."""
+
+    checkout: str = Field(min_length=1)
+
+
 class CoreTableRecord(_CoreRecord):
     rows: int = Field(ge=0)
     files: dict[LakeRelativePath, Sha256Hex]
@@ -775,6 +786,7 @@ class LakeStore:
         self.snapshots_dir = self.root_dir / "snapshots"
         self.manifest_dir = self.root_dir / "manifest"
         self.locks_dir = self.root_dir / "_locks"
+        self.writer_marker_path = self.root_dir / "_writer.json"
         self.staging_dir = self.root_dir / "_staging"
         self.silver_nfl_backup_dir = self.root_dir / "_silver_nfl_backup"
         self.silver_markets_backup_dir = self.root_dir / "_silver_markets_backup"
@@ -1026,10 +1038,32 @@ class LakeStore:
         finally:
             takeover_path.unlink(missing_ok=True)
 
+    def require_writer_checkout(self) -> None:
+        """Refuse when `_writer.json` names a checkout other than the one this code runs from; no file, no limit."""
+        try:
+            marker_text = self.writer_marker_path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            return
+        try:
+            marker = WriterMarker.model_validate_json(marker_text)
+        except ValueError as error:
+            raise ValueError(
+                f"{self.writer_marker_path} does not name the checkout that writes this lake; "
+                f"scripts/install_tasks.ps1 writes it"
+            ) from error
+        running_checkout = _PACKAGE_DIR.parent
+        if str(Path(marker.checkout).resolve()).casefold() != str(running_checkout).casefold():
+            raise LakeWriterMismatch(
+                f"{self.writer_marker_path} says only the checkout at {marker.checkout} writes this lake, and this "
+                f"code runs from {running_checkout}. Set NFL_LAKE_ROOT to a scratch copy of the folders you need, or "
+                f"make this code the live code with scripts/promote_release.ps1."
+            )
+
     def acquire_lock(self, resource: str = "nflverse") -> contextlib.AbstractContextManager[str | None]:
         """Acquire the exclusive lock for `resource`, yielding a note if an exited holder's lock was cleared."""
         self._require_writable()
         _validate_lock_resource(resource)
+        self.require_writer_checkout()
         return self._acquire_lock_context(resource)
 
     @contextlib.contextmanager

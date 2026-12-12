@@ -43,7 +43,8 @@ sources:
           lang: "en"
 
   kalshi:
-    enabled: true
+    # Paused: fix the defects in docs/DATA_VERIFICATION.md, "Paused market sources", before switching back on.
+    enabled: false
     base_url: "https://api.elections.kalshi.com/trade-api/v2"
     rate_limit_rps: 6.0
     burst_capacity: 6
@@ -67,7 +68,8 @@ sources:
         method: "GET"
 
   polymarket:
-    enabled: true
+    # Paused: fix the defects in docs/DATA_VERIFICATION.md, "Paused market sources", before switching back on.
+    enabled: false
     base_url: "https://gamma-api.polymarket.com"
     secondary_base_urls:
       clob: "https://clob.polymarket.com"
