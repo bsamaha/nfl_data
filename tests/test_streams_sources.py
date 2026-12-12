@@ -257,7 +257,18 @@ class InMemoryMarketRouter:
         raise make_http_error(rec.url, 404, b"unknown polymarket path")
 
 
+def catalog_with_every_source_on(lake: LakeStore) -> Path:
+    catalog_path = lake.root_dir.parent / "streams_every_source_on.yml"
+    if not catalog_path.exists():
+        streams_data = load_streams_catalog().model_dump(mode="json")
+        for source in streams_data["sources"].values():
+            source["enabled"] = True
+        catalog_path.write_text(yaml.safe_dump(streams_data), encoding="utf-8")
+    return catalog_path
+
+
 def capture(lake: LakeStore, router: InMemoryMarketRouter, clock: FakeClock, **kwargs: Any) -> CaptureRunSummary:
+    kwargs.setdefault("streams_catalog_path", catalog_with_every_source_on(lake))
     return run_capture(
         lake,
         open_url=router.open_url,
@@ -271,6 +282,7 @@ def capture(lake: LakeStore, router: InMemoryMarketRouter, clock: FakeClock, **k
 def backfill(lake: LakeStore, router: InMemoryMarketRouter, clock: FakeClock, **kwargs: Any) -> BackfillRunSummary:
     if "now_utc" not in kwargs:
         kwargs["utc_clock"] = clock.utc_now
+    kwargs.setdefault("streams_catalog_path", catalog_with_every_source_on(lake))
     return run_backfill(
         lake,
         open_url=router.open_url,
@@ -338,6 +350,27 @@ def test_bovada_empty_valid_display_groups_shared_auto_fetch_and_noop_backfill(l
     assert bf_summary.outcomes[0].backfill_status == "no_op"
     assert bf_summary.outcomes[0].request_count == 0
     assert bf_summary.outcomes[0].written_backfill_rows == 0
+
+
+def test_shipped_catalog_polls_only_bovada_while_kalshi_and_polymarket_are_paused(lake: LakeStore) -> None:
+    router = InMemoryMarketRouter()
+    clock = FakeClock()
+
+    captured = capture(lake, router, clock, auto=True, streams_catalog_path=None)
+    backfilled = backfill(lake, router, clock, streams_catalog_path=None)
+    named = capture(lake, router, clock, job="snapshot", sources=["kalshi", "polymarket"], streams_catalog_path=None)
+
+    assert not captured.has_errors and not backfilled.has_errors and not named.has_errors
+    assert [outcome.source_name for outcome in captured.outcomes] == ["bovada"]
+    assert [outcome.source_name for outcome in backfilled.outcomes] == ["bovada"]
+    assert {outcome.capture_status for outcome in named.outcomes} == {"disabled"}
+    assert {request.host for request in router.requests} == {"www.bovada.lv"}
+
+    clock.advance(timedelta(days=2).total_seconds())
+    two_days_later = get_market_streams_status(lake, now_utc=clock.utc).sources
+    assert two_days_later["bovada"].due_jobs and two_days_later["bovada"].backfill_due
+    for paused in ("kalshi", "polymarket"):
+        assert not two_days_later[paused].due_jobs and not two_days_later[paused].backfill_due
 
 
 def test_kalshi_series_filtering_pagination_depth_cap_and_incremental_backfill(lake: LakeStore, tmp_path: Path) -> None:
@@ -549,7 +582,7 @@ def test_runner_rejects_invalid_args_and_handles_disabled_sources(lake: LakeStor
     with pytest.raises(ValueError):
         run_capture(lake, job="invalid_job", open_url=router.open_url)
 
-    streams_data = load_streams_catalog().model_dump(mode="json")
+    streams_data = load_streams_catalog(catalog_with_every_source_on(lake)).model_dump(mode="json")
     streams_data["sources"]["bovada"]["enabled"] = False
     custom_streams_path = tmp_path / "streams_disabled_bovada.yml"
     custom_streams_path.write_text(yaml.safe_dump(streams_data), encoding="utf-8")
@@ -1236,7 +1269,7 @@ class _LivePoolHttpTransport(HttpTransport):
 
 def test_kalshi_parallel_backfill_determinism_and_403_cooldown_stop(lake: LakeStore, tmp_path: Path) -> None:
     clock = FakeClock(datetime(2026, 12, 6, 20, 0, 0, tzinfo=UTC))
-    streams = load_streams_catalog()
+    streams = load_streams_catalog(catalog_with_every_source_on(lake))
     watchlist = load_watchlist_catalog()
     series_list = ["KXNFLA", "KXNFLB", "KXNFLC", "KXNFLD"]
 
@@ -1362,7 +1395,7 @@ def test_kalshi_parallel_backfill_determinism_and_403_cooldown_stop(lake: LakeSt
 def test_unchanged_sha_drift_skip_and_zero_endpoint_state_row_bloat(lake: LakeStore, tmp_path: Path) -> None:
     router = InMemoryMarketRouter()
     clock = FakeClock(datetime(2026, 12, 6, 15, 0, 0, tzinfo=UTC))
-    streams = load_streams_catalog()
+    streams = load_streams_catalog(catalog_with_every_source_on(lake))
     watchlist = load_watchlist_catalog()
 
     with StreamSpool(lake) as spool:
@@ -1546,6 +1579,7 @@ def test_kalshi_multipage_settled_backfill_preserves_cursor_on_page2_error_and_a
     failed_bf = run_backfill(
         lake,
         sources=["kalshi"],
+        streams_catalog_path=catalog_with_every_source_on(lake),
         watchlist_path=watchlist_path,
         open_url=open_url,
         clock=clock.monotonic,
@@ -1566,6 +1600,7 @@ def test_kalshi_multipage_settled_backfill_preserves_cursor_on_page2_error_and_a
     recovered_bf = run_backfill(
         lake,
         sources=["kalshi"],
+        streams_catalog_path=catalog_with_every_source_on(lake),
         watchlist_path=watchlist_path,
         open_url=open_url,
         clock=clock.monotonic,

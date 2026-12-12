@@ -1,6 +1,6 @@
 # nfl_data: rules for coding agents
 
-An NFL-only Bronze / Silver / Gold Medallion data lake (`nflverse`, `ffopportunity`, archived Stat API DFS/odds captures, and NFL market streams: Bovada, Kalshi, Polymarket). `README.md` is the manual; read it before changing anything. Claude Code reads this file through `CLAUDE.md`, and Antigravity (Gemini) loads it directly.
+An NFL-only Bronze / Silver / Gold Medallion data lake (`nflverse`, `ffopportunity`, archived Stat API DFS/odds captures, and NFL market streams: Bovada is polled; Kalshi and Polymarket are paused in `catalog/streams.yml` and their captured history is kept). `README.md` is the manual; read it before changing anything. Claude Code reads this file through `CLAUDE.md`, and Antigravity (Gemini) loads it directly.
 
 ## Before you change anything
 
