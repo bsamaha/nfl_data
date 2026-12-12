@@ -157,7 +157,7 @@ Everything is under `data/`, which git ignores. Set `NFL_LAKE_ROOT` to put it el
 | `data/_locks/<resource>.lock` | Per-resource exclusive PID locks (`nflverse`, `bovada`, `kalshi`, `polymarket`, `compact`, `silver_nfl`, `silver_markets`, `silver_dfs`, `gold_features`, `gold_projections`, `gold_market_signals`, `snapshot`, `migrate`) |
 | `data/_staging/<run_id>/` | Per-run staging directory; cleaned when that run ends |
 | `data/_silver_{nfl,markets,dfs}_backup/`, `data/_gold_{features,projections,market_signals}_backup/` | Previous layer tables while `publish_layer` swaps a build in; removed once state commits |
-| `data/_logs/` | Daily per-job logs and `job_status.json` written by `scripts/run_scheduled_job.ps1` |
+| `data/_logs/` | Daily per-job logs and `job_status.json` written by `scripts/run_scheduled_job.ps1`, and `promotions.log` written by `scripts/promote_release.ps1` |
 | `data/_quarantine/raw/` | Damaged raw snapshots moved aside by `bronze ingest` |
 
 Datasets marked `raw_history: all` in `catalog/datasets.yml` keep a raw snapshot of every upstream version whose rows differ from the one before; the rest keep only the clean file. `nfl_lake/platform/layer.py` unifies derived-layer verification, staleness detection, and atomic publish (`publish_layer`) across `silver/markets`, `silver/dfs`, and `gold/market_signals`, backed by the `(rel_path, st_size, st_mtime_ns)` digest cache in `data/_cache/sha256_cache.sqlite`. Explicit per-layer code hashing in `nfl_lake/platform/store.py` (and `nfl_lake/silver/dfs/state.py` for `silver/dfs`) tracks `catalog/draftkings.yml`, `catalog/draftkings_macros.sql`, `nfl_lake/platform/clock.py`, and each layer's own modules, so edits under `nfl_lake/bronze/streams/`, `nfl_lake/bronze/batch/`, `nfl_lake/cli.py`, `nfl_lake/platform/{migrate,query,vocabulary}.py`, or non-DraftKings YAML catalogs never invalidate Silver or Gold layers.
@@ -271,6 +271,26 @@ Idempotent PowerShell registration scripts manage unattended Windows Task Schedu
 powershell -ExecutionPolicy Bypass -File scripts/install_tasks.ps1
 powershell -ExecutionPolicy Bypass -File scripts/uninstall_tasks.ps1
 ```
+
+### Release checkout
+
+The jobs do not run from the `master` checkout. They run from a second checkout on the `release` branch, so a merge to `master` changes nothing that is live until it is promoted. Set it up once, outside the workspace folder, and register the jobs from it against the live lake:
+
+```powershell
+git worktree add <release folder> -b release master
+uv sync                                   # run inside <release folder>
+powershell -ExecutionPolicy Bypass -File <release folder>\scripts\install_tasks.ps1 -WorktreeRoot <release folder> -LakeRoot <live lake folder>
+```
+
+To make what is on `master` live, run from any checkout:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/promote_release.ps1
+```
+
+It takes the commit at the tip of `master`, checks it out on its own, and copies `silver/`, `gold/`, `manifest/`, `bronze/nflverse/` and `bronze/stat_api/` from the live lake into a scratch lake. In that checkout, against the scratch lake, it runs `uv sync`, both `ruff` commands, the full `pytest` suite, the vocabulary check, `silver build nfl`, `silver build dfs`, `gold build features`, `gold build projections`, one Bovada snapshot capture and a compaction. Each build prints what it would change against the tables published now. The first command that fails stops the run, leaves `release` where it was, and keeps the scratch lake for a look. When all pass, it pauses the `NFLData_*` jobs, waits for a running one to finish, fast-forwards `release` to the checked commit, runs `uv sync` there, and switches the jobs back on. Each run adds a line to `data/_logs/promotions.log`. Exit code `0` means promoted or nothing to promote, and `1` means refused.
+
+After a promotion the live Silver and Gold layers can show as built by other code in `status` until the next `sync` from the `release` checkout rebuilds them.
 
 Registered tasks (`-MultipleInstances IgnoreNew`, working directory resolved automatically from the script location; the three data tasks run through `scripts/run_scheduled_job.ps1` and `scripts/_job_common.ps1`, writing daily logs and updating `data/_logs/job_status.json` for `status` and heartbeat monitoring):
 
