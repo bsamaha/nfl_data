@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextvars
-import dataclasses
 import hashlib
 import itertools
 import logging
@@ -20,9 +19,10 @@ import duckdb
 import numpy as np
 import polars as pl
 
+from nfl_lake.gold.projections.comparison import compare_lake_vs_vendor_projections
 from nfl_lake.platform import layer
-from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
-from nfl_lake.platform.clock import SlateLockCutoff, as_of_polars_expr
+from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE
+from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
 from nfl_lake.platform.draftkings import DEFAULT_DRAFTKINGS_PATH
 from nfl_lake.platform.sql import (
     ExecutionBudget,
@@ -75,9 +75,23 @@ _SQRT_HALF_PI = math.sqrt(math.pi / 2.0)
 _SKILL_QUANTILE_BIN_EDGES = np.array([2.0, 5.0, 10.0, 15.0, 20.0], dtype=np.float64)
 _DST_QUANTILE_BIN_EDGES = np.array([5.5, 7.0, 8.5], dtype=np.float64)
 _MIN_QUANTILE_BIN_RESIDUALS = 60
+_QUANTILE_COVERAGE_TOLERANCE = 0.06
+_MIN_QUANTILE_COVERAGE_ROWS = 1000
+_MIN_NAMED_CELL_COVERAGE_ROWS = 500
+_QUANTILE_BUCKET_SLUGS = {"<2": "under_2", "2-5": "2_to_5"}
+_QUANTILE_COVERAGE_CELLS_OUTSIDE_TOLERANCE = (
+    ("<2", "p10"),
+    ("<2", "p25"),
+    ("<2", "p50"),
+    ("2-5", "p10"),
+    ("2-5", "p25"),
+)
 _QUANTILE_LEVELS = (0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
 _QUANTILE_SUFFIXES = ("p10", "p25", "p50", "p75", "p90", "p95")
 _FALLBACK_Z = np.array([-1.282, -1.0, -0.5, 0.0, 0.674, 1.282, 1.645], dtype=np.float64)
+_BEFORE_INACTIVES_POINTS = "projected_before_inactives_draftkings_offense_points"
+# NFL clubs name their game-day inactive players 90 minutes before kickoff.
+_INACTIVES_KNOWN_MINUTES_BEFORE_KICKOFF = 90
 _UNSET_TIMESTAMP_US = np.iinfo(np.int64).min
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -517,20 +531,43 @@ def _resolve_pregame_roster_path(features_dir: Path) -> Path | None:
 
 
 def _load_pregame_roster_flags(
-    pregame_roster_path: Path | None, game_ids: np.ndarray, gsis_ids: np.ndarray, max_kickoff_utc: datetime
+    pregame_roster_path: Path | None,
+    game_ids: np.ndarray,
+    gsis_ids: np.ndarray,
+    kickoffs_utc: pl.Series,
+    played: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    # Roster rows carry no capture time, so before a game is played they need not be its game-day list
+    # (docs/DATA_VERIFICATION.md 3.5).
     zeros = np.zeros(len(game_ids), dtype=np.float64)
     if pregame_roster_path is None or not pregame_roster_path.is_file():
         return zeros, zeros.copy(), zeros.copy()
     roster_schema = set(pl.read_parquet_schema(pregame_roster_path))
-    read_cols = ["game_id", "gsis_id", "active_status", "is_starter", "kickoff_utc", "known_at_main_lock"] + (
-        ["slate_id"] if "slate_id" in roster_schema else []
+    read_cols = [
+        "game_id",
+        "gsis_id",
+        "active_status",
+        "is_starter",
+        "kickoff_utc",
+        "slate_start_time_utc",
+        "known_at_main_lock",
+    ] + (["slate_id"] if "slate_id" in roster_schema else [])
+    kicked_off_by_slate_start = as_of_polars_expr(
+        PerGameKickoffCutoff(strict=False), timestamp_col="kickoff_utc", kickoff_col="slate_start_time_utc"
     )
-    ko_cutoff = as_of_polars_expr(
-        SlateLockCutoff(max_kickoff_utc, enforce_per_game_kickoff=False), timestamp_col="kickoff_utc", kickoff_col=None
+    played_games = (
+        pl.DataFrame({"game_id": game_ids, "_game_kickoff_utc": kickoffs_utc, "_game_is_played": played})
+        .filter(pl.col("_game_is_played"))
+        .select("game_id", "_game_kickoff_utc")
+        .unique()
     )
-    ros_df = pl.read_parquet(pregame_roster_path, columns=read_cols).filter(
-        pl.col("gsis_id").is_not_null() & pl.col("known_at_main_lock").fill_null(False) & ko_cutoff
+    ros_df = (
+        pl.read_parquet(pregame_roster_path, columns=read_cols)
+        .filter(
+            pl.col("gsis_id").is_not_null() & pl.col("known_at_main_lock").fill_null(False) & kicked_off_by_slate_start
+        )
+        .join(played_games, on="game_id", how="inner")
+        .filter(pl.col("kickoff_utc") == pl.col("_game_kickoff_utc"))
     )
     slate_path = pregame_roster_path.parent / "dfs_slate.parquet"
     if "slate_id" in roster_schema and slate_path.is_file():
@@ -559,7 +596,6 @@ def _load_pregame_roster_flags(
     )  # type: ignore[return-value]
 
 
-_INJURY_MASKED_KEYS = ("is_doubtful", "is_quest", "is_dnp", "is_lp", "is_resting", "has_rep_status", "higher_out")
 _STAGE1_SPEC = (
     "is_doubtful is_quest is_dnp is_lp is_resting has_rep_status has_chart inv_rank is_r1 is_r2 is_r3 "
     "is_starter is_proj_qb is_qb_change is_week1 is_early_weeks is_late_reg is_postseason higher_out "
@@ -598,6 +634,7 @@ def _fill_as_of_dt(
     indices: np.ndarray,
     ko_us: np.ndarray,
     played: np.ndarray,
+    used_roster_flags: np.ndarray,
     week_as_of_us: int,
     build_as_of_us: int,
 ) -> None:
@@ -605,7 +642,7 @@ def _fill_as_of_dt(
     out_us[indices] = np.where(
         unplayed & (ko > build_as_of_us),
         build_as_of_us,
-        np.where(unplayed & (week_as_of_us >= ko), ko - 1_000_000, week_as_of_us),
+        np.where(used_roster_flags[indices] | (unplayed & (week_as_of_us >= ko)), ko - 1_000_000, week_as_of_us),
     )
 
 
@@ -667,7 +704,6 @@ def _run_walk_forward_frames(
     model_id: str = MODEL_ID,
     *,
     live_as_of_utc: datetime | None = None,
-    metrics_out: dict[str, float] | None = None,
     pregame_roster_path: Path | None = None,
     budget: ExecutionBudget | None = None,
 ) -> dict[str, int]:
@@ -687,13 +723,12 @@ def _run_walk_forward_frames(
     p_y = _col_float(pf_df, "realized_draftkings_offense_points", 0.0)
     p_game, p_gsis, p_team = pf_df["game_id"].to_numpy(), pf_df["gsis_id"].to_numpy(), pf_df["team"].to_numpy()
     p_imp = _col_float(pf_df, "team_implied_total")
-    max_ko_dt = pf_df["kickoff_utc"].max()
-    pg_active_lock, pg_inactive_lock, pg_starter_lock = (
-        _load_pregame_roster_flags(pregame_roster_path, p_game, p_gsis, max_ko_dt)
-        if max_ko_dt is not None
-        else (np.zeros(n_p, dtype=np.float64), np.zeros(n_p, dtype=np.float64), np.zeros(n_p, dtype=np.float64))
+    pg_active_lock, pg_inactive_lock, pg_starter_lock = _load_pregame_roster_flags(
+        pregame_roster_path, p_game, p_gsis, pf_df["kickoff_utc"], p_played
     )
-    p_eligible = p_active & (p_rep != "Out") & (pg_inactive_lock < 0.5)
+    p_has_roster_flag = (pg_active_lock + pg_inactive_lock + pg_starter_lock) > 0.0
+    p_eligible_before_inactives = p_active & (p_rep != "Out")
+    p_eligible = p_eligible_before_inactives & (pg_inactive_lock < 0.5)
 
     rank = _col_float(pf_df, "position_order_rank", 10.0)
     missed = np.minimum(_col_float(pf_df, "consecutive_team_games_missed", 0.0), 8.0)
@@ -781,16 +816,8 @@ def _run_walk_forward_frames(
         [np.zeros(X_stage1.shape[1] - n_regime_cols), np.full(n_regime_cols, _REGIME_STD_FLOOR)]
     )
     base_indicators = _build_feature_matrix(feat, _BASE_INDICATOR_SPEC)
-
-    X_stage1_masked: np.ndarray | None = None
-    base_indicators_masked: np.ndarray | None = None
-    if metrics_out is not None:
-        zeros_p = np.zeros(n_p, dtype=np.float64)
-        feat_masked = {**feat, **dict.fromkeys(_INJURY_MASKED_KEYS, zeros_p)}
-        X_stage1_masked = _build_feature_matrix(
-            feat_masked, _STAGE1_SPEC, np.column_stack([snapshot_features, np.zeros_like(pregame_regime_features)])
-        )
-        base_indicators_masked = _build_feature_matrix(feat_masked, _BASE_INDICATOR_SPEC)
+    X_stage1_before_inactives = X_stage1.copy()
+    X_stage1_before_inactives[:, X_stage1.shape[1] - pregame_regime_features.shape[1] :] = 0.0
 
     raw_stage2_cols = {
         col: _col_float(pf_df, col)
@@ -802,7 +829,7 @@ def _run_walk_forward_frames(
     pos_rows_by_pos: dict[str, np.ndarray] = {}
     pos_s1: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     pos_s2: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-    pos_X2, pos_X2_masked, pos_s2_std_floor = {}, {}, {}
+    pos_X2, pos_s2_std_floor = {}, {}
     for pos in _SKILL_POSITIONS:
         pos_rows = np.flatnonzero(p_pos == pos)
         pos_rows_by_pos[pos] = pos_rows
@@ -810,8 +837,6 @@ def _run_walk_forward_frames(
         pos_cols = [raw_stage2_cols[c][pos_rows] for c in (*_STAGE2_COMMON_COLUMNS, *_STAGE2_EXTRA_BY_POSITION[pos])]
         pos_snap = snapshot_features[pos_rows]
         X2_sub = np.column_stack([base_indicators[pos_rows], *pos_cols, pos_snap])
-        if base_indicators_masked is not None:
-            pos_X2_masked[pos] = np.column_stack([base_indicators_masked[pos_rows], *pos_cols, pos_snap])
         s1_local = np.flatnonzero(p_played[pos_rows] & p_eligible[pos_rows])
         s2_local = np.flatnonzero(p_played[pos_rows] & (p_snapped[pos_rows] > 0.5))
         pos_s1[pos] = (p_ko_us[pos_rows[s1_local]], X_stage1[pos_rows[s1_local]], p_snapped[pos_rows[s1_local]])
@@ -881,30 +906,35 @@ def _run_walk_forward_frames(
     pred_p_play, pred_cond, pred_pts = np.zeros(n_p), np.zeros(n_p), np.zeros(n_p)
     pred_rec_factor, pred_sd = np.ones(n_p), np.zeros(n_p)
     pred_q = np.zeros((n_p, len(_QUANTILE_LEVELS)))
-    pred_p_play_masked = np.zeros(n_p) if metrics_out is not None else None
-    pred_cond_masked = np.zeros(n_p) if metrics_out is not None else None
-    pred_pts_masked = np.zeros(n_p) if metrics_out is not None else None
+    before_p_play, before_cond, before_pts = np.zeros(n_p), np.zeros(n_p), np.zeros(n_p)
+    before_rec_factor, before_sd = np.ones(n_p), np.zeros(n_p)
+    before_q = np.zeros((n_p, len(_QUANTILE_LEVELS)))
     p_as_of_us = np.full(n_p, _UNSET_TIMESTAMP_US, dtype=np.int64)
 
     team_implied_skill = np.full(n_t, np.nan)
-    team_proj_skill, pred_dst, pred_dst_sd = np.zeros(n_t), np.zeros(n_t), np.zeros(n_t)
+    team_proj_skill, team_before_skill = np.zeros(n_t), np.zeros(n_t)
+    pred_dst, pred_dst_sd = np.zeros(n_t), np.zeros(n_t)
     team_rec_factor = np.ones(n_t)
     pred_dst_q = np.zeros((n_t, len(_QUANTILE_LEVELS)))
     t_as_of_us = np.full(n_t, _UNSET_TIMESTAMP_US, dtype=np.int64)
+
+    t_used_roster_flags = np.zeros(n_t, dtype=bool)
+    t_used_roster_flags[p_team_idx[p_has_roster_flag]] = True
+    p_used_roster_flags = t_used_roster_flags[p_team_idx]
 
     build_as_of = (live_as_of_utc or utc_now()).replace(microsecond=0)
     build_as_of_us = (build_as_of - _EPOCH_UTC) // timedelta(microseconds=1)
     for sw in sw_pairs:
         wk_as_of = week_min_ko_us[sw] - 1_000_000
-        _fill_as_of_dt(t_as_of_us, week_t_idx[sw], t_ko_us, t_played, wk_as_of, build_as_of_us)
+        _fill_as_of_dt(t_as_of_us, week_t_idx[sw], t_ko_us, t_played, t_used_roster_flags, wk_as_of, build_as_of_us)
         for pos in _SKILL_POSITIONS:
             if (te_idx := week_pos_idx.get((sw[0], sw[1], pos))) is not None:
-                _fill_as_of_dt(p_as_of_us, te_idx, p_ko_us, p_played, wk_as_of, build_as_of_us)
+                _fill_as_of_dt(p_as_of_us, te_idx, p_ko_us, p_played, p_used_roster_flags, wk_as_of, build_as_of_us)
 
     def _run_skill_stage12(pos: str) -> dict[tuple[int, int], tuple[float, float, np.ndarray, np.ndarray]]:
         ko1, X1_all, y1_all = pos_s1[pos]
         ko2, X2_tr_all, y2_all = pos_s2[pos]
-        X2_sub, X2_sub_m = pos_X2[pos], pos_X2_masked.get(pos)
+        X2_sub = pos_X2[pos]
         s2_fitter = ExpandingRidgeFitter(X2_tr_all, y2_all, std_floor=pos_s2_std_floor[pos])
         last_w1: np.ndarray | None = None
         scales: dict[tuple[int, int], tuple[float, float, np.ndarray, np.ndarray]] = {}
@@ -912,6 +942,8 @@ def _run_walk_forward_frames(
             if (te_idx := week_pos_idx.get((sw[0], sw[1], pos))) is None:
                 continue
             min_ko_us, te_elig, te_loc = week_min_ko_us[sw], p_eligible[te_idx], p_local_idx[te_idx]
+            flagged = te_idx[p_has_roster_flag[te_idx]]
+            flagged_elig = p_eligible_before_inactives[flagged]
             e1 = int(np.searchsorted(ko1, min_ko_us, side="left"))
             if e1 >= _MIN_TRAIN_ROWS and 0.0 < float(y1_all[:e1].mean()) < 1.0:
                 w1, m1, s1 = _fit_logistic_ridge(
@@ -923,38 +955,29 @@ def _run_walk_forward_frames(
                 )
                 last_w1 = w1
                 p_hat = np.where(te_elig, _sigmoid(_predict_linear(X_stage1[te_idx], w1, m1, s1)), 0.0)
-                if pred_p_play_masked is not None and X_stage1_masked is not None:
-                    pred_p_play_masked[te_idx] = np.clip(
-                        np.where(p_active[te_idx], _sigmoid(_predict_linear(X_stage1_masked[te_idx], w1, m1, s1)), 0.0),
-                        0.0,
-                        1.0,
-                    )
+                flagged_p_hat = np.where(
+                    flagged_elig, _sigmoid(_predict_linear(X_stage1_before_inactives[flagged], w1, m1, s1)), 0.0
+                )
             else:
                 fb_rate = float(np.clip(float(y1_all[:e1].mean()) if e1 > 0 else 0.70, 0.0, 1.0))
                 p_hat = np.where(te_elig, fb_rate, 0.0)
-                if pred_p_play_masked is not None:
-                    pred_p_play_masked[te_idx] = np.where(p_active[te_idx], fb_rate, 0.0)
+                flagged_p_hat = np.where(flagged_elig, fb_rate, 0.0)
             pred_p_play[te_idx] = np.clip(p_hat, 0.0, 1.0)
+            before_p_play[te_idx] = pred_p_play[te_idx]
+            before_p_play[flagged] = np.clip(flagged_p_hat, 0.0, 1.0)
 
             e2 = int(np.searchsorted(ko2, min_ko_us, side="left"))
             if e2 >= _MIN_TRAIN_ROWS:
                 w2, m2, s2, raw_tr, col_means = s2_fitter.fit_prefix(e2, l2_per_row=_STAGE2_L2_PER_ROW, min_l2=2.0)
                 X2_te = np.where(np.isnan(X2_sub[te_loc]), col_means, X2_sub[te_loc])
-                mu_te = np.where(te_elig, np.maximum(0.0, _predict_linear(X2_te, w2, m2, s2)), 0.0)
-                if pred_cond_masked is not None and X2_sub_m is not None:
-                    X2_m = np.where(np.isnan(X2_sub_m[te_loc]), col_means, X2_sub_m[te_loc])
-                    pred_cond_masked[te_idx] = np.where(
-                        p_active[te_idx], np.maximum(0.0, _predict_linear(X2_m, w2, m2, s2)), 0.0
-                    )
+                cond_if_eligible = np.maximum(0.0, _predict_linear(X2_te, w2, m2, s2))
                 scales[sw] = _fit_scale_and_residuals(y2_all[:e2], np.maximum(0.0, raw_tr), min_sigma=0.75)
             else:
                 prior_mean = max(0.0, float(y2_all[:e2].mean())) if e2 > 0 else 6.0
-                fb_pts = np.where(prior_g8[te_idx] > 0, np.maximum(0.0, dk_l8[te_idx]), prior_mean)
-                mu_te = np.where(te_elig, fb_pts, 0.0)
-                if pred_cond_masked is not None:
-                    pred_cond_masked[te_idx] = np.where(p_active[te_idx], fb_pts, 0.0)
+                cond_if_eligible = np.where(prior_g8[te_idx] > 0, np.maximum(0.0, dk_l8[te_idx]), prior_mean)
                 scales[sw] = (2.5, 0.35, np.zeros(len(_FALLBACK_Z), dtype=np.float64), _FALLBACK_Z)
-            pred_cond[te_idx] = mu_te
+            pred_cond[te_idx] = np.where(te_elig, cond_if_eligible, 0.0)
+            before_cond[te_idx] = np.where(p_eligible_before_inactives[te_idx], cond_if_eligible, 0.0)
         return scales
 
     def _run_dst_track() -> None:
@@ -994,16 +1017,28 @@ def _run_walk_forward_frames(
         pos: str, scales: dict[tuple[int, int], tuple[float, float, np.ndarray, np.ndarray]]
     ) -> None:
         oos_by_bin = [np.empty(0, dtype=np.float64) for _ in range(len(_SKILL_QUANTILE_BIN_EDGES) + 1)]
+
+        def _spread(
+            ph: np.ndarray, mr: np.ndarray, scale: tuple[float, float, np.ndarray, np.ndarray]
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            c0, c1, fb_mu, fb_z = scale
+            sg = np.maximum(c0 + c1 * mr, 0.75)
+            return (
+                sg,
+                np.where(ph > 0.0, np.sqrt(ph * sg * sg + ph * (1.0 - ph) * mr * mr), 0.0),
+                _compute_binned_quantiles(mr, sg, _SKILL_QUANTILE_BIN_EDGES, oos_by_bin, fb_mu, fb_z, play_prob=ph),
+            )
+
         for sw in sw_pairs:
             if (te_idx := week_pos_idx.get((sw[0], sw[1], pos))) is None:
                 continue
-            c0, c1, fb_mu, fb_z = scales[sw]
-            ph, mr = pred_p_play[te_idx], pred_cond[te_idx] * pred_rec_factor[te_idx]
-            sg = np.maximum(c0 + c1 * mr, 0.75)
-            pred_sd[te_idx] = np.where(ph > 0.0, np.sqrt(ph * sg * sg + ph * (1.0 - ph) * mr * mr), 0.0)
-            pred_q[te_idx] = _compute_binned_quantiles(
-                mr, sg, _SKILL_QUANTILE_BIN_EDGES, oos_by_bin, fb_mu, fb_z, play_prob=ph
-            )
+            mr = pred_cond[te_idx] * pred_rec_factor[te_idx]
+            sg, pred_sd[te_idx], pred_q[te_idx] = _spread(pred_p_play[te_idx], mr, scales[sw])
+            before_sd[te_idx], before_q[te_idx] = pred_sd[te_idx], pred_q[te_idx]
+            if len(with_flags := te_idx[p_used_roster_flags[te_idx]]):
+                _, before_sd[with_flags], before_q[with_flags] = _spread(
+                    before_p_play[with_flags], before_cond[with_flags] * before_rec_factor[with_flags], scales[sw]
+                )
             if np.any(played_snapped := p_played[te_idx] & (p_snapped[te_idx] > 0.5)):
                 _append_oos_bins(
                     oos_by_bin,
@@ -1041,10 +1076,14 @@ def _run_walk_forward_frames(
                     if raw_sum > 1e-6
                     else 1.0
                 )
-                if pred_pts_masked is not None and pred_p_play_masked is not None and pred_cond_masked is not None:
-                    _, pred_pts_masked[p_rows], _ = _reconcile_team_points(
-                        pred_p_play_masked[p_rows] * pred_cond_masked[p_rows], is_qb, target_skill
+                if t_used_roster_flags[ti_int]:
+                    before_rec_factor[p_rows], before_pts[p_rows], _ = _reconcile_team_points(
+                        before_p_play[p_rows] * before_cond[p_rows], is_qb, target_skill
                     )
+                    team_before_skill[ti_int] = float(before_pts[p_rows].sum())
+                else:
+                    before_rec_factor[p_rows], before_pts[p_rows] = row_factors, final_pts
+                    team_before_skill[ti_int] = final_sum
 
     workers = resolve_max_threads(5, budget)
     if workers == 1:
@@ -1106,6 +1145,7 @@ def _run_walk_forward_frames(
         t_has_final_inj,
         (
             ("projected_team_skill_draftkings_points", team_proj_skill[t_out_idx]),
+            ("projected_before_inactives_team_skill_draftkings_points", team_before_skill[t_out_idx]),
             ("projected_team_reconciliation_factor", team_rec_factor[t_out_idx]),
             ("projected_draftkings_dst_points", pred_dst[t_out_idx]),
             *(
@@ -1141,31 +1181,18 @@ def _run_walk_forward_frames(
                 for i, sfx in enumerate(_QUANTILE_SUFFIXES)
             ),
             ("projected_draftkings_offense_points_standard_deviation", pred_sd[p_out_idx]),
+            (_BEFORE_INACTIVES_POINTS, before_pts[p_out_idx]),
+            *(
+                (f"{_BEFORE_INACTIVES_POINTS}_{sfx}", before_q[p_out_idx, i])
+                for i, sfx in enumerate(_QUANTILE_SUFFIXES)
+            ),
+            (f"{_BEFORE_INACTIVES_POINTS}_standard_deviation", before_sd[p_out_idx]),
         ),
         sort_cols=("game_id", "gsis_id"),
     )
 
     team_out.write_parquet(staged_projections_dir / "team_game_projections.parquet")
     player_out.write_parquet(staged_projections_dir / "player_game_projections.parquet")
-    if metrics_out is not None and pred_pts_masked is not None:
-        eval_m = p_played & (p_season >= PROJECTION_MIN_SEASON)
-        eval_n = int(eval_m.sum())
-        rel_m = eval_m & ((pred_pts >= 8.0) | (pred_pts_masked >= 8.0))
-        out_m = eval_m & p_active & (p_rep == "Out")
-        n_wks = len({(int(p_season[i]), int(p_week[i])) for i in np.where(eval_m)[0]}) if eval_n else 0
-        metrics_out.update(
-            {
-                "all_n": float(eval_n),
-                "all_unmasked_mae": float(np.abs(pred_pts[eval_m] - p_y[eval_m]).mean()) if eval_n else 0.0,
-                "all_masked_mae": float(np.abs(pred_pts_masked[eval_m] - p_y[eval_m]).mean()) if eval_n else 0.0,
-                "rel_n": float(int(rel_m.sum())),
-                "rel_unmasked_mae": float(np.abs(pred_pts[rel_m] - p_y[rel_m]).mean()) if rel_m.any() else 0.0,
-                "rel_masked_mae": float(np.abs(pred_pts_masked[rel_m] - p_y[rel_m]).mean()) if rel_m.any() else 0.0,
-                "out_n": float(int(out_m.sum())),
-                "out_masked_mean_proj": float(pred_pts_masked[out_m].mean()) if out_m.any() else 0.0,
-                "out_weekly_mean_count": float(int(out_m.sum()) / n_wks) if n_wks else 0.0,
-            }
-        )
     return {"team_game_projections": len(team_out), "player_game_projections": len(player_out)}
 
 
@@ -1187,7 +1214,6 @@ def run_walk_forward_projection_model(
     model_id: str = MODEL_ID,
     *,
     live_as_of_utc: datetime | None = None,
-    metrics_out: dict[str, float] | None = None,
     pregame_roster_path: Path | None = None,
     budget: ExecutionBudget | None = None,
 ) -> dict[str, int]:
@@ -1200,7 +1226,6 @@ def run_walk_forward_projection_model(
         projection_run_id,
         model_id,
         live_as_of_utc=live_as_of_utc,
-        metrics_out=metrics_out,
         pregame_roster_path=pregame_roster_path
         if pregame_roster_path is not None
         else _resolve_pregame_roster_path(features_dir),
@@ -1298,158 +1323,6 @@ def _nonfinite_float_sql(table_name: str, parquet_path: str, column_types: dict[
     )
 
 
-def _cut_feature_frame(
-    df: pl.DataFrame, min_ko: object, cut_season: int, cut_week: int, extra_null: Sequence[str] = ()
-) -> pl.DataFrame:
-    is_cut = (pl.col("season") == cut_season) & (pl.col("week") == cut_week)
-    before_cut = (
-        as_of_polars_expr(
-            SlateLockCutoff(min_ko - timedelta(microseconds=1), enforce_per_game_kickoff=False),
-            timestamp_col="kickoff_utc",
-            kickoff_col=None,
-        )
-        if isinstance(min_ko, datetime)
-        else pl.lit(False)
-    )
-    df_cut = df.filter(before_cut | is_cut)
-    return df_cut.with_columns(
-        pl.when(is_cut).then(pl.lit(False)).otherwise(pl.col("is_played")).alias("is_played"),
-        *(
-            pl.when(is_cut).then(pl.lit(None)).otherwise(pl.col(c)).alias(c)
-            for c in df_cut.columns
-            if c.startswith("realized_") or c in extra_null
-        ),
-    )
-
-
-def _prepare_cut_specs(
-    tf_df: pl.DataFrame, pf_df: pl.DataFrame, work_dir: Path, *, write_parquets: bool
-) -> list[tuple[str, Path, int, int, pl.DataFrame, pl.DataFrame]]:
-    played = tf_df.filter(pl.col("is_played") & (pl.col("season") >= PROJECTION_MIN_SEASON))
-    if played.is_empty():
-        return []
-    weeks = [
-        (int(r[0]), int(r[1])) for r in played.select(["season", "week"]).unique().sort(["season", "week"]).iter_rows()
-    ]
-    chosen = [weeks[(len(weeks) - 1) // 2], weeks[-1]] if len(weeks) >= 2 else [weeks[0]]
-    specs: list[tuple[str, Path, int, int, pl.DataFrame, pl.DataFrame]] = []
-    for cs, cw in chosen:
-        min_ko = tf_df.filter((pl.col("season") == cs) & (pl.col("week") == cw))["kickoff_utc"].min()
-        cut_proj_dir = work_dir / f"cut_projections_{cs}_{cw}"
-        cut_proj_dir.mkdir(parents=True, exist_ok=True)
-        pf_cut = _cut_feature_frame(pf_df, min_ko, cs, cw, ("in_player_game",) if write_parquets else ())
-        tf_cut = _cut_feature_frame(tf_df, min_ko, cs, cw)
-        if write_parquets:
-            cut_feat_dir = work_dir / f"cut_features_{cs}_{cw}"
-            cut_feat_dir.mkdir(parents=True, exist_ok=True)
-            tf_cut.write_parquet(cut_feat_dir / "team_game_features.parquet")
-            pf_cut.write_parquet(cut_feat_dir / "player_game_features.parquet")
-        specs.append((f"{cs} week {cw}", cut_proj_dir, cs, cw, pf_cut, tf_cut))
-    return specs
-
-
-def _run_model_and_cut_rebuilds(
-    features_dir: Path,
-    run_staging_dir: Path,
-    staged_projections_dir: Path,
-    projection_run_id: str,
-    model_id: str,
-    *,
-    model_runner: ProjectionModelRunner,
-    live_as_of_utc: datetime,
-    masked_metrics: dict[str, float],
-    budget: ExecutionBudget,
-) -> tuple[dict[str, int], list[tuple[str, Path, int, int]]]:
-    if model_runner is not run_walk_forward_projection_model:
-        row_counts = model_runner(features_dir, staged_projections_dir, projection_run_id, model_id)
-        tf = pl.read_parquet(features_dir / "team_game_features.parquet")
-        pf = pl.read_parquet(features_dir / "player_game_features.parquet")
-        cut_specs = _prepare_cut_specs(tf, pf, run_staging_dir, write_parquets=True)
-        for _, cut_dir, cs, cw, _, _ in cut_specs:
-            cut_feat_dir = run_staging_dir / f"cut_features_{cs}_{cw}"
-            model_runner(cut_feat_dir, cut_dir, f"{projection_run_id}_cut_{cs}_{cw}", model_id)
-            shutil.rmtree(cut_feat_dir, ignore_errors=True)
-        return row_counts, [(lbl, cd, cs, cw) for lbl, cd, cs, cw, _, _ in cut_specs]
-
-    pf_df, tf_df = _read_sorted_feature_frames(features_dir)
-    roster_path = _resolve_pregame_roster_path(features_dir)
-    staged_projections_dir.mkdir(parents=True, exist_ok=True)
-    cut_specs = _prepare_cut_specs(tf_df, pf_df, run_staging_dir, write_parquets=False)
-    outer_workers = resolve_max_threads(1 + len(cut_specs), budget)
-    sub_budget = budget
-    if outer_workers > 1 and cut_specs:
-        inner_t = (
-            max(1, (budget.max_threads - outer_workers) // outer_workers) if budget.max_threads is not None else None
-        )
-        inner_d = max(1, budget.duckdb_threads // outer_workers) if budget.duckdb_threads is not None else None
-        sub_budget = dataclasses.replace(budget, max_threads=inner_t, duckdb_threads=inner_d)
-
-    def _run_sub(
-        pf_a: pl.DataFrame, tf_a: pl.DataFrame, out_d: Path, sub_id: str, m_out: dict[str, float] | None = None
-    ) -> dict[str, int]:
-        with use_execution_budget(sub_budget, inherit=outer_workers == 1 or not cut_specs):
-            return _run_walk_forward_frames(
-                pf_a,
-                tf_a,
-                out_d,
-                sub_id,
-                model_id,
-                live_as_of_utc=live_as_of_utc,
-                metrics_out=m_out,
-                pregame_roster_path=roster_path,
-                budget=sub_budget,
-            )
-
-    jobs = [
-        (pf_df, tf_df, staged_projections_dir, projection_run_id, masked_metrics),
-        *(
-            (pf_c, tf_c, cut_d, f"{projection_run_id}_cut_{cs}_{cw}", None)
-            for _, cut_d, cs, cw, pf_c, tf_c in cut_specs
-        ),
-    ]
-    if outer_workers == 1 or not cut_specs:
-        results = [_run_sub(*args) for args in jobs]
-    else:
-        with ThreadPoolExecutor(max_workers=outer_workers) as pool:
-            futs = [pool.submit(contextvars.copy_context().run, _run_sub, *args) for args in jobs]
-            results = [f.result() for f in futs]
-    row_counts = results[0]
-    return row_counts, [(lbl, cd, cs, cw) for lbl, cd, cs, cw, _, _ in cut_specs]
-
-
-def _before_kickoff_diff_sql(
-    connection: duckdb.DuckDBPyConnection, projections_dir: Path, rebuilds: Sequence[tuple[str, Path, int, int]]
-) -> str:
-    parts: list[str] = []
-    for week_label, cut_dir, cs, cw in rebuilds:
-        for spec in PROJECTION_TABLE_SPECS:
-            full_p, cut_p = (
-                sql_path(projections_dir / f"{spec.name}.parquet"),
-                sql_path(cut_dir / f"{spec.name}.parquet"),
-            )
-            col_types = parquet_column_types(connection, full_p)
-            join_expr = " AND ".join(f"full_t.{quote_name(k)} = cut_t.{quote_name(k)}" for k in spec.key_columns)
-            kn_full, kn_cut = (
-                f"full_t.{quote_name(spec.key_columns[0])} IS NULL",
-                f"cut_t.{quote_name(spec.key_columns[0])} IS NULL",
-            )
-            cmp_cols = [c for c in col_types if c not in (*spec.key_columns, "projection_run_id")]
-            diff_exprs = [
-                f"count_if(NOT ({kn_full}) AND NOT ({kn_cut}) AND ({floats_differ_sql(f'full_t.{quote_name(c)}', f'cut_t.{quote_name(c)}', 0.0) if col_types[c] in ('FLOAT', 'DOUBLE') else f'full_t.{quote_name(c)} IS DISTINCT FROM cut_t.{quote_name(c)}'}))"
-                for c in cmp_cols
-            ]
-            parts.append(
-                f"SELECT '{week_label}' AS cutoff_week, '{spec.name}' AS table_name, 'row_presence' AS column_name, count_if(({kn_full}) OR ({kn_cut})) AS differing_rows "
-                f"FROM (SELECT * FROM read_parquet('{full_p}') WHERE season < {cs} OR (season = {cs} AND week <= {cw})) full_t "
-                f"FULL OUTER JOIN read_parquet('{cut_p}') cut_t ON {join_expr} HAVING count_if(({kn_full}) OR ({kn_cut})) > 0 "
-                f"UNION ALL SELECT '{week_label}', '{spec.name}', column_name, differing_rows FROM ("
-                f"SELECT unnest([{', '.join(f'{c!r}' for c in cmp_cols)}]) AS column_name, unnest([{', '.join(diff_exprs)}]) AS differing_rows "
-                f"FROM (SELECT * FROM read_parquet('{full_p}') WHERE season < {cs} OR (season = {cs} AND week <= {cw})) full_t "
-                f"FULL OUTER JOIN read_parquet('{cut_p}') cut_t ON {join_expr}) WHERE differing_rows > 0"
-            )
-    return " UNION ALL ".join(parts) + " ORDER BY differing_rows DESC, cutoff_week, table_name, column_name"
-
-
 def _walk_forward_gate_sql(
     player_proj: str,
     player_feat: str,
@@ -1527,8 +1400,6 @@ def build_projection_validation_checks(
     projections_dir: Path,
     features_dir: Path,
     connection: duckdb.DuckDBPyConnection,
-    *,
-    rebuilt_before_kickoff: Sequence[tuple[str, Path, int, int]] = (),
 ) -> list[DataCheck]:
     """Return every publish-time and `verify` check for `data/gold/projections/`."""
     team_proj, player_proj = (
@@ -1544,7 +1415,15 @@ def build_projection_validation_checks(
         parquet_column_types(connection, player_proj),
     )
     player_q_cols = tuple(f"projected_draftkings_offense_points_{s}" for s in _QUANTILE_SUFFIXES)
+    points_cols = (
+        "projected_draftkings_offense_points",
+        *player_q_cols,
+        "projected_draftkings_offense_points_standard_deviation",
+    )
+    before_q_cols = tuple(f"{_BEFORE_INACTIVES_POINTS}_{s}" for s in _QUANTILE_SUFFIXES)
+    before_cols = (_BEFORE_INACTIVES_POINTS, *before_q_cols, f"{_BEFORE_INACTIVES_POINTS}_standard_deviation")
     dst_q_cols = tuple(f"projected_draftkings_dst_points_{s}" for s in _QUANTILE_SUFFIXES)
+    before_team_skill = "projected_before_inactives_team_skill_draftkings_points"
 
     key_queries = " UNION ALL ".join(
         f"SELECT '{tbl}' AS table_name, 'duplicate_or_null_key' AS issue, game_id, {ent} AS entity_key FROM read_parquet('{pp}') GROUP BY game_id, {ent} HAVING game_id IS NULL OR {ent} IS NULL OR count(*) > 1 "
@@ -1577,15 +1456,15 @@ def build_projection_validation_checks(
     player_zero_cols = (
         "projected_plays_offense_probability",
         "projected_draftkings_offense_points_if_plays",
-        "projected_draftkings_offense_points",
-        *player_q_cols,
-        "projected_draftkings_offense_points_standard_deviation",
+        *points_cols,
+        *before_cols,
     )
     p_range = _range_preds(
         (*common_non_null, "classic_position", *player_zero_cols),
         player_zero_cols,
         player_q_cols,
         (
+            *(f"{hi} < {lo} - 1e-9" for lo, hi in itertools.pairwise(before_q_cols)),
             "projected_plays_offense_probability > 1.0",
             "abs(projected_draftkings_offense_points - projected_plays_offense_probability * projected_draftkings_offense_points_if_plays * projected_team_reconciliation_factor) > 1e-6",
         ),
@@ -1594,11 +1473,16 @@ def build_projection_validation_checks(
         (
             *common_non_null,
             "projected_team_skill_draftkings_points",
+            before_team_skill,
             "projected_draftkings_dst_points",
             *dst_q_cols,
             "projected_draftkings_dst_points_standard_deviation",
         ),
-        ("projected_team_skill_draftkings_points", "projected_draftkings_dst_points_standard_deviation"),
+        (
+            "projected_team_skill_draftkings_points",
+            before_team_skill,
+            "projected_draftkings_dst_points_standard_deviation",
+        ),
         dst_q_cols,
     )
 
@@ -1628,7 +1512,7 @@ def build_projection_validation_checks(
     q = f"SELECT 'inactive_or_out_nonzero' AS issue, p.game_id, p.team, p.gsis_id, p.projected_plays_offense_probability, p.projected_draftkings_offense_points FROM read_parquet('{player_proj}') p JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id) WHERE (NOT f.on_active_roster OR coalesce(f.report_status, '') = 'Out') AND ({' OR '.join(f'p.{c} IS DISTINCT FROM 0.0' for c in player_zero_cols)}) UNION ALL SELECT 'bye_or_missing_team_game', p.game_id, p.team, p.gsis_id, p.projected_plays_offense_probability, p.projected_draftkings_offense_points FROM read_parquet('{player_proj}') p LEFT JOIN read_parquet('{team_feat}') tf USING (game_id, team) WHERE tf.game_id IS NULL ORDER BY issue, game_id, team, gsis_id"
     add("projections_inactive_and_bye_zero", "Inactive/Out players are 0.0; no rows for bye teams", q)
 
-    q = f"SELECT table_name, column_name AS issue, CAST(bad_rows AS VARCHAR) AS detail FROM ({_nonfinite_float_sql('team_game_projections', team_proj, team_types)} UNION ALL {_nonfinite_float_sql('player_game_projections', player_proj, player_types)}) WHERE bad_rows > 0 UNION ALL SELECT 'player_game_projections', 'invalid_range_or_order', game_id || ':' || gsis_id FROM read_parquet('{player_proj}') WHERE {p_range} UNION ALL SELECT 'team_game_projections', 'invalid_range_or_order', game_id || ':' || team FROM read_parquet('{team_proj}') WHERE {t_range} UNION ALL SELECT 'team_game_projections', 'team_skill_sum_mismatch', t.game_id || ':' || t.team FROM read_parquet('{team_proj}') t LEFT JOIN (SELECT game_id, team, sum(projected_draftkings_offense_points) AS sum_player_pts FROM read_parquet('{player_proj}') GROUP BY game_id, team) p USING (game_id, team) WHERE t.projected_team_skill_draftkings_points IS NULL OR abs(t.projected_team_skill_draftkings_points - coalesce(p.sum_player_pts, 0.0)) > 1e-6 ORDER BY table_name, issue, detail"
+    q = f"SELECT table_name, column_name AS issue, CAST(bad_rows AS VARCHAR) AS detail FROM ({_nonfinite_float_sql('team_game_projections', team_proj, team_types)} UNION ALL {_nonfinite_float_sql('player_game_projections', player_proj, player_types)}) WHERE bad_rows > 0 UNION ALL SELECT 'player_game_projections', 'invalid_range_or_order', game_id || ':' || gsis_id FROM read_parquet('{player_proj}') WHERE {p_range} UNION ALL SELECT 'team_game_projections', 'invalid_range_or_order', game_id || ':' || team FROM read_parquet('{team_proj}') WHERE {t_range} UNION ALL SELECT 'team_game_projections', 'team_skill_sum_mismatch', t.game_id || ':' || t.team FROM read_parquet('{team_proj}') t LEFT JOIN (SELECT game_id, team, sum(projected_draftkings_offense_points) AS sum_player_pts, sum({_BEFORE_INACTIVES_POINTS}) AS sum_before_pts FROM read_parquet('{player_proj}') GROUP BY game_id, team) p USING (game_id, team) WHERE t.projected_team_skill_draftkings_points IS NULL OR abs(t.projected_team_skill_draftkings_points - coalesce(p.sum_player_pts, 0.0)) > 1e-6 OR abs(t.{before_team_skill} - coalesce(p.sum_before_pts, 0.0)) > 1e-6 ORDER BY table_name, issue, detail"
     add(
         "projections_no_nonfinite_floats_and_valid_ranges",
         "Floats finite, as_of < kickoff, valid bounds & team sums",
@@ -1732,13 +1616,45 @@ def build_projection_validation_checks(
         "warn",
     )
 
-    q = f"WITH base AS (SELECT p.projected_draftkings_offense_points AS yhat, f.realized_draftkings_offense_points AS y, {', '.join(f'p.projected_draftkings_offense_points_{q} AS q{q[1:]}' for q in _QUANTILE_SUFFIXES)} FROM read_parquet('{player_proj}') p JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id) WHERE f.is_played AND p.season >= {PROJECTION_MIN_SEASON} AND f.on_active_roster AND coalesce(f.report_status, '') != 'Out'), unpiv AS (SELECT CASE WHEN yhat < 2 THEN '<2' WHEN yhat < 5 THEN '2-5' WHEN yhat < 10 THEN '5-10' WHEN yhat < 15 THEN '10-15' WHEN yhat < 20 THEN '15-20' ELSE '20+' END AS bucket, q_name, tau, q_val, y FROM base CROSS JOIN (VALUES ('p10', 0.10), ('p25', 0.25), ('p50', 0.50), ('p75', 0.75), ('p90', 0.90), ('p95', 0.95)) AS levels(q_name, tau), LATERAL (SELECT CASE q_name WHEN 'p10' THEN q10 WHEN 'p25' THEN q25 WHEN 'p50' THEN q50 WHEN 'p75' THEN q75 WHEN 'p90' THEN q90 ELSE q95 END AS q_val) WHERE q_val > 0) SELECT bucket, q_name, count(*) AS rows_evaluated, round(avg(CASE WHEN y <= q_val THEN 1.0 ELSE 0.0 END), 4) AS empirical_coverage, round(tau, 2) AS target_coverage FROM unpiv WHERE bucket IN ('5-10', '10-15', '15-20', '20+') OR (bucket = '2-5' AND tau >= 0.50) OR (bucket = '<2' AND tau >= 0.75) GROUP BY bucket, q_name, tau HAVING count(*) >= 1000 AND abs(avg(CASE WHEN y <= q_val THEN 1.0 ELSE 0.0 END) - tau) > 0.06 ORDER BY bucket, tau"
-    add("projections_quantile_bucket_coverage_gate", "Quantile coverage across bins (>=1k rows) within +-0.06", q)
+    def _coverage_sql(cells: str, min_rows: int) -> str:
+        return f"WITH base AS (SELECT p.projected_draftkings_offense_points AS yhat, f.realized_draftkings_offense_points AS y, {', '.join(f'p.projected_draftkings_offense_points_{q} AS q{q[1:]}' for q in _QUANTILE_SUFFIXES)} FROM read_parquet('{player_proj}') p JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id) WHERE f.is_played AND p.season >= {PROJECTION_MIN_SEASON} AND f.on_active_roster AND coalesce(f.report_status, '') != 'Out'), unpiv AS (SELECT CASE WHEN yhat < 2 THEN '<2' WHEN yhat < 5 THEN '2-5' WHEN yhat < 10 THEN '5-10' WHEN yhat < 15 THEN '10-15' WHEN yhat < 20 THEN '15-20' ELSE '20+' END AS bucket, q_name, tau, q_val, y FROM base CROSS JOIN (VALUES ('p10', 0.10), ('p25', 0.25), ('p50', 0.50), ('p75', 0.75), ('p90', 0.90), ('p95', 0.95)) AS levels(q_name, tau), LATERAL (SELECT CASE q_name WHEN 'p10' THEN q10 WHEN 'p25' THEN q25 WHEN 'p50' THEN q50 WHEN 'p75' THEN q75 WHEN 'p90' THEN q90 ELSE q95 END AS q_val) WHERE q_val > 0) SELECT bucket, q_name, count(*) AS rows_evaluated, round(avg(CASE WHEN y <= q_val THEN 1.0 ELSE 0.0 END), 4) AS empirical_coverage, round(tau, 2) AS target_coverage FROM unpiv WHERE {cells} GROUP BY bucket, q_name, tau HAVING count(*) >= {min_rows} AND abs(avg(CASE WHEN y <= q_val THEN 1.0 ELSE 0.0 END) - tau) > {_QUANTILE_COVERAGE_TOLERANCE} ORDER BY bucket, tau"
 
-    if rebuilt_before_kickoff:
-        weeks_desc = " and ".join(wl for wl, *_ in rebuilt_before_kickoff)
-        q = _before_kickoff_diff_sql(connection, projections_dir, rebuilt_before_kickoff)
-        add("projections_known_before_kickoff", f"Matches cut rebuilds for {weeks_desc} bit-for-bit", q)
+    add(
+        "projections_quantile_bucket_coverage_gate",
+        f"Quantile coverage of every bin and level (>={_MIN_QUANTILE_COVERAGE_ROWS} rows) within +-{_QUANTILE_COVERAGE_TOLERANCE}, but the cells warned of by name",
+        _coverage_sql(
+            " AND ".join(
+                f"NOT (bucket = '{bucket}' AND q_name = '{level}')"
+                for bucket, level in _QUANTILE_COVERAGE_CELLS_OUTSIDE_TOLERANCE
+            ),
+            _MIN_QUANTILE_COVERAGE_ROWS,
+        ),
+    )
+    for bucket, level in _QUANTILE_COVERAGE_CELLS_OUTSIDE_TOLERANCE:
+        add(
+            f"projections_quantile_coverage_{_QUANTILE_BUCKET_SLUGS[bucket]}_{level}",
+            f"Coverage of {level} where the projection is {bucket} points (>={_MIN_NAMED_CELL_COVERAGE_ROWS} rows) within +-{_QUANTILE_COVERAGE_TOLERANCE}",
+            _coverage_sql(f"bucket = '{bucket}' AND q_name = '{level}'", _MIN_NAMED_CELL_COVERAGE_ROWS),
+            "warn",
+        )
+
+    differs = " OR ".join(
+        f"{before} IS DISTINCT FROM {published}" for before, published in zip(before_cols, points_cols, strict=True)
+    )
+    team_differs = f"{before_team_skill} IS DISTINCT FROM projected_team_skill_draftkings_points"
+    stamped_early = f"projection_as_of_utc < kickoff_utc - INTERVAL {_INACTIVES_KNOWN_MINUTES_BEFORE_KICKOFF} MINUTE"
+    q = (
+        f"SELECT 'as_of_earlier_than_the_roster_flags_it_used' AS issue, 'player_game_projections' AS table_name, game_id || ':' || gsis_id AS detail FROM read_parquet('{player_proj}') WHERE ({differs}) AND {stamped_early} "
+        f"UNION ALL SELECT 'as_of_earlier_than_the_roster_flags_it_used', 'team_game_projections', game_id || ':' || team FROM read_parquet('{team_proj}') WHERE {team_differs} AND {stamped_early} "
+        f"UNION ALL SELECT 'unplayed_row_used_roster_flags', 'player_game_projections', p.game_id || ':' || p.gsis_id FROM read_parquet('{player_proj}') p JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id) WHERE NOT f.is_played AND ({differs}) "
+        f"UNION ALL SELECT 'unplayed_row_used_roster_flags', 'team_game_projections', t.game_id || ':' || t.team FROM read_parquet('{team_proj}') t JOIN read_parquet('{team_feat}') f USING (game_id, team) WHERE NOT f.is_played AND {team_differs} "
+        "ORDER BY issue, table_name, detail"
+    )
+    add(
+        "projections_roster_flags_used_only_at_their_lock",
+        f"Rows the game-day roster flags moved are of played games and stamped within {_INACTIVES_KNOWN_MINUTES_BEFORE_KICKOFF} minutes of kickoff",
+        q,
+    )
 
     q = f"SELECT p.season, p.week, count(*) AS unplayed_rows, count_if(p.has_final_injury_report) AS rows_with_final_injury_report, count_if(p.report_status IS NOT NULL) AS rows_with_report_status FROM read_parquet('{player_proj}') p JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id) WHERE NOT f.is_played GROUP BY p.season, p.week HAVING count(*) > 0 AND count_if(p.report_status IS NOT NULL) = 0 ORDER BY p.season, p.week"
     add("projections_unplayed_missing_injury_report", "Unplayed rows carry at least one report_status", q, "warn")
@@ -1815,6 +1731,82 @@ def projections_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) 
     return layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC, after_recovery=after_recovery)
 
 
+def _accuracy_with_and_before_inactives(
+    connection: duckdb.DuckDBPyConnection, projections_dir: Path, features_dir: Path
+) -> CheckOutcome:
+    name = "projections_before_inactives_accuracy_summary"
+    realized = "f.realized_draftkings_offense_points"
+    sql = f"""
+        WITH scored AS (
+            SELECT p.season, abs(p.projected_draftkings_offense_points - {realized}) AS abs_err,
+                   abs(p.{_BEFORE_INACTIVES_POINTS} - {realized}) AS before_abs_err,
+                   (p.projected_draftkings_offense_points >= 8.0 OR p.{_BEFORE_INACTIVES_POINTS} >= 8.0) AS is_relevant,
+                   p.projected_draftkings_offense_points IS DISTINCT FROM p.{_BEFORE_INACTIVES_POINTS} AS is_moved
+            FROM read_parquet('{sql_path(projections_dir / "player_game_projections.parquet")}') p
+            JOIN read_parquet('{sql_path(features_dir / "player_game_features.parquet")}') f USING (game_id, gsis_id)
+            WHERE f.is_played AND p.season >= {PROJECTION_MIN_SEASON} AND {realized} IS NOT NULL
+        )
+        SELECT segment, count(*) AS rows_evaluated, round(avg(abs_err), 4) AS projection_mean_absolute_error,
+               round(avg(before_abs_err), 4) AS before_inactives_mean_absolute_error
+        FROM (
+            SELECT 'ALL_SKILL' AS segment, 0 AS segment_order, * FROM scored
+            UNION ALL SELECT 'RELEVANT_SKILL', 1, * FROM scored WHERE is_relevant
+            UNION ALL SELECT 'MOVED_BY_ROSTER_FLAGS', 2, * FROM scored WHERE is_moved
+            UNION ALL SELECT 'LATEST_SEASON_ALL', 3, * FROM scored WHERE season = (SELECT max(season) FROM scored)
+        )
+        GROUP BY segment, segment_order ORDER BY segment_order"""
+    try:
+        relation = connection.sql(sql)
+        rows, columns = relation.fetchall(), list(relation.columns)
+    except duckdb.Error as error:
+        return CheckOutcome(name, "warn", "Walk-forward accuracy of both projections", 0, [], [], str(error))
+    description = "Walk-forward MAE on played rows, with the game-day roster flags and before them: " + (
+        "; ".join(f"{segment} (n={n}) {with_flags} and {before}" for segment, n, with_flags, before in rows)
+        or "no played rows"
+    )
+    return CheckOutcome(name, "warn", description, 0, columns, rows)
+
+
+def _vendor_comparison_outcomes(lake: LakeStore, projections_dir: Path) -> list[CheckOutcome]:
+    name = "projections_vendor_comparison"
+    if not (lake.silver_dfs_dir / "dfs_vendor_projection.parquet").is_file():
+        return []
+    try:
+        reports = [
+            (column, compare_lake_vs_vendor_projections(lake, projections_dir=projections_dir, before_inactives=before))
+            for column, before in (("projected_draftkings_offense_points", False), (_BEFORE_INACTIVES_POINTS, True))
+        ]
+    except (ValueError, duckdb.Error) as error:
+        return [CheckOutcome(name, "warn", f"Lake and vendor projections could not be compared: {error}", 1, [], [])]
+    columns = split_names(
+        "skill_projection_column segment matched_rows lake_mean_absolute_error vendor_mean_absolute_error "
+        "mean_absolute_error_delta mean_absolute_error_delta_standard_error"
+    )
+    rows = [
+        (
+            column,
+            row.segment,
+            row.matched_rows,
+            round(row.lake_mean_absolute_error, 4),
+            round(row.vendor_mean_absolute_error, 4),
+            round(row.mean_absolute_error_delta, 4),
+            round(row.mean_absolute_error_delta_standard_error, 4),
+        )
+        for column, report in reports
+        for row in (report.overall, *report.by_position)
+    ]
+    (_, with_flags), (_, before) = ((column, report.overall) for column, report in reports)
+    description = (
+        f"Lake MAE against the vendor's at slate lock on {with_flags.matched_rows} matched played rows: "
+        f"{with_flags.lake_mean_absolute_error:.3f} against {with_flags.vendor_mean_absolute_error:.3f} "
+        f"(difference {with_flags.mean_absolute_error_delta:+.3f}, standard error "
+        f"{with_flags.mean_absolute_error_delta_standard_error:.3f}); before inactives "
+        f"{before.lake_mean_absolute_error:.3f} (difference {before.mean_absolute_error_delta:+.3f}, standard error "
+        f"{before.mean_absolute_error_delta_standard_error:.3f})"
+    )
+    return [CheckOutcome(name, "warn", description, sum(1 for row in rows if row[5] > 0.0), columns, rows)]
+
+
 def build_projection_tables(
     lake: LakeStore,
     *,
@@ -1871,44 +1863,32 @@ def build_projection_tables(
                 if rebuilt_same and published_state is not None
                 else started_at
             )
-            masked_metrics: dict[str, float] = {}
-
             try:
-                row_counts, rebuilt_before_kickoff = _run_model_and_cut_rebuilds(
-                    lake.gold_features_dir,
-                    run_staging_dir,
-                    staged_projections_dir,
-                    projection_run_id,
-                    model_id,
-                    model_runner=model_runner,
-                    live_as_of_utc=live_as_of_utc,
-                    masked_metrics=masked_metrics,
-                    budget=resolved_budget,
+                row_counts = (
+                    run_walk_forward_projection_model(
+                        lake.gold_features_dir,
+                        staged_projections_dir,
+                        projection_run_id,
+                        model_id,
+                        live_as_of_utc=live_as_of_utc,
+                        budget=resolved_budget,
+                    )
+                    if model_runner is run_walk_forward_projection_model
+                    else model_runner(lake.gold_features_dir, staged_projections_dir, projection_run_id, model_id)
                 )
             except (KeyError, ValueError, OSError, pl.exceptions.PolarsError) as error:
                 raise ProjectionsBuildFailed([f"projection model failed: {error}"]) from error
 
-            prior_outcomes: list[CheckOutcome] = []
-            if masked_metrics:
-                masked_desc = (
-                    f"OOS 2018+ played accuracy with vs without injury statuses (n={int(masked_metrics['all_n'])}): "
-                    f"unmasked MAE={masked_metrics['all_unmasked_mae']:.4f}, masked MAE={masked_metrics['all_masked_mae']:.4f}; "
-                    f"relevant >=8 (n={int(masked_metrics['rel_n'])}): unmasked MAE={masked_metrics['rel_unmasked_mae']:.4f}, "
-                    f"masked MAE={masked_metrics['rel_masked_mae']:.4f}; eventually-Out (n={int(masked_metrics['out_n'])}, "
-                    f"{masked_metrics['out_weekly_mean_count']:.1f}/wk): mean masked projection={masked_metrics['out_masked_mean_proj']:.4f}"
-                )
-                logger.info("%s", masked_desc)
-                prior_outcomes.append(
-                    CheckOutcome("projections_injury_masked_accuracy_summary", "warn", masked_desc, 0, [], [])
-                )
-
             connection = open_utc_duckdb(resolved_budget)
             try:
+                prior_outcomes = [
+                    _accuracy_with_and_before_inactives(connection, staged_projections_dir, lake.gold_features_dir),
+                    *_vendor_comparison_outcomes(lake, staged_projections_dir),
+                ]
+                for outcome in prior_outcomes:
+                    logger.info("%s: %s", outcome.name, outcome.description)
                 projection_checks = build_projection_validation_checks(
-                    staged_projections_dir,
-                    lake.gold_features_dir,
-                    connection,
-                    rebuilt_before_kickoff=rebuilt_before_kickoff,
+                    staged_projections_dir, lake.gold_features_dir, connection
                 )
             except BaseException:
                 connection.close()

@@ -54,14 +54,26 @@ def compare_lake_vs_vendor_projections(
     slates_path: Path | None = None,
     main_slate_only: bool = True,
     use_final_pre_kickoff: bool = False,
+    before_inactives: bool = False,
+    projections_dir: Path | None = None,
 ) -> VendorComparisonReport:
-    """Compare published Gold projections against archived `silver/dfs` or optional vendor projections."""
+    """Compare Gold projections against archived `silver/dfs` or optional vendor projections.
+
+    `before_inactives` scores the skill projection made without the game-day roster flags; `projections_dir` reads
+    projection tables from somewhere other than the published `gold/projections/`.
+    """
     resolved_vendor, resolved_slates = _resolve_vendor_paths(lake, vendor_path, slates_path)
     if not resolved_vendor.is_file():
         raise FileNotFoundError(f"vendor projection file not found: {resolved_vendor}")
+    resolved_projections_dir = projections_dir or lake.gold_projections_dir
+    skill_points_column = (
+        "projected_before_inactives_draftkings_offense_points"
+        if before_inactives
+        else "projected_draftkings_offense_points"
+    )
     gold_paths = (
-        lake.gold_projections_dir / "player_game_projections.parquet",
-        lake.gold_projections_dir / "team_game_projections.parquet",
+        resolved_projections_dir / "player_game_projections.parquet",
+        resolved_projections_dir / "team_game_projections.parquet",
         lake.gold_features_dir / "player_game_features.parquet",
         lake.gold_features_dir / "team_game_features.parquet",
     )
@@ -130,7 +142,7 @@ def compare_lake_vs_vendor_projections(
             scored_skill AS MATERIALIZED (
                 SELECT {scored_cols} FROM (
                     SELECT p.season, p.week, p.classic_position AS entity_position, v.vendor_points,
-                           p.projected_draftkings_offense_points AS lake_points,
+                           p.{skill_points_column} AS lake_points,
                            f.realized_draftkings_offense_points AS realized_points
                     FROM vendor_rows v
                     JOIN read_parquet('{pp}') p USING (game_id, gsis_id)

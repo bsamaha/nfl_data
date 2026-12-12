@@ -791,6 +791,7 @@ def _cmd_gold_compare_vendor(args: argparse.Namespace) -> None:
         slates_path=args.slates_path,
         main_slate_only=not args.all_slates,
         use_final_pre_kickoff=args.final_pre_kickoff,
+        before_inactives=args.before_inactives,
     )
     print(
         json.dumps(asdict(report), indent=2) if args.json else vendor_comparison.format_vendor_comparison_report(report)
@@ -1254,6 +1255,11 @@ def _build_parser() -> argparse.ArgumentParser:
     compare_vendor.add_argument("--slates-path", type=Path, default=None, help="Optional slates parquet path.")
     compare_vendor.add_argument("--all-slates", action="store_true", help="Include non-main Classic slates.")
     compare_vendor.add_argument("--final-pre-kickoff", action="store_true", help="Use final_pre_kickoff_projection.")
+    compare_vendor.add_argument(
+        "--before-inactives",
+        action="store_true",
+        help="Score the skill projection made without game-day roster flags.",
+    )
     compare_vendor.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     markets_subs = add_group(subparsers, "markets", "markets_command", "Run end-to-end NFL market refresh workflows.")
