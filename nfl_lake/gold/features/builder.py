@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import os
 import shutil
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -38,6 +40,7 @@ from nfl_lake.platform.sql import (
     duckdb_thread_limit,
     open_utc_duckdb,
     quote_name,
+    resolve_max_threads,
     skill_position_sql,
     sql_path,
     write_cleaned_text_parquet,
@@ -369,10 +372,11 @@ _FEATURE_PARQUET_COMPRESSION: contextvars.ContextVar[str] = contextvars.ContextV
 
 
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
-    # From DuckDB's default thread count the build can run out of memory under a 2 GB memory_limit
+    # DuckDB's default thread count can exhaust a 2 GB memory_limit, whereas <= 4 threads stays bounded
     # (docs/DATA_VERIFICATION.md 3.4).
-    if duckdb_thread_limit() != 1:
-        connection.execute("SET threads = 1")
+    budget_threads = duckdb_thread_limit()
+    target_threads = 4 if budget_threads is None else min(4, budget_threads)
+    connection.execute(f"SET threads = {target_threads}")
     return write_cleaned_text_parquet(connection, query, dest_path, compression=_FEATURE_PARQUET_COMPRESSION.get())
 
 
@@ -1867,8 +1871,24 @@ def _game_columns_emptied_before(rebuilt: FeaturesRebuiltBeforeKickoff) -> dict[
     )
 
 
+def _hardlink_or_copyfile(
+    source_path: Path, dest_path: Path, *, link_file: Callable[[Path, Path], None] = os.link
+) -> None:
+    if dest_path.exists():
+        dest_path.unlink()
+    try:
+        link_file(source_path, dest_path)
+    except OSError:
+        shutil.copyfile(source_path, dest_path)
+
+
 def _write_core_as_it_stood_before(
-    connection: duckdb.DuckDBPyConnection, core_dir: Path, dest_dir: Path, rebuilt: FeaturesRebuiltBeforeKickoff
+    connection: duckdb.DuckDBPyConnection,
+    core_dir: Path,
+    dest_dir: Path,
+    rebuilt: FeaturesRebuiltBeforeKickoff,
+    *,
+    link_file: Callable[[Path, Path], None] = os.link,
 ) -> None:
     """The schedule lists a game not yet played with no score, weather or referee and a retractable roof empty, and its
     betting lines only from about a week before it, while a feature may read the lines of its own game and of earlier
@@ -1940,7 +1960,7 @@ def _write_core_as_it_stood_before(
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             file_seasons = seasons_by_file.get(source_path.name)
             if file_seasons is None or file_seasons[1] < season:
-                shutil.copyfile(source_path, dest_path)
+                _hardlink_or_copyfile(source_path, dest_path, link_file=link_file)
             elif file_seasons[0] <= season:
                 connection.execute(
                     f"""COPY (
@@ -1972,9 +1992,14 @@ def _rebuild_before_kickoffs(
     core_dir: Path,
     run_dir: Path,
     table_specs: Sequence[TableSpec],
+    *,
+    link_file: Callable[[Path, Path], None] = os.link,
 ) -> list[FeaturesRebuiltBeforeKickoff]:
-    rebuilds: list[FeaturesRebuiltBeforeKickoff] = []
-    for (season, week), first_kickoff in _weeks_to_rebuild_before_kickoff(connection, core_dir).items():
+    weeks = _weeks_to_rebuild_before_kickoff(connection, core_dir)
+    if not weeks:
+        return []
+
+    def rebuild_one(season: int, week: int, first_kickoff: datetime) -> FeaturesRebuiltBeforeKickoff:
         folder_name = f"{season}_week_{week}"
         rebuilt = FeaturesRebuiltBeforeKickoff(season, week, first_kickoff, run_dir / f"features_as_of_{folder_name}")
         rebuild_root = run_dir / f"core_as_of_{folder_name}"
@@ -1983,7 +2008,7 @@ def _rebuild_before_kickoffs(
         rebuild_connection = open_utc_duckdb()
         compression_token = _FEATURE_PARQUET_COMPRESSION.set("UNCOMPRESSED")
         try:
-            _write_core_as_it_stood_before(rebuild_connection, core_dir, core_copy_dir, rebuilt)
+            _write_core_as_it_stood_before(rebuild_connection, core_dir, core_copy_dir, rebuilt, link_file=link_file)
             for spec in table_specs:
                 spec.build(rebuild_connection, core_copy_dir, rebuilt.features_dir)
         except duckdb.Error as error:
@@ -2000,8 +2025,17 @@ def _rebuild_before_kickoffs(
             rebuilt.week_label,
             time.monotonic() - rebuild_started,
         )
-        rebuilds.append(rebuilt)
-    return rebuilds
+        return rebuilt
+
+    workers = resolve_max_threads(len(weeks), default_cap=2)
+    if workers <= 1 or len(weeks) <= 1:
+        return [rebuild_one(season, week, first_kickoff) for (season, week), first_kickoff in weeks.items()]
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(contextvars.copy_context().run, rebuild_one, season, week, first_kickoff)
+            for (season, week), first_kickoff in weeks.items()
+        ]
+        return [future.result() for future in futures]
 
 
 def _row_key_sql(spec: TableSpec) -> str:
@@ -2020,45 +2054,69 @@ def _keys_with_more_than_one_row_sql(features_dir: Path) -> str:
     return f"{keys_of_each_table}\n            ORDER BY table_name, row_key"
 
 
-def _slice_matches_rebuild(
-    connection: duckdb.DuckDBPyConnection,
-    built_sql: str,
-    rebuilt_sql: str,
-    rows_where: str,
-    key_list: str,
-    key_columns: Sequence[str],
-    compared_columns: Sequence[tuple[str, str]],
-) -> bool:
-    select_cols = ", ".join(quote_name(col) for col in (*key_columns, *(c for c, _ in compared_columns)))
-    float_cols = [c for c, t in compared_columns if t in ("FLOAT", "DOUBLE")]
-    if float_cols:
-        b_signs = ", ".join(f"signbit(b.{quote_name(c)})" for c in float_cols)
-        r_signs = ", ".join(f"signbit(r.{quote_name(c)})" for c in float_cols)
-        sign_check = (
-            f" + (SELECT count(*) FROM b JOIN r USING ({key_list}) WHERE ({b_signs}) IS DISTINCT FROM ({r_signs}))"
-        )
-    else:
-        sign_check = ""
-    precheck_sql = f"""
-        WITH b AS (SELECT {select_cols} FROM {built_sql} WHERE {rows_where}),
-             r AS (SELECT {select_cols} FROM {rebuilt_sql} WHERE {rows_where})
-        SELECT (SELECT count(*) FROM (SELECT * FROM b EXCEPT ALL SELECT * FROM r))
-             + (SELECT count(*) FROM (SELECT * FROM r EXCEPT ALL SELECT * FROM b)){sign_check}
-    """
-    try:
-        return int(connection.sql(precheck_sql).fetchall()[0][0]) == 0
-    except duckdb.Error:
-        return False
-
-
 def _differences_from_rebuilds_sql(
     connection: duckdb.DuckDBPyConnection,
     features_dir: Path,
     core_dir: Path,
     rebuilds: Sequence[FeaturesRebuiltBeforeKickoff],
 ) -> str:
+    def slices_match_rebuild(
+        built_sql: str,
+        rebuilt_sql: str,
+        rebuilt: FeaturesRebuiltBeforeKickoff,
+        key_columns: Sequence[str],
+        column_types: Mapping[str, str],
+    ) -> tuple[bool, bool]:
+        week_pred = f"season = {rebuilt.season} AND week = {rebuilt.week}"
+        before_pred = f"kickoff_utc < {rebuilt.first_kickoff_sql}"
+        select_exprs = [quote_name(col) for col in key_columns]
+        float_sign_exprs: list[str] = []
+        for col, col_type in column_types.items():
+            if col in key_columns:
+                continue
+            quoted = quote_name(col)
+            if _is_outcome_column(col):
+                expr = f"CASE WHEN {before_pred} THEN {quoted} END"
+                select_exprs.append(f"{expr} AS {quoted}")
+            elif col == "line_as_of_utc":
+                expr = f"CASE WHEN ({before_pred}) OR kickoff_utc <= {rebuilt.first_kickoff_sql} THEN {quoted} END"
+                select_exprs.append(f"{expr} AS {quoted}")
+            else:
+                expr = quoted
+                select_exprs.append(quoted)
+            if col_type in ("FLOAT", "DOUBLE"):
+                float_sign_exprs.append(f"signbit({expr})")
+        if float_sign_exprs:
+            select_exprs.append(f"row({', '.join(float_sign_exprs)}) AS __diff_float_signs")
+        select_list = (
+            f"coalesce(({week_pred}), false) AS __diff_in_week, "
+            f"coalesce(({before_pred}), false) AS __diff_in_before, " + ", ".join(select_exprs)
+        )
+        precheck_sql = f"""
+            WITH b AS MATERIALIZED (
+                SELECT {select_list} FROM {built_sql} WHERE ({week_pred}) OR ({before_pred})
+            ),
+            r AS MATERIALIZED (
+                SELECT {select_list} FROM {rebuilt_sql} WHERE ({week_pred}) OR ({before_pred})
+            ),
+            diffs AS (
+                SELECT __diff_in_week, __diff_in_before FROM (SELECT * FROM b EXCEPT ALL SELECT * FROM r)
+                UNION ALL
+                SELECT __diff_in_week, __diff_in_before FROM (SELECT * FROM r EXCEPT ALL SELECT * FROM b)
+            )
+            SELECT coalesce(bool_or(__diff_in_week), false), coalesce(bool_or(__diff_in_before), false)
+            FROM diffs
+        """
+        try:
+            week_differs, before_differs = connection.sql(precheck_sql).fetchall()[0]
+        except duckdb.Error:
+            return False, False
+        return not week_differs, not before_differs
+
     parts: list[str] = []
     for rebuilt in rebuilds:
+        week_where = f"season = {rebuilt.season} AND week = {rebuilt.week}"
+        before_where = f"kickoff_utc < {rebuilt.first_kickoff_sql}"
         for spec in FEATURE_TABLE_SPECS:
             built = f"read_parquet('{sql_path(features_dir / f'{spec.name}.parquet')}')"
             rebuilt_table = f"read_parquet('{sql_path(rebuilt.features_dir / f'{spec.name}.parquet')}')"
@@ -2069,66 +2127,115 @@ def _differences_from_rebuilds_sql(
             schemas_match = column_types == rebuilt_column_types
             key_list = ", ".join(quote_name(column) for column in spec.key_columns)
             row_key = _row_key_sql(spec)
-            for games, rows, outcomes_compared in (
-                ("of that week", f"season = {rebuilt.season} AND week = {rebuilt.week}", False),
-                ("before that week", f"kickoff_utc < {rebuilt.first_kickoff_sql}", True),
-            ):
-                compared = [
-                    (column, column_type)
-                    for column, column_type in column_types.items()
-                    if column not in spec.key_columns and not (_is_outcome_column(column) and not outcomes_compared)
-                ]
-                if schemas_match and _slice_matches_rebuild(
-                    connection, built, rebuilt_table, rows, key_list, spec.key_columns, compared
-                ):
+            week_matches, before_matches = (
+                slices_match_rebuild(built, rebuilt_table, rebuilt, spec.key_columns, column_types)
+                if schemas_match
+                else (False, False)
+            )
+            if week_matches and before_matches:
+                continue
+            check_week = not week_matches
+            check_before = not before_matches
+            combined_where = (
+                f"({week_where}) OR ({before_where})"
+                if check_week and check_before
+                else (week_where if check_week else before_where)
+            )
+            cells = []
+            for column, column_type in column_types.items():
+                if column in spec.key_columns:
                     continue
-                cells = []
-                for column, column_type in compared:
-                    built_value, rebuilt_value = f"built.{quote_name(column)}", f"rebuilt.{quote_name(column)}"
+                if _is_outcome_column(column) and not check_before:
+                    continue
+                built_value, rebuilt_value = f"built.{quote_name(column)}", f"rebuilt.{quote_name(column)}"
+                differs = (
+                    floats_differ_sql(built_value, rebuilt_value, 0.0)
+                    if column_type in ("FLOAT", "DOUBLE")
+                    else f"{built_value} IS DISTINCT FROM {rebuilt_value}"
+                )
+                if _is_outcome_column(column):
+                    differs = f"__diff_games = 'before that week' AND ({differs})"
+                elif column == "line_as_of_utc":
                     differs = (
-                        floats_differ_sql(built_value, rebuilt_value, 0.0)
-                        if column_type in ("FLOAT", "DOUBLE")
-                        else f"{built_value} IS DISTINCT FROM {rebuilt_value}"
+                        f"(__diff_games = 'before that week' OR built.kickoff_utc <= {rebuilt.first_kickoff_sql}) "
+                        f"AND ({differs})"
                     )
-                    if column == "line_as_of_utc" and not outcomes_compared:
-                        differs = f"built.kickoff_utc <= {rebuilt.first_kickoff_sql} AND ({differs})"
-                    cells.append(
-                        f"CASE WHEN {differs} THEN {{'column_name': '{column}', "
-                        f"'built_value': CAST({built_value} AS VARCHAR), "
-                        f"'rebuilt_value': CAST({rebuilt_value} AS VARCHAR)}} END"
-                    )
-                rows_compared = (
-                    f"(SELECT count(*) FROM (SELECT {key_list} FROM {built} WHERE {rows}) "
-                    f"JOIN (SELECT {key_list} FROM {rebuilt_table} WHERE {rows}) USING ({key_list}))"
+                cells.append(
+                    f"CASE WHEN {differs} THEN {{'column_name': '{column}', "
+                    f"'built_value': CAST({built_value} AS VARCHAR), "
+                    f"'rebuilt_value': CAST({rebuilt_value} AS VARCHAR)}} END"
                 )
-                which = (
-                    f"'{rebuilt.week_label}' AS rebuilt_before, '{spec.name}' AS table_name, '{games}' AS games, "
-                    f"{rows_compared} AS rows_compared"
-                )
-                parts.append(
-                    f"""
-                    SELECT {which}, cell.column_name, count(*) AS differing_rows, min(row_key) AS first_row,
-                           arg_min(cell.built_value, row_key) AS built_value,
-                           arg_min(cell.rebuilt_value, row_key) AS rebuilt_value
-                    FROM (
-                        SELECT {row_key} AS row_key,
-                               unnest(list_filter([{", ".join(cells)}], lambda cell: cell IS NOT NULL)) AS cell
-                        FROM (SELECT * FROM {built} WHERE {rows}) built
-                        JOIN (SELECT * FROM {rebuilt_table} WHERE {rows}) rebuilt USING ({key_list})
+
+            def tagged_slice_sql(
+                rows_cte: str, *, include_week: bool = check_week, include_before: bool = check_before
+            ) -> str:
+                if include_week and include_before:
+                    return (
+                        f"SELECT * EXCLUDE (__diff_in_week, __diff_in_before), 'of that week' AS __diff_games, "
+                        f"true AS __diff_present FROM {rows_cte} WHERE __diff_in_week "
+                        f"UNION ALL "
+                        f"SELECT * EXCLUDE (__diff_in_week, __diff_in_before), 'before that week' AS __diff_games, "
+                        f"true AS __diff_present FROM {rows_cte} WHERE __diff_in_before"
                     )
-                    GROUP BY cell.column_name"""
+                label = "of that week" if include_week else "before that week"
+                return (
+                    f"SELECT * EXCLUDE (__diff_in_week, __diff_in_before), '{label}' AS __diff_games, "
+                    f"true AS __diff_present FROM {rows_cte}"
                 )
-                for column_name, only_in, other in (
-                    ("(rows only in this build)", built, rebuilt_table),
-                    ("(rows only in the rebuild)", rebuilt_table, built),
-                ):
-                    parts.append(
-                        f"""
-                        SELECT {which}, '{column_name}', count(*), min({row_key}), NULL, NULL
-                        FROM (SELECT * FROM {only_in} WHERE {rows})
-                        ANTI JOIN (SELECT {key_list} FROM {other} WHERE {rows}) USING ({key_list})
-                        HAVING count(*) > 0"""
-                    )
+
+            parts.append(
+                f"""(
+                WITH built_rows AS MATERIALIZED (
+                    SELECT *,
+                           coalesce(({week_where}), false) AS __diff_in_week,
+                           coalesce(({before_where}), false) AS __diff_in_before
+                    FROM {built}
+                    WHERE {combined_where}
+                ),
+                rebuilt_rows AS MATERIALIZED (
+                    SELECT *,
+                           coalesce(({week_where}), false) AS __diff_in_week,
+                           coalesce(({before_where}), false) AS __diff_in_before
+                    FROM {rebuilt_table}
+                    WHERE {combined_where}
+                ),
+                built_tagged AS ({tagged_slice_sql("built_rows")}),
+                rebuilt_tagged AS ({tagged_slice_sql("rebuilt_rows")}),
+                compared_rows AS (
+                    SELECT __diff_games,
+                           {row_key} AS row_key,
+                           count(*) FILTER (WHERE built.__diff_present AND rebuilt.__diff_present)
+                               OVER (PARTITION BY __diff_games) AS rows_compared,
+                           CASE
+                               WHEN built.__diff_present AND rebuilt.__diff_present THEN
+                                   list_filter([{", ".join(cells)}], lambda cell: cell IS NOT NULL)
+                               WHEN built.__diff_present THEN
+                                   [{{'column_name': '(rows only in this build)',
+                                      'built_value': CAST(NULL AS VARCHAR),
+                                      'rebuilt_value': CAST(NULL AS VARCHAR)}}]
+                               ELSE
+                                   [{{'column_name': '(rows only in the rebuild)',
+                                      'built_value': CAST(NULL AS VARCHAR),
+                                      'rebuilt_value': CAST(NULL AS VARCHAR)}}]
+                           END AS diff_cells
+                    FROM built_tagged built
+                    FULL OUTER JOIN rebuilt_tagged rebuilt USING (__diff_games, {key_list})
+                )
+                SELECT '{rebuilt.week_label}' AS rebuilt_before,
+                       '{spec.name}' AS table_name,
+                       __diff_games AS games,
+                       any_value(rows_compared) AS rows_compared,
+                       cell.column_name,
+                       count(*) AS differing_rows,
+                       min(row_key) AS first_row,
+                       arg_min(cell.built_value, row_key) AS built_value,
+                       arg_min(cell.rebuilt_value, row_key) AS rebuilt_value
+                FROM (
+                    SELECT __diff_games, row_key, rows_compared, unnest(diff_cells) AS cell
+                    FROM compared_rows
+                )
+                GROUP BY __diff_games, cell.column_name)"""
+            )
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
     emptied_by_the_rebuilds = {column for rebuilt in rebuilds for column in _game_columns_emptied_before(rebuilt)}
     non_emptied_game_cols = [
@@ -2891,7 +2998,11 @@ def list_changed_features_extra_inputs(lake: LakeStore, features_state: Features
 
 
 def build_feature_tables(
-    lake: LakeStore, *, dry_run: bool = False, table_specs: Sequence[TableSpec] = FEATURE_TABLE_SPECS
+    lake: LakeStore,
+    *,
+    dry_run: bool = False,
+    table_specs: Sequence[TableSpec] = FEATURE_TABLE_SPECS,
+    link_file: Callable[[Path, Path], None] = os.link,
 ) -> BuildSummary:
     """Build every Classic feature table into staging, run checks, and publish only if all errors pass.
 
@@ -2934,7 +3045,7 @@ def build_feature_tables(
                     connection, table_specs, lake.silver_nfl_dir, staged_features_dir, FeaturesBuildFailed
                 )
                 rebuilt_before_kickoff = _rebuild_before_kickoffs(
-                    connection, lake.silver_nfl_dir, run_staging_dir, table_specs
+                    connection, lake.silver_nfl_dir, run_staging_dir, table_specs, link_file=link_file
                 )
                 feature_checks = build_feature_validation_checks(
                     staged_features_dir, lake.silver_nfl_dir, connection, rebuilt_before_kickoff

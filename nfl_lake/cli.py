@@ -36,6 +36,7 @@ from .platform.sql import open_utc_duckdb, sql_path
 from .silver import dfs as silver_dfs
 from .silver import markets as silver_markets
 from .silver.dfs import state as silver_dfs_state
+from .silver.markets import checks as silver_market_checks
 from .silver.nfl import checks as nfl_checks
 from .silver.nfl import core as silver_nfl
 
@@ -490,108 +491,109 @@ def _cmd_status(args: argparse.Namespace) -> None:
         )
 
     dk_msg = "nfl_lake code or DraftKings rules"
-    core_dmg = _print_layer_status(
-        lake,
-        "silver/nfl",
-        "silver/nfl table",
-        silver_nfl.CORE_TABLE_NAMES,
-        lake.load_core_state,
-        silver_nfl.find_silver_nfl_damage,
-        silver_nfl.silver_nfl_was_built_by_this_code,
-        lake.load_quality_report,
-        "bronze/nflverse/clean",
-        upstream_file_label="clean",
-        list_changed_inputs=silver_nfl.list_changed_clean_inputs,
-        code_mismatch_subject="silver/nfl code or DraftKings rules",
-    )
-    feat_dmg = _print_layer_status(
-        lake,
-        "gold/features",
-        "feature table",
-        gold_features.FEATURE_TABLE_NAMES,
-        lake.load_features_state,
-        gold_features.find_features_damage,
-        gold_features.features_was_built_by_this_code,
-        lake.load_features_quality_report,
-        "silver/nfl",
-        upstream_file_label="silver/nfl",
-        upstream_damage=core_dmg,
-        list_changed_inputs=_changed_features,
-        code_mismatch_subject=dk_msg,
-    )
-    _print_layer_status(
-        lake,
-        "gold/projections",
-        "projection table",
-        gold_projections.PROJECTION_TABLE_NAMES,
-        lake.load_projections_state,
-        gold_projections.find_projections_damage,
-        gold_projections.projections_was_built_by_this_code,
-        lake.load_projections_quality_report,
-        "gold/features",
-        upstream_file_label="feature",
-        upstream_damage=feat_dmg,
-        list_changed_inputs=_changed(
-            store.list_changed_features_inputs, gold_projections.list_changed_projections_extra_inputs
-        ),
-        code_mismatch_subject=dk_msg,
-    )
-    _warn_unplayed_projections_without_injuries(lake)
-    for layer, lbl, mod, names, load_st, load_qr, up, pfx, up_lbl, list_ch, needs_rb in (
-        (
-            "silver/markets",
-            "silver/markets table",
-            silver_markets,
-            "SILVER_MARKET_TABLE_NAMES",
-            lake.load_markets_silver_state,
-            lake.load_markets_quality_report,
-            "bronze/markets",
-            "silver_markets",
-            "input",
-            silver_markets.list_changed_silver_markets_inputs,
-            None,
-        ),
-        (
-            "silver/dfs",
-            "silver/dfs table",
-            silver_dfs,
-            "SILVER_DFS_TABLE_NAMES",
-            partial(silver_dfs.load_dfs_silver_state, lake),
-            partial(silver_dfs.load_dfs_quality_report, lake),
-            "bronze/stat_api",
-            "silver_dfs",
-            "input",
-            _changed_silver_dfs,
-            None,
-        ),
-        (
-            "gold/market_signals",
-            "market signals table",
-            market_signals,
-            "GOLD_MARKET_SIGNAL_TABLE_NAMES",
-            lake.load_market_signals_state,
-            lake.load_market_signals_quality_report,
-            "silver/markets",
-            "market_signals",
-            "input",
-            market_signals.list_changed_market_signals_inputs,
-            None,
-        ),
-    ):
+    with store.use_sha256_cache(lake.root_dir, read_only=lake.read_only):
+        core_dmg = _print_layer_status(
+            lake,
+            "silver/nfl",
+            "silver/nfl table",
+            silver_nfl.CORE_TABLE_NAMES,
+            lake.load_core_state,
+            silver_nfl.find_silver_nfl_damage,
+            silver_nfl.silver_nfl_was_built_by_this_code,
+            lake.load_quality_report,
+            "bronze/nflverse/clean",
+            upstream_file_label="clean",
+            list_changed_inputs=silver_nfl.list_changed_clean_inputs,
+            code_mismatch_subject="silver/nfl code or DraftKings rules",
+        )
+        feat_dmg = _print_layer_status(
+            lake,
+            "gold/features",
+            "feature table",
+            gold_features.FEATURE_TABLE_NAMES,
+            lake.load_features_state,
+            gold_features.find_features_damage,
+            gold_features.features_was_built_by_this_code,
+            lake.load_features_quality_report,
+            "silver/nfl",
+            upstream_file_label="silver/nfl",
+            upstream_damage=core_dmg,
+            list_changed_inputs=_changed_features,
+            code_mismatch_subject=dk_msg,
+        )
         _print_layer_status(
             lake,
-            layer,
-            lbl,
-            getattr(mod, names),
-            load_st,
-            getattr(mod, f"find_{pfx}_damage"),
-            getattr(mod, f"{pfx}_was_built_by_this_code"),
-            load_qr,
-            up,
-            upstream_file_label=up_lbl,
-            list_changed_inputs=list_ch,
-            needs_rebuild=needs_rb,
+            "gold/projections",
+            "projection table",
+            gold_projections.PROJECTION_TABLE_NAMES,
+            lake.load_projections_state,
+            gold_projections.find_projections_damage,
+            gold_projections.projections_was_built_by_this_code,
+            lake.load_projections_quality_report,
+            "gold/features",
+            upstream_file_label="feature",
+            upstream_damage=feat_dmg,
+            list_changed_inputs=_changed(
+                store.list_changed_features_inputs, gold_projections.list_changed_projections_extra_inputs
+            ),
+            code_mismatch_subject=dk_msg,
         )
+        _warn_unplayed_projections_without_injuries(lake)
+        for layer, lbl, mod, names, load_st, load_qr, up, pfx, up_lbl, list_ch, needs_rb in (
+            (
+                "silver/markets",
+                "silver/markets table",
+                silver_markets,
+                "SILVER_MARKET_TABLE_NAMES",
+                lake.load_markets_silver_state,
+                lake.load_markets_quality_report,
+                "bronze/markets",
+                "silver_markets",
+                "input",
+                silver_markets.list_changed_silver_markets_inputs,
+                None,
+            ),
+            (
+                "silver/dfs",
+                "silver/dfs table",
+                silver_dfs,
+                "SILVER_DFS_TABLE_NAMES",
+                partial(silver_dfs.load_dfs_silver_state, lake),
+                partial(silver_dfs.load_dfs_quality_report, lake),
+                "bronze/stat_api",
+                "silver_dfs",
+                "input",
+                _changed_silver_dfs,
+                None,
+            ),
+            (
+                "gold/market_signals",
+                "market signals table",
+                market_signals,
+                "GOLD_MARKET_SIGNAL_TABLE_NAMES",
+                lake.load_market_signals_state,
+                lake.load_market_signals_quality_report,
+                "silver/markets",
+                "market_signals",
+                "input",
+                market_signals.list_changed_market_signals_inputs,
+                None,
+            ),
+        ):
+            _print_layer_status(
+                lake,
+                layer,
+                lbl,
+                getattr(mod, names),
+                load_st,
+                getattr(mod, f"find_{pfx}_damage"),
+                getattr(mod, f"{pfx}_was_built_by_this_code"),
+                load_qr,
+                up,
+                upstream_file_label=up_lbl,
+                list_changed_inputs=list_ch,
+                needs_rebuild=needs_rb,
+            )
 
     streams_status = stream_runner.get_market_streams_status(lake, streams_catalog_path=args.streams_catalog)
     _print_market_streams_status(streams_status)
@@ -883,7 +885,7 @@ def _cmd_markets_refresh(args: argparse.Namespace) -> None:
     _print_build_summary(
         silver_markets.build_silver_markets_tables(lake, dry_run=args.dry_run), "silver/markets", "silver/markets table"
     )
-    if args.dry_run and not (lake.silver_markets_dir / "market_quote.parquet").is_file():
+    if args.dry_run and not silver_market_checks.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote"):
         print("dry run: gold/market_signals would build after silver/markets publishes")
         return
     _print_build_summary(
@@ -932,80 +934,81 @@ def _cmd_sync(args: argparse.Namespace) -> None:
         ),
     )
     core_deferred: silver_nfl.CoreBuildDeferred | None = None
-    if args.dry_run:
+    with store.use_sha256_cache(lake.root_dir, read_only=args.dry_run or lake.read_only):
+        if args.dry_run:
+            if update_summary is not None:
+                _print_dry_run_update(update_summary)
+                update_errors.extend(update_summary.plan_errors)
+            update_would_publish = update_summary is not None and bool(update_summary.published_file_ids)
+            rebuild_reason = silver_nfl.silver_nfl_needs_rebuild(lake, after_recovery=True)
+            if update_would_publish:
+                print(
+                    "silver/nfl: would rebuild (clean files would change), or wait if a recent game has not reached every feed"
+                )
+            elif rebuild_reason is not None:
+                try:
+                    silver_nfl.check_clean_readiness(lake)
+                except silver_nfl.CoreBuildDeferred as deferred:
+                    core_deferred = deferred
+                    print(f"silver/nfl: would wait for recent games to reach every feed ({rebuild_reason})")
+                    _report_deferral_or_exit_on_core_damage(lake, deferred, update_errors, after_recovery=True)
+                except silver_nfl.CoreBuildFailed as core_error:
+                    _fail_layer("silver/nfl", core_error.errors)
+                else:
+                    print(f"silver/nfl: would rebuild ({rebuild_reason})")
+            elif silver_nfl.find_silver_nfl_damage(lake) is not None:
+                print("silver/nfl: up to date once silver build nfl puts back silver/nfl/ from _silver_nfl_backup/")
+            else:
+                print("silver/nfl: up to date")
+
+            upstream_would_rebuild = update_would_publish or (rebuild_reason is not None and core_deferred is None)
+            for layer, lbl, mod, load_st, upstream_cond in gold_sync_layers:
+                pfx = f"{lbl}s"
+                damage, layer_would_rebuild = getattr(mod, f"find_{pfx}_damage")(lake), False
+                if damage is not None or load_st() is not None:
+                    if (reason := getattr(mod, f"{pfx}_needs_rebuild")(lake, after_recovery=True)) is not None:
+                        print(f"{layer}: would rebuild ({reason})")
+                        layer_would_rebuild = True
+                    elif upstream_would_rebuild:
+                        print(f"{layer}: would rebuild if {upstream_cond}")
+                        layer_would_rebuild = True
+                    elif damage is not None:
+                        print(
+                            f"{layer}: up to date once {layer.replace('/', ' build ')} puts back {layer}/ from _{layer.replace('/', '_')}_backup/"
+                        )
+                    else:
+                        print(f"{layer}: up to date")
+                upstream_would_rebuild = layer_would_rebuild
+            _exit_after_sync(update_errors, core_deferred)
+            return
+
         if update_summary is not None:
-            _print_dry_run_update(update_summary)
-            update_errors.extend(update_summary.plan_errors)
-        update_would_publish = update_summary is not None and bool(update_summary.published_file_ids)
-        rebuild_reason = silver_nfl.silver_nfl_needs_rebuild(lake, after_recovery=True)
-        if update_would_publish:
-            print(
-                "silver/nfl: would rebuild (clean files would change), or wait if a recent game has not reached every feed"
-            )
-        elif rebuild_reason is not None:
+            _print_update_summary(update_summary, lake, failed=bool(update_errors))
+        rebuild_reason = silver_nfl.silver_nfl_needs_rebuild(lake)
+        if rebuild_reason is not None or (update_summary is not None and update_summary.published_file_ids):
+            print(f"silver/nfl: rebuilding ({rebuild_reason or 'clean files changed'})")
             try:
-                silver_nfl.check_clean_readiness(lake)
+                _print_build_summary(silver_nfl.build_silver_nfl_tables(lake), "silver/nfl", "silver/nfl table")
             except silver_nfl.CoreBuildDeferred as deferred:
+                _report_deferral_or_exit_on_core_damage(lake, deferred, update_errors)
                 core_deferred = deferred
-                print(f"silver/nfl: would wait for recent games to reach every feed ({rebuild_reason})")
-                _report_deferral_or_exit_on_core_damage(lake, deferred, update_errors, after_recovery=True)
             except silver_nfl.CoreBuildFailed as core_error:
                 _fail_layer("silver/nfl", core_error.errors)
-            else:
-                print(f"silver/nfl: would rebuild ({rebuild_reason})")
-        elif silver_nfl.find_silver_nfl_damage(lake) is not None:
-            print("silver/nfl: up to date once silver build nfl puts back silver/nfl/ from _silver_nfl_backup/")
         else:
             print("silver/nfl: up to date")
 
-        upstream_would_rebuild = update_would_publish or (rebuild_reason is not None and core_deferred is None)
-        for layer, lbl, mod, load_st, upstream_cond in gold_sync_layers:
+        for layer, lbl, mod, load_st, _ in gold_sync_layers:
             pfx = f"{lbl}s"
-            damage, layer_would_rebuild = getattr(mod, f"find_{pfx}_damage")(lake), False
-            if damage is not None or load_st() is not None:
-                if (reason := getattr(mod, f"{pfx}_needs_rebuild")(lake, after_recovery=True)) is not None:
-                    print(f"{layer}: would rebuild ({reason})")
-                    layer_would_rebuild = True
-                elif upstream_would_rebuild:
-                    print(f"{layer}: would rebuild if {upstream_cond}")
-                    layer_would_rebuild = True
-                elif damage is not None:
-                    print(
-                        f"{layer}: up to date once {layer.replace('/', ' build ')} puts back {layer}/ from _{layer.replace('/', '_')}_backup/"
-                    )
+            if getattr(mod, f"find_{pfx}_damage")(lake) is not None or load_st() is not None:
+                if (reason := getattr(mod, f"{pfx}_needs_rebuild")(lake)) is not None:
+                    print(f"{layer}: rebuilding ({reason})")
+                    try:
+                        _print_build_summary(getattr(mod, f"build_{lbl}_tables")(lake), layer, f"{lbl} table")
+                    except silver_nfl.BuildFailed as layer_error:
+                        _fail_layer(layer, layer_error.errors)
                 else:
                     print(f"{layer}: up to date")
-            upstream_would_rebuild = layer_would_rebuild
         _exit_after_sync(update_errors, core_deferred)
-        return
-
-    if update_summary is not None:
-        _print_update_summary(update_summary, lake, failed=bool(update_errors))
-    rebuild_reason = silver_nfl.silver_nfl_needs_rebuild(lake)
-    if rebuild_reason is not None or (update_summary is not None and update_summary.published_file_ids):
-        print(f"silver/nfl: rebuilding ({rebuild_reason or 'clean files changed'})")
-        try:
-            _print_build_summary(silver_nfl.build_silver_nfl_tables(lake), "silver/nfl", "silver/nfl table")
-        except silver_nfl.CoreBuildDeferred as deferred:
-            _report_deferral_or_exit_on_core_damage(lake, deferred, update_errors)
-            core_deferred = deferred
-        except silver_nfl.CoreBuildFailed as core_error:
-            _fail_layer("silver/nfl", core_error.errors)
-    else:
-        print("silver/nfl: up to date")
-
-    for layer, lbl, mod, load_st, _ in gold_sync_layers:
-        pfx = f"{lbl}s"
-        if getattr(mod, f"find_{pfx}_damage")(lake) is not None or load_st() is not None:
-            if (reason := getattr(mod, f"{pfx}_needs_rebuild")(lake)) is not None:
-                print(f"{layer}: rebuilding ({reason})")
-                try:
-                    _print_build_summary(getattr(mod, f"build_{lbl}_tables")(lake), layer, f"{lbl} table")
-                except silver_nfl.BuildFailed as layer_error:
-                    _fail_layer(layer, layer_error.errors)
-            else:
-                print(f"{layer}: up to date")
-    _exit_after_sync(update_errors, core_deferred)
 
 
 def _verify_derived_layers(
@@ -1071,35 +1074,39 @@ def _cmd_verify(args: argparse.Namespace) -> None:
         if snap.errors:
             _exit_with_errors(snap.errors)
         target = lake.snapshot_store(args.snapshot)
-        if target.clean_dir.exists():
-            has_clean = (target.manifest_dir / "ingest_manifest.json").exists() or args.datasets is not None
-            checked, errors = _run(target, check_clean=has_clean, deep_clean=False, snapshot=True, cross_checks=True)
-        elif args.datasets is not None:
-            _exit_with_errors(
-                [
-                    f"snapshot {args.snapshot!r} is a lean snapshot and omits bronze/nflverse/clean; "
-                    + f"run verify --snapshot {args.snapshot} without --datasets"
-                ]
-            )
-        elif (
-            (core_state := target.load_core_state()) is not None
-            and snap.record is not None
-            and core_state.clean_inputs != snap.record.bronze_clean_checksums
-        ):
-            _exit_with_errors(
-                [
-                    f"snapshot {args.snapshot!r}: manifest/core_state.json clean_inputs do not match "
-                    + "snapshot.json bronze_clean_checksums"
-                ]
-            )
-        else:
-            checked, errors = _run(target, check_clean=False, deep_clean=False, snapshot=True, cross_checks=False)
+        with store.use_sha256_cache(target.root_dir, bypass_cache=True, read_only=True):
+            if target.clean_dir.exists():
+                has_clean = (target.manifest_dir / "ingest_manifest.json").exists() or args.datasets is not None
+                checked, errors = _run(
+                    target, check_clean=has_clean, deep_clean=False, snapshot=True, cross_checks=True
+                )
+            elif args.datasets is not None:
+                _exit_with_errors(
+                    [
+                        f"snapshot {args.snapshot!r} is a lean snapshot and omits bronze/nflverse/clean; "
+                        + f"run verify --snapshot {args.snapshot} without --datasets"
+                    ]
+                )
+            elif (
+                (core_state := target.load_core_state()) is not None
+                and snap.record is not None
+                and core_state.clean_inputs != snap.record.bronze_clean_checksums
+            ):
+                _exit_with_errors(
+                    [
+                        f"snapshot {args.snapshot!r}: manifest/core_state.json clean_inputs do not match "
+                        + "snapshot.json bronze_clean_checksums"
+                    ]
+                )
+            else:
+                checked, errors = _run(target, check_clean=False, deep_clean=False, snapshot=True, cross_checks=False)
         if errors:
             _exit_with_errors(errors)
         print(f"verified snapshot {args.snapshot} ({max(checked, snap.checked_file_count)} file(s)): ok")
         return
 
-    checked, errors = _run(lake, check_clean=True, deep_clean=args.deep, snapshot=False, cross_checks=True)
+    with store.use_sha256_cache(lake.root_dir, bypass_cache=args.deep, read_only=lake.read_only):
+        checked, errors = _run(lake, check_clean=True, deep_clean=args.deep, snapshot=False, cross_checks=True)
     if errors:
         _exit_with_errors(errors)
     print(f"verified {checked} file(s): ok")

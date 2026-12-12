@@ -162,49 +162,99 @@ def compare_table(
         hashed_list = ", ".join(f'"{col}"' for col in hashed_columns)
         hash_expr = f"hash({hashed_list})" if hashed_columns else "0"
         float_list = "".join(f', "{col}"' for col in float_columns)
-        row_hashes = f"""
-            WITH published AS (
-                SELECT {key_list}, {hash_expr} AS row_hash{float_list}, true AS present FROM {published_rows}
-            ),
-            staged AS (
-                SELECT {key_list}, {hash_expr} AS row_hash{float_list}, true AS present FROM {staged_rows}
-            )
-        """
         diff_terms = [
-            *(["published.row_hash != staged.row_hash"] if hashed_columns else []),
+            *(["published.__compare_row_hash != staged.__compare_row_hash"] if hashed_columns else []),
             *(floats_differ_sql(f'published."{col}"', f'staged."{col}"', float_tolerance) for col in float_columns),
         ]
         row_differs = " OR ".join(diff_terms) if diff_terms else "false"
-        rows_before, rows_after, added_rows, removed_rows, changed_rows = connection.sql(
-            f"""{row_hashes}
-            SELECT count(published.present), count(staged.present),
-                   count(*) FILTER (WHERE published.present IS NULL),
-                   count(*) FILTER (WHERE staged.present IS NULL),
-                   count(*) FILTER (WHERE published.present AND staged.present AND ({row_differs}))
-            FROM published FULL OUTER JOIN staged USING ({key_list})"""
-        ).fetchall()[0]
-        change.rows_before += rows_before
-        change.rows_after += rows_after
-        change.added_rows += added_rows
-        change.removed_rows += removed_rows
-        change.changed_rows += changed_rows
-        if changed_rows and value_columns:
-            column_differs = [
-                floats_differ_sql(f'old."{col}"', f'new."{col}"', float_tolerance)
-                if col in float_columns
-                else f'old."{col}" IS DISTINCT FROM new."{col}"'
-                for col in value_columns
-            ]
-            differing = ", ".join(f"count(*) FILTER (WHERE {cond})" for cond in column_differs)
-            differing_counts = connection.sql(
-                f"""{row_hashes},
-                changed AS (SELECT {key_list} FROM published JOIN staged USING ({key_list}) WHERE {row_differs})
-                SELECT {differing}
-                FROM changed JOIN {published_rows} old USING ({key_list}) JOIN {staged_rows} new USING ({key_list})"""
+        temp_table = "_nfl_lake_compare_changed"
+        null_key_select = ", ".join(
+            f'NULL::{staged_types.get(col, "VARCHAR")} AS "__compare_key_{idx}"' for idx, col in enumerate(key_columns)
+        )
+        key_alias_select = ", ".join(f'"{col}" AS "__compare_key_{idx}"' for idx, col in enumerate(key_columns))
+        changed_key_select = ", ".join(f'"__compare_key_{idx}" AS "{col}"' for idx, col in enumerate(key_columns))
+        temp_created = False
+        try:
+            connection.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE {temp_table} AS
+                WITH published AS (
+                    SELECT {key_list}, {hash_expr} AS __compare_row_hash{float_list},
+                           true AS __compare_present
+                    FROM {published_rows}
+                ),
+                staged AS (
+                    SELECT {key_list}, {hash_expr} AS __compare_row_hash{float_list},
+                           true AS __compare_present
+                    FROM {staged_rows}
+                ),
+                joined AS MATERIALIZED (
+                    SELECT {key_list},
+                           published.__compare_present AS __compare_published_present,
+                           staged.__compare_present AS __compare_staged_present,
+                           coalesce(
+                               published.__compare_present AND staged.__compare_present AND ({row_differs}),
+                               false
+                           ) AS __compare_row_changed
+                    FROM published FULL OUTER JOIN staged USING ({key_list})
+                )
+                SELECT
+                    true AS __compare_is_summary,
+                    count(__compare_published_present) AS __compare_rows_before,
+                    count(__compare_staged_present) AS __compare_rows_after,
+                    count(*) FILTER (WHERE __compare_published_present IS NULL) AS __compare_added_rows,
+                    count(*) FILTER (WHERE __compare_staged_present IS NULL) AS __compare_removed_rows,
+                    count(*) FILTER (WHERE __compare_row_changed) AS __compare_changed_rows,
+                    {null_key_select}
+                FROM joined
+                UNION ALL
+                SELECT
+                    false AS __compare_is_summary,
+                    NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT,
+                    {key_alias_select}
+                FROM joined
+                WHERE __compare_row_changed
+                """
+            )
+            temp_created = True
+            rows_before, rows_after, added_rows, removed_rows, changed_rows = connection.sql(
+                f"""
+                SELECT __compare_rows_before, __compare_rows_after,
+                       __compare_added_rows, __compare_removed_rows, __compare_changed_rows
+                FROM {temp_table}
+                WHERE __compare_is_summary
+                """
             ).fetchall()[0]
-            for column_name, differing_rows in zip(value_columns, differing_counts, strict=True):
-                if differing_rows:
-                    changed_columns[column_name] = changed_columns.get(column_name, 0) + differing_rows
+            change.rows_before += rows_before
+            change.rows_after += rows_after
+            change.added_rows += added_rows
+            change.removed_rows += removed_rows
+            change.changed_rows += changed_rows
+            if changed_rows and value_columns:
+                column_differs = [
+                    floats_differ_sql(f'old."{col}"', f'new."{col}"', float_tolerance)
+                    if col in float_columns
+                    else f'old."{col}" IS DISTINCT FROM new."{col}"'
+                    for col in value_columns
+                ]
+                differing = ", ".join(f"count(*) FILTER (WHERE {cond})" for cond in column_differs)
+                differing_counts = connection.sql(
+                    f"""
+                    WITH changed AS (
+                        SELECT {changed_key_select}
+                        FROM {temp_table}
+                        WHERE NOT __compare_is_summary
+                    )
+                    SELECT {differing}
+                    FROM changed JOIN {published_rows} old USING ({key_list}) JOIN {staged_rows} new USING ({key_list})
+                    """
+                ).fetchall()[0]
+                for column_name, differing_rows in zip(value_columns, differing_counts, strict=True):
+                    if differing_rows:
+                        changed_columns[column_name] = changed_columns.get(column_name, 0) + differing_rows
+        finally:
+            if temp_created:
+                connection.execute(f"DROP TABLE IF EXISTS {temp_table}")
     change.changed_columns = dict(sorted(changed_columns.items(), key=lambda item: (-item[1], item[0])))
     return change
 

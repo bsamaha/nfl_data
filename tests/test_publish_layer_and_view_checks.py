@@ -7,6 +7,7 @@ import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
+import duckdb
 import polars as pl
 import pytest
 from conftest import GAME_1, populate_valid_clean_lake, relative_checksums_under, spool_observation
@@ -799,6 +800,223 @@ def test_compare_table_ignore_columns_and_projections_extra_inputs_snapshot(tmp_
         )
     )
     assert legacy_proj.extra_inputs == {}
+
+
+class _RecordingDuckDBConnection:
+    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+        self.conn = conn
+        self.queries: list[str] = []
+
+    def sql(self, query: str):
+        self.queries.append(query)
+        return self.conn.sql(query)
+
+    def execute(self, query: str):
+        self.queries.append(query)
+        return self.conn.execute(query)
+
+
+def _has_sql_keywords(query: str, *keywords: str) -> bool:
+    tokens = query.upper().split()
+    return all(keyword in tokens for keyword in keywords)
+
+
+def test_compare_table_single_pass_temp_table_and_cleanup(tmp_path: Path) -> None:
+    old_dir = tmp_path / "old"
+    new_dir = tmp_path / "new"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    old_pq = old_dir / "tbl.parquet"
+    new_pq = new_dir / "tbl.parquet"
+
+    pl.DataFrame(
+        {
+            "game_id": ["g1", "g1", "g2", "g3"],
+            "player_id": ["p1", "p2", "p3", "p4"],
+            "projection_run_id": ["r1", "r1", "r1", "r1"],
+            "row_hash": [1.0, 2.0, 3.0, 4.0],
+            "present": [10, 20, 30, 40],
+        }
+    ).write_parquet(old_pq)
+    pl.DataFrame(
+        {
+            "game_id": ["g1", "g1", "g2", "g4"],
+            "player_id": ["p1", "p2", "p3", "p5"],
+            "projection_run_id": ["r2", "r2", "r2", "r2"],
+            "row_hash": [1.0, 2.5, 3.0, 5.0],
+            "present": [10, 20, 35, 50],
+        }
+    ).write_parquet(new_pq)
+
+    conn = open_utc_duckdb()
+    try:
+        recorder = _RecordingDuckDBConnection(conn)
+        result = compare_table(
+            recorder,
+            "tbl",
+            ("game_id", "player_id"),
+            [old_pq],
+            [new_pq],
+            ignore_columns=("projection_run_id",),
+        )
+        assert result.rows_before == 4
+        assert result.rows_after == 4
+        assert result.added_rows == 1
+        assert result.removed_rows == 1
+        assert result.changed_rows == 2
+        assert result.changed_columns == {"present": 1, "row_hash": 1}
+        assert result.added_columns == []
+        assert result.removed_columns == []
+
+        create_temp_queries = [q for q in recorder.queries if _has_sql_keywords(q, "CREATE", "TEMP", "TABLE")]
+        drop_temp_queries = [q for q in recorder.queries if _has_sql_keywords(q, "DROP", "TABLE", "EXISTS")]
+        full_join_queries = [q for q in recorder.queries if _has_sql_keywords(q, "FULL", "OUTER", "JOIN")]
+        col_diff_queries = [
+            q for q in recorder.queries if _has_sql_keywords(q, "CHANGED", "OLD") and "FULL" not in q.upper().split()
+        ]
+        assert len(create_temp_queries) == 1
+        assert len(drop_temp_queries) == 1
+        assert len(full_join_queries) == 1
+        assert len(col_diff_queries) == 1
+        assert conn.execute("SELECT table_name FROM duckdb_tables() WHERE temporary = true").fetchall() == []
+
+        repeated = compare_table(
+            conn,
+            "tbl",
+            ("game_id", "player_id"),
+            [old_pq],
+            [new_pq],
+            ignore_columns=("projection_run_id",),
+        )
+        assert repeated == result
+        assert conn.execute("SELECT table_name FROM duckdb_tables() WHERE temporary = true").fetchall() == []
+
+        fresh_conn = open_utc_duckdb()
+        try:
+            fresh_result = compare_table(
+                fresh_conn,
+                "tbl",
+                ("game_id", "player_id"),
+                [old_pq],
+                [new_pq],
+                ignore_columns=("projection_run_id",),
+            )
+            assert fresh_result == result
+            assert fresh_conn.execute("SELECT table_name FROM duckdb_tables() WHERE temporary = true").fetchall() == []
+        finally:
+            fresh_conn.close()
+
+        with pytest.raises(duckdb.Error):
+            compare_table(conn, "tbl", ("missing_key",), [old_pq], [new_pq])
+        assert conn.execute("SELECT table_name FROM duckdb_tables() WHERE temporary = true").fetchall() == []
+        after_err = compare_table(
+            conn,
+            "tbl",
+            ("game_id", "player_id"),
+            [old_pq],
+            [new_pq],
+            ignore_columns=("projection_run_id",),
+        )
+        assert after_err == result
+    finally:
+        conn.close()
+
+
+def test_compare_table_float_edge_cases_retyped_keys_and_multi_file_parity(tmp_path: Path) -> None:
+    old_dir = tmp_path / "old"
+    new_dir = tmp_path / "new"
+    old_dir.mkdir()
+    new_dir.mkdir()
+
+    same_old = old_dir / "part_same.parquet"
+    same_new = new_dir / "part_same.parquet"
+    same_df = pl.DataFrame({"k": [1, 2], "v": [1.0, 2.0]}).with_columns(pl.col("k").cast(pl.Int32))
+    same_df.write_parquet(same_old)
+    same_df.write_parquet(same_new)
+
+    diff_old = old_dir / "part_diff.parquet"
+    diff_new = new_dir / "part_diff.parquet"
+    pl.DataFrame(
+        {
+            "k": pl.Series([1, 2, 3, 4, 5, 6, 7, 8], dtype=pl.Int32),
+            "ignored_meta": ["a"] * 8,
+            "score": [
+                float("nan"),
+                float("nan"),
+                float("inf"),
+                float("inf"),
+                -0.0,
+                1.0,
+                None,
+                None,
+            ],
+            "tag": ["x", "y", "z", "w", "m", "n", "p", "q"],
+            "legacy_only": [1] * 8,
+        }
+    ).write_parquet(diff_old)
+    pl.DataFrame(
+        {
+            "k": pl.Series([1, 2, 3, 4, 5, 6, 7, 9], dtype=pl.Int64),
+            "ignored_meta": ["b"] * 8,
+            "score": [
+                float("nan"),
+                1.0,
+                float("inf"),
+                float("-inf"),
+                0.0,
+                1.0 + 1e-12,
+                None,
+                0.0,
+            ],
+            "tag": ["x", "y", "z", "w", "m", "n", "changed_tag", "added_tag"],
+            "staged_only": [2] * 8,
+        }
+    ).write_parquet(diff_new)
+
+    removed_old = old_dir / "part_removed.parquet"
+    pl.DataFrame({"k": [100, 101], "score": [1.0, 2.0]}).write_parquet(removed_old)
+
+    added_new = new_dir / "part_added.parquet"
+    pl.DataFrame({"k": [200], "score": [3.0]}).write_parquet(added_new)
+
+    conn = open_utc_duckdb()
+    try:
+        tol_change = compare_table(
+            conn,
+            "multi",
+            ("k",),
+            [same_old, diff_old, removed_old],
+            [same_new, diff_new, added_new],
+            ignore_columns=("ignored_meta",),
+        )
+        assert tol_change.rows_before == 12
+        assert tol_change.rows_after == 11
+        assert tol_change.added_rows == 2
+        assert tol_change.removed_rows == 3
+        assert tol_change.changed_rows == 3
+        assert tol_change.changed_columns == {"score": 2, "tag": 1}
+        assert tol_change.added_columns == ["staged_only"]
+        assert tol_change.removed_columns == ["legacy_only"]
+        assert tol_change.retyped_columns == ["k INTEGER -> BIGINT"]
+
+        exact_change = compare_table(
+            conn,
+            "multi",
+            ("k",),
+            [same_old, diff_old, removed_old],
+            [same_new, diff_new, added_new],
+            float_tolerance=0.0,
+            ignore_columns=("ignored_meta",),
+        )
+        assert exact_change.rows_before == 12
+        assert exact_change.rows_after == 11
+        assert exact_change.added_rows == 2
+        assert exact_change.removed_rows == 3
+        assert exact_change.changed_rows == 5
+        assert exact_change.changed_columns == {"score": 4, "tag": 1}
+        assert conn.execute("SELECT table_name FROM duckdb_tables() WHERE temporary = true").fetchall() == []
+    finally:
+        conn.close()
 
 
 def _create_synthetic_silver_nfl_views(conn) -> None:
