@@ -4,27 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import re
-import shutil
-import uuid
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
 from pathlib import Path
 
-import duckdb
 import polars as pl
 
-from nfl_lake.platform import store
-from nfl_lake.platform.changes import compare_table
+from nfl_lake.platform import layer, store
 from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
 from nfl_lake.platform.sql import (
     ExecutionBudget,
     open_utc_duckdb,
     resolve_execution_budget,
     resolve_max_threads,
-    sql_path,
     use_execution_budget,
 )
 from nfl_lake.silver.dfs import state as dfs_state
@@ -669,107 +663,73 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
     return out
 
 
-def _register_dfs_views(
-    con: duckdb.DuckDBPyConnection, folder: Path, tables: Sequence[str] = dfs_state.SILVER_DFS_TABLE_NAMES
-) -> None:
-    con.execute("CREATE SCHEMA IF NOT EXISTS silver_dfs")
-    for name in tables:
-        pq = sql_path(folder / f"{name}.parquet")
-        con.execute(f"CREATE OR REPLACE VIEW silver_dfs.{name} AS SELECT * FROM read_parquet('{pq}')")
-
-
-def _cell(v: object) -> object:
-    return v if v is None or isinstance(v, (bool, int, float, str)) else str(v)
-
-
 def build_silver_dfs_tables(
     lake: store.LakeStore, *, dry_run: bool = False, budget: ExecutionBudget | None = None
 ) -> dfs_state.DfsSilverBuildSummary:
     """Build, validate, diff, and atomically publish `data/silver/dfs/` tables."""
-    if lake.read_only:
-        raise PermissionError(f"{lake.root_dir} is a read-only snapshot store")
     resolved_budget = resolve_execution_budget(budget)
-    run_id = f"dfs_{store.utc_now():%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
-    staged_dir, output_dir = lake.staging_dir / run_id, dfs_state.silver_dfs_dir(lake)
+    spec = dfs_state.SILVER_DFS_LAYER_SPEC
 
-    with use_execution_budget(resolved_budget), lake.acquire_lock(dfs_state.SILVER_DFS_LOCK_RESOURCE):
-        recovery_note = None if dry_run else dfs_state.recover_interrupted_silver_dfs_publish(lake)
+    def _stage(staged_dir: Path) -> layer.StagedLayerTables:
         bronze_inputs, lineups_by_cid = _scan_bronze_stat_api(lake)
         silver_nfl_inputs = dfs_state.collect_silver_nfl_inputs(lake)
         frames = _build_core_tables(lake, lineups_by_cid)
-        shutil.rmtree(staged_dir, ignore_errors=True)
-        staged_dir.mkdir(parents=True, exist_ok=True)
+        output_dir = spec.output_dir(lake)
+        table_rows: dict[str, int] = {}
+        staged_paths: list[tuple[str, Path, str, int]] = []
+
+        def _stage_frame(name: str, frame: pl.DataFrame) -> None:
+            out_p = staged_dir / f"{name}.parquet"
+            frame.write_parquet(out_p, compression="zstd")
+            rel = lake.relative_posix_path(output_dir / f"{name}.parquet")
+            table_rows[name] = frame.height
+            staged_paths.append((name, out_p, rel, frame.height))
+
+        for name in _CORE_TABLES:
+            _stage_frame(name, frames[name])
+        con = open_utc_duckdb()
         try:
-            table_rows, table_records = {}, {}
-
-            def _stage(name: str, frame: pl.DataFrame) -> None:
-                out_p = staged_dir / f"{name}.parquet"
-                frame.write_parquet(out_p, compression="zstd")
-                rel = lake.relative_posix_path(output_dir / f"{name}.parquet")
-                table_rows[name] = frame.height
-                table_records[name] = store.CoreTableRecord(
-                    rows=frame.height, files={rel: store.compute_file_sha256(out_p)}
-                )
-
-            for name in _CORE_TABLES:
-                _stage(name, frames[name])
-            con, keys = open_utc_duckdb(), dfs_state.SILVER_DFS_TABLE_KEYS
-            try:
-                _register_dfs_views(con, staged_dir, _CORE_TABLES)
-                _stage(_RAKE_TABLE, compute_2026_fill_and_rake_summary(con))
-                _register_dfs_views(con, staged_dir, (_RAKE_TABLE,))
-                check_report = run_silver_dfs_checks(con, lake, include_bronze_reconciliation=True)
-                table_changes = {}
-                for n in dfs_state.SILVER_DFS_TABLE_NAMES:
-                    pub = [p] if (p := output_dir / f"{n}.parquet").is_file() else []
-                    table_changes[n] = compare_table(con, n, keys[n], pub, [staged_dir / f"{n}.parquet"])
-            finally:
-                con.close()
-
-            if check_report.errors:
-                bad = ", ".join(o.name for o in check_report.errors)
-                raise dfs_state.DfsSilverBuildFailed(f"silver build dfs failed hard check(s): {bad}")
-
-            if not dry_run:
-                st_obj = dfs_state.DfsSilverState(
-                    run_id=run_id,
-                    built_at=store.format_utc_iso(store.utc_now()),
-                    bronze_stat_api_inputs=bronze_inputs,
-                    silver_nfl_inputs=silver_nfl_inputs,
-                    tables=table_records,
-                    code_sha256=dfs_state.hash_silver_dfs_code(),
-                )
-                checks_rec = [
-                    store.CheckResultRecord(
-                        name=o.name,
-                        severity=o.severity,
-                        description=o.description,
-                        failure_count=o.failure_count,
-                        sample_rows=[{k: _cell(v) for k, v in zip(o.columns, r, strict=True)} for r in o.sample_rows],
-                    )
-                    for o in check_report.outcomes
-                ]
-                ch_rec = {
-                    n: store.TableChangeRecord(**{k: v for k, v in asdict(tc).items() if k != "table_name"})
-                    for n, tc in table_changes.items()
-                }
-                qr = store.QualityReport(run_id=run_id, checks=checks_rec, table_profiles={}, table_changes=ch_rec)
-                store.publish_layer(
-                    staged_dir=staged_dir,
-                    published_dir=output_dir,
-                    backup_dir=dfs_state.silver_dfs_backup_dir(lake),
-                    save_state=lambda: dfs_state.save_dfs_silver_state(lake, st_obj),
-                    save_quality_report=lambda: dfs_state.save_dfs_quality_report(lake, qr),
-                    build_error_type=dfs_state.DfsSilverBuildFailed,
-                    layer_name="silver/dfs",
-                    state_filename=dfs_state.DFS_STATE_FILENAME,
-                )
-
-            return dfs_state.DfsSilverBuildSummary(
-                run_id, not dry_run, dry_run, table_rows, check_report, table_changes, recovery_note
-            )
+            layer.register_layer_views(con, spec, staged_dir, dfs_state.DfsSilverBuildFailed, table_names=_CORE_TABLES)
+            _stage_frame(_RAKE_TABLE, compute_2026_fill_and_rake_summary(con))
         finally:
-            shutil.rmtree(staged_dir, ignore_errors=True)
+            con.close()
+
+        digests = store.hash_files_sha256([item[1] for item in staged_paths], bypass_cache=True)
+        table_records = {
+            name: store.CoreTableRecord(rows=rows, files={rel: digests[out_p]})
+            for name, out_p, rel, rows in staged_paths
+        }
+
+        def _make_state(
+            run_id: str, built_at: str, tables: dict[str, store.CoreTableRecord]
+        ) -> dfs_state.DfsSilverState:
+            return dfs_state.DfsSilverState(
+                run_id=run_id,
+                built_at=built_at,
+                bronze_stat_api_inputs=bronze_inputs,
+                silver_nfl_inputs=silver_nfl_inputs,
+                tables=tables,
+                code_sha256=dfs_state.hash_silver_dfs_code(),
+            )
+
+        return layer.StagedLayerTables(
+            table_rows=table_rows,
+            table_records=table_records,
+            make_state=_make_state,
+            known_file_rows={out_p: rows for _, out_p, _, rows in staged_paths},
+        )
+
+    with use_execution_budget(resolved_budget):
+        return layer.publish_frame_layer(
+            lake,
+            spec,
+            run_id_prefix="dfs",
+            error_type=dfs_state.DfsSilverBuildFailed,
+            summary_type=dfs_state.DfsSilverBuildSummary,
+            stage_to_dir=_stage,
+            run_checks_fn=lambda con: run_silver_dfs_checks(con, lake, include_bronze_reconciliation=True),
+            dry_run=dry_run,
+        )
 
 
 def verify_silver_dfs_tables(
@@ -777,57 +737,13 @@ def verify_silver_dfs_tables(
 ) -> tuple[int, list[str]]:
     """Verify published `silver/dfs/` files and DuckDB checks against `manifest/dfs_silver_state.json`."""
     resolved_budget = resolve_execution_budget(budget)
-    output_dir, state = dfs_state.silver_dfs_dir(lake), dfs_state.load_dfs_silver_state(lake)
-    if state is None:
-        orphan = not snapshot and output_dir.exists() and any(output_dir.rglob("*.parquet"))
-        return (0, ["silver/dfs/ has parquet files without manifest/dfs_silver_state.json"]) if orphan else (0, [])
-    errors: list[str] = []
-    present: list[tuple[str, Path, str]] = []
-    recorded_files: set[str] = set()
-    for name in dfs_state.SILVER_DFS_TABLE_NAMES:
-        if (rec := state.tables.get(name)) is None or not rec.files:
-            errors.append(f"silver/dfs: missing state record for {name}")
-            continue
-        recorded_files.update(rec.files)
-        for rel, exp_sha in rec.files.items():
-            if (target := lake.root_dir / rel).is_file():
-                present.append((rel, target, exp_sha))
-            else:
-                errors.append(f"silver/dfs: missing file {rel}")
-    if output_dir.exists():
-        for pq in sorted(output_dir.rglob("*.parquet")):
-            if (rel := lake.relative_posix_path(pq)) not in recorded_files:
-                errors.append(f"{rel}: untracked file on disk; run silver build dfs to clean up")
     with use_execution_budget(resolved_budget):
-        if deep and present:
-            workers = resolve_max_threads(len(present), default_cap=16)
-            if workers == 1:
-                digests = [store.compute_file_sha256(x[1]) for x in present]
-            else:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    digests = list(pool.map(store.compute_file_sha256, [x[1] for x in present]))
-            for (rel, _, exp), act in zip(present, digests, strict=True):
-                if act != exp:
-                    errors.append(f"silver/dfs: sha256 mismatch for {rel}")
-        if not errors:
-            con = open_utc_duckdb()
-            try:
-                for name in dfs_state.SILVER_DFS_TABLE_NAMES:
-                    recorded_rows = state.tables[name].rows
-                    pq = sql_path(output_dir / f"{name}.parquet")
-                    try:
-                        actual_rows = int(con.execute(f"SELECT count(*) FROM read_parquet('{pq}')").fetchall()[0][0])
-                    except duckdb.Error as error:
-                        errors.append(f"silver/dfs/{name}: cannot be read ({error}); run silver build dfs")
-                        continue
-                    if actual_rows != recorded_rows:
-                        errors.append(
-                            f"silver/dfs/{name}: has {actual_rows} rows, recorded {recorded_rows}; run silver build dfs"
-                        )
-                if not errors:
-                    _register_dfs_views(con, output_dir)
-                    report = run_silver_dfs_checks(con, lake, include_bronze_reconciliation=not snapshot)
-                    errors.extend(f"silver/dfs check {o.name} failed ({o.failure_count} rows)" for o in report.errors)
-            finally:
-                con.close()
-    return len(present), errors
+        return layer.verify_layer_tables(
+            lake,
+            dfs_state.SILVER_DFS_LAYER_SPEC,
+            deep=deep,
+            snapshot=snapshot,
+            run_extra_checks=lambda con, _state: (
+                run_silver_dfs_checks(con, lake, include_bronze_reconciliation=not snapshot).outcomes
+            ),
+        )

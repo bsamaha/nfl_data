@@ -19,6 +19,8 @@ from typing import Any, Literal, Self
 
 import duckdb
 
+from nfl_lake.bronze.streams.spool import MARKET_TABLE_SPECS
+
 from .sql import duckdb_connect_config, json_scalar, quote_name, sql_path
 from .store import LakeStore
 
@@ -48,52 +50,14 @@ _NUMERIC_BASE_TYPES = frozenset(
 )
 _FLOAT_BASE_TYPES = frozenset({"FLOAT", "DOUBLE", "REAL"})
 _ASCII_DIGITS = re.compile(r"^[0-9]+$")
-_TYPE_ABBR = {
+_DUCKDB_MARKET_TYPES = {
+    "s": "VARCHAR",
     "t": "TIMESTAMP WITH TIME ZONE",
-    "b": "BIGINT",
     "i": "INTEGER",
+    "b": "BIGINT",
     "d": "DOUBLE",
     "bool": "BOOLEAN",
     "blob": "BLOB",
-}
-
-
-def _market_cols(spec: str) -> tuple[tuple[str, str], ...]:
-    cols = []
-    for token in spec.split():
-        name, _, abbr = token.partition(":")
-        cols.append((name, _TYPE_ABBR[abbr] if abbr else "VARCHAR"))
-    return (*cols, ("source", "VARCHAR"), ("dt", "VARCHAR"), ("hr", "VARCHAR"))
-
-
-_BRONZE_MARKETS_TABLE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
-    "observations": _market_cols(
-        "observation_id cycle_id source_name endpoint_name job_name request_url request_key "
-        "captured_at_utc:t utc_hour http_status:i not_modified:bool payload_sha256 previous_sha256 "
-        "wire_bytes:b raw_byte_length:b elapsed_ms:d completeness_status completeness_detail "
-        "item_count:b schema_fingerprint etag last_modified"
-    ),
-    "blobs": _market_cols(
-        "payload_sha256 raw_byte_length:b zstd_byte_length:b first_seen_utc:t utc_hour "
-        "source_name endpoint_name payload_zstd:blob"
-    ),
-    "cycles": _market_cols(
-        "cycle_id source_name job_name started_at_utc:t finished_at_utc:t utc_hour cycle_status "
-        "request_count:b ok_count:b not_modified_count:b error_count:b total_wire_bytes:b "
-        "completeness_status detail"
-    ),
-    "backfill": _market_cols(
-        "backfill_id source_name entity_key endpoint_name window_start_utc:t window_end_utc:t "
-        "captured_at_utc:t utc_hour payload_sha256 completeness_status item_count:b cursor_value"
-    ),
-    "dlq": _market_cols(
-        "dlq_id cycle_id source_name endpoint_name request_url captured_at_utc:t utc_hour "
-        "error_kind http_status:i error_message body_snippet"
-    ),
-    "drift": _market_cols(
-        "drift_id cycle_id source_name endpoint_name detected_at_utc:t utc_hour "
-        "previous_fingerprint current_fingerprint added_paths_json removed_paths_json type_changes_json"
-    ),
 }
 
 
@@ -183,14 +147,20 @@ def _register_lake_views(connection: duckdb.DuckDBPyConnection, lake: LakeStore)
                     _register_parquet_view(connection, schema, subdir.name, subdir / "*.parquet")
 
     if lake.markets_dir.is_dir():
-        for table_name, columns in _BRONZE_MARKETS_TABLE_COLUMNS.items():
+        for table_name, spec in MARKET_TABLE_SPECS.items():
             table_dir = lake.markets_dir / table_name
             if table_dir.is_dir() and any(path.is_file() for path in table_dir.rglob("*.parquet")):
                 _register_parquet_view(
                     connection, "bronze_markets", table_name, table_dir / "**" / "*.parquet", hive=True
                 )
             else:
-                selects = ", ".join(f"CAST(NULL AS {dtype}) AS {quote_name(col)}" for col, dtype in columns)
+                cols = [
+                    *((col_name, _DUCKDB_MARKET_TYPES[type_code]) for col_name, type_code, _ in spec.columns),
+                    ("source", "VARCHAR"),
+                    ("dt", "VARCHAR"),
+                    ("hr", "VARCHAR"),
+                ]
+                selects = ", ".join(f"CAST(NULL AS {dtype}) AS {quote_name(col)}" for col, dtype in cols)
                 connection.execute(
                     f"CREATE VIEW {quote_name('bronze_markets')}.{quote_name(table_name)} AS SELECT {selects} WHERE false"
                 )

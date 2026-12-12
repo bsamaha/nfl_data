@@ -11,11 +11,11 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 import duckdb
 import yaml
@@ -26,17 +26,18 @@ from .bronze.batch import source as batch_source
 from .bronze.streams import runner as stream_runner
 from .gold import market_signals
 from .gold.features import builder as gold_features
+from .gold.market_signals import builder as market_signals_builder
 from .gold.projections import builder as gold_projections
 from .gold.projections import comparison as vendor_comparison
+from .platform import layer, store
 from .platform import migrate as lake_migrate
 from .platform import query as lake_query
-from .platform import store
 from .platform.changes import format_table_change
 from .platform.sql import open_utc_duckdb, sql_path
 from .silver import dfs as silver_dfs
 from .silver import markets as silver_markets
 from .silver.dfs import state as silver_dfs_state
-from .silver.markets import checks as silver_market_checks
+from .silver.markets import builder as silver_markets_builder
 from .silver.nfl import checks as nfl_checks
 from .silver.nfl import core as silver_nfl
 
@@ -196,11 +197,11 @@ def _handle_cli_errors() -> Iterator[None]:
         market_signals.MarketSignalsBuildFailed,
         silver_dfs.DfsSilverBuildFailed,
     ) as error:
-        layer = {
-            silver_dfs.DfsSilverBuildFailed: "silver/dfs",
-            silver_markets.SilverMarketsBuildFailed: "silver/markets",
-        }.get(type(error), "gold/market_signals")
-        _exit_with_errors([str(error), f"nothing was published; the {layer} layer is unchanged"])
+        layer_name = next(
+            (entry.spec.layer_name for entry in _DERIVED_LAYERS if isinstance(error, entry.error_type)),
+            "gold/market_signals",
+        )
+        _exit_with_errors([str(error), f"nothing was published; the {layer_name} layer is unchanged"])
     except (
         store.LakeLocked,
         batch_source.SourceError,
@@ -474,126 +475,13 @@ def _cmd_status(args: argparse.Namespace) -> None:
         for error_message in last_run["errors"]:
             print(f"  ERROR {error_message}")
 
-    def _changed(base_fn, extra_fn):
-        return lambda s, st: [*base_fn(s, st), *extra_fn(s)]
-
-    def _changed_features(s: store.LakeStore, st: store.FeaturesState) -> list[str]:
-        return [*store.list_changed_core_inputs(s, st), *gold_features.list_changed_features_extra_inputs(s, st)]
-
-    def _changed_silver_dfs(s: store.LakeStore, st: silver_dfs.DfsSilverState) -> list[str]:
-        return sorted(
-            {
-                *store.list_changed_files(
-                    silver_dfs_state.collect_bronze_stat_api_inputs(s), st.bronze_stat_api_inputs
-                ),
-                *store.list_changed_files(silver_dfs_state.collect_silver_nfl_inputs(s), st.silver_nfl_inputs),
-            }
-        )
-
-    dk_msg = "nfl_lake code or DraftKings rules"
+    damages: dict[str, str | None] = {}
     with store.use_sha256_cache(lake.root_dir, read_only=lake.read_only):
-        core_dmg = _print_layer_status(
-            lake,
-            "silver/nfl",
-            "silver/nfl table",
-            silver_nfl.CORE_TABLE_NAMES,
-            lake.load_core_state,
-            silver_nfl.find_silver_nfl_damage,
-            silver_nfl.silver_nfl_was_built_by_this_code,
-            lake.load_quality_report,
-            "bronze/nflverse/clean",
-            upstream_file_label="clean",
-            list_changed_inputs=silver_nfl.list_changed_clean_inputs,
-            code_mismatch_subject="silver/nfl code or DraftKings rules",
-        )
-        feat_dmg = _print_layer_status(
-            lake,
-            "gold/features",
-            "feature table",
-            gold_features.FEATURE_TABLE_NAMES,
-            lake.load_features_state,
-            gold_features.find_features_damage,
-            gold_features.features_was_built_by_this_code,
-            lake.load_features_quality_report,
-            "silver/nfl",
-            upstream_file_label="silver/nfl",
-            upstream_damage=core_dmg,
-            list_changed_inputs=_changed_features,
-            code_mismatch_subject=dk_msg,
-        )
-        _print_layer_status(
-            lake,
-            "gold/projections",
-            "projection table",
-            gold_projections.PROJECTION_TABLE_NAMES,
-            lake.load_projections_state,
-            gold_projections.find_projections_damage,
-            gold_projections.projections_was_built_by_this_code,
-            lake.load_projections_quality_report,
-            "gold/features",
-            upstream_file_label="feature",
-            upstream_damage=feat_dmg,
-            list_changed_inputs=_changed(
-                store.list_changed_features_inputs, gold_projections.list_changed_projections_extra_inputs
-            ),
-            code_mismatch_subject=dk_msg,
-        )
-        _warn_unplayed_projections_without_injuries(lake)
-        for layer, lbl, mod, names, load_st, load_qr, up, pfx, up_lbl, list_ch, needs_rb in (
-            (
-                "silver/markets",
-                "silver/markets table",
-                silver_markets,
-                "SILVER_MARKET_TABLE_NAMES",
-                lake.load_markets_silver_state,
-                lake.load_markets_quality_report,
-                "bronze/markets",
-                "silver_markets",
-                "input",
-                silver_markets.list_changed_silver_markets_inputs,
-                None,
-            ),
-            (
-                "silver/dfs",
-                "silver/dfs table",
-                silver_dfs,
-                "SILVER_DFS_TABLE_NAMES",
-                partial(silver_dfs.load_dfs_silver_state, lake),
-                partial(silver_dfs.load_dfs_quality_report, lake),
-                "bronze/stat_api",
-                "silver_dfs",
-                "input",
-                _changed_silver_dfs,
-                None,
-            ),
-            (
-                "gold/market_signals",
-                "market signals table",
-                market_signals,
-                "GOLD_MARKET_SIGNAL_TABLE_NAMES",
-                lake.load_market_signals_state,
-                lake.load_market_signals_quality_report,
-                "silver/markets",
-                "market_signals",
-                "input",
-                market_signals.list_changed_market_signals_inputs,
-                None,
-            ),
-        ):
-            _print_layer_status(
-                lake,
-                layer,
-                lbl,
-                getattr(mod, names),
-                load_st,
-                getattr(mod, f"find_{pfx}_damage"),
-                getattr(mod, f"{pfx}_was_built_by_this_code"),
-                load_qr,
-                up,
-                upstream_file_label=up_lbl,
-                list_changed_inputs=list_ch,
-                needs_rebuild=needs_rb,
-            )
+        for entry in _DERIVED_LAYERS:
+            upstream_dmg = damages.get(entry.upstream_damage_key) if entry.upstream_damage_key else None
+            damages[entry.spec.layer_key] = _print_layer_status(lake, entry, upstream_damage=upstream_dmg)
+            if entry.post_status is not None:
+                entry.post_status(lake)
 
     streams_status = stream_runner.get_market_streams_status(lake, streams_catalog_path=args.streams_catalog)
     _print_market_streams_status(streams_status)
@@ -690,85 +578,56 @@ def _print_scheduled_jobs_status(
         print(f"  WARN {job_name} last run exited with code {exit_code}")
 
 
-type _LayerState = (
-    store.CoreState
-    | store.FeaturesState
-    | store.ProjectionsState
-    | store.MarketsSilverState
-    | store.MarketSignalsState
-    | silver_dfs.DfsSilverState
-)
-
-
-def _print_layer_status[T: _LayerState](
+def _print_layer_status(
     lake: store.LakeStore,
-    layer: str,
-    table_label: str,
-    table_names: Sequence[str],
-    load_state: Callable[[], T | None],
-    find_damage: Callable[[store.LakeStore], str | None],
-    was_built_by_this_code: Callable[[T], bool],
-    load_quality_report: Callable[[], store.QualityReport | None],
-    upstream_layer: str,
+    entry: _CliLayer,
     *,
-    upstream_file_label: str = "",
-    list_changed_inputs: Callable[[store.LakeStore, T], list[str]] | None = None,
-    needs_rebuild: Callable[[store.LakeStore], str | None] | None = None,
     upstream_damage: str | None = None,
-    code_mismatch_subject: str = "nfl_lake code",
 ) -> str | None:
-    build_cmd = layer.replace("/", " build ").replace("_", "-")
-    quality_path = lake.manifest_dir / (
-        "quality_report.json" if layer == "silver/nfl" else f"{layer.split('/')[1]}_quality_report.json"
-    )
+    spec = entry.spec
+    layer_name, build_cmd = spec.layer_name, spec.build_command
+    quality_path = lake.manifest_dir / spec.report_filename
     try:
-        state = load_state()
+        state = spec.load_state_fn(lake)
     except ValueError:
         state = None
-    damage = find_damage(lake)
+    damage = layer.find_layer_damage(lake, spec)
     if state is not None:
-        width = max(len(table_label), *(len(name) for name in table_names)) + 2
-        print(f"\n{table_label:<{width}}{'files':>6}{'rows':>12}")
-        for name in table_names:
+        width = max(len(spec.table_heading), *(len(name) for name in spec.table_names)) + 2
+        print(f"\n{spec.table_heading:<{width}}{'files':>6}{'rows':>12}")
+        for name in spec.table_names:
             rec = state.tables.get(name)
             row = f"{0:>6}{0:>12}  (missing)" if rec is None else f"{len(rec.files):>6}{rec.rows:>12,}"
             print(f"{name:<{width}}{row}")
-        print(f"{layer} built {state.built_at} by {state.run_id}")
+        print(f"{layer_name} built {state.built_at} by {state.run_id}")
     elif damage is not None:
         print()
     if damage is not None:
-        print(f"{layer} needs repair: {damage}; run {build_cmd}")
+        print(f"{layer_name} needs repair: {damage}; run {build_cmd}")
     if state is not None:
-        if (
-            list_changed_inputs is not None
-            and upstream_damage is None
-            and (changed := list_changed_inputs(lake, state))
+        if upstream_damage is None and (
+            changed := layer.list_changed_layer_inputs(lake, spec, state, skip_damage_guard=True)
         ):
             print(
-                f"{layer} is behind {upstream_layer}: {len(changed)} {upstream_file_label} file(s) changed since "
-                f"({batch_ingest.format_name_sample(changed)}); run {build_cmd}"
+                f"{layer_name} is behind {spec.upstream_layer_name}: {len(changed)} {spec.upstream_file_kind} "
+                f"file(s) changed since ({batch_ingest.format_name_sample(changed)}); run {build_cmd}"
             )
-        if not was_built_by_this_code(state):
+        if not layer.layer_was_built_by_this_code(spec, state):
             what_changes = "" if upstream_damage is not None else f"; {build_cmd} --dry-run shows what changes"
-            print(f"{layer} was built by other {code_mismatch_subject} than this checkout's{what_changes}")
-        if (
-            needs_rebuild is not None
-            and damage is None
-            and (reason := needs_rebuild(lake)) is not None
-            and reason != f"{layer} code changed"
-        ):
-            print(f"{layer} is behind {upstream_layer}: {reason}; run {build_cmd}")
+            print(f"{layer_name} was built by other {spec.code_mismatch_subject} than this checkout's{what_changes}")
         try:
-            qr = load_quality_report()
+            qr = spec.load_report_fn(lake)
         except ValueError as error:
-            print(f"{layer} quality: {error}")
+            print(f"{layer_name} quality: {error}")
         else:
             if qr is None or qr.run_id != state.run_id:
-                print(f"{layer} quality: no quality report for this {layer} build; the next {build_cmd} writes one")
+                print(
+                    f"{layer_name} quality: no quality report for this {layer_name} build; the next {build_cmd} writes one"
+                )
             else:
                 warnings = [check for check in qr.checks if check.failure_count]
                 print(
-                    f"quality of the published {layer} build: {len(qr.checks)} checks, "
+                    f"quality of the published {layer_name} build: {len(qr.checks)} checks, "
                     f"{len(warnings)} warning(s); see {quality_path}"
                 )
                 for check in warnings:
@@ -796,6 +655,85 @@ def _warn_unplayed_projections_without_injuries(lake: store.LakeStore) -> None:
         print(
             f"  WARNING: gold/projections has {int(unplayed_rows)} unplayed rows with 0 injury designations (report_status)"
         )
+
+
+@dataclass(frozen=True)
+class _CliLayer:
+    spec: layer.LayerSpec
+    cli_group: Literal["silver", "gold"]
+    cli_target: str
+    cli_help: str
+    build_fn: Callable[..., Any]
+    verify_fn: Callable[..., tuple[int, list[str]]]
+    error_type: type[Exception]
+    upstream_damage_key: str | None = None
+    post_status: Callable[[store.LakeStore], None] | None = None
+    sync_upstream_cond: str | None = None
+    check_damage_on_verify: bool = False
+
+
+_DERIVED_LAYERS: tuple[_CliLayer, ...] = (
+    _CliLayer(
+        spec=silver_nfl.SILVER_NFL_LAYER_SPEC,
+        cli_group="silver",
+        cli_target="nfl",
+        cli_help="Build normalized Silver NFL tables.",
+        build_fn=silver_nfl.build_silver_nfl_tables,
+        verify_fn=silver_nfl.verify_silver_nfl_tables,
+        error_type=silver_nfl.CoreBuildFailed,
+        check_damage_on_verify=True,
+    ),
+    _CliLayer(
+        spec=gold_features.FEATURES_LAYER_SPEC,
+        cli_group="gold",
+        cli_target="features",
+        cli_help="Build pre-kickoff Gold feature tables.",
+        build_fn=gold_features.build_feature_tables,
+        verify_fn=gold_features.verify_feature_tables,
+        error_type=gold_features.FeaturesBuildFailed,
+        upstream_damage_key="core",
+        sync_upstream_cond="the silver/nfl build changes a file of a Silver NFL table they are built from",
+    ),
+    _CliLayer(
+        spec=gold_projections.PROJECTIONS_LAYER_SPEC,
+        cli_group="gold",
+        cli_target="projections",
+        cli_help="Build walk-forward Gold projection tables.",
+        build_fn=gold_projections.build_projection_tables,
+        verify_fn=gold_projections.verify_projection_tables,
+        error_type=gold_projections.ProjectionsBuildFailed,
+        upstream_damage_key="features",
+        post_status=_warn_unplayed_projections_without_injuries,
+        sync_upstream_cond="the gold/features build changes a feature file they are built from",
+    ),
+    _CliLayer(
+        spec=silver_markets_builder.SILVER_MARKETS_LAYER_SPEC,
+        cli_group="silver",
+        cli_target="markets",
+        cli_help="Build normalized Silver Market tables.",
+        build_fn=silver_markets.build_silver_markets_tables,
+        verify_fn=silver_markets.verify_silver_markets_tables,
+        error_type=silver_markets.SilverMarketsBuildFailed,
+    ),
+    _CliLayer(
+        spec=silver_dfs_state.SILVER_DFS_LAYER_SPEC,
+        cli_group="silver",
+        cli_target="dfs",
+        cli_help="Build normalized Silver DFS tables.",
+        build_fn=silver_dfs.build_silver_dfs_tables,
+        verify_fn=silver_dfs.verify_silver_dfs_tables,
+        error_type=silver_dfs.DfsSilverBuildFailed,
+    ),
+    _CliLayer(
+        spec=market_signals_builder.MARKET_SIGNALS_LAYER_SPEC,
+        cli_group="gold",
+        cli_target="market-signals",
+        cli_help="Build pre-kickoff Gold market signal tables.",
+        build_fn=market_signals.build_market_signals_tables,
+        verify_fn=market_signals.verify_market_signals_tables,
+        error_type=market_signals.MarketSignalsBuildFailed,
+    ),
+)
 
 
 def _print_build_summary(
@@ -829,7 +767,8 @@ def _print_build_summary(
 def _cmd_silver_build_nfl(args: argparse.Namespace) -> None:
     lake = _open_lake()
     try:
-        summary = silver_nfl.build_silver_nfl_tables(lake, dry_run=args.dry_run)
+        with store.use_sha256_cache(lake.root_dir, read_only=args.dry_run or lake.read_only):
+            summary = silver_nfl.build_silver_nfl_tables(lake, dry_run=args.dry_run)
     except silver_nfl.CoreBuildDeferred as deferred:
         _report_deferral_or_exit_on_core_damage(lake, deferred, [])
         raise SystemExit(EXIT_DEFERRED) from None
@@ -838,7 +777,9 @@ def _cmd_silver_build_nfl(args: argparse.Namespace) -> None:
 
 def _make_build_cmd(build_fn: Callable[..., Any], layer: str, table_label: str) -> Callable[[argparse.Namespace], None]:
     def _cmd(args: argparse.Namespace) -> None:
-        _print_build_summary(build_fn(_open_lake(), dry_run=args.dry_run), layer, table_label)
+        lake = _open_lake()
+        with store.use_sha256_cache(lake.root_dir, read_only=args.dry_run or lake.read_only):
+            _print_build_summary(build_fn(lake, dry_run=args.dry_run), layer, table_label)
 
     return _cmd
 
@@ -885,7 +826,7 @@ def _cmd_markets_refresh(args: argparse.Namespace) -> None:
     _print_build_summary(
         silver_markets.build_silver_markets_tables(lake, dry_run=args.dry_run), "silver/markets", "silver/markets table"
     )
-    if args.dry_run and not silver_market_checks.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote"):
+    if args.dry_run and not layer.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote"):
         print("dry run: gold/market_signals would build after silver/markets publishes")
         return
     _print_build_summary(
@@ -917,22 +858,8 @@ def _cmd_sync(args: argparse.Namespace) -> None:
     def _fail_layer(layer: str, layer_errors: Sequence[str]) -> NoReturn:
         _exit_with_errors([*update_errors, *layer_errors, f"nothing was published; the {layer} layer is unchanged"])
 
-    gold_sync_layers = (
-        (
-            "gold/features",
-            "feature",
-            gold_features,
-            lake.load_features_state,
-            "the silver/nfl build changes a file of a Silver NFL table they are built from",
-        ),
-        (
-            "gold/projections",
-            "projection",
-            gold_projections,
-            lake.load_projections_state,
-            "the gold/features build changes a feature file they are built from",
-        ),
-    )
+    gold_sync_layers = [entry for entry in _DERIVED_LAYERS if entry.sync_upstream_cond is not None]
+    core_spec = silver_nfl.SILVER_NFL_LAYER_SPEC
     core_deferred: silver_nfl.CoreBuildDeferred | None = None
     with store.use_sha256_cache(lake.root_dir, read_only=args.dry_run or lake.read_only):
         if args.dry_run:
@@ -940,7 +867,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
                 _print_dry_run_update(update_summary)
                 update_errors.extend(update_summary.plan_errors)
             update_would_publish = update_summary is not None and bool(update_summary.published_file_ids)
-            rebuild_reason = silver_nfl.silver_nfl_needs_rebuild(lake, after_recovery=True)
+            rebuild_reason = layer.layer_needs_rebuild(lake, core_spec, after_recovery=True)
             if update_would_publish:
                 print(
                     "silver/nfl: would rebuild (clean files would change), or wait if a recent game has not reached every feed"
@@ -956,35 +883,36 @@ def _cmd_sync(args: argparse.Namespace) -> None:
                     _fail_layer("silver/nfl", core_error.errors)
                 else:
                     print(f"silver/nfl: would rebuild ({rebuild_reason})")
-            elif silver_nfl.find_silver_nfl_damage(lake) is not None:
+            elif layer.find_layer_damage(lake, core_spec) is not None:
                 print("silver/nfl: up to date once silver build nfl puts back silver/nfl/ from _silver_nfl_backup/")
             else:
                 print("silver/nfl: up to date")
 
             upstream_would_rebuild = update_would_publish or (rebuild_reason is not None and core_deferred is None)
-            for layer, lbl, mod, load_st, upstream_cond in gold_sync_layers:
-                pfx = f"{lbl}s"
-                damage, layer_would_rebuild = getattr(mod, f"find_{pfx}_damage")(lake), False
-                if damage is not None or load_st() is not None:
-                    if (reason := getattr(mod, f"{pfx}_needs_rebuild")(lake, after_recovery=True)) is not None:
-                        print(f"{layer}: would rebuild ({reason})")
+            for entry in gold_sync_layers:
+                spec = entry.spec
+                damage, layer_would_rebuild = layer.find_layer_damage(lake, spec), False
+                if damage is not None or spec.load_state_fn(lake) is not None:
+                    if (reason := layer.layer_needs_rebuild(lake, spec, after_recovery=True)) is not None:
+                        print(f"{spec.layer_name}: would rebuild ({reason})")
                         layer_would_rebuild = True
                     elif upstream_would_rebuild:
-                        print(f"{layer}: would rebuild if {upstream_cond}")
+                        print(f"{spec.layer_name}: would rebuild if {entry.sync_upstream_cond}")
                         layer_would_rebuild = True
                     elif damage is not None:
                         print(
-                            f"{layer}: up to date once {layer.replace('/', ' build ')} puts back {layer}/ from _{layer.replace('/', '_')}_backup/"
+                            f"{spec.layer_name}: up to date once {spec.build_command} puts back "
+                            f"{spec.layer_name}/ from {spec.backup_dir(lake).name}/"
                         )
                     else:
-                        print(f"{layer}: up to date")
+                        print(f"{spec.layer_name}: up to date")
                 upstream_would_rebuild = layer_would_rebuild
             _exit_after_sync(update_errors, core_deferred)
             return
 
         if update_summary is not None:
             _print_update_summary(update_summary, lake, failed=bool(update_errors))
-        rebuild_reason = silver_nfl.silver_nfl_needs_rebuild(lake)
+        rebuild_reason = layer.layer_needs_rebuild(lake, core_spec)
         if rebuild_reason is not None or (update_summary is not None and update_summary.published_file_ids):
             print(f"silver/nfl: rebuilding ({rebuild_reason or 'clean files changed'})")
             try:
@@ -997,43 +925,40 @@ def _cmd_sync(args: argparse.Namespace) -> None:
         else:
             print("silver/nfl: up to date")
 
-        for layer, lbl, mod, load_st, _ in gold_sync_layers:
-            pfx = f"{lbl}s"
-            if getattr(mod, f"find_{pfx}_damage")(lake) is not None or load_st() is not None:
-                if (reason := getattr(mod, f"{pfx}_needs_rebuild")(lake)) is not None:
-                    print(f"{layer}: rebuilding ({reason})")
+        for entry in gold_sync_layers:
+            spec = entry.spec
+            if layer.find_layer_damage(lake, spec) is not None or spec.load_state_fn(lake) is not None:
+                if (reason := layer.layer_needs_rebuild(lake, spec)) is not None:
+                    print(f"{spec.layer_name}: rebuilding ({reason})")
                     try:
-                        _print_build_summary(getattr(mod, f"build_{lbl}_tables")(lake), layer, f"{lbl} table")
+                        _print_build_summary(entry.build_fn(lake), spec.layer_name, spec.table_heading)
                     except silver_nfl.BuildFailed as layer_error:
-                        _fail_layer(layer, layer_error.errors)
+                        _fail_layer(spec.layer_name, layer_error.errors)
                 else:
-                    print(f"{layer}: up to date")
+                    print(f"{spec.layer_name}: up to date")
         _exit_after_sync(update_errors, core_deferred)
 
 
 def _verify_derived_layers(
     lake: store.LakeStore, *, deep: bool, snapshot: bool, include_clean_cross_checks: bool = True
 ) -> tuple[int, list[str]]:
-    checked_file_count, errors = silver_nfl.verify_silver_nfl_tables(
-        lake, deep=deep, snapshot=snapshot, include_clean_cross_checks=include_clean_cross_checks
-    )
-    if (
-        not errors
-        and not snapshot
-        and not deep
-        and (core_damage := silver_nfl.find_silver_nfl_damage(lake)) is not None
-    ):
-        errors.append(f"silver/nfl needs repair: {core_damage}; run silver build nfl")
-    if errors:
-        return checked_file_count, errors
-    for verifier in (
-        gold_features.verify_feature_tables,
-        gold_projections.verify_projection_tables,
-        silver_markets.verify_silver_markets_tables,
-        silver_dfs.verify_silver_dfs_tables,
-        market_signals.verify_market_signals_tables,
-    ):
-        layer_checked, layer_errors = verifier(lake, deep=deep, snapshot=snapshot)
+    checked_file_count = 0
+    errors: list[str] = []
+    for entry in _DERIVED_LAYERS:
+        if entry.spec.layer_key == "core":
+            layer_checked, layer_errors = entry.verify_fn(
+                lake, deep=deep, snapshot=snapshot, include_clean_cross_checks=include_clean_cross_checks
+            )
+            if (
+                not layer_errors
+                and not snapshot
+                and not deep
+                and entry.check_damage_on_verify
+                and (core_damage := layer.find_layer_damage(lake, entry.spec)) is not None
+            ):
+                layer_errors.append(f"silver/nfl needs repair: {core_damage}; run silver build nfl")
+        else:
+            layer_checked, layer_errors = entry.verify_fn(lake, deep=deep, snapshot=snapshot)
         checked_file_count += layer_checked
         errors.extend(layer_errors)
         if errors:
@@ -1216,8 +1141,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     def add_group(target, name: str, dest: str, help_text: str):
-        group_parser = target.add_parser(name, help=help_text, allow_abbrev=False)
-        return group_parser.add_subparsers(dest=dest, required=True)
+        return target.add_parser(name, help=help_text, allow_abbrev=False).add_subparsers(dest=dest, required=True)
 
     def add_command(
         target,
@@ -1239,10 +1163,7 @@ def _build_parser() -> argparse.ArgumentParser:
         if stream_catalog:
             for flag, name_lbl in (("--streams-catalog", "streams"), ("--watchlist", "watchlist")):
                 cmd.add_argument(
-                    flag,
-                    type=Path,
-                    default=None,
-                    help=f"Path to the {name_lbl} catalog. Default: catalog/{name_lbl}.yml.",
+                    flag, type=Path, default=None, help=f"Path to {name_lbl} catalog. Default: catalog/{name_lbl}.yml."
                 )
         if sources_help is not None:
             cmd.add_argument("--sources", type=_parse_source_names, default=None, help=sources_help)
@@ -1270,9 +1191,9 @@ def _build_parser() -> argparse.ArgumentParser:
             bronze_subs,
             "ingest",
             _cmd_bronze_ingest,
-            "Fetch changed upstream batch datasets, apply clean contracts, and publish passing datasets.",
+            "Fetch changed upstream batch datasets and publish.",
             uses_catalog=True,
-            dry_run_help="Show what would be fetched and published, and change nothing.",
+            dry_run_help="Preview fetches without publishing.",
         ),
         full=True,
     )
@@ -1280,22 +1201,22 @@ def _build_parser() -> argparse.ArgumentParser:
         bronze_subs,
         "capture",
         _cmd_bronze_capture,
-        "Capture NFL market streams into the SQLite spool on kickoff-aware cadence or for an explicit job.",
+        "Capture NFL market streams into the SQLite spool.",
         stream_catalog=True,
-        sources_help="Comma-separated stream sources (e.g. bovada,kalshi,polymarket). Default: all enabled.",
+        sources_help="Comma-separated stream sources. Default: all enabled.",
     )
-    capture_mode_group = bronze_capture.add_mutually_exclusive_group(required=True)
-    capture_mode_group.add_argument("--auto", action="store_true", help="Run kickoff-aware due capture jobs.")
-    capture_mode_group.add_argument("--job", choices=("catalog", "snapshot", "depth"), help="Explicit capture job.")
+    capture_mode = bronze_capture.add_mutually_exclusive_group(required=True)
+    capture_mode.add_argument("--auto", action="store_true", help="Run kickoff-aware due capture jobs.")
+    capture_mode.add_argument("--job", choices=("catalog", "snapshot", "depth"), help="Explicit capture job.")
     bronze_compact = add_command(bronze_subs, "compact", _cmd_bronze_compact, "Compact closed spool hours to Parquet.")
     bronze_compact.add_argument("--include-open-hour", action="store_true", help="Include the current open UTC hour.")
     add_command(
         bronze_subs,
         "backfill",
         _cmd_bronze_backfill,
-        "Run incremental historical backfill for configured NFL market streams.",
+        "Run incremental historical backfill for NFL streams.",
         stream_catalog=True,
-        sources_help="Comma-separated stream sources (e.g. kalshi,polymarket). Default: all enabled.",
+        sources_help="Comma-separated stream sources. Default: all enabled.",
     )
 
     silver_build = add_group(
@@ -1308,51 +1229,20 @@ def _build_parser() -> argparse.ArgumentParser:
         subparsers, "gold", "gold_command", "Build derived Gold feature, projection, and signal tables."
     )
     gold_build = add_group(gold_subs, "build", "gold_build_target", "Build a Gold layer table set.")
-    for target_subs, layer, name, fn, lbl, help_txt in (
-        (silver_build, "silver/nfl", "nfl", None, "silver/nfl table", "Build normalized Silver NFL tables."),
-        (
-            silver_build,
-            "silver/markets",
-            "markets",
-            silver_markets.build_silver_markets_tables,
-            "silver/markets table",
-            "Build normalized Silver Market tables.",
-        ),
-        (
-            silver_build,
-            "silver/dfs",
-            "dfs",
-            silver_dfs.build_silver_dfs_tables,
-            "silver/dfs table",
-            "Build normalized Silver DFS tables.",
-        ),
-        (
-            gold_build,
-            "gold/features",
-            "features",
-            gold_features.build_feature_tables,
-            "feature table",
-            "Build pre-kickoff Gold feature tables.",
-        ),
-        (
-            gold_build,
-            "gold/projections",
-            "projections",
-            gold_projections.build_projection_tables,
-            "projection table",
-            "Build walk-forward Gold projection tables.",
-        ),
-        (
-            gold_build,
-            "gold/market_signals",
-            "market-signals",
-            market_signals.build_market_signals_tables,
-            "market signals table",
-            "Build pre-kickoff Gold market signal tables.",
-        ),
-    ):
-        handler = _cmd_silver_build_nfl if fn is None else _make_build_cmd(fn, layer, lbl)
-        add_command(target_subs, name, handler, help_txt, dry_run_help=f"Build and check {layer}, publishing nothing.")
+    for entry in _DERIVED_LAYERS:
+        target_subs = silver_build if entry.cli_group == "silver" else gold_build
+        handler = (
+            _cmd_silver_build_nfl
+            if entry.spec.layer_key == "core"
+            else _make_build_cmd(entry.build_fn, entry.spec.layer_name, entry.spec.table_heading)
+        )
+        add_command(
+            target_subs,
+            entry.cli_target,
+            handler,
+            entry.cli_help,
+            dry_run_help=f"Build and check {entry.spec.layer_name}, publishing nothing.",
+        )
 
     compare_vendor = add_command(
         gold_subs,
@@ -1371,10 +1261,10 @@ def _build_parser() -> argparse.ArgumentParser:
         markets_subs,
         "refresh",
         _cmd_markets_refresh,
-        "Capture a fresh market snapshot, compact including the current open UTC hour, and rebuild Silver and Gold markets.",
-        dry_run_help="Preview Silver and Gold market rebuilds without capturing, compacting, or publishing.",
+        "Capture, compact open hour, and rebuild Silver/Gold markets.",
+        dry_run_help="Preview Silver/Gold market rebuilds without publishing.",
         stream_catalog=True,
-        sources_help="Comma-separated stream source names to capture before rebuilding. Default: bovada.",
+        sources_help="Comma-separated stream sources to capture. Default: bovada.",
     )
 
     add_ingest_flags(
@@ -1382,104 +1272,75 @@ def _build_parser() -> argparse.ArgumentParser:
             subparsers,
             "sync",
             _cmd_sync,
-            "Run bronze ingest, then silver build nfl (and gold build features / projections when initialized) when inputs "
-            "changed or tables need repair.",
+            "Run bronze ingest, then silver/gold rebuilds when inputs changed or damaged.",
             uses_catalog=True,
-            dry_run_help="Show what bronze ingest, silver build nfl, gold build features, and gold build projections "
-            "would do, and change nothing.",
+            dry_run_help="Preview sync without changing anything.",
         )
     )
 
     status_parser = add_command(
-        subparsers,
-        "status",
-        _cmd_status,
-        "Show batch dataset freshness, Silver/Gold build freshness, and Bronze market stream health.",
-        uses_catalog=True,
+        subparsers, "status", _cmd_status, "Show batch dataset, Silver/Gold, and stream health.", uses_catalog=True
     )
     status_parser.add_argument(
-        "--streams-catalog", type=Path, default=None, help="Path to the streams catalog. Default: catalog/streams.yml."
+        "--streams-catalog", type=Path, default=None, help="Path to streams catalog. Default: catalog/streams.yml."
     )
 
     verify_parser = add_command(
-        subparsers,
-        "verify",
-        _cmd_verify,
-        "Re-check every published clean file and (when built, unless --datasets is given) Silver NFL and Gold tables.",
-        uses_catalog=True,
+        subparsers, "verify", _cmd_verify, "Re-check published clean files and Silver/Gold tables.", uses_catalog=True
     )
     verify_parser.add_argument(
-        "--datasets",
-        type=_parse_dataset_names,
-        help="Comma-separated dataset names (skips Silver/Gold checks). Default: every dataset and Silver/Gold.",
+        "--datasets", type=_parse_dataset_names, help="Comma-separated datasets (skips Silver/Gold checks)."
     )
     verify_parser.add_argument(
-        "--deep",
-        action="store_true",
-        help="Also re-hash every clean file, set-aside file, raw snapshot, and published Silver/Gold file.",
+        "--deep", action="store_true", help="Also re-hash clean, set-aside, raw, and Silver/Gold files."
     )
-    verify_parser.add_argument("--snapshot", help="Frozen snapshot ID to verify instead of the live lake.")
+    verify_parser.add_argument("--snapshot", help="Frozen snapshot ID to verify instead of live lake.")
 
     query_parser = add_command(
-        subparsers,
-        "query",
-        _cmd_query,
-        "Run a read-only SQL SELECT query against the lake's silver, gold, bronze_nflverse, "
-        "bronze_nflverse_set_aside, and bronze_markets views.",
+        subparsers, "query", _cmd_query, "Run read-only SQL SELECT across silver, gold, and bronze views."
     )
-    query_source_group = query_parser.add_mutually_exclusive_group(required=True)
-    query_source_group.add_argument("sql", nargs="?", help="Inline SQL query to run.")
-    query_source_group.add_argument("--file", type=Path, help="Path to a SQL file to run.")
-    add_query_output_args(query_parser, "Frozen snapshot ID to query instead of the live lake.")
+    q_src = query_parser.add_mutually_exclusive_group(required=True)
+    q_src.add_argument("sql", nargs="?", help="Inline SQL query to run.")
+    q_src.add_argument("--file", type=Path, help="Path to a SQL file to run.")
+    add_query_output_args(query_parser, "Frozen snapshot ID to query instead of live lake.")
 
     profile_parser = add_command(
-        subparsers,
-        "profile",
-        _cmd_profile,
-        "Profile per-season coverage, null rates, numeric summary stats, and distinct counts for a lake table.",
+        subparsers, "profile", _cmd_profile, "Profile coverage, nulls, stats, and distinct counts for a table."
     )
     profile_parser.add_argument("table", help="Table name (e.g. silver.game, bronze_nflverse.pbp, or game).")
     profile_parser.add_argument("columns", nargs="*", help="Columns to profile. Default: all columns.")
-    add_query_output_args(profile_parser, "Frozen snapshot ID to profile instead of the live lake.")
+    add_query_output_args(profile_parser, "Frozen snapshot ID to profile instead of live lake.")
 
-    snapshot_subs = add_group(
+    snap_subs = add_group(
         subparsers, "snapshot", "snapshot_command", "Create, list, or verify frozen consumer snapshots."
     )
-    snapshot_create = add_command(
-        snapshot_subs,
-        "create",
-        _cmd_snapshot_create,
-        "Create an immutable lean snapshot of silver/, gold/, and allowlisted manifests.",
+    snap_create = add_command(
+        snap_subs, "create", _cmd_snapshot_create, "Create an immutable lean snapshot of silver/, gold/, and manifests."
     )
-    snapshot_create.add_argument("--name", help="Snapshot identifier. Default: generated UTC timestamp ID.")
-    snapshot_create.add_argument("--note", help="Optional note stored in snapshot.json.")
-    add_command(snapshot_subs, "list", _cmd_snapshot_list, "List frozen consumer snapshots.")
-    snapshot_verify = add_command(
-        snapshot_subs, "verify", _cmd_snapshot_verify, "Verify a snapshot's manifest and file checksums."
+    snap_create.add_argument("--name", help="Snapshot identifier. Default: generated UTC timestamp ID.")
+    snap_create.add_argument("--note", help="Optional note stored in snapshot.json.")
+    add_command(snap_subs, "list", _cmd_snapshot_list, "List frozen consumer snapshots.")
+    snap_verify = add_command(
+        snap_subs, "verify", _cmd_snapshot_verify, "Verify a snapshot's manifest and file checksums."
     )
-    snapshot_verify.add_argument("snapshot_id", help="Snapshot identifier to verify.")
+    snap_verify.add_argument("snapshot_id", help="Snapshot identifier to verify.")
 
     add_command(
         subparsers,
         "migrate",
         _cmd_migrate,
-        "Migrate a legacy flat lake directory layout and its snapshots into the Medallion layout.",
-        dry_run_help="Preview planned moves and manifest rewrites without changing anything on disk.",
+        "Migrate legacy flat layout and snapshots to Medallion layout.",
+        dry_run_help="Preview planned moves and manifest rewrites.",
     )
 
     unlock_parser = add_command(
-        subparsers,
-        "unlock",
-        _cmd_unlock,
-        "Clear a per-resource lock (or all locks) left behind by a killed command. Only use when none is running.",
+        subparsers, "unlock", _cmd_unlock, "Clear a per-resource lock (or all locks) left by a killed command."
     )
-    unlock_scope_group = unlock_parser.add_mutually_exclusive_group()
-    unlock_scope_group.add_argument(
-        "--resource",
-        help="Lock resource name to clear (e.g. nflverse, bovada, kalshi, polymarket, compact, silver_nfl, "
-        "silver_markets, silver_dfs, gold_features, gold_projections, gold_market_signals, snapshot, migrate).",
+    unlock_scope = unlock_parser.add_mutually_exclusive_group()
+    unlock_scope.add_argument(
+        "--resource", help="Lock resource name to clear (e.g. nflverse, bovada, silver_nfl, snapshot, migrate)."
     )
-    unlock_scope_group.add_argument(
+    unlock_scope.add_argument(
         "--all", action="store_true", help="Clear all lock files under _locks/ and any legacy .lake.lock."
     )
     return parser

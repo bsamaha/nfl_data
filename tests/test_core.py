@@ -51,7 +51,7 @@ from nfl_lake.platform.store import (
     compute_file_sha256,
     create_snapshot,
     hash_silver_nfl_code,
-    recover_interrupted_core_publish,
+    recover_interrupted_layer_publish,
 )
 from nfl_lake.silver.nfl.checks import build_core_validation_checks, run_checks
 from nfl_lake.silver.nfl.core import (
@@ -62,8 +62,8 @@ from nfl_lake.silver.nfl.core import (
     CoreBuildDeferred,
     CoreBuildFailed,
     build_silver_nfl_tables,
-    core_was_built_by_this_code,
     silver_nfl_needs_rebuild,
+    silver_nfl_was_built_by_this_code,
     verify_silver_nfl_tables,
 )
 
@@ -936,10 +936,12 @@ def test_cli_build_core_exits_0_when_healthy_and_1_when_blocked(lake: LakeStore,
 
 @pytest.mark.usefixtures("built_lake")
 def test_a_core_built_by_other_code_is_told_apart(lake: LakeStore):
-    assert core_was_built_by_this_code(lake.load_core_state())
+    assert silver_nfl_was_built_by_this_code(lake.load_core_state())
     assert lake.load_core_state().code_sha256 == hash_silver_nfl_code()
     lake.save_core_state(lake.load_core_state().model_copy(update={"code_sha256": "0" * 64}))
-    assert not core_was_built_by_this_code(lake.load_core_state())
+    assert not silver_nfl_was_built_by_this_code(lake.load_core_state())
+    assert verify_silver_nfl_tables(lake)[1]
+    assert verify_silver_nfl_tables(lake, snapshot=True)[1] == []
 
 
 def test_core_state_in_the_form_an_earlier_build_core_wrote_is_refused(lake: LakeStore):
@@ -1116,17 +1118,17 @@ def test_interrupted_core_publish_recovery_paths(lake: LakeStore):
     recorded_files = _hash_core_files(lake)
     shutil.copytree(lake.core_dir, lake.core_backup_dir)
     _change_a_value_no_check_reads(lake)
-    recover_interrupted_core_publish(lake)
+    recover_interrupted_layer_publish(lake, "core")
     assert _hash_core_files(lake) == recorded_files and not lake.core_backup_dir.exists()
 
     os.replace(lake.core_dir, lake.core_backup_dir)
     build_silver_nfl_tables(lake, dry_run=True)
     assert not lake.core_dir.exists() and lake.core_backup_dir.exists()
-    recover_interrupted_core_publish(lake)
+    recover_interrupted_layer_publish(lake, "core")
     assert _hash_core_files(lake) == recorded_files and not lake.core_backup_dir.exists()
 
     shutil.copytree(lake.core_dir, lake.core_backup_dir)
-    recover_interrupted_core_publish(lake)
+    recover_interrupted_layer_publish(lake, "core")
     assert _hash_core_files(lake) == recorded_files and not lake.core_backup_dir.exists()
 
 
@@ -1669,12 +1671,12 @@ def test_status_names_changed_clean_inputs_and_core_recovery_returns_note(lake: 
     )
     core_files = list(lake.core_dir.rglob("*.parquet"))
     shutil.copytree(lake.core_dir, lake.core_backup_dir)
-    note = recover_interrupted_core_publish(lake)
+    note = recover_interrupted_layer_publish(lake, "core")
     assert note is not None and "_silver_nfl_backup" in note and not lake.core_backup_dir.exists()
 
     shutil.copytree(lake.core_dir, lake.core_backup_dir)
     core_files[0].write_bytes(b"corrupted")
-    restored = recover_interrupted_core_publish(lake)
+    restored = recover_interrupted_layer_publish(lake, "core")
     assert restored is not None and "_silver_nfl_backup" in restored and not lake.core_backup_dir.exists()
 
     rewrite_clean(lake, "injuries", "injuries_2025.parquet", pl.lit("OUT").alias("report_status"))

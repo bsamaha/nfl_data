@@ -9,7 +9,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from nfl_lake.bronze.streams.cadence import CAPTURE_JOB_NAMES
@@ -445,17 +445,19 @@ def load_cached_json_cursor(
     return parsed if isinstance(parsed, dict) else None
 
 
-def save_cached_json_cursor(
+def update_endpoint_cursor(
     spool: StreamSpool,
     source_name: str,
     endpoint_name: str,
     request_key: str,
-    payload: Mapping[str, Any],
+    last_cursor: str,
     *,
-    captured_at_utc: datetime,
+    captured_at_utc: datetime | None = None,
 ) -> None:
-    """Persist a JSON object into `endpoint_state.last_cursor` without losing existing validators or baseline."""
+    """Update `endpoint_state.last_cursor` while preserving existing validators and schema baseline."""
     existing = spool.get_endpoint_state(source_name, endpoint_name, request_key)
+    if existing is None and captured_at_utc is None:
+        return
     spool.upsert_endpoint_state(
         source_name=source_name,
         endpoint_name=endpoint_name,
@@ -466,12 +468,205 @@ def save_cached_json_cursor(
         last_schema_fingerprint=existing.last_schema_fingerprint if existing is not None else None,
         last_schema_json=existing.last_schema_json if existing is not None else None,
         last_captured_at_utc=(
-            captured_at_utc
-            if existing is None or existing.last_captured_at_utc is None
-            else existing.last_captured_at_utc
+            existing.last_captured_at_utc
+            if existing is not None and existing.last_captured_at_utc is not None
+            else captured_at_utc
         ),
-        last_cursor=json.dumps(dict(payload), sort_keys=True, separators=(",", ":")),
+        last_cursor=last_cursor,
     )
+
+
+def save_cached_json_cursor(
+    spool: StreamSpool,
+    source_name: str,
+    endpoint_name: str,
+    request_key: str,
+    payload: Mapping[str, Any],
+    *,
+    captured_at_utc: datetime,
+) -> None:
+    """Persist a JSON object into `endpoint_state.last_cursor` without losing existing validators or baseline."""
+    update_endpoint_cursor(
+        spool,
+        source_name,
+        endpoint_name,
+        request_key,
+        json.dumps(dict(payload), sort_keys=True, separators=(",", ":")),
+        captured_at_utc=captured_at_utc,
+    )
+
+
+def source_max_workers(context: StreamRunContext, source_name: str) -> int:
+    """Return configured worker count when live pooling is active, else 1."""
+    return context.streams_catalog.get_source(source_name).max_workers if context.transport.uses_live_pool else 1
+
+
+def paginate_endpoint(
+    context: StreamRunContext,
+    *,
+    source_name: str,
+    endpoint_name: str,
+    job_name: str,
+    base_query: Mapping[str, str | int | bool | None],
+    base_request_key: str,
+    assess_payload: Callable[[Any], CompletenessAssessment],
+    max_pages: int,
+    truncated_note: str | None = None,
+    page_limit: int | None = None,
+    extract_items: Callable[[Any], Sequence[Any]] | None = None,
+    repeat_note: str | None = None,
+    is_empty_valid: bool = False,
+    first_page_cursor: str | None = None,
+    next_cursor: str | None = None,
+    schema_scope_key: str | None = None,
+    offset_in_first_key: bool = False,
+    stop_event: threading.Event | None = None,
+) -> tuple[list[CapturedEndpointResult], list[str], bool]:
+    """Paginate an endpoint via cursor or offset, preserving first-page state and stopping on cooldown."""
+    results: list[CapturedEndpointResult] = []
+    notes: list[str] = []
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    if stop_event is not None and stop_event.is_set():
+        return results, notes, True
+
+    def _page0_cursor(payload: object, existing: EndpointStateRecord | None) -> str | None:
+        raw_next = payload.get("cursor") if isinstance(payload, Mapping) else None
+        if isinstance(raw_next, str) and raw_next.strip():
+            return existing.last_cursor if existing is not None else None
+        return first_page_cursor
+
+    for page_index in range(max_pages):
+        if stop_event is not None and stop_event.is_set():
+            return results, notes, True
+        query_params = dict(base_query)
+        if page_limit is not None:
+            offset = page_index * page_limit
+            query_params["limit"] = page_limit
+            query_params["offset"] = offset
+            request_key = (
+                f"{base_request_key}:offset:{offset}" if (page_index > 0 or offset_in_first_key) else base_request_key
+            )
+        else:
+            request_key = base_request_key if page_index == 0 else f"{base_request_key}:cursor:{cursor}"
+            if cursor:
+                query_params["cursor"] = cursor
+
+        result = capture_endpoint_json(
+            context,
+            source_name=source_name,
+            endpoint_name=endpoint_name,
+            job_name=job_name,
+            query_params=query_params,
+            request_key=request_key,
+            assess_payload=assess_payload,
+            is_empty_valid=is_empty_valid,
+            next_cursor=next_cursor,
+            compute_cursor=_page0_cursor if first_page_cursor is not None and page_index == 0 else None,
+            schema_scope_key=schema_scope_key,
+            persist_endpoint_state=page_index == 0,
+        )
+        results.append(result)
+
+        if not result.succeeded:
+            if stop_event is not None and is_cooldown_error(result.error_kind):
+                stop_event.set()
+            return results, notes, False
+        if result.not_modified:
+            return results, notes, False
+
+        if page_limit is not None:
+            items = extract_items(result.payload) if extract_items is not None else ()
+            if len(items) < page_limit:
+                return results, notes, False
+            continue
+
+        raw_next = result.payload.get("cursor") if isinstance(result.payload, Mapping) else None
+        if not isinstance(raw_next, str) or not raw_next.strip():
+            if first_page_cursor is not None and page_index > 0:
+                update_endpoint_cursor(context.spool, source_name, endpoint_name, base_request_key, first_page_cursor)
+            return results, notes, False
+        if raw_next in seen_cursors:
+            if repeat_note:
+                notes.append(repeat_note)
+            return results, notes, True
+        seen_cursors.add(raw_next)
+        cursor = raw_next
+
+    if truncated_note:
+        notes.append(truncated_note)
+        return results, notes, True
+    return results, notes, False
+
+
+def resolve_entity_backfill_window(
+    spool: StreamSpool,
+    source_name: str,
+    endpoint_name: str,
+    request_key: str,
+    *,
+    default_start_utc: datetime,
+    end_ts: int,
+    closed_ts: int | None = None,
+    is_pinned: bool = False,
+) -> tuple[int, datetime] | None:
+    """Compute the next incremental `(start_ts, start_utc)` backfill window from cached cursor state."""
+    state = spool.get_endpoint_state(source_name, endpoint_name, request_key)
+    prev_end_ts = parse_int_cursor(state.last_cursor if state is not None else None)
+    if not is_pinned and prev_end_ts is not None and closed_ts is not None and closed_ts < prev_end_ts:
+        return None
+    default_start_ts = int(default_start_utc.timestamp())
+    if prev_end_ts is None:
+        start_ts, start_utc = default_start_ts, default_start_utc
+    else:
+        start_ts = max(default_start_ts, prev_end_ts)
+        start_utc = datetime.fromtimestamp(start_ts, tz=UTC)
+    return None if start_ts >= end_ts else (start_ts, start_utc)
+
+
+def capture_batch_items[T](
+    context: StreamRunContext,
+    items: Sequence[T],
+    build_kwargs: Callable[[T], Mapping[str, Any]],
+    *,
+    max_workers: int,
+    stop_event: threading.Event | None = None,
+) -> list[tuple[T, CapturedEndpointResult]]:
+    """Capture endpoint JSON across `items` with shared cooldown short-circuiting."""
+    effective_stop = stop_event or threading.Event()
+
+    def _run_one(item: T) -> tuple[T, CapturedEndpointResult] | None:
+        if effective_stop.is_set():
+            return None
+        result = capture_endpoint_json(context, **build_kwargs(item))
+        if not result.succeeded and is_cooldown_error(result.error_kind):
+            effective_stop.set()
+        return item, result
+
+    return [pair for pair in run_workers(items, _run_one, max_workers, effective_stop) if pair is not None]
+
+
+def load_or_run_discovery[T](
+    context: StreamRunContext,
+    *,
+    source_name: str,
+    endpoint_name: str,
+    cache_keys: Sequence[str],
+    extract: Callable[[Mapping[str, Any]], T],
+    run_discovery: Callable[[StreamRunContext], SourceJobResult],
+    discovery_job_name: str,
+    fallback: T,
+) -> tuple[T, list[CapturedEndpointResult], datetime | None]:
+    """Return cached discovery items or run `run_discovery` to populate the cache."""
+    for cache_key in cache_keys:
+        cached = load_cached_json_cursor(context.spool, source_name, endpoint_name, cache_key)
+        if cached is not None:
+            return extract(cached), [], None
+    result = run_discovery(replace(context, cycle_id=f"{context.cycle_id}_{discovery_job_name}"))
+    if result.cycle_status == "cooldown":
+        return fallback, list(result.endpoint_results), result.cooldown_until_utc
+    refreshed = load_cached_json_cursor(context.spool, source_name, endpoint_name, cache_keys[0])
+    return (extract(refreshed) if refreshed is not None else fallback), list(result.endpoint_results), None
 
 
 def is_cooldown_error(error_kind: str | None) -> bool:
@@ -595,6 +790,29 @@ def cooldown_job_result(
         detail,
         cooldown_until_utc,
         tuple(discovery_results),
+    )
+
+
+def cooldown_backfill_result(
+    source_name: str,
+    discovery_results: Sequence[CapturedEndpointResult],
+    cooldown_until_utc: datetime | None,
+    detail: str,
+) -> SourceBackfillResult:
+    """Build a cooldown `SourceBackfillResult` after an auto-discovery step hit a cooldown."""
+    ok_count, _, error_count, total_wire_bytes, _ = summarize_endpoint_results(discovery_results)
+    return SourceBackfillResult(
+        source_name,
+        "cooldown",
+        "partial",
+        len(discovery_results),
+        ok_count,
+        error_count,
+        total_wire_bytes,
+        0,
+        0,
+        detail,
+        cooldown_until_utc,
     )
 
 
@@ -785,6 +1003,7 @@ class BackfillTracker:
     ) -> bool:
         self.request_count += 1
         self.total_wire_bytes += result.wire_bytes
+        base = (self.source_name, endpoint_name, entity_key, window_start_utc, self.window_end_utc)
         if not result.succeeded:
             self.error_count += 1
             self.completeness = "partial"
@@ -792,11 +1011,7 @@ class BackfillTracker:
                 self.detail_notes.append(result.error_message)
             self.results.append(
                 BackfillEndpointResult(
-                    self.source_name,
-                    endpoint_name,
-                    entity_key,
-                    window_start_utc,
-                    self.window_end_utc,
+                    *base,
                     None,
                     result.wire_bytes,
                     "partial",
@@ -835,11 +1050,7 @@ class BackfillTracker:
             self.written_backfill_rows += 1
             self.results.append(
                 BackfillEndpointResult(
-                    self.source_name,
-                    endpoint_name,
-                    entity_key,
-                    window_start_utc,
-                    self.window_end_utc,
+                    *base,
                     result.payload_sha256,
                     result.wire_bytes,
                     result.completeness_status,
@@ -849,6 +1060,50 @@ class BackfillTracker:
                 )
             )
         return True
+
+    def record_batch[T](
+        self,
+        items: Sequence[T],
+        *,
+        endpoint_name: str,
+        describe: Callable[[T], tuple[str, datetime, Mapping[str, Any]]],
+        cursor_value: str,
+        max_workers: int = 1,
+        stop_event: threading.Event | None = None,
+        max_consecutive_gone: int | None = None,
+        gone_note: str | None = None,
+    ) -> None:
+        """Capture and record a sequence of entity backfill requests."""
+        if max_workers > 1 and max_consecutive_gone is None:
+            described = [(item, *describe(item)) for item in items]
+            by_idx = {
+                idx: (entity_key, window_start_utc)
+                for idx, (_, entity_key, window_start_utc, _) in enumerate(described)
+            }
+            pairs = capture_batch_items(
+                self.context,
+                list(range(len(described))),
+                lambda idx: described[idx][3],
+                max_workers=max_workers,
+                stop_event=stop_event,
+            )
+            for idx, result in pairs:
+                entity_key, window_start_utc = by_idx[idx]
+                self.record_step(endpoint_name, entity_key, window_start_utc, result, cursor_value)
+            return
+
+        consecutive_gone = 0
+        for item in items:
+            entity_key, window_start_utc, req_kwargs = describe(item)
+            result = capture_endpoint_json(self.context, **req_kwargs)
+            if max_consecutive_gone is not None:
+                consecutive_gone = consecutive_gone + 1 if result.error_kind == "http_gone" else 0
+            if not self.record_step(endpoint_name, entity_key, window_start_utc, result, cursor_value) and self.blocked:
+                break
+            if max_consecutive_gone is not None and consecutive_gone >= max_consecutive_gone:
+                if gone_note:
+                    self.detail_notes.append(gone_note)
+                break
 
     def finalize(self) -> SourceBackfillResult:
         finished_at_utc = self.context.now_utc()
@@ -911,19 +1166,26 @@ __all__ = [
     "StreamRunContext",
     "StreamSource",
     "build_custom_url",
+    "capture_batch_items",
     "capture_endpoint_json",
     "collect_worker_results",
+    "cooldown_backfill_result",
     "cooldown_job_result",
     "ensure_utc",
     "finalize_job_result",
     "is_cooldown_error",
     "load_cached_json_cursor",
+    "load_or_run_discovery",
+    "paginate_endpoint",
     "parse_int_cursor",
     "parse_optional_float",
     "parse_utc_iso",
     "record_cycle_and_watermark",
+    "resolve_entity_backfill_window",
     "run_ordered_source_jobs",
     "run_workers",
     "save_cached_json_cursor",
+    "source_max_workers",
     "summarize_endpoint_results",
+    "update_endpoint_cursor",
 ]

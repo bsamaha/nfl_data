@@ -10,8 +10,9 @@ from typing import Any
 
 import polars as pl
 
-from nfl_lake.platform import store
+from nfl_lake.platform import layer, store
 from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
+from nfl_lake.platform.sql import split_names
 from nfl_lake.silver.markets import checks
 
 GOLD_MARKET_SIGNAL_TABLE_NAMES: tuple[str, ...] = ("market_slate_signals",)
@@ -49,7 +50,7 @@ class MarketSignalsBuildFailed(RuntimeError):
 
 
 @dataclass(frozen=True)
-class MarketSignalsBuildSummary(checks.MarketLayerBuildSummary):
+class MarketSignalsBuildSummary(layer.LayerBuildSummary):
     """Result summary for `build_market_signals_tables`."""
 
 
@@ -291,12 +292,11 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
                 "bovada_alternate_line_count": len({float(r["line_value"]) for r in alts}),
                 "bovada_max_alternate_line_value": float(top_alt["line_value"]) if top_alt else None,
                 "bovada_max_alternate_implied_probability": float(top_imp) if top_imp is not None else None,
-                "kalshi_latest_probability": kal_p,
-                "kalshi_latest_bid_ask_spread": kal_sp,
-                "kalshi_latest_volume_usd": kal_v,
-                "polymarket_latest_probability": poly_p,
-                "polymarket_latest_bid_ask_spread": poly_sp,
-                "polymarket_latest_volume_usd": poly_v,
+                **{
+                    f"{src}_latest_{sfx}": val
+                    for src, vals in (("kalshi", (kal_p, kal_sp, kal_v)), ("polymarket", (poly_p, poly_sp, poly_v)))
+                    for sfx, val in zip(("probability", "bid_ask_spread", "volume_usd"), vals, strict=True)
+                },
                 "consensus_vig_free_probability": sum(contrib) / len(contrib) if contrib else None,
                 "cross_source_probability_spread": max(contrib) - min(contrib) if contrib else None,
                 "contributing_source_count": len(contrib),
@@ -310,69 +310,64 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
 
 def build_market_signals_checks() -> tuple[checks.DataCheck, ...]:
     """Return publish-time DuckDB data quality checks for `gold/market_signals/`."""
-    prob_text = (
+    prob_cols = split_names(
         "bovada_opening_vig_free_probability bovada_latest_vig_free_probability "
         "bovada_max_alternate_implied_probability kalshi_latest_probability "
         "polymarket_latest_probability consensus_vig_free_probability"
     )
-    prob_cols = prob_text.split()
     spread_cols = (
         "cross_source_probability_spread",
         "kalshi_latest_bid_ask_spread",
         "polymarket_latest_bid_ask_spread",
     )
-    table = "gold_market_signals.market_slate_signals"
+    t = "gold_market_signals.market_slate_signals"
+    q_pre = f"SELECT game_id, entity_scope, entity_key, prop_stat, first_captured_at_utc, latest_captured_at_utc, kickoff_utc FROM {t} WHERE kickoff_utc IS NULL OR first_captured_at_utc IS NULL OR latest_captured_at_utc IS NULL OR latest_captured_at_utc >= kickoff_utc OR first_captured_at_utc > latest_captured_at_utc"
+    q_prob = f"SELECT game_id, entity_key, prop_stat, bovada_latest_vig_free_probability, kalshi_latest_probability, polymarket_latest_probability, consensus_vig_free_probability FROM {t} WHERE {' OR '.join(checks.bad_unit_float_sql(c, tolerance=0.0) for c in prob_cols)}"
+    q_sp = f"SELECT game_id, entity_key, prop_stat, observation_count, contributing_source_count, cross_source_probability_spread FROM {t} WHERE observation_count < 1 OR bovada_alternate_line_count < 0 OR contributing_source_count < 0 OR {' OR '.join(checks.bad_unit_float_sql(c, tolerance=0.0) for c in spread_cols)}"
     return (
-        checks.build_unique_key_check("market_signals_unique_non_null_key", table, _TABLE_KEYS["market_slate_signals"]),
+        checks.build_unique_key_check("market_signals_unique_non_null_key", t, _TABLE_KEYS["market_slate_signals"]),
+        checks.DataCheck("market_signals_strict_pre_kickoff", "error", "Signals strictly precede kickoff_utc.", q_pre),
         checks.DataCheck(
-            "market_signals_strict_pre_kickoff",
-            "error",
-            "Every signal row strictly precedes kickoff_utc with first_captured_at_utc <= latest_captured_at_utc.",
-            f"SELECT game_id, entity_scope, entity_key, prop_stat, first_captured_at_utc, latest_captured_at_utc, kickoff_utc FROM {table} "
-            "WHERE kickoff_utc IS NULL OR first_captured_at_utc IS NULL OR latest_captured_at_utc IS NULL "
-            "OR latest_captured_at_utc >= kickoff_utc OR first_captured_at_utc > latest_captured_at_utc",
+            "market_signals_valid_probabilities", "error", "Signal probabilities finite and in [0, 1].", q_prob
         ),
         checks.DataCheck(
-            "market_signals_valid_probabilities",
-            "error",
-            "All probabilities in market_slate_signals are finite and in [0.0, 1.0].",
-            f"SELECT game_id, entity_key, prop_stat, bovada_latest_vig_free_probability, kalshi_latest_probability, "
-            f"polymarket_latest_probability, consensus_vig_free_probability FROM {table} "
-            f"WHERE {' OR '.join(checks.bad_unit_float_sql(c, tolerance=0.0) for c in prob_cols)}",
-        ),
-        checks.DataCheck(
-            "market_signals_valid_spreads_and_counts",
-            "error",
-            "Observation counts, alternate line counts, and spreads are non-negative and bounded.",
-            f"SELECT game_id, entity_key, prop_stat, observation_count, contributing_source_count, cross_source_probability_spread FROM {table} "
-            "WHERE observation_count < 1 OR bovada_alternate_line_count < 0 OR contributing_source_count < 0 "
-            f"OR {' OR '.join(checks.bad_unit_float_sql(c, tolerance=0.0) for c in spread_cols)}",
+            "market_signals_valid_spreads_and_counts", "error", "Counts and spreads non-negative and bounded.", q_sp
         ),
     )
 
 
-_LAYER_SPEC = checks.MarketLayerSpec(
+def _collect_silver_markets_inputs(lake: store.LakeStore) -> dict[str, str]:
+    paths = layer.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote")
+    digests = store.hash_files_sha256(paths, lake_root=lake.root_dir, read_only=lake.read_only)
+    return {lake.relative_posix_path(path): digests[path] for path in paths}
+
+
+MARKET_SIGNALS_LAYER_SPEC = layer.LayerSpec(
+    layer_key="market_signals",
     layer_name="gold/market_signals",
-    run_id_prefix="sig",
+    state_filename="market_signals_state.json",
+    report_filename="market_signals_quality_report.json",
     build_command="gold build market-signals",
-    state_file="manifest/market_signals_state.json",
+    table_heading="market signals table",
     table_keys=_TABLE_KEYS,
     load_state_fn=lambda lake: lake.load_market_signals_state(),
     save_state_fn=lambda lake, state: lake.save_market_signals_state(state),
-    save_quality_fn=lambda lake, quality: lake.save_market_signals_quality_report(quality),
-    recover_publish_fn=store.recover_interrupted_market_signals_publish,
-    code_hash_fn=store.hash_gold_market_signals_code,
-    checks_fn=build_market_signals_checks,
-    error_type=MarketSignalsBuildFailed,
-    summary_type=MarketSignalsBuildSummary,
-    recovery_restores_fn=store.recovery_restores_recorded_market_signals,
+    load_report_fn=lambda lake: lake.load_market_signals_quality_report(),
+    save_report_fn=lambda lake, quality: lake.save_market_signals_quality_report(quality),
+    code_sha256_fn=store.hash_gold_market_signals_code,
+    input_specs=(
+        layer.LayerInputSpec(
+            name="silver/markets",
+            list_changed=lambda lake, state: store.list_changed_files(
+                _collect_silver_markets_inputs(lake), state.markets_silver_inputs
+            ),
+        ),
+    ),
+    damage_check_mode="exists",
+    register_views_in_verify=True,
+    upstream_layer_name="silver/markets",
+    upstream_file_kind="input",
 )
-
-
-def _collect_silver_markets_inputs(lake: store.LakeStore) -> dict[str, str]:
-    paths = checks.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote")
-    digests = store.hash_files_sha256(paths, lake_root=lake.root_dir, read_only=lake.read_only)
-    return {lake.relative_posix_path(path): digests[path] for path in paths}
 
 
 def build_market_signals_tables(lake: store.LakeStore, *, dry_run: bool = False) -> MarketSignalsBuildSummary:
@@ -397,39 +392,46 @@ def build_market_signals_tables(lake: store.LakeStore, *, dry_run: bool = False)
 
         return frames, _make_state, None
 
-    return checks.publish_market_layer(lake, _LAYER_SPEC, _build, dry_run=dry_run)
+    return layer.publish_frame_layer(
+        lake,
+        MARKET_SIGNALS_LAYER_SPEC,
+        run_id_prefix="sig",
+        error_type=MarketSignalsBuildFailed,
+        summary_type=MarketSignalsBuildSummary,
+        build_frames_and_state=_build,
+        checks_fn=build_market_signals_checks,
+        dry_run=dry_run,
+    )
 
 
 def find_market_signals_damage(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a concise description if published `gold/market_signals/` is incomplete or damaged."""
-    return checks.find_market_layer_damage(lake, _LAYER_SPEC, after_recovery=after_recovery)
+    return layer.find_layer_damage(lake, MARKET_SIGNALS_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def market_signals_was_built_by_this_code(state: store.MarketSignalsState) -> bool:
     """Return True when the published Gold market signals state matches the current code hash."""
-    return state.code_sha256 == store.hash_gold_market_signals_code()
-
-
-_INPUT_SOURCES = (("silver/markets", _collect_silver_markets_inputs, lambda s: s.markets_silver_inputs),)
+    return layer.layer_was_built_by_this_code(MARKET_SIGNALS_LAYER_SPEC, state)
 
 
 def list_changed_market_signals_inputs(lake: store.LakeStore, state: store.MarketSignalsState) -> list[str]:
     """Return sorted `silver/markets` input paths whose disk SHA-256 differs from `state`."""
-    return checks.list_changed_market_layer_inputs(lake, state, _INPUT_SOURCES)
+    return layer.list_changed_layer_inputs(lake, MARKET_SIGNALS_LAYER_SPEC, state)
 
 
 def market_signals_needs_rebuild(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a rebuild reason string if `gold/market_signals/` is missing, damaged, or stale."""
-    return checks.market_layer_needs_rebuild(
-        lake,
-        _LAYER_SPEC,
-        _INPUT_SOURCES,
-        after_recovery=after_recovery,
-    )
+    return layer.layer_needs_rebuild(lake, MARKET_SIGNALS_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def verify_market_signals_tables(
     lake: store.LakeStore, *, deep: bool = False, snapshot: bool = False
 ) -> tuple[int, list[str]]:
     """Verify published `gold/market_signals/` files against `manifest/market_signals_state.json`."""
-    return checks.verify_market_layer_tables(lake, _LAYER_SPEC, _INPUT_SOURCES, deep=deep, snapshot=snapshot)
+    return layer.verify_layer_tables(
+        lake,
+        MARKET_SIGNALS_LAYER_SPEC,
+        deep=deep,
+        snapshot=snapshot,
+        build_checks=lambda _con, _state: build_market_signals_checks(),
+    )

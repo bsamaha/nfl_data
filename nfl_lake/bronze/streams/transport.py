@@ -863,12 +863,19 @@ class HttpTransport:
                 )
 
             start_mono = self._clock()
+            common = {
+                "source_name": source_name,
+                "endpoint_name": endpoint_name,
+                "request_url": request_url,
+                "request_key": effective_request_key,
+                "previous_sha256": previous_sha256,
+                "breaker": breaker,
+                "start_mono": start_mono,
+            }
             for attempt in range(max_retries + 1):
                 bucket.acquire()
                 req = urllib.request.Request(request_url, data=body_bytes, headers=headers, method=method)
-                status = 0
-                response_headers: Any = None
-                raw_error_snippet = ""
+                status, response_headers, raw_error_snippet = 0, None, ""
                 try:
                     with contextlib.closing(self._perform_open(req, timeout=timeout_seconds)) as response:
                         status = _get_status(response)
@@ -879,19 +886,13 @@ class HttpTransport:
                                 response, response_headers, max_response_bytes, encoding
                             )
                             return self._handle_success_payload(
-                                source_name=source_name,
-                                endpoint_name=endpoint_name,
-                                request_url=request_url,
-                                request_key=effective_request_key,
+                                **common,
                                 status=status,
                                 response_headers=response_headers,
                                 payload_bytes=payload_bytes,
                                 wire_bytes=wire_bytes,
-                                previous_sha256=previous_sha256,
                                 expect_json=expect_json,
-                                breaker=breaker,
                                 cycle_id=cycle_id,
-                                start_mono=start_mono,
                             )
                         if status != 304:
                             encoding = _get_header(response_headers, "Content-Encoding") or ""
@@ -928,17 +929,7 @@ class HttpTransport:
                     )
 
                 if status == 304:
-                    return self._handle_not_modified(
-                        source_name=source_name,
-                        endpoint_name=endpoint_name,
-                        request_url=request_url,
-                        request_key=effective_request_key,
-                        response_headers=response_headers,
-                        validators=validators,
-                        previous_sha256=previous_sha256,
-                        breaker=breaker,
-                        start_mono=start_mono,
-                    )
+                    return self._handle_not_modified(**common, response_headers=response_headers, validators=validators)
 
                 if status == 403:
                     fail_utc = self._now_utc()
