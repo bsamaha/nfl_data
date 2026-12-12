@@ -3,11 +3,13 @@ rows, row-order invariance, candidates, checks, the CLI and snapshots."""
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
 import re
 import shutil
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -39,14 +41,18 @@ from nfl_lake.gold.features.builder import (
     FEATURE_TABLE_NAMES,
     FEATURE_TABLE_SPECS,
     FeaturesBuildFailed,
+    FeaturesRebuiltBeforeKickoff,
     build_feature_tables,
+    build_feature_validation_checks,
     features_needs_rebuild,
     verify_feature_tables,
 )
+from nfl_lake.platform.changes import floats_differ_sql
 from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
+from nfl_lake.platform.sql import ExecutionBudget, open_utc_duckdb, quote_name, sql_path, use_execution_budget
 from nfl_lake.platform.store import LakeStore, compute_file_sha256, list_snapshots
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
-from nfl_lake.silver.nfl.checks import CheckOutcome
+from nfl_lake.silver.nfl.checks import CheckOutcome, parquet_column_types
 from nfl_lake.silver.nfl.core import BuildSummary, build_silver_nfl_tables
 
 
@@ -2355,3 +2361,326 @@ def test_line_as_of_utc_uses_dfs_game_line_pre_kickoff_timestamp_and_audit(leagu
     assert report.unexpected == ()
     assert features_needs_rebuild(lake) is None
     assert verify_feature_tables(lake) == (2, [])
+
+
+def test_cut_rebuilds_hardlink_historical_play_files_and_fall_back_on_oserror(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    team_spec, player_spec = FEATURE_TABLE_SPECS
+
+    def run_with_cut_observation(
+        lake: LakeStore, *, link_file: Callable[[Path, Path], None] = os.link
+    ) -> tuple[list[tuple[str, bool, int, bool]], list[tuple[str, bool]]]:
+        historical_records: list[tuple[str, bool, int, bool]] = []
+        cut_season_records: list[tuple[str, bool]] = []
+
+        def observing_team_build(connection, core_dir: Path, staged_dir: Path) -> int:
+            if core_dir != lake.silver_nfl_dir:
+                cut_season = int(pl.read_parquet(core_dir / "game.parquet")["season"].max())
+                for play_path in sorted((core_dir / "play").glob("*.parquet")):
+                    orig_path = lake.silver_nfl_dir / "play" / play_path.name
+                    play_season = int(play_path.stem.split("_")[1])
+                    same_inode = os.path.samefile(play_path, orig_path)
+                    if play_season < cut_season:
+                        historical_records.append(
+                            (
+                                play_path.name,
+                                same_inode,
+                                play_path.stat().st_nlink,
+                                play_path.read_bytes() == orig_path.read_bytes(),
+                            )
+                        )
+                    else:
+                        cut_season_records.append((play_path.name, same_inode))
+            return team_spec.build(connection, core_dir, staged_dir)
+
+        specs = (replace(team_spec, build=observing_team_build), player_spec)
+        assert build_feature_tables(lake, table_specs=specs, link_file=link_file).published
+        return historical_records, cut_season_records
+
+    lake_linked = _lake_with_the_league_core(league_build, tmp_path / "linked")
+    linked_hist, linked_cut = run_with_cut_observation(lake_linked)
+    assert len(linked_hist) >= 2
+    assert all(same_inode and nlink >= 2 and same_bytes for _, same_inode, nlink, same_bytes in linked_hist)
+    assert len(linked_cut) >= 2
+    assert all(not same_inode for _, same_inode in linked_cut)
+
+    link_attempts = 0
+
+    def failing_link(source_path: Path, dest_path: Path) -> None:
+        nonlocal link_attempts
+        link_attempts += 1
+        raise OSError(errno.EXDEV, "simulated cross-volume link failure")
+
+    lake_fallback = _lake_with_the_league_core(league_build, tmp_path / "fallback")
+    fallback_hist, fallback_cut = run_with_cut_observation(lake_fallback, link_file=failing_link)
+    assert link_attempts == len(fallback_hist) > 0
+    assert all((not same_inode) and nlink == 1 and same_bytes for _, same_inode, nlink, same_bytes in fallback_hist)
+    assert all(not same_inode for _, same_inode in fallback_cut)
+    assert relative_checksums_under(lake_fallback.features_dir) == relative_checksums_under(lake_linked.features_dir)
+
+
+def test_parallel_cut_rebuilds_execute_concurrently_and_match_sequential_bit_for_bit(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake_seq = _lake_with_the_league_core(league_build, tmp_path / "seq")
+    with use_execution_budget(ExecutionBudget(max_threads=1, duckdb_threads=1), inherit=False):
+        assert build_feature_tables(lake_seq).published
+
+    lake_par = _lake_with_the_league_core(league_build, tmp_path / "par")
+    team_spec, player_spec = FEATURE_TABLE_SPECS
+    barrier = threading.Barrier(2, timeout=10.0)
+    cut_thread_ids: list[int] = []
+    thread_lock = threading.Lock()
+
+    def concurrent_team_build(connection, core_dir: Path, staged_dir: Path) -> int:
+        if core_dir != lake_par.silver_nfl_dir:
+            with thread_lock:
+                cut_thread_ids.append(threading.get_ident())
+            barrier.wait()
+        return team_spec.build(connection, core_dir, staged_dir)
+
+    with use_execution_budget(ExecutionBudget(max_threads=2, duckdb_threads=1), inherit=False):
+        assert build_feature_tables(
+            lake_par, table_specs=(replace(team_spec, build=concurrent_team_build), player_spec)
+        ).published
+
+    assert len(cut_thread_ids) == 2
+    assert len(set(cut_thread_ids)) == 2
+    assert relative_checksums_under(lake_par.features_dir) == relative_checksums_under(lake_seq.features_dir)
+
+
+@pytest.mark.parametrize(
+    ("budget_threads", "expected_threads"),
+    [(None, 4), (2, 2), (4, 4), (8, 4)],
+)
+def test_write_feature_parquet_caps_duckdb_threads_at_min_four_and_budget(
+    multiweek_lake: LakeStore, tmp_path: Path, budget_threads: int | None, expected_threads: int
+):
+    lake = LakeStore(tmp_path / f"lake_threads_{budget_threads}")
+    shutil.copytree(multiweek_lake.core_dir, lake.core_dir)
+    lake.save_core_state(multiweek_lake.load_core_state())
+
+    observed_threads: list[int] = []
+
+    def wrap_spec(spec):
+        def wrapped_build(connection, core_dir: Path, staged_dir: Path) -> int:
+            rows = spec.build(connection, core_dir, staged_dir)
+            observed_threads.append(int(connection.sql("SELECT current_setting('threads')").fetchall()[0][0]))
+            return rows
+
+        return replace(spec, build=wrapped_build)
+
+    specs = tuple(wrap_spec(spec) for spec in FEATURE_TABLE_SPECS)
+    with use_execution_budget(ExecutionBudget(max_threads=1, duckdb_threads=budget_threads), inherit=False):
+        assert build_feature_tables(lake, table_specs=specs).published
+
+    assert observed_threads and set(observed_threads) == {expected_threads}
+
+
+def _naive_two_pass_rebuild_diffs(
+    connection,
+    features_dir: Path,
+    rebuilt: FeaturesRebuiltBeforeKickoff,
+) -> list[tuple]:
+    outcome_cols = frozenset({"is_played", "in_player_game"})
+    parts: list[str] = []
+    for spec in FEATURE_TABLE_SPECS:
+        built = f"read_parquet('{sql_path(features_dir / f'{spec.name}.parquet')}')"
+        rebuilt_table = f"read_parquet('{sql_path(rebuilt.features_dir / f'{spec.name}.parquet')}')"
+        column_types = parquet_column_types(connection, sql_path(features_dir / f"{spec.name}.parquet"))
+        key_list = ", ".join(quote_name(col) for col in spec.key_columns)
+        row_key = " || ' ' || ".join(f"CAST({quote_name(col)} AS VARCHAR)" for col in spec.key_columns)
+        for games, rows, outcomes_compared in (
+            ("of that week", f"season = {rebuilt.season} AND week = {rebuilt.week}", False),
+            ("before that week", f"kickoff_utc < {rebuilt.first_kickoff_sql}", True),
+        ):
+            compared = [
+                (col, col_type)
+                for col, col_type in column_types.items()
+                if col not in spec.key_columns
+                and not ((col.startswith("realized_") or col in outcome_cols) and not outcomes_compared)
+            ]
+            cells = []
+            for col, col_type in compared:
+                built_value, rebuilt_value = f"built.{quote_name(col)}", f"rebuilt.{quote_name(col)}"
+                differs = (
+                    floats_differ_sql(built_value, rebuilt_value, 0.0)
+                    if col_type in ("FLOAT", "DOUBLE")
+                    else f"{built_value} IS DISTINCT FROM {rebuilt_value}"
+                )
+                if col == "line_as_of_utc" and not outcomes_compared:
+                    differs = f"built.kickoff_utc <= {rebuilt.first_kickoff_sql} AND ({differs})"
+                cells.append(
+                    f"CASE WHEN {differs} THEN {{'column_name': '{col}', "
+                    f"'built_value': CAST({built_value} AS VARCHAR), "
+                    f"'rebuilt_value': CAST({rebuilt_value} AS VARCHAR)}} END"
+                )
+            rows_compared = (
+                f"(SELECT count(*) FROM (SELECT {key_list} FROM {built} WHERE {rows}) "
+                f"JOIN (SELECT {key_list} FROM {rebuilt_table} WHERE {rows}) USING ({key_list}))"
+            )
+            which = (
+                f"'{rebuilt.week_label}' AS rebuilt_before, '{spec.name}' AS table_name, '{games}' AS games, "
+                f"{rows_compared} AS rows_compared"
+            )
+            parts.append(
+                f"""
+                SELECT {which}, cell.column_name, count(*) AS differing_rows, min(row_key) AS first_row,
+                       arg_min(cell.built_value, row_key) AS built_value,
+                       arg_min(cell.rebuilt_value, row_key) AS rebuilt_value
+                FROM (
+                    SELECT {row_key} AS row_key,
+                           unnest(list_filter([{", ".join(cells)}], lambda cell: cell IS NOT NULL)) AS cell
+                    FROM (SELECT * FROM {built} WHERE {rows}) built
+                    JOIN (SELECT * FROM {rebuilt_table} WHERE {rows}) rebuilt USING ({key_list})
+                )
+                GROUP BY cell.column_name"""
+            )
+            for col_name, only_in, other in (
+                ("(rows only in this build)", built, rebuilt_table),
+                ("(rows only in the rebuild)", rebuilt_table, built),
+            ):
+                parts.append(
+                    f"""
+                    SELECT {which}, '{col_name}', count(*), min({row_key}), NULL, NULL
+                    FROM (SELECT * FROM {only_in} WHERE {rows})
+                    ANTI JOIN (SELECT {key_list} FROM {other} WHERE {rows}) USING ({key_list})
+                    HAVING count(*) > 0"""
+                )
+    query = (
+        f"SELECT * FROM ({' UNION ALL '.join(parts)}) "
+        "ORDER BY games != 'of that week', differing_rows DESC, rebuilt_before, table_name, column_name"
+    )
+    return connection.sql(query).fetchall()
+
+
+def test_features_known_before_kickoff_single_pass_matches_naive_two_pass_diff(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    cut_season, cut_week = 2016, 9
+    week_kickoffs = sorted(
+        {game.kickoff_utc for game in fake_league.schedule() if (game.season, game.week) == (2016, 9)}
+    )
+    first_kickoff = week_kickoffs[0]
+    later_kickoff = week_kickoffs[-1]
+    assert later_kickoff > first_kickoff
+
+    cut_lake = LakeStore(tmp_path / "cut_lake")
+    _write_core_as_it_stood_before(league_build.lake, cut_lake, first_kickoff, cut_season, cut_week)
+    assert build_feature_tables(cut_lake).published
+    rebuilt = FeaturesRebuiltBeforeKickoff(cut_season, cut_week, first_kickoff, cut_lake.features_dir)
+
+    built_base = tmp_path / "built_base"
+    shutil.copytree(league_build.lake.features_dir, built_base)
+    team_base = pl.read_parquet(built_base / "team_game_features.parquet")
+    player_base = pl.read_parquet(built_base / "player_game_features.parquet")
+
+    rebuilt_team = pl.read_parquet(rebuilt.features_dir / "team_game_features.parquet")
+    rebuilt_player = pl.read_parquet(rebuilt.features_dir / "player_game_features.parquet")
+
+    scenarios: dict[str, tuple[pl.DataFrame, pl.DataFrame]] = {
+        "exact_match": (
+            team_base.with_columns(
+                pl.when((pl.col("season") == cut_season) & (pl.col("week") == cut_week))
+                .then(pl.col("realized_draftkings_dst_points") + 5.0)
+                .otherwise(pl.col("realized_draftkings_dst_points"))
+                .alias("realized_draftkings_dst_points"),
+                pl.when(
+                    (pl.col("season") == cut_season)
+                    & (pl.col("week") == cut_week)
+                    & (pl.col("kickoff_utc") > first_kickoff)
+                )
+                .then(pl.lit(later_kickoff))
+                .otherwise(pl.col("line_as_of_utc"))
+                .alias("line_as_of_utc"),
+            ),
+            player_base.with_columns(
+                pl.when((pl.col("season") == cut_season) & (pl.col("week") == cut_week))
+                .then(pl.col("realized_draftkings_offense_points") + 3.0)
+                .otherwise(pl.col("realized_draftkings_offense_points"))
+                .alias("realized_draftkings_offense_points")
+            ),
+        ),
+        "week_diff_float_sign_line_and_missing": (
+            team_base.with_columns(
+                pl.when((pl.col("season") == cut_season) & (pl.col("week") == cut_week))
+                .then(pl.col("total_line") + 1.5)
+                .otherwise(pl.col("total_line"))
+                .alias("total_line"),
+                pl.when(
+                    (pl.col("season") == cut_season)
+                    & (pl.col("week") == cut_week)
+                    & (pl.col("kickoff_utc") <= first_kickoff)
+                )
+                .then(pl.lit(later_kickoff))
+                .otherwise(pl.col("line_as_of_utc"))
+                .alias("line_as_of_utc"),
+            ).filter(~((pl.col("season") == cut_season) & (pl.col("week") == cut_week) & (pl.col("team") == "KC"))),
+            player_base.with_columns(
+                pl.when((pl.col("season") == cut_season) & (pl.col("week") == cut_week))
+                .then(pl.lit(-0.0))
+                .otherwise(pl.col("team_vacated_target_share_l4"))
+                .alias("team_vacated_target_share_l4")
+            ),
+        ),
+        "before_diff_outcomes_and_sign": (
+            team_base.with_columns(
+                pl.when(pl.col("kickoff_utc") < first_kickoff)
+                .then(pl.col("realized_draftkings_dst_points") + 2.0)
+                .otherwise(pl.col("realized_draftkings_dst_points"))
+                .alias("realized_draftkings_dst_points")
+            ),
+            player_base.with_columns(
+                pl.when(pl.col("kickoff_utc") < first_kickoff)
+                .then(pl.lit(-0.0))
+                .otherwise(pl.col("team_vacated_carry_share_l4"))
+                .alias("team_vacated_carry_share_l4")
+            ).filter(~((pl.col("kickoff_utc") < first_kickoff) & (pl.col("team") == "BUF") & (pl.col("week") == 1))),
+        ),
+        "both_slices_with_extra_and_duplicate_rows": (
+            pl.concat(
+                [
+                    team_base.with_columns(
+                        pl.when((pl.col("season") == cut_season) & (pl.col("week") == cut_week))
+                        .then(pl.col("total_line") + 2.0)
+                        .otherwise(pl.col("total_line"))
+                        .alias("total_line"),
+                        pl.when(pl.col("kickoff_utc") < first_kickoff)
+                        .then(pl.col("realized_draftkings_dst_points") + 1.0)
+                        .otherwise(pl.col("realized_draftkings_dst_points"))
+                        .alias("realized_draftkings_dst_points"),
+                    ),
+                    rebuilt_team.filter((pl.col("season") == cut_season) & (pl.col("week") == cut_week))
+                    .head(1)
+                    .with_columns(pl.lit("9999_09_EXTRA").alias("game_id")),
+                    rebuilt_team.filter(pl.col("kickoff_utc") < first_kickoff).head(1),
+                ]
+            ),
+            rebuilt_player.with_columns(
+                pl.when(pl.col("kickoff_utc") < first_kickoff)
+                .then(pl.col("offense_snaps_l8") + 0.5)
+                .otherwise(pl.col("offense_snaps_l8"))
+                .alias("offense_snaps_l8")
+            ),
+        ),
+    }
+
+    with open_utc_duckdb() as connection:
+        for scenario_name, (team_df, player_df) in scenarios.items():
+            scenario_dir = tmp_path / f"scenario_{scenario_name}"
+            scenario_dir.mkdir(parents=True, exist_ok=True)
+            team_df.write_parquet(scenario_dir / "team_game_features.parquet")
+            player_df.write_parquet(scenario_dir / "player_game_features.parquet")
+
+            checks = build_feature_validation_checks(
+                scenario_dir, league_build.lake.silver_nfl_dir, connection, [rebuilt]
+            )
+            diff_check = next(check for check in checks if check.name == "features_known_before_kickoff")
+            single_pass_rows = [row for row in connection.sql(diff_check.query).fetchall() if row[1] != "core.game"]
+            naive_rows = _naive_two_pass_rebuild_diffs(connection, scenario_dir, rebuilt)
+            assert single_pass_rows == naive_rows, scenario_name
+            if scenario_name == "exact_match":
+                assert single_pass_rows == []
+            else:
+                assert len(single_pass_rows) > 0
