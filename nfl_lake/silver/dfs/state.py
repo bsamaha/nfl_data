@@ -7,12 +7,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-import polars as pl
-
-from nfl_lake.platform import store
-from nfl_lake.platform.changes import TableChange
+from nfl_lake.platform import layer, store
 from nfl_lake.platform.store import DfsSilverState
-from nfl_lake.silver.nfl.checks import CheckReport
 
 _PACKAGE_DIR = Path(__file__).resolve().parent.parent.parent
 _SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py", "clock.py")
@@ -41,16 +37,8 @@ class DfsSilverBuildFailed(RuntimeError):
 
 
 @dataclass(frozen=True)
-class DfsSilverBuildSummary:
+class DfsSilverBuildSummary(layer.LayerBuildSummary):
     """Result summary returned by `build_silver_dfs_tables`."""
-
-    run_id: str
-    published: bool
-    dry_run: bool
-    table_rows: dict[str, int]
-    check_report: CheckReport
-    table_changes: dict[str, TableChange]
-    recovery_note: str | None = None
 
 
 def SILVER_DFS_CODE_PATHS(package_dir: Path = _PACKAGE_DIR) -> tuple[Path, ...]:
@@ -123,13 +111,47 @@ def collect_silver_nfl_inputs(lake: store.LakeStore, *, bypass_cache: bool = Fal
     return _hash_paths(lake, paths, bypass_cache=bypass_cache)
 
 
-def recover_interrupted_silver_dfs_publish(lake: store.LakeStore) -> str | None:
-    """Restore `silver/dfs/` from `_silver_dfs_backup/` if a previous publish died mid-swap."""
-    return store.recover_interrupted_dfs_silver_publish(lake)
+SILVER_DFS_LAYER_SPEC = layer.LayerSpec(
+    layer_key="dfs_silver",
+    layer_name="silver/dfs",
+    state_filename=DFS_STATE_FILENAME,
+    report_filename=DFS_QUALITY_FILENAME,
+    build_command="silver build dfs",
+    table_heading="silver/dfs table",
+    table_keys=SILVER_DFS_TABLE_KEYS,
+    load_state_fn=load_dfs_silver_state,
+    save_state_fn=save_dfs_silver_state,
+    load_report_fn=load_dfs_quality_report,
+    save_report_fn=save_dfs_quality_report,
+    code_sha256_fn=hash_silver_dfs_code,
+    input_specs=(
+        layer.LayerInputSpec(
+            name="bronze/stat_api",
+            list_changed=lambda lake, state: store.list_changed_files(
+                collect_bronze_stat_api_inputs(lake), state.bronze_stat_api_inputs
+            ),
+            has_inputs=lambda lake: (
+                (sd := bronze_stat_api_dir(lake)).is_dir() and any(p.is_file() for p in sd.rglob("*"))
+            ),
+            snapshot_optional_dir=bronze_stat_api_dir,
+        ),
+        layer.LayerInputSpec(
+            name="silver/nfl",
+            list_changed=lambda lake, state: store.list_changed_files(
+                collect_silver_nfl_inputs(lake), state.silver_nfl_inputs
+            ),
+        ),
+    ),
+    only_if_primary_inputs_exist=True,
+    damage_check_mode="row_count",
+    register_views_in_verify=True,
+    upstream_layer_name="bronze/stat_api",
+    upstream_file_kind="input",
+)
 
 
 def silver_dfs_was_built_by_this_code(state: DfsSilverState) -> bool:
-    return state.code_sha256 == hash_silver_dfs_code()
+    return layer.layer_was_built_by_this_code(SILVER_DFS_LAYER_SPEC, state)
 
 
 def find_silver_dfs_damage(
@@ -140,69 +162,13 @@ def find_silver_dfs_damage(
     bypass_cache: bool = False,
 ) -> str | None:
     """Return a concise description if published `silver/dfs/` is incomplete or damaged."""
-    if after_recovery and store.recovery_restores_recorded_dfs_silver(lake):
-        return None
-    bak_dir, out_dir = silver_dfs_backup_dir(lake), silver_dfs_dir(lake)
-    if not after_recovery and bak_dir.exists():
-        return f"{bak_dir.name}/ left by an interrupted publish"
-    if not out_dir.exists() and bak_dir.exists():
-        return "an interrupted silver/dfs swap needs recovery"
-    try:
-        state = load_dfs_silver_state(lake)
-    except ValueError:
-        return f"manifest/{DFS_STATE_FILENAME} is damaged"
-    if state is None:
-        orphan = out_dir.exists() and any(out_dir.rglob("*.parquet"))
-        return f"silver/dfs/ has parquet files without manifest/{DFS_STATE_FILENAME}" if orphan else None
-    expected_files = {lake.relative_posix_path(out_dir / f"{n}.parquet") for n in SILVER_DFS_TABLE_NAMES}
-    targets: list[tuple[str, Path, str, int]] = []
-    for n in SILVER_DFS_TABLE_NAMES:
-        if (rec := state.tables.get(n)) is None or not rec.files:
-            return f"manifest/{DFS_STATE_FILENAME} is missing {n}"
-        expected_rel = lake.relative_posix_path(out_dir / f"{n}.parquet")
-        if set(rec.files) != {expected_rel}:
-            return f"manifest/{DFS_STATE_FILENAME} files for {n} do not match expected silver/dfs/{n}.parquet"
-        for rel, exp_sha in sorted(rec.files.items()):
-            target = lake.root_dir / rel
-            if not target.is_file():
-                return f"{rel} is missing or unreadable"
-            targets.append((rel, target, exp_sha, rec.rows))
-    if verify_hashes:
-        try:
-            digests = store.hash_files_sha256(
-                [target for _, target, _, _ in targets],
-                lake_root=lake.root_dir,
-                bypass_cache=bypass_cache,
-                read_only=lake.read_only,
-            )
-        except OSError:
-            digests = {}
-            for rel, target, _, _ in targets:
-                try:
-                    digests[target] = store.compute_file_sha256(
-                        target,
-                        lake_root=lake.root_dir,
-                        bypass_cache=bypass_cache,
-                        read_only=lake.read_only,
-                    )
-                except OSError:
-                    return f"{rel} is missing or unreadable"
-        for rel, target, exp_sha, _ in targets:
-            if digests[target] != exp_sha:
-                return f"{rel} does not match its recorded checksum"
-    else:
-        for rel, target, _, recorded_rows in targets:
-            try:
-                actual_rows = int(pl.scan_parquet(target).select(pl.len()).collect().item())
-            except OSError, pl.exceptions.PolarsError:
-                return f"{rel} is missing or unreadable"
-            if actual_rows != recorded_rows:
-                return f"{rel} has {actual_rows} rows, recorded {recorded_rows}"
-    if out_dir.exists():
-        for pq in sorted(out_dir.rglob("*.parquet")):
-            if (rel := lake.relative_posix_path(pq)) not in expected_files:
-                return f"untracked file {rel}"
-    return None
+    return layer.find_layer_damage(
+        lake,
+        SILVER_DFS_LAYER_SPEC,
+        after_recovery=after_recovery,
+        verify_hashes=verify_hashes,
+        bypass_cache=bypass_cache,
+    )
 
 
 def silver_dfs_needs_rebuild(
@@ -212,16 +178,9 @@ def silver_dfs_needs_rebuild(
     verify_hashes: bool = False,
 ) -> str | None:
     """Return a rebuild reason when Bronze/Silver inputs, code hash, or published files differ from state."""
-    if (damage := find_silver_dfs_damage(lake, after_recovery=after_recovery, verify_hashes=verify_hashes)) is not None:
-        return damage
-    if (state := load_dfs_silver_state(lake)) is None:
-        sd = bronze_stat_api_dir(lake)
-        return "silver/dfs/ has not been built yet" if sd.is_dir() and any(p.is_file() for p in sd.rglob("*")) else None
-    if state.code_sha256 != hash_silver_dfs_code():
-        return "silver/dfs code changed"
-    with store.use_sha256_cache(lake.root_dir, read_only=lake.read_only):
-        if ch := store.list_changed_files(collect_bronze_stat_api_inputs(lake), state.bronze_stat_api_inputs):
-            return f"{len(ch)} bronze/stat_api file(s) changed"
-        if ch := store.list_changed_files(collect_silver_nfl_inputs(lake), state.silver_nfl_inputs):
-            return f"{len(ch)} silver/nfl file(s) changed"
-    return None
+    return layer.layer_needs_rebuild(
+        lake,
+        SILVER_DFS_LAYER_SPEC,
+        after_recovery=after_recovery,
+        verify_hashes=verify_hashes,
+    )

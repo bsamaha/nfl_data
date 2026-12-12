@@ -43,7 +43,7 @@ from nfl_lake.platform.store import (
     ProjectionsState,
     compute_file_sha256,
     create_snapshot,
-    recover_interrupted_projections_publish,
+    recover_interrupted_layer_publish,
 )
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
 from nfl_lake.silver.dfs import hash_silver_dfs_code
@@ -553,7 +553,7 @@ def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
     assert sync_dry.exit_code == 0
     assert not lake.projections_dir.exists()
 
-    recovered_note = recover_interrupted_projections_publish(lake)
+    recovered_note = recover_interrupted_layer_publish(lake, "projections")
     assert recovered_note is not None
     assert lake.projections_dir.is_dir()
     assert not lake.projections_backup_dir.exists()

@@ -10,7 +10,7 @@ from typing import Any
 
 import polars as pl
 
-from nfl_lake.platform import store
+from nfl_lake.platform import layer, store
 from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
 from nfl_lake.silver.markets import checks
 
@@ -49,7 +49,7 @@ class MarketSignalsBuildFailed(RuntimeError):
 
 
 @dataclass(frozen=True)
-class MarketSignalsBuildSummary(checks.MarketLayerBuildSummary):
+class MarketSignalsBuildSummary(layer.LayerBuildSummary):
     """Result summary for `build_market_signals_tables`."""
 
 
@@ -351,28 +351,38 @@ def build_market_signals_checks() -> tuple[checks.DataCheck, ...]:
     )
 
 
-_LAYER_SPEC = checks.MarketLayerSpec(
+def _collect_silver_markets_inputs(lake: store.LakeStore) -> dict[str, str]:
+    paths = layer.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote")
+    digests = store.hash_files_sha256(paths, lake_root=lake.root_dir, read_only=lake.read_only)
+    return {lake.relative_posix_path(path): digests[path] for path in paths}
+
+
+MARKET_SIGNALS_LAYER_SPEC = layer.LayerSpec(
+    layer_key="market_signals",
     layer_name="gold/market_signals",
-    run_id_prefix="sig",
+    state_filename="market_signals_state.json",
+    report_filename="market_signals_quality_report.json",
     build_command="gold build market-signals",
-    state_file="manifest/market_signals_state.json",
+    table_heading="market signals table",
     table_keys=_TABLE_KEYS,
     load_state_fn=lambda lake: lake.load_market_signals_state(),
     save_state_fn=lambda lake, state: lake.save_market_signals_state(state),
-    save_quality_fn=lambda lake, quality: lake.save_market_signals_quality_report(quality),
-    recover_publish_fn=store.recover_interrupted_market_signals_publish,
-    code_hash_fn=store.hash_gold_market_signals_code,
-    checks_fn=build_market_signals_checks,
-    error_type=MarketSignalsBuildFailed,
-    summary_type=MarketSignalsBuildSummary,
-    recovery_restores_fn=store.recovery_restores_recorded_market_signals,
+    load_report_fn=lambda lake: lake.load_market_signals_quality_report(),
+    save_report_fn=lambda lake, quality: lake.save_market_signals_quality_report(quality),
+    code_sha256_fn=store.hash_gold_market_signals_code,
+    input_specs=(
+        layer.LayerInputSpec(
+            name="silver/markets",
+            list_changed=lambda lake, state: store.list_changed_files(
+                _collect_silver_markets_inputs(lake), state.markets_silver_inputs
+            ),
+        ),
+    ),
+    damage_check_mode="exists",
+    register_views_in_verify=True,
+    upstream_layer_name="silver/markets",
+    upstream_file_kind="input",
 )
-
-
-def _collect_silver_markets_inputs(lake: store.LakeStore) -> dict[str, str]:
-    paths = checks.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote")
-    digests = store.hash_files_sha256(paths, lake_root=lake.root_dir, read_only=lake.read_only)
-    return {lake.relative_posix_path(path): digests[path] for path in paths}
 
 
 def build_market_signals_tables(lake: store.LakeStore, *, dry_run: bool = False) -> MarketSignalsBuildSummary:
@@ -397,39 +407,46 @@ def build_market_signals_tables(lake: store.LakeStore, *, dry_run: bool = False)
 
         return frames, _make_state, None
 
-    return checks.publish_market_layer(lake, _LAYER_SPEC, _build, dry_run=dry_run)
+    return layer.publish_frame_layer(
+        lake,
+        MARKET_SIGNALS_LAYER_SPEC,
+        run_id_prefix="sig",
+        error_type=MarketSignalsBuildFailed,
+        summary_type=MarketSignalsBuildSummary,
+        build_frames_and_state=_build,
+        checks_fn=build_market_signals_checks,
+        dry_run=dry_run,
+    )
 
 
 def find_market_signals_damage(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a concise description if published `gold/market_signals/` is incomplete or damaged."""
-    return checks.find_market_layer_damage(lake, _LAYER_SPEC, after_recovery=after_recovery)
+    return layer.find_layer_damage(lake, MARKET_SIGNALS_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def market_signals_was_built_by_this_code(state: store.MarketSignalsState) -> bool:
     """Return True when the published Gold market signals state matches the current code hash."""
-    return state.code_sha256 == store.hash_gold_market_signals_code()
-
-
-_INPUT_SOURCES = (("silver/markets", _collect_silver_markets_inputs, lambda s: s.markets_silver_inputs),)
+    return layer.layer_was_built_by_this_code(MARKET_SIGNALS_LAYER_SPEC, state)
 
 
 def list_changed_market_signals_inputs(lake: store.LakeStore, state: store.MarketSignalsState) -> list[str]:
     """Return sorted `silver/markets` input paths whose disk SHA-256 differs from `state`."""
-    return checks.list_changed_market_layer_inputs(lake, state, _INPUT_SOURCES)
+    return layer.list_changed_layer_inputs(lake, MARKET_SIGNALS_LAYER_SPEC, state)
 
 
 def market_signals_needs_rebuild(lake: store.LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a rebuild reason string if `gold/market_signals/` is missing, damaged, or stale."""
-    return checks.market_layer_needs_rebuild(
-        lake,
-        _LAYER_SPEC,
-        _INPUT_SOURCES,
-        after_recovery=after_recovery,
-    )
+    return layer.layer_needs_rebuild(lake, MARKET_SIGNALS_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def verify_market_signals_tables(
     lake: store.LakeStore, *, deep: bool = False, snapshot: bool = False
 ) -> tuple[int, list[str]]:
     """Verify published `gold/market_signals/` files against `manifest/market_signals_state.json`."""
-    return checks.verify_market_layer_tables(lake, _LAYER_SPEC, _INPUT_SOURCES, deep=deep, snapshot=snapshot)
+    return layer.verify_layer_tables(
+        lake,
+        MARKET_SIGNALS_LAYER_SPEC,
+        deep=deep,
+        snapshot=snapshot,
+        build_checks=lambda _con, _state: build_market_signals_checks(),
+    )
