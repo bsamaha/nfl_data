@@ -35,6 +35,7 @@ import duckdb
 import numpy as np
 import polars as pl
 
+from nfl_lake.platform import layer
 from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
 from nfl_lake.platform.clock import SlateLockCutoff, as_of_polars_expr
 from nfl_lake.platform.draftkings import DEFAULT_DRAFTKINGS_PATH
@@ -55,9 +56,7 @@ from nfl_lake.platform.store import (
     hash_projections_code,
     list_changed_extra_inputs,
     list_changed_features_inputs,
-    recover_interrupted_projections_publish,
-    recovery_restores_recorded_features,
-    recovery_restores_recorded_projections,
+    recover_interrupted_layer_publish,
     utc_now,
 )
 from nfl_lake.silver.nfl.checks import CheckOutcome, DataCheck, parquet_column_types
@@ -66,9 +65,6 @@ from nfl_lake.silver.nfl.core import (
     BuildSummary,
     TableSpec,
     finalize_layer_build,
-    find_layer_damage,
-    layer_needs_rebuild,
-    verify_layer_tables,
 )
 
 logger = logging.getLogger("nfl_lake")
@@ -1530,25 +1526,24 @@ def _deterministic_projection_run_id(
     return f"proj_{digest.hexdigest()[:16]}"
 
 
-_FEATURE_INPUT_SPECS: tuple[TableSpec, ...] = tuple(
-    TableSpec(name=table_name, key_columns=(), build=_noop_table_builder, null_rate_columns=())
-    for table_name in _FEATURES_TABLES_READ
+_FEATURES_INPUT_LAYER_SPEC = layer.LayerSpec(
+    layer_key="features",
+    layer_name="gold/features",
+    state_filename="features_state.json",
+    report_filename="features_quality_report.json",
+    build_command="gold build features",
+    table_heading="feature table",
+    table_keys={table_name: () for table_name in _FEATURES_TABLES_READ},
+    load_state_fn=lambda lake: lake.load_features_state(),
+    save_state_fn=lambda lake, state: lake.save_features_state(state),
+    load_report_fn=lambda lake: lake.load_features_quality_report(),
+    save_report_fn=lambda lake, quality_report: lake.save_features_quality_report(quality_report),
+    code_sha256_fn=lambda: "",
 )
 
 
 def _find_features_input_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
-    return find_layer_damage(
-        lake,
-        _FEATURE_INPUT_SPECS,
-        lake.gold_features_dir,
-        lake.gold_features_backup_dir,
-        lake.load_features_state,
-        layer_label="gold/features",
-        state_filename="features_state.json",
-        require_state_if_files_exist=True,
-        after_recovery=after_recovery,
-        recovery_restores=recovery_restores_recorded_features,
-    )
+    return layer.find_layer_damage(lake, _FEATURES_INPUT_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def _hash_features_inputs(lake: LakeStore) -> dict[str, str]:
@@ -2380,22 +2375,6 @@ def projections_was_built_by_this_code(projections_state: ProjectionsState) -> b
     )
 
 
-def find_projections_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
-    """Return a short reason when `data/gold/projections/` does not match `projections_state.json`, or None when intact."""
-    return find_layer_damage(
-        lake,
-        PROJECTION_TABLE_SPECS,
-        lake.gold_projections_dir,
-        lake.gold_projections_backup_dir,
-        lake.load_projections_state,
-        layer_label="gold/projections",
-        state_filename="projections_state.json",
-        require_state_if_files_exist=True,
-        after_recovery=after_recovery,
-        recovery_restores=recovery_restores_recorded_projections,
-    )
-
-
 def _collect_projections_extra_inputs(lake: LakeStore) -> dict[str, str]:
     roster_path = lake.silver_dfs_dir / "dfs_pregame_roster.parquet"
     if not roster_path.is_file():
@@ -2412,26 +2391,52 @@ def list_changed_projections_extra_inputs(
     return list_changed_extra_inputs(lake, recorded, _collect_projections_extra_inputs(lake))
 
 
+def _features_input_is_damaged(lake: LakeStore, after_recovery: bool) -> bool:
+    return _find_features_input_damage(lake, after_recovery=after_recovery) is not None
+
+
+PROJECTIONS_LAYER_SPEC = layer.LayerSpec(
+    layer_key="projections",
+    layer_name="gold/projections",
+    state_filename="projections_state.json",
+    report_filename="projections_quality_report.json",
+    build_command="gold build projections",
+    table_heading="projection table",
+    table_keys={spec.name: spec.key_columns for spec in PROJECTION_TABLE_SPECS},
+    load_state_fn=lambda lake: lake.load_projections_state(),
+    save_state_fn=lambda lake, state: lake.save_projections_state(state),
+    load_report_fn=lambda lake: lake.load_projections_quality_report(),
+    save_report_fn=lambda lake, quality_report: lake.save_projections_quality_report(quality_report),
+    code_sha256_fn=hash_projections_code,
+    was_built_by_this_code_fn=projections_was_built_by_this_code,
+    input_specs=(
+        layer.LayerInputSpec(
+            name="feature",
+            list_changed=list_changed_features_inputs,
+            skip_in_rebuild_if_upstream_damaged=_features_input_is_damaged,
+            error_name="gold/features layer",
+        ),
+        layer.LayerInputSpec(
+            name="silver/dfs",
+            list_changed=list_changed_projections_extra_inputs,
+            skip_in_rebuild_if_upstream_damaged=_features_input_is_damaged,
+            error_name="silver/dfs input",
+        ),
+    ),
+    upstream_layer_name="gold/features",
+    upstream_file_kind="feature",
+    code_mismatch_subject="nfl_lake code or DraftKings rules",
+)
+
+
+def find_projections_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
+    """Return a short reason when `data/gold/projections/` does not match `projections_state.json`, or None when intact."""
+    return layer.find_layer_damage(lake, PROJECTIONS_LAYER_SPEC, after_recovery=after_recovery)
+
+
 def projections_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a short reason why `data/gold/projections/` needs rebuilding, or None when intact and current."""
-    damage = find_projections_damage(lake, after_recovery=after_recovery)
-    projections_state = lake.load_projections_state() if damage is None else None
-    return layer_needs_rebuild(
-        damage=damage,
-        state=projections_state,
-        layer_label="gold/projections",
-        list_changed_inputs=lambda: (
-            []
-            if _find_features_input_damage(lake, after_recovery=after_recovery) is not None
-            else [
-                *list_changed_features_inputs(lake, projections_state),
-                *list_changed_projections_extra_inputs(lake, projections_state),
-            ]
-        ),
-        input_label="feature",
-        was_built_by_this_code=lambda: projections_was_built_by_this_code(projections_state),
-        code_mismatch_reason="gold/projections was built by other nfl_lake code or DraftKings rules",
-    )
+    return layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def build_projection_tables(
@@ -2452,7 +2457,7 @@ def build_projection_tables(
 
     with use_execution_budget(resolved_budget), lake.acquire_lock("gold_projections"):
         if not dry_run:
-            recover_interrupted_projections_publish(lake)
+            recover_interrupted_layer_publish(lake, "projections")
         features_damage = _find_features_input_damage(lake)
         if features_damage is not None:
             raise ProjectionsBuildFailed(
@@ -2561,15 +2566,12 @@ def build_projection_tables(
             summary = finalize_layer_build(
                 connection,
                 lake,
+                spec=PROJECTIONS_LAYER_SPEC,
                 run_id=run_id,
                 build_started=build_started,
                 check_label="projection",
-                layer_label="gold/projections",
-                state_filename="projections_state.json",
                 specs=PROJECTION_TABLE_SPECS,
-                published_dir=lake.gold_projections_dir,
                 staged_dir=staged_projections_dir,
-                backup_dir=lake.gold_projections_backup_dir,
                 row_counts=row_counts,
                 checks=projection_checks,
                 failed=ProjectionsBuildFailed,
@@ -2587,8 +2589,6 @@ def build_projection_tables(
                     code_sha256=code_sha256,
                     numpy_version=np.__version__,
                 ),
-                save_state=lake.save_projections_state,
-                save_quality_report=lake.save_projections_quality_report,
                 prior_outcomes=prior_outcomes,
                 float_tolerance=0.0 if rebuilt_from_published_inputs else SAME_FLOAT_TOLERANCE,
                 determinism_error_prefix=(
@@ -2605,44 +2605,13 @@ def build_projection_tables(
 
 def verify_projection_tables(lake: LakeStore, *, deep: bool = False, snapshot: bool = False) -> tuple[int, list[str]]:
     """Verify published `data/gold/projections/` tables against `projections_state.json`, `data/gold/features/`, and checks."""
-
-    def preflight_errors(projections_state: ProjectionsState) -> list[str]:
-        changed_features = list_changed_features_inputs(lake, projections_state)
-        if changed_features:
-            return [
-                (
-                    f"gold/projections was built at {projections_state.built_at} from an earlier gold/features layer, "
-                    f"such as {changed_features[0]}; run gold build projections"
-                )
-            ]
-        changed_extra = list_changed_projections_extra_inputs(lake, projections_state)
-        if changed_extra:
-            return [
-                (
-                    f"gold/projections was built at {projections_state.built_at} from an earlier silver/dfs input, "
-                    f"such as {changed_extra[0]}; run gold build projections"
-                )
-            ]
-        if not snapshot and not projections_was_built_by_this_code(projections_state):
-            return [
-                (
-                    f"gold/projections was built at {projections_state.built_at} by other nfl_lake code or DraftKings rules "
-                    "than this checkout's; run gold build projections"
-                )
-            ]
-        return []
-
-    return verify_layer_tables(
+    return layer.verify_layer_tables(
         lake,
-        PROJECTION_TABLE_SPECS,
-        lake.gold_projections_dir,
-        lake.load_projections_state(),
+        PROJECTIONS_LAYER_SPEC,
         deep=deep,
-        build_command="gold build projections",
-        layer_label="gold/projections",
-        state_filename="projections_state.json",
-        preflight_errors=preflight_errors,
+        snapshot=snapshot,
         build_checks=lambda conn, _state: build_projection_validation_checks(
             lake.gold_projections_dir, lake.gold_features_dir, conn
         ),
+        format_check_errors=True,
     )

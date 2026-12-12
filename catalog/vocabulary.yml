@@ -615,6 +615,7 @@ python_audit:
     - platform.__init__
     - platform.changes
     - platform.clock
+    - platform.layer
     - platform.migrate
     - platform.query
     - platform.sql

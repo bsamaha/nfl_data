@@ -1344,7 +1344,8 @@ def _holds_recorded_layer(lake: LakeStore, folder: Path, spec: _LayerSpec) -> bo
     return state is not None and _holds_recorded_tables(folder, spec.layer_path, state.tables)
 
 
-def _recover_interrupted_layer_publish(lake: LakeStore, layer_key: str) -> str | None:
+def recover_interrupted_layer_publish(lake: LakeStore, layer_key: str) -> str | None:
+    """Restore a published layer from its backup directory when an earlier publish died mid-swap."""
     spec = _LAYER_SPECS[layer_key]
     layer_dir = lake.root_dir / spec.layer_path
     backup_dir = lake.root_dir / spec.backup_name
@@ -1372,38 +1373,8 @@ def _recover_interrupted_layer_publish(lake: LakeStore, layer_key: str) -> str |
     return note
 
 
-def recover_interrupted_core_publish(lake: LakeStore) -> str | None:
-    """Put back `silver/nfl/` recorded in `core_state.json` when `silver build nfl` died while publishing."""
-    return _recover_interrupted_layer_publish(lake, "core")
-
-
-def recover_interrupted_features_publish(lake: LakeStore) -> str | None:
-    """Put back `gold/features/` recorded in `features_state.json` when `gold build features` died while publishing."""
-    return _recover_interrupted_layer_publish(lake, "features")
-
-
-def recover_interrupted_projections_publish(lake: LakeStore) -> str | None:
-    """Put back `gold/projections/` recorded in `projections_state.json` when `gold build projections` died while
-    publishing."""
-    return _recover_interrupted_layer_publish(lake, "projections")
-
-
-def recover_interrupted_markets_silver_publish(lake: LakeStore) -> str | None:
-    """Put back `silver/markets/` recorded in `markets_silver_state.json` when `silver build markets` died mid-publish."""
-    return _recover_interrupted_layer_publish(lake, "markets_silver")
-
-
-def recover_interrupted_market_signals_publish(lake: LakeStore) -> str | None:
-    """Put back `gold/market_signals/` recorded in `market_signals_state.json` when `gold build market-signals` died."""
-    return _recover_interrupted_layer_publish(lake, "market_signals")
-
-
-def recover_interrupted_dfs_silver_publish(lake: LakeStore) -> str | None:
-    """Put back `silver/dfs/` recorded in `dfs_silver_state.json` when `silver build dfs` died mid-publish."""
-    return _recover_interrupted_layer_publish(lake, "dfs_silver")
-
-
-def _recovery_restores_recorded_layer(lake: LakeStore, layer_key: str) -> bool:
+def recovery_restores_recorded_layer(lake: LakeStore, layer_key: str) -> bool:
+    """True when `recover_interrupted_layer_publish` would put back a backup holding every recorded file."""
     spec = _LAYER_SPECS[layer_key]
     layer_dir = lake.root_dir / spec.layer_path
     backup_dir = lake.root_dir / spec.backup_name
@@ -1423,42 +1394,6 @@ def _recovery_restores_recorded_layer(lake: LakeStore, layer_key: str) -> bool:
         if path.is_file()
     }
     return backup_files <= recorded and (not layer_dir.exists() or not _holds_recorded_layer(lake, layer_dir, spec))
-
-
-def recovery_restores_recorded_core(lake: LakeStore) -> bool:
-    """True when `recover_interrupted_core_publish` would put back `_silver_nfl_backup/` and it holds every file
-    `core_state.json` records and no other parquet file at its top level or beside a recorded file."""
-    return _recovery_restores_recorded_layer(lake, "core")
-
-
-def recovery_restores_recorded_features(lake: LakeStore) -> bool:
-    """True when `recover_interrupted_features_publish` would put back `_gold_features_backup/` and it holds every
-    file `features_state.json` records and no other parquet file at its top level."""
-    return _recovery_restores_recorded_layer(lake, "features")
-
-
-def recovery_restores_recorded_projections(lake: LakeStore) -> bool:
-    """True when `recover_interrupted_projections_publish` would put back `_gold_projections_backup/` and it holds
-    every file `projections_state.json` records and no other parquet file at its top level."""
-    return _recovery_restores_recorded_layer(lake, "projections")
-
-
-def recovery_restores_recorded_markets_silver(lake: LakeStore) -> bool:
-    """True when `recover_interrupted_markets_silver_publish` would put back `_silver_markets_backup/` and it holds
-    every file `markets_silver_state.json` records and no other parquet file at its top level."""
-    return _recovery_restores_recorded_layer(lake, "markets_silver")
-
-
-def recovery_restores_recorded_market_signals(lake: LakeStore) -> bool:
-    """True when `recover_interrupted_market_signals_publish` would put back `_gold_market_signals_backup/` and it
-    holds every file `market_signals_state.json` records and no other parquet file at its top level."""
-    return _recovery_restores_recorded_layer(lake, "market_signals")
-
-
-def recovery_restores_recorded_dfs_silver(lake: LakeStore) -> bool:
-    """True when `recover_interrupted_dfs_silver_publish` would put back `_silver_dfs_backup/` and it holds every
-    file `dfs_silver_state.json` records and no other parquet file at its top level."""
-    return _recovery_restores_recorded_layer(lake, "dfs_silver")
 
 
 def list_changed_files(current: dict[str, str], recorded: dict[str, str]) -> list[str]:

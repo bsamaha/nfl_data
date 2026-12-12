@@ -13,7 +13,7 @@ from .builder import (
     silver_markets_was_built_by_this_code,
     verify_silver_markets_tables,
 )
-from .checks import build_silver_markets_checks, run_silver_markets_checks
+from .checks import build_silver_markets_checks
 from .entities import (
     EntityResolver,
     GameMatch,
@@ -55,7 +55,6 @@ __all__ = [
     "parse_kalshi_orderbook",
     "parse_polymarket_books",
     "parse_polymarket_events",
-    "run_silver_markets_checks",
     "shin_devig_two_way",
     "silver_markets_needs_rebuild",
     "silver_markets_was_built_by_this_code",

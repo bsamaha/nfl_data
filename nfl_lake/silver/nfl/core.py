@@ -36,6 +36,7 @@ from pathlib import Path
 
 import duckdb
 
+from nfl_lake.platform import layer
 from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, TableChange, compare_table, format_table_change
 from nfl_lake.platform.sql import (
     NGS_WEEK_AS_SCHEDULE_WEEK,
@@ -46,7 +47,6 @@ from nfl_lake.platform.sql import (
     clean_text_sql,
     depth_chart_slot_sql,
     fumble_recovery_touchdowns_sql,
-    json_scalar,
     normalize_franchise_code_sql,
     open_utc_duckdb,
     resolve_execution_budget,
@@ -56,22 +56,15 @@ from nfl_lake.platform.sql import (
     write_cleaned_text_parquet,
 )
 from nfl_lake.platform.store import (
-    CheckResultRecord,
     CoreState,
     CoreTableRecord,
-    FeaturesState,
     LakeStore,
-    ProjectionsState,
-    QualityReport,
-    TableChangeRecord,
     TableQualityRecord,
     compute_file_sha256,
     format_utc_iso,
     hash_silver_nfl_code,
     list_changed_files,
-    publish_layer,
-    recover_interrupted_core_publish,
-    recovery_restores_recorded_core,
+    recover_interrupted_layer_publish,
     utc_now,
 )
 
@@ -1645,7 +1638,33 @@ def silver_nfl_was_built_by_this_code(core_state: CoreState) -> bool:
     return core_state.code_sha256 == hash_silver_nfl_code()
 
 
-core_was_built_by_this_code = silver_nfl_was_built_by_this_code
+SILVER_NFL_LAYER_SPEC = layer.LayerSpec(
+    layer_key="core",
+    layer_name="silver/nfl",
+    state_filename="core_state.json",
+    report_filename="quality_report.json",
+    build_command="silver build nfl",
+    table_heading="silver/nfl table",
+    table_keys=CORE_TABLE_KEYS,
+    load_state_fn=lambda lake: lake.load_core_state(),
+    save_state_fn=lambda lake, state: lake.save_core_state(state),
+    load_report_fn=lambda lake: lake.load_quality_report(),
+    save_report_fn=lambda lake, quality_report: lake.save_quality_report(quality_report),
+    code_sha256_fn=hash_silver_nfl_code,
+    input_specs=(
+        layer.LayerInputSpec(
+            name="clean",
+            list_changed=list_changed_clean_inputs,
+            snapshot_optional_dir=lambda lake: lake.clean_dir,
+            error_name="clean layer",
+        ),
+    ),
+    partitioned_tables={"play": "play"},
+    require_state_if_files_exist=False,
+    upstream_layer_name="bronze/nflverse/clean",
+    upstream_file_kind="clean",
+    code_mismatch_subject="silver/nfl code or DraftKings rules",
+)
 
 
 def build_tables(
@@ -1694,40 +1713,6 @@ def record_tables(
         )
         for spec in specs
     }
-
-
-def publish_staged_tables(
-    staged_dir: Path,
-    published_dir: Path,
-    backup_dir: Path,
-    save_state: Callable[[], None],
-    save_quality_report: Callable[[], None],
-    failed: type[BuildFailed],
-    *,
-    layer_label: str | None = None,
-    state_filename: str | None = None,
-) -> None:
-    """Swap the staged folder in for the published one as a whole, so that it never holds tables from two builds.
-
-    Windows refuses to move a folder while a file in it is open, so a published file that is open in another
-    program fails the first move, before anything has changed. The previous folder sits in `backup_dir`, outside
-    `_staging/`, until `save_state` has recorded the new one. If the run dies before that, the next run puts back
-    whichever of the two folders the state file records (`recover_interrupted_core_publish`,
-    `recover_interrupted_features_publish`, and `recover_interrupted_projections_publish`).
-    """
-    layer = layer_label or published_dir.name
-    state_file = state_filename or f"{published_dir.name}_state.json"
-    publish_layer(
-        staged_dir=staged_dir,
-        published_dir=published_dir,
-        backup_dir=backup_dir,
-        save_state=save_state,
-        save_quality_report=save_quality_report,
-        build_error_type=failed,
-        layer_name=layer,
-        state_filename=state_file,
-        make_error=lambda msg: failed([msg]),
-    )
 
 
 def _aggregate_null_rates(null_rate_columns: tuple[str, ...], rows: Sequence[tuple]) -> dict[str, float]:
@@ -1804,47 +1789,6 @@ def profile_tables(
             null_rates_latest_season=_aggregate_null_rates(spec.null_rate_columns, latest_rows),
         )
     return profiles
-
-
-def assemble_quality_report(
-    run_id: str,
-    report: CheckReport,
-    table_profiles: dict[str, TableQualityRecord],
-    table_changes: list[TableChange] | None,
-) -> QualityReport:
-    checks = [
-        CheckResultRecord(
-            name=outcome.name,
-            severity=outcome.severity,
-            description=outcome.description,
-            failure_count=outcome.failure_count,
-            sample_rows=[
-                {col: json_scalar(val) for col, val in zip(outcome.columns, row, strict=True)}
-                for row in outcome.sample_rows
-            ],
-        )
-        for outcome in report.outcomes
-    ]
-    changes_record = (
-        {
-            change.table_name: TableChangeRecord(
-                rows_before=int(change.rows_before),
-                rows_after=int(change.rows_after),
-                added_rows=int(change.added_rows),
-                removed_rows=int(change.removed_rows),
-                changed_rows=int(change.changed_rows),
-                changed_columns={col: int(count) for col, count in change.changed_columns.items()},
-                added_columns=list(change.added_columns),
-                removed_columns=list(change.removed_columns),
-                retyped_columns=list(change.retyped_columns),
-                not_compared=change.not_compared,
-            )
-            for change in table_changes
-        }
-        if table_changes is not None
-        else None
-    )
-    return QualityReport(run_id=run_id, checks=checks, table_profiles=table_profiles, table_changes=changes_record)
 
 
 def compare_with_published(
@@ -1930,27 +1874,23 @@ def finalize_layer_build(
     connection: duckdb.DuckDBPyConnection,
     lake: LakeStore,
     *,
+    spec: layer.LayerSpec,
     run_id: str,
     build_started: float,
     check_label: str,
-    layer_label: str,
-    state_filename: str,
     specs: Sequence[TableSpec],
-    published_dir: Path,
     staged_dir: Path,
-    backup_dir: Path,
     row_counts: dict[str, int],
     checks: Sequence[DataCheck],
     failed: type[BuildFailed],
     dry_run: bool,
-    build_state: Callable[[dict[str, CoreTableRecord]], CoreState | FeaturesState | ProjectionsState],
-    save_state: Callable[[CoreState | FeaturesState | ProjectionsState], None],
-    save_quality_report: Callable[[QualityReport], None],
+    build_state: Callable[[dict[str, CoreTableRecord]], object],
     prior_outcomes: Sequence[CheckOutcome] = (),
     float_tolerance: float = SAME_FLOAT_TOLERANCE,
     determinism_error_prefix: str | None = None,
 ) -> BuildSummary:
     """Run layer checks, compare and profile staged tables, and publish atomically unless `dry_run`."""
+    published_dir = spec.output_dir(lake)
     try:
         logger.info("running %d %s check(s)", len(checks), check_label)
         checks_started = time.monotonic()
@@ -1964,13 +1904,18 @@ def finalize_layer_build(
         )
         table_changes = (
             compare_with_published(
-                connection, specs, published_dir, staged_dir, float_tolerance=float_tolerance, layer_label=layer_label
+                connection,
+                specs,
+                published_dir,
+                staged_dir,
+                float_tolerance=float_tolerance,
+                layer_label=spec.layer_name,
             )
             if report.passed
             else None
         )
         table_profiles = (
-            profile_tables(connection, specs, staged_dir, failed, layer_label=layer_label, schema_only=dry_run)
+            profile_tables(connection, specs, staged_dir, failed, layer_label=spec.layer_name, schema_only=dry_run)
             if report.passed
             else None
         )
@@ -1995,18 +1940,19 @@ def finalize_layer_build(
         return BuildSummary(run_id, row_counts, combined_report, published=False, changes=table_changes)
 
     state = build_state(record_tables(lake, specs, staged_dir, published_dir, row_counts))
-    quality_report = assemble_quality_report(run_id, combined_report, table_profiles or {}, table_changes)
-    publish_staged_tables(
-        staged_dir,
-        published_dir,
-        backup_dir,
-        lambda: save_state(state),
-        lambda: save_quality_report(quality_report),
-        failed,
-        layer_label=layer_label,
-        state_filename=state_filename,
+    layer.publish_staged_layer(
+        lake,
+        spec,
+        run_id=run_id,
+        staged_dir=staged_dir,
+        state=state,
+        report=combined_report,
+        table_profiles=table_profiles or {},
+        table_changes=table_changes,
+        error_type=failed,
+        make_error=lambda msg: failed([msg]),
     )
-    logger.info("%s published %s tables in %.1fs", run_id, layer_label, time.monotonic() - build_started)
+    logger.info("%s published %s tables in %.1fs", run_id, spec.layer_name, time.monotonic() - build_started)
     return BuildSummary(run_id, row_counts, combined_report, published=True, changes=table_changes)
 
 
@@ -2027,7 +1973,7 @@ def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_dat
 
     with lake.acquire_lock("silver_nfl"):
         if not dry_run:
-            recover_interrupted_core_publish(lake)
+            recover_interrupted_layer_publish(lake, "core")
         _require_clean_inputs(lake.clean_dir)
         shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
@@ -2072,15 +2018,12 @@ def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_dat
             return finalize_layer_build(
                 connection,
                 lake,
+                spec=SILVER_NFL_LAYER_SPEC,
                 run_id=run_id,
                 build_started=build_started,
                 check_label="core",
-                layer_label="silver/nfl",
-                state_filename="core_state.json",
                 specs=table_specs,
-                published_dir=lake.silver_nfl_dir,
                 staged_dir=staged_core_dir,
-                backup_dir=lake.silver_nfl_backup_dir,
                 row_counts=row_counts,
                 checks=core_checks,
                 failed=CoreBuildFailed,
@@ -2092,259 +2035,27 @@ def build_silver_nfl_tables(lake: LakeStore, *, dry_run: bool = False, as_of_dat
                     tables=tables,
                     code_sha256=current_code_sha256,
                 ),
-                save_state=lake.save_core_state,
-                save_quality_report=lake.save_quality_report,
                 prior_outcomes=clean_report.outcomes,
             )
         finally:
             shutil.rmtree(run_staging_dir, ignore_errors=True)
 
 
-def layer_needs_rebuild(
-    *,
-    damage: str | None,
-    state: CoreState | FeaturesState | ProjectionsState | None,
-    layer_label: str,
-    list_changed_inputs: Callable[[], list[str]],
-    input_label: str,
-    was_built_by_this_code: Callable[[], bool],
-    code_mismatch_reason: str,
-) -> str | None:
-    """Return a short reason why a layer needs rebuilding, or None when intact and current."""
-    if damage is not None:
-        return damage
-    if state is None:
-        return f"{layer_label} tables have not been built yet"
-    changed_inputs = list_changed_inputs()
-    if changed_inputs:
-        return f"{len(changed_inputs)} {input_label} input file(s) changed"
-    if not was_built_by_this_code():
-        return code_mismatch_reason
-    return None
+def find_silver_nfl_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
+    """Return a short reason when `data/silver/nfl/` is not the files `core_state.json` records, or None when it is.
+
+    With `after_recovery`, damage that `recover_interrupted_layer_publish(lake, "core")` repairs is not reported.
+    """
+    return layer.find_layer_damage(lake, SILVER_NFL_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def silver_nfl_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a short reason why `data/silver/nfl/` needs rebuilding, or None when it is intact and current.
 
-    With `after_recovery`, damage that `recover_interrupted_core_publish` repairs is no reason, since `sync` runs that
-    recovery before it looks.
+    With `after_recovery`, damage that `recover_interrupted_layer_publish(lake, "core")` repairs is no reason, since
+    `sync` runs that recovery before it looks.
     """
-    damage = find_silver_nfl_damage(lake, after_recovery=after_recovery)
-    core_state = lake.load_core_state() if damage is None else None
-    return layer_needs_rebuild(
-        damage=damage,
-        state=core_state,
-        layer_label="silver/nfl",
-        list_changed_inputs=lambda: list_changed_clean_inputs(lake, core_state),
-        input_label="clean",
-        was_built_by_this_code=lambda: silver_nfl_was_built_by_this_code(core_state),
-        code_mismatch_reason="silver/nfl was built by other silver/nfl code or DraftKings rules",
-    )
-
-
-def find_layer_damage(
-    lake: LakeStore,
-    specs: Sequence[TableSpec],
-    published_dir: Path,
-    backup_dir: Path,
-    load_state: Callable[[], CoreState | FeaturesState | ProjectionsState | None],
-    *,
-    layer_label: str | None = None,
-    state_filename: str | None = None,
-    require_state_if_files_exist: bool = False,
-    after_recovery: bool = False,
-    recovery_restores: Callable[[LakeStore], bool] | None = None,
-) -> str | None:
-    """Return a short reason when `published_dir` is not the files its state file records, or None when it is.
-
-    A layer that is only behind the one below it, or was never built, is not damaged: its readers get what was
-    published. A missing or changed file is damage, and waiting for a later build does not make it harmless.
-    """
-    if after_recovery and recovery_restores is not None and recovery_restores(lake):
-        return None
-    layer = layer_label or published_dir.name
-    state_file = state_filename or f"{published_dir.name}_state.json"
-    if not published_dir.exists() and backup_dir.exists():
-        return f"an interrupted {layer} swap needs recovery"
-    try:
-        state = load_state()
-    except ValueError:
-        return f"manifest/{state_file} is damaged"
-    if state is None:
-        if require_state_if_files_exist and published_dir.exists() and any(published_dir.rglob("*.parquet")):
-            return f"{layer}/ holds files not recorded in manifest/{state_file}"
-        return None
-    expected_root_files = {
-        lake.relative_posix_path(published_dir / f"{spec.name}.parquet") for spec in specs if not spec.partitioned
-    }
-    if published_dir.exists():
-        for root_parquet in sorted(published_dir.glob("*.parquet")):
-            if lake.relative_posix_path(root_parquet) not in expected_root_files:
-                return f"untracked file {layer}/{root_parquet.name}"
-    for spec in specs:
-        table_record = state.tables.get(spec.name)
-        if table_record is None or not table_record.files:
-            return f"{layer}/{spec.name} is missing from {state_file}"
-        if spec.partitioned and (published_dir / spec.name).exists():
-            actual_partition_files = {lake.relative_posix_path(path) for path in spec.list_files(published_dir)}
-            if actual_partition_files - set(table_record.files):
-                return f"untracked {layer}/{spec.name} file on disk"
-        for rel_path, expected_sha256 in sorted(table_record.files.items()):
-            try:
-                actual_sha256 = compute_file_sha256(lake.root_dir / rel_path)
-            except OSError:
-                return f"{rel_path} is missing or unreadable"
-            if actual_sha256 != expected_sha256:
-                return f"{rel_path} does not match its recorded checksum"
-    return None
-
-
-def find_silver_nfl_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
-    """Return a short reason when `data/silver/nfl/` is not the files `core_state.json` records, or None when it is.
-
-    With `after_recovery`, damage that `recover_interrupted_core_publish` repairs is not reported.
-    """
-    return find_layer_damage(
-        lake,
-        CORE_TABLE_SPECS,
-        lake.silver_nfl_dir,
-        lake.silver_nfl_backup_dir,
-        lake.load_core_state,
-        layer_label="silver/nfl",
-        state_filename="core_state.json",
-        after_recovery=after_recovery,
-        recovery_restores=recovery_restores_recorded_core,
-    )
-
-
-def verify_layer_files(
-    lake: LakeStore,
-    specs: Sequence[TableSpec],
-    published_dir: Path,
-    state: CoreState | FeaturesState | ProjectionsState | None,
-    *,
-    deep: bool,
-    build_command: str,
-    layer_label: str | None = None,
-    state_filename: str | None = None,
-) -> tuple[int, list[str]]:
-    """The published files against `state`: every recorded file there, no other, and with `deep` each checksum.
-
-    Returns the number of recorded files checked and an error for each problem, which names `build_command`.
-    """
-    layer = layer_label or published_dir.name
-    state_file = state_filename or f"{published_dir.name}_state.json"
-    if state is None:
-        if published_dir.exists() and any(published_dir.rglob("*.parquet")):
-            return 0, [f"{layer}/ holds files that manifest/{state_file} does not record; run {build_command}"]
-        return 0, []
-    errors: list[str] = []
-    checked_files = 0
-    expected_root_files = {
-        lake.relative_posix_path(published_dir / f"{spec.name}.parquet") for spec in specs if not spec.partitioned
-    }
-    if published_dir.exists():
-        for root_parquet in sorted(published_dir.glob("*.parquet")):
-            rel_root_path = lake.relative_posix_path(root_parquet)
-            if rel_root_path not in expected_root_files:
-                errors.append(f"{rel_root_path}: untracked file on disk; run {build_command} to clean up")
-    for spec in specs:
-        table_record = state.tables.get(spec.name)
-        if table_record is None or not table_record.files:
-            errors.append(f"{layer}/{spec.name}: no files recorded in manifest/{state_file}; run {build_command}")
-            continue
-        if spec.partitioned and (published_dir / spec.name).exists():
-            actual_partition_files = {lake.relative_posix_path(path) for path in spec.list_files(published_dir)}
-            for extra_path in sorted(actual_partition_files - set(table_record.files)):
-                errors.append(f"{extra_path}: untracked file on disk; run {build_command} to clean up")
-        for rel_path, expected_sha256 in sorted(table_record.files.items()):
-            checked_files += 1
-            file_path = lake.root_dir / rel_path
-            if not file_path.exists():
-                errors.append(f"{rel_path}: file is missing; run {build_command} to rebuild it")
-            elif deep:
-                try:
-                    actual_sha256 = compute_file_sha256(file_path)
-                except OSError as error:
-                    errors.append(f"{rel_path}: file cannot be read ({type(error).__name__}); run {build_command}")
-                else:
-                    if actual_sha256 != expected_sha256:
-                        errors.append(
-                            f"{rel_path}: file no longer matches its recorded checksum; "
-                            f"run {build_command} to rebuild it"
-                        )
-    return checked_files, errors
-
-
-def verify_layer_rows(
-    connection: duckdb.DuckDBPyConnection,
-    specs: Sequence[TableSpec],
-    published_dir: Path,
-    state: CoreState | FeaturesState | ProjectionsState,
-    build_command: str,
-    *,
-    layer_label: str | None = None,
-) -> list[str]:
-    """An error for each published table whose rows are not the count `state` records, or that cannot be read."""
-    layer = layer_label or published_dir.name
-    errors: list[str] = []
-    for spec in specs:
-        recorded_rows = state.tables[spec.name].rows
-        try:
-            actual_rows = int(
-                connection.sql(
-                    f"SELECT count(*) FROM read_parquet('{sql_path(spec.parquet_glob(published_dir))}')"
-                ).fetchall()[0][0]
-            )
-        except duckdb.Error as error:
-            errors.append(f"{layer}/{spec.name}: cannot be read ({error}); run {build_command}")
-            continue
-        if actual_rows != recorded_rows:
-            errors.append(f"{layer}/{spec.name}: has {actual_rows} rows, recorded {recorded_rows}; run {build_command}")
-    return errors
-
-
-def verify_layer_tables(
-    lake: LakeStore,
-    specs: Sequence[TableSpec],
-    published_dir: Path,
-    state: CoreState | FeaturesState | ProjectionsState | None,
-    *,
-    deep: bool,
-    build_command: str,
-    layer_label: str,
-    state_filename: str,
-    preflight_errors: Callable[[CoreState | FeaturesState | ProjectionsState], list[str]],
-    build_checks: Callable[
-        [duckdb.DuckDBPyConnection, CoreState | FeaturesState | ProjectionsState], Sequence[DataCheck]
-    ],
-) -> tuple[int, list[str]]:
-    """Verify published layer files, row counts, input freshness, code fingerprint, and DuckDB checks."""
-    checked_files, errors = verify_layer_files(
-        lake,
-        specs,
-        published_dir,
-        state,
-        deep=deep,
-        build_command=build_command,
-        layer_label=layer_label,
-        state_filename=state_filename,
-    )
-    if errors or state is None:
-        return checked_files, errors
-
-    connection = open_utc_duckdb()
-    try:
-        errors = verify_layer_rows(connection, specs, published_dir, state, build_command, layer_label=layer_label)
-        if errors:
-            return checked_files, errors
-        extra_errors = preflight_errors(state)
-        if extra_errors:
-            return checked_files, extra_errors
-        report = run_checks(connection, build_checks(connection, state))
-    finally:
-        connection.close()
-    return checked_files, [format_check_outcome(outcome) for outcome in report.errors]
+    return layer.layer_needs_rebuild(lake, SILVER_NFL_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def verify_silver_nfl_tables(
@@ -2363,20 +2074,6 @@ def verify_silver_nfl_tables(
     """
     run_clean_cross_checks = include_clean_cross_checks and not (snapshot and not lake.clean_dir.exists())
 
-    def preflight_errors(core_state: CoreState) -> list[str]:
-        if not run_clean_cross_checks:
-            return []
-        changed_inputs = list_changed_clean_inputs(lake, core_state)
-        if not changed_inputs:
-            return []
-        return [
-            (
-                f"silver/nfl was built at {core_state.built_at} from an earlier clean layer: "
-                f"{len(changed_inputs)} clean file(s) have changed since, such as {changed_inputs[0]}; "
-                "run silver build nfl"
-            )
-        ]
-
     def build_checks(connection: duckdb.DuckDBPyConnection, core_state: CoreState) -> list[DataCheck]:
         checks: list[DataCheck] = []
         if run_clean_cross_checks:
@@ -2394,15 +2091,12 @@ def verify_silver_nfl_tables(
         )
         return checks
 
-    return verify_layer_tables(
+    return layer.verify_layer_tables(
         lake,
-        CORE_TABLE_SPECS,
-        lake.silver_nfl_dir,
-        lake.load_core_state(),
+        SILVER_NFL_LAYER_SPEC,
         deep=deep,
-        build_command="silver build nfl",
-        layer_label="silver/nfl",
-        state_filename="core_state.json",
-        preflight_errors=preflight_errors,
+        snapshot=snapshot,
+        skip_input_checks=not run_clean_cross_checks,
         build_checks=build_checks,
+        format_check_errors=True,
     )

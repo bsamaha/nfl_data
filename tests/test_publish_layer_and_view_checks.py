@@ -28,6 +28,7 @@ from nfl_lake.platform.store import (
     compute_file_sha256,
     create_snapshot,
     publish_layer,
+    recover_interrupted_layer_publish,
     replace_with_retry,
     snapshot_store,
     verify_snapshot,
@@ -35,8 +36,8 @@ from nfl_lake.platform.store import (
 from nfl_lake.silver.dfs.builder import build_silver_dfs_tables, verify_silver_dfs_tables
 from nfl_lake.silver.dfs.state import (
     DfsSilverBuildFailed,
+    collect_silver_nfl_inputs,
     find_silver_dfs_damage,
-    recover_interrupted_silver_dfs_publish,
     silver_dfs_backup_dir,
     silver_dfs_dir,
 )
@@ -644,7 +645,7 @@ def test_silver_dfs_rollback_sha256_recovery_damage_and_snapshot_guard(tmp_path:
     weather_path.write_bytes(b"corrupted-bytes-same-filename")
     assert find_silver_dfs_damage(lake) is not None
     assert find_silver_dfs_damage(lake, after_recovery=True) is None
-    note = recover_interrupted_silver_dfs_publish(lake)
+    note = recover_interrupted_layer_publish(lake, "dfs_silver")
     assert note is not None and not silver_dfs_backup_dir(lake).exists()
     assert compute_file_sha256(weather_path) == compute_file_sha256(silver_dfs_dir(lake) / "dfs_weather.parquet")
     assert weather_path.read_bytes() == weather_orig
@@ -678,7 +679,10 @@ def test_silver_dfs_rollback_sha256_recovery_damage_and_snapshot_guard(tmp_path:
     populate_valid_clean_lake(snap_lake)
     assert build_silver_nfl_tables(snap_lake).published
     shutil.copytree(lake.silver_dfs_dir, snap_lake.silver_dfs_dir)
-    shutil.copyfile(dfs_state_path, snap_lake.manifest_dir / "dfs_silver_state.json")
+    copied_dfs_state = DfsSilverState.model_validate_json(dfs_state_path.read_text(encoding="utf-8")).model_copy(
+        update={"silver_nfl_inputs": collect_silver_nfl_inputs(snap_lake)}
+    )
+    snap_lake.save_dfs_silver_state(copied_dfs_state)
     core_state = snap_lake.load_core_state()
     assert core_state is not None
     ingest_manifest = {}
