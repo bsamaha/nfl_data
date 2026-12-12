@@ -257,3 +257,152 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
     assert off_window_fail_proc.returncode == 1
     assert "NFLData_BronzeCapture" in off_window_fail_proc.stderr
     assert "state=failed" in _parse_status_lines(off_window_fail_proc.stdout)["NFLData_BronzeCapture"]
+
+
+def _environment_without_git_variables() -> dict[str, str]:
+    """A commit hook exports GIT_DIR and GIT_INDEX_FILE, which would point these commands at the real repo."""
+    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+
+
+def _git(folder: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-C", str(folder), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=_environment_without_git_variables(),
+    ).stdout.strip()
+
+
+def _repo_with_release_one_commit_behind_master(tmp_path: Path) -> tuple[Path, Path, str, str]:
+    repo, release = tmp_path / "repo", tmp_path / "release"
+    repo.mkdir()
+    _git(repo, "init", "--quiet", "--initial-branch=master")
+    (repo / "version.txt").write_text("first\n", encoding="utf-8")
+    _git(repo, "add", "version.txt")
+    _git(repo, "commit", "--quiet", "-m", "first")
+    first_commit = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "worktree", "add", "--quiet", str(release), "-b", "release")
+    (repo / "version.txt").write_text("second\n", encoding="utf-8")
+    _git(repo, "commit", "--quiet", "-am", "second")
+    return repo, release, first_commit, _git(repo, "rev-parse", "HEAD")
+
+
+def _run_promote(
+    tmp_path: Path, repo: Path, checks: list[str], after_promote: str = "exit 0", git_dir: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    environment = _environment_without_git_variables()
+    if git_dir is not None:
+        environment["GIT_DIR"] = str(git_dir)
+    checks_file = tmp_path / "checks.txt"
+    checks_file.write_text("\n".join(checks) + "\n", encoding="utf-8")
+    return subprocess.run(
+        [
+            *PS_BASE,
+            "-File",
+            str(SCRIPTS_DIR / "promote_release.ps1"),
+            "-RepoRoot",
+            str(repo),
+            "-LakeRoot",
+            str(tmp_path / "lake"),
+            "-ScratchRoot",
+            str(tmp_path / "scratch"),
+            "-ChecksFile",
+            str(checks_file),
+            "-AfterPromote",
+            after_promote,
+            "-TaskNamePattern",
+            "NoScheduledTaskHasThisName_*",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+        env=environment,
+    )
+
+
+def test_promote_moves_release_to_master_when_every_check_passes(tmp_path):
+    repo, release, _, master_commit = _repo_with_release_one_commit_behind_master(tmp_path)
+
+    promoted = _run_promote(tmp_path, repo, ["exit 0"])
+
+    assert promoted.returncode == 0, promoted.stdout + promoted.stderr
+    assert _git(release, "rev-parse", "HEAD") == master_commit
+    assert (release / "version.txt").read_text(encoding="utf-8") == "second\n"
+    assert len((tmp_path / "lake" / "_logs" / "promotions.log").read_text(encoding="utf-8").splitlines()) == 1
+
+    nothing_left = _run_promote(tmp_path, repo, ["exit 1"])
+    assert nothing_left.returncode == 0, nothing_left.stdout + nothing_left.stderr
+
+
+def test_promote_leaves_release_alone_when_a_check_fails(tmp_path):
+    repo, release, first_commit, _ = _repo_with_release_one_commit_behind_master(tmp_path)
+    ran_after_the_failure = tmp_path / "ran_after_the_failure.txt"
+
+    refused = _run_promote(
+        tmp_path, repo, ["exit 0", "exit 7", f"Set-Content -LiteralPath '{ran_after_the_failure}' -Value ran"]
+    )
+
+    assert refused.returncode == 1
+    assert _git(release, "rev-parse", "HEAD") == first_commit
+    assert (release / "version.txt").read_text(encoding="utf-8") == "first\n"
+    assert not ran_after_the_failure.exists()
+
+
+def test_promote_ships_the_commit_it_checked_when_master_moves_during_the_run(tmp_path):
+    repo, release, _, checked_commit = _repo_with_release_one_commit_behind_master(tmp_path)
+    merge_during_the_run = (
+        f"git -c user.name=test -c user.email=test@example.invalid -C '{repo}' "
+        "commit --quiet --allow-empty -m later; exit $LASTEXITCODE"
+    )
+
+    promoted = _run_promote(tmp_path, repo, [merge_during_the_run])
+
+    assert promoted.returncode == 0, promoted.stdout + promoted.stderr
+    assert _git(repo, "rev-parse", "master") != checked_commit
+    assert _git(release, "rev-parse", "HEAD") == checked_commit
+
+
+def test_promote_checks_write_to_a_scratch_copy_of_the_lake(tmp_path):
+    repo, _, _, _ = _repo_with_release_one_commit_behind_master(tmp_path)
+    live_table = tmp_path / "lake" / "silver" / "table.txt"
+    live_table.parent.mkdir(parents=True)
+    live_table.write_text("live\n", encoding="utf-8")
+    overwrite_the_table = (
+        "$table = Join-Path $env:NFL_LAKE_ROOT 'silver/table.txt'; "
+        "if ((Get-Content -LiteralPath $table) -ne 'live') { exit 4 }; "
+        "Set-Content -LiteralPath $table -Value overwritten"
+    )
+
+    promoted = _run_promote(tmp_path, repo, [overwrite_the_table])
+
+    assert promoted.returncode == 0, promoted.stdout + promoted.stderr
+    assert live_table.read_text(encoding="utf-8") == "live\n"
+
+
+def test_promote_puts_release_back_when_its_environment_cannot_be_rebuilt(tmp_path):
+    repo, release, first_commit, _ = _repo_with_release_one_commit_behind_master(tmp_path)
+
+    refused = _run_promote(tmp_path, repo, ["exit 0"], after_promote="exit 5")
+
+    assert refused.returncode == 1
+    assert _git(release, "rev-parse", "HEAD") == first_commit
+    assert (release / "version.txt").read_text(encoding="utf-8") == "first\n"
+
+
+def test_promote_works_on_its_own_repo_when_the_environment_names_another(tmp_path):
+    repo, release, _, master_commit = _repo_with_release_one_commit_behind_master(tmp_path)
+    other_repo = tmp_path / "other_repo"
+    other_repo.mkdir()
+    _git(other_repo, "init", "--quiet", "--initial-branch=master")
+    _git(other_repo, "commit", "--quiet", "--allow-empty", "-m", "only")
+    other_refs_before = _git(other_repo, "for-each-ref")
+
+    promoted = _run_promote(tmp_path, repo, ["exit 0"], git_dir=other_repo / ".git")
+
+    assert promoted.returncode == 0, promoted.stdout + promoted.stderr
+    assert _git(release, "rev-parse", "HEAD") == master_commit
+    assert _git(other_repo, "for-each-ref") == other_refs_before
+    assert len(_git(other_repo, "worktree", "list").splitlines()) == 1
