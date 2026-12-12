@@ -14,7 +14,6 @@ import polars as pl
 import pytest
 
 import nfl_lake
-from nfl_lake.gold.features.builder import build_feature_tables
 from nfl_lake.gold.market_signals import build_market_signals_tables
 from nfl_lake.gold.projections.builder import build_projection_tables
 from nfl_lake.gold.projections.comparison import compare_lake_vs_vendor_projections
@@ -804,42 +803,6 @@ def test_rake_analysis_accepts_explicit_decision_clock() -> None:
     assert strict_now["contest_count"].to_list() == [1, 1]
 
 
-def test_features_rebuild_cuts_dfs_game_line_at_first_kickoff(league_build, tmp_path: Path) -> None:
-    lake = league_build.copy_to(tmp_path).lake
-    team_before = pl.read_parquet(lake.gold_features_dir / "team_game_features.parquet")
-    latest_season = int(team_before["season"].max())
-    latest_week = int(team_before.filter(pl.col("season") == latest_season)["week"].max())
-    week_games = (
-        team_before.filter((pl.col("season") == latest_season) & (pl.col("week") == latest_week))
-        .select(["game_id", "kickoff_utc"])
-        .unique()
-        .sort("kickoff_utc")
-    )
-    first_ko = week_games["kickoff_utc"].min()
-    assert first_ko is not None
-
-    dfs_dir = lake.root_dir / "silver" / "dfs"
-    dfs_dir.mkdir(parents=True, exist_ok=True)
-    early_ts = first_ko - timedelta(hours=2)
-    after_first_ts = first_ko + timedelta(hours=1)
-    later_games = week_games.filter(pl.col("kickoff_utc") > first_ko)
-    rows = [{"game_id": week_games.row(0, named=True)["game_id"], "captured_at_utc": early_ts, "line_kind": "opening"}]
-    if later_games.height > 0:
-        later_gid = later_games.row(0, named=True)["game_id"]
-        rows.append({"game_id": later_gid, "captured_at_utc": early_ts, "line_kind": "opening"})
-        rows.append({"game_id": later_gid, "captured_at_utc": after_first_ts, "line_kind": "pregame"})
-    pl.DataFrame(rows).write_parquet(dfs_dir / "dfs_game_line.parquet")
-
-    summary = build_feature_tables(lake)
-    assert summary.published
-    team_after = pl.read_parquet(lake.gold_features_dir / "team_game_features.parquet")
-    if later_games.height > 0:
-        later_gid = later_games.row(0, named=True)["game_id"]
-        assert team_after.filter(pl.col("game_id") == later_gid)["line_as_of_utc"].unique().to_list() == [
-            after_first_ts
-        ]
-
-
 def test_projections_pregame_roster_ignores_showdown_and_comparison_fails_loudly(league_build, tmp_path: Path) -> None:
     lake_copy = league_build.copy_to(tmp_path / "lake").lake
     assert build_projection_tables(lake_copy).published
@@ -848,18 +811,20 @@ def test_projections_pregame_roster_ignores_showdown_and_comparison_fails_loudly
     tp = pl.read_parquet(lake_copy.gold_projections_dir / "team_game_projections.parquet")
     pp = pl.read_parquet(lake_copy.gold_projections_dir / "player_game_projections.parquet")
     tf = pl.read_parquet(lake_copy.gold_features_dir / "team_game_features.parquet")
-    max_season = int(pf["season"].max())
-    max_week = int(pf.filter(pl.col("season") == max_season)["week"].max())
+    last_played = pf.filter(pl.col("is_played")).sort(["season", "week"]).tail(1)
     target = (
         pf.filter(
-            (pl.col("season") == max_season)
-            & (pl.col("week") == max_week)
+            pl.col("is_played")
+            & (pl.col("season") == last_played["season"][0])
+            & (pl.col("week") == last_played["week"][0])
             & pl.col("on_active_roster")
             & (pl.col("report_status").fill_null("") != "Out")
         )
         .sort(["game_id", "gsis_id"])
         .row(0, named=True)
     )
+    target_key = (target["game_id"], target["gsis_id"])
+    late_slate_start = target["kickoff_utc"] - timedelta(hours=3)
 
     dfs_dir = lake_copy.root_dir / "silver" / "dfs"
     dfs_dir.mkdir(parents=True, exist_ok=True)
@@ -873,8 +838,8 @@ def test_projections_pregame_roster_ignores_showdown_and_comparison_fails_loudly
     ).write_parquet(dfs_dir / "dfs_slate.parquet")
     pl.DataFrame(
         [
-            ("sd_s", target["game_id"], target["gsis_id"], "Inactive", False, target["kickoff_utc"], True),
-            ("main_s", target["game_id"], target["gsis_id"], "Inactive", False, target["kickoff_utc"], False),
+            ("sd_s", *target_key, "Inactive", False, target["kickoff_utc"], target["kickoff_utc"], True),
+            ("main_s", *target_key, "Inactive", False, target["kickoff_utc"], late_slate_start, False),
         ],
         schema={
             "slate_id": pl.String,
@@ -883,6 +848,7 @@ def test_projections_pregame_roster_ignores_showdown_and_comparison_fails_loudly
             "active_status": pl.String,
             "is_starter": pl.Boolean,
             "kickoff_utc": pl.Datetime("us", "UTC"),
+            "slate_start_time_utc": pl.Datetime("us", "UTC"),
             "known_at_main_lock": pl.Boolean,
         },
         orient="row",

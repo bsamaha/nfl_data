@@ -18,7 +18,7 @@ import duckdb
 
 from nfl_lake.platform import layer
 from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
-from nfl_lake.platform.clock import PerGameKickoffCutoff, SlateLockCutoff, as_of_predicate_sql
+from nfl_lake.platform.clock import SlateLockCutoff, as_of_predicate_sql
 from nfl_lake.platform.draftkings import DEFAULT_DRAFTKINGS_PATH, load_draftkings_rules, register_draftkings_macros
 from nfl_lake.platform.sql import (
     STRICT_MIN_SEASON,
@@ -357,20 +357,6 @@ def _build_team_game_features_table(
 ) -> int:
     _register_core_views(connection, core_dir)
     register_draftkings_macros(connection)
-    dfs_line_path = _resolve_dfs_game_line_path(core_dir)
-    pre_ko = as_of_predicate_sql(
-        PerGameKickoffCutoff(), alias="l", timestamp_col="captured_at_utc", kickoff_col="g.kickoff_utc"
-    )
-    any_ko = as_of_predicate_sql(
-        PerGameKickoffCutoff(strict=False), alias="l", timestamp_col="captured_at_utc", kickoff_col="g.kickoff_utc"
-    )
-    dfs_lines_sql = (
-        f"SELECT l.game_id, max(l.captured_at_utc) FILTER (WHERE {pre_ko}) AS pre_ko_captured_at_utc, "
-        f"max(l.captured_at_utc) FILTER (WHERE {any_ko}) AS any_captured_at_utc "
-        f"FROM read_parquet('{sql_path(dfs_line_path)}') l JOIN core.game g USING (game_id) GROUP BY l.game_id"
-        if dfs_line_path is not None
-        else "SELECT CAST(NULL AS VARCHAR) AS game_id, CAST(NULL AS TIMESTAMPTZ) AS pre_ko_captured_at_utc, CAST(NULL AS TIMESTAMPTZ) AS any_captured_at_utc WHERE false"
-    )
     qb_cand = _depth_chart_listing_is_candidate_sql(listing="listing", season="listing.season", week="listing.week")
     allowed_names = split_names(
         "qb_draftkings_points_allowed rb_draftkings_points_allowed rb_rushing_yards_allowed rb_targets_allowed "
@@ -394,7 +380,7 @@ def _build_team_game_features_table(
         )
     )
     query = f"""
-        WITH team_games AS ({_TEAM_GAMES_SQL}), dfs_game_lines AS ({dfs_lines_sql}),
+        WITH team_games AS ({_TEAM_GAMES_SQL}),
         roster_team_weeks AS ({_ROSTER_TEAM_WEEKS_SQL}), rostered_games AS ({_GAMES_WITH_BOTH_WEEKLY_ROSTERS_SQL}),
         depth_chart_quarterbacks AS (
             SELECT listing.game_id, listing.team, listing.gsis_id, min(listing.depth_rank) AS best_rank, availability.roster_status, availability.report_status
@@ -513,8 +499,7 @@ def _build_team_game_features_table(
                    sched.is_played, sched.is_designated_home, sched.is_neutral_site, sched.is_division_game, sched.roof_type, sched.surface,
                    sched.team_rest_days, sched.opponent_rest_days, sched.rest_days_advantage, sched.is_short_week, sched.is_post_bye,
                    sched.favored_by, sched.total_line, sched.team_implied_total, sched.opponent_implied_total, sched.team_vig_free_win_probability,
-                   CASE WHEN sched.favored_by IS NULL AND sched.total_line IS NULL THEN CAST(NULL AS TIMESTAMPTZ)
-                        ELSE coalesce(dfs_line.pre_ko_captured_at_utc, dfs_line.any_captured_at_utc, sched.kickoff_utc) END AS line_as_of_utc,
+                   CAST(NULL AS TIMESTAMPTZ) AS line_as_of_utc,
                    coalesce(tir.has_game_statuses, false) AS injury_report_has_game_statuses,
                    pqb.projected_starting_qb_id,
                    CASE WHEN pqb.projected_starting_qb_id IS NOT NULL AND rw.last_played_qb_id IS NOT NULL THEN pqb.projected_starting_qb_id != rw.last_played_qb_id END AS is_projected_qb_change,
@@ -525,7 +510,6 @@ def _build_team_game_features_table(
                    coalesce(sw.off_prior_games_season, 0) AS off_prior_games_season,
                    {_window_columns(_TEAM_WINDOWED_STATS, rolling="rw", season="sw")}
             FROM team_games sched
-            LEFT JOIN dfs_game_lines dfs_line ON dfs_line.game_id = sched.game_id
             LEFT JOIN projected_qb_by_game pqb ON pqb.game_id = sched.game_id AND pqb.team = sched.team
             LEFT JOIN team_week_injury_reports tir ON tir.season = sched.season AND tir.week = sched.week AND tir.team = sched.team
             ASOF LEFT JOIN team_rolling_cross rw ON rw.team = sched.team AND rw.kickoff_utc < sched.kickoff_utc

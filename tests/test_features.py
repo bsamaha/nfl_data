@@ -2319,13 +2319,14 @@ def test_week_one_vacated_shares_reset_at_season_boundary_and_small_sample_ratio
         assert zero_carry_non_rb["yards_per_carry_l8"].null_count() == zero_carry_non_rb.height
 
 
-def test_line_as_of_utc_uses_dfs_game_line_pre_kickoff_timestamp_and_audit(league_build: LeagueBuild, tmp_path: Path):
+def test_line_as_of_utc_is_empty_for_the_schedules_untimed_line_whatever_dfs_game_line_captured(
+    league_build: LeagueBuild, tmp_path: Path
+):
     lake = league_build.copy_to(tmp_path).lake
     team_before = read_features(lake, "team_game_features")
-    assert "line_as_of_utc" in team_before.columns
     with_line = team_before.filter(pl.col("favored_by").is_not_null())
     assert with_line.height > 0
-    assert with_line.select((pl.col("line_as_of_utc") == pl.col("kickoff_utc")).all()).item()
+    assert team_before["line_as_of_utc"].null_count() == team_before.height
 
     sample_game = with_line.row(0, named=True)
     pre_ko_ts = datetime(
@@ -2353,8 +2354,9 @@ def test_line_as_of_utc_uses_dfs_game_line_pre_kickoff_timestamp_and_audit(leagu
     summary = build_feature_tables(lake)
     assert summary.published
     team_after = read_features(lake, "team_game_features")
-    matched = team_after.filter(pl.col("game_id") == sample_game["game_id"])
-    assert matched["line_as_of_utc"].unique().to_list() == [pre_ko_ts]
+    assert team_after["line_as_of_utc"].null_count() == team_after.height
+    assert team_after.schema["line_as_of_utc"] == pl.Datetime("us", "UTC")
+    assert team_after.drop("line_as_of_utc").equals(team_before.drop("line_as_of_utc"))
 
     report = audit_lake_vocabulary(lake.root_dir, schemas=("gold",))
     assert report.passed
