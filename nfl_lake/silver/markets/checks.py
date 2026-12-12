@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,16 @@ _POLARS_DTYPES: dict[str, pl.DataType] = {
 
 
 @dataclass(frozen=True)
+class MarketLayerBuildOutput:
+    """Staged build payload supporting both single-file and UTC-date partitioned market tables."""
+
+    single_file_frames: dict[str, pl.DataFrame]
+    dirty_partition_frames: dict[str, dict[str, pl.DataFrame]] = field(default_factory=dict)
+    unchanged_partitions: dict[str, dict[str, tuple[str, int]]] = field(default_factory=dict)
+    is_incremental: bool = False
+
+
+@dataclass(frozen=True)
 class MarketLayerBuildSummary:
     """Result summary shared by Silver Markets and Gold Market Signals builds."""
 
@@ -69,6 +80,7 @@ class MarketLayerSpec[SummaryT: MarketLayerBuildSummary]:
     error_type: type[RuntimeError]
     summary_type: type[SummaryT]
     recovery_restores_fn: Callable[[LakeStore], bool] | None = None
+    partitioned_tables: frozenset[str] = frozenset()
 
     @property
     def lock_resource(self) -> str:
@@ -177,11 +189,22 @@ def build_silver_markets_checks() -> tuple[DataCheck, ...]:
         DataCheck(
             "markets_pre_kickoff_flag_strict",
             "error",
-            "Every row marked is_pre_kickoff = true strictly satisfies captured_at_utc < kickoff_utc.",
+            "Every row marked is_pre_kickoff = true strictly precedes kickoff_utc.",
             "SELECT source_name, source_market_id, captured_at_utc, kickoff_utc FROM silver_markets.market_quote "
-            "WHERE is_pre_kickoff = true AND (kickoff_utc IS NULL OR captured_at_utc >= kickoff_utc) UNION ALL "
+            "WHERE is_pre_kickoff = true AND (kickoff_utc IS NULL OR captured_at_utc >= kickoff_utc "
+            "OR last_seen_at_utc >= kickoff_utc) UNION ALL "
             "SELECT source_name, source_market_id, captured_at_utc, kickoff_utc FROM silver_markets.market_orderbook "
             "WHERE is_pre_kickoff = true AND (kickoff_utc IS NULL OR captured_at_utc >= kickoff_utc)",
+        ),
+        DataCheck(
+            "markets_quote_valid_scd2_intervals",
+            "error",
+            "Every quote interval has valid UTC-day-local last_seen_at_utc >= captured_at_utc and observation_count >= 1.",
+            "SELECT source_name, source_market_id, selection_key, captured_at_utc, last_seen_at_utc, observation_count "
+            "FROM silver_markets.market_quote "
+            "WHERE last_seen_at_utc IS NULL OR last_seen_at_utc < captured_at_utc "
+            "OR strftime(captured_at_utc, '%Y-%m-%d') != strftime(last_seen_at_utc, '%Y-%m-%d') "
+            "OR observation_count IS NULL OR observation_count < 1",
         ),
         DataCheck(
             "markets_bovada_game_match_complete",
@@ -226,12 +249,32 @@ def run_silver_markets_checks(
     return run_checks(connection, build_silver_markets_checks() if checks is None else checks)
 
 
-def _register_layer_views(connection: duckdb.DuckDBPyConnection, spec: MarketLayerSpec[Any], folder: Path) -> None:
+def _register_layer_views(
+    connection: duckdb.DuckDBPyConnection,
+    spec: MarketLayerSpec[Any],
+    folder: Path,
+    *,
+    dirty_files: Mapping[str, Sequence[Path]] | None = None,
+) -> None:
     schema = spec.lock_resource
     connection.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
     for table_name in spec.table_names:
-        pq = sql_path(folder / f"{table_name}.parquet")
-        connection.execute(f"CREATE OR REPLACE VIEW {schema}.{table_name} AS SELECT * FROM read_parquet('{pq}')")
+        if table_name in spec.partitioned_tables:
+            if dirty_files is not None:
+                paths = dirty_files.get(table_name, ())
+                if paths:
+                    file_list = ", ".join(f"'{sql_path(p)}'" for p in paths)
+                    view_sql = f"SELECT * FROM read_parquet([{file_list}], union_by_name=true)"
+                else:
+                    sample_pq = sql_path(min((folder / table_name).glob("*.parquet")))
+                    view_sql = f"SELECT * FROM read_parquet('{sample_pq}', union_by_name=true) WHERE false"
+            else:
+                pq_glob = sql_path(folder / table_name / "*.parquet")
+                view_sql = f"SELECT * FROM read_parquet('{pq_glob}', union_by_name=true)"
+        else:
+            pq = sql_path(folder / f"{table_name}.parquet")
+            view_sql = f"SELECT * FROM read_parquet('{pq}')"
+        connection.execute(f"CREATE OR REPLACE VIEW {schema}.{table_name} AS {view_sql}")
 
 
 def _check_outcomes_to_records(report: CheckReport) -> list[CheckResultRecord]:
@@ -275,7 +318,12 @@ def publish_market_layer[SummaryT: MarketLayerBuildSummary](
     lake: LakeStore,
     spec: MarketLayerSpec[SummaryT],
     build_frames_and_state: Callable[
-        [], tuple[dict[str, pl.DataFrame], Callable[..., Any], Callable[[str], None] | None]
+        [],
+        tuple[
+            MarketLayerBuildOutput | Mapping[str, pl.DataFrame],
+            Callable[..., Any],
+            Callable[[str], None] | None,
+        ],
     ],
     *,
     dry_run: bool = False,
@@ -289,34 +337,112 @@ def publish_market_layer[SummaryT: MarketLayerBuildSummary](
 
     with lake.acquire_lock(spec.lock_resource):
         recovery_note = None if dry_run else spec.recover_publish_fn(lake)
-        frames, make_state, make_post_publish = build_frames_and_state()
+        payload, make_state, make_post_publish = build_frames_and_state()
+        build_out = (
+            payload
+            if isinstance(payload, MarketLayerBuildOutput)
+            else MarketLayerBuildOutput(single_file_frames=dict(payload))
+        )
         shutil.rmtree(staged_dir, ignore_errors=True)
         staged_dir.mkdir(parents=True, exist_ok=True)
         try:
             table_rows: dict[str, int] = {}
             table_records: dict[str, CoreTableRecord] = {}
+            dirty_staged_paths: dict[str, list[Path]] = {}
+            staged_partition_paths: dict[str, list[Path]] = {}
             for name in spec.table_names:
-                frame = frames[name]
-                out_path = staged_dir / f"{name}.parquet"
-                frame.write_parquet(out_path, compression="zstd")
-                table_rows[name] = frame.height
-                rel = lake.relative_posix_path(output_dir / f"{name}.parquet")
-                table_records[name] = CoreTableRecord(rows=frame.height, files={rel: compute_file_sha256(out_path)})
+                if name in spec.partitioned_tables:
+                    dirty = build_out.dirty_partition_frames.get(name, {})
+                    unchanged = build_out.unchanged_partitions.get(name, {})
+                    if not dirty and not unchanged:
+                        raise spec.error_type(f"{spec.build_command}: partitioned table {name} has no partitions")
+                    unchanged_by_stem = {Path(rel).stem: (rel, sha, rc) for rel, (sha, rc) in unchanged.items()}
+                    if overlap := sorted(dirty.keys() & unchanged_by_stem.keys()):
+                        raise spec.error_type(
+                            f"{spec.build_command}: overlapping dirty and unchanged partitions for {name}: "
+                            f"{', '.join(overlap)}"
+                        )
+                    part_dir = staged_dir / name
+                    part_dir.mkdir(parents=True, exist_ok=True)
+                    files_map: dict[str, str] = {}
+                    total_rows = 0
+                    d_paths: list[Path] = []
+                    all_paths: list[Path] = []
+                    for stem, frame in sorted(dirty.items()):
+                        out_path = part_dir / f"{stem}.parquet"
+                        frame.write_parquet(out_path, compression="zstd")
+                        rel = lake.relative_posix_path(output_dir / name / f"{stem}.parquet")
+                        files_map[rel] = compute_file_sha256(out_path)
+                        total_rows += frame.height
+                        d_paths.append(out_path)
+                        all_paths.append(out_path)
+                    for _, (rel, sha, rc) in sorted(unchanged_by_stem.items()):
+                        src_path = lake.root_dir / rel
+                        out_path = part_dir / Path(rel).name
+                        try:
+                            os.link(src_path, out_path)
+                        except OSError:
+                            shutil.copy2(src_path, out_path)
+                        files_map[rel] = sha
+                        total_rows += rc
+                        all_paths.append(out_path)
+                    all_paths.sort()
+                    dirty_staged_paths[name] = d_paths
+                    staged_partition_paths[name] = all_paths
+                    table_rows[name] = total_rows
+                    table_records[name] = CoreTableRecord(rows=total_rows, files=dict(sorted(files_map.items())))
+                else:
+                    frame = build_out.single_file_frames[name]
+                    out_path = staged_dir / f"{name}.parquet"
+                    frame.write_parquet(out_path, compression="zstd")
+                    table_rows[name] = frame.height
+                    rel = lake.relative_posix_path(output_dir / f"{name}.parquet")
+                    table_records[name] = CoreTableRecord(rows=frame.height, files={rel: compute_file_sha256(out_path)})
 
             con = open_utc_duckdb()
             try:
-                _register_layer_views(con, spec, staged_dir)
+                _register_layer_views(
+                    con,
+                    spec,
+                    staged_dir,
+                    dirty_files=dirty_staged_paths if build_out.is_incremental else None,
+                )
                 check_report = run_checks(con, spec.checks_fn())
-                table_changes = {
-                    name: compare_table(
-                        con,
-                        name,
-                        spec.table_keys[name],
-                        [pub] if (pub := output_dir / f"{name}.parquet").is_file() else [],
-                        [staged_dir / f"{name}.parquet"],
-                    )
-                    for name in spec.table_names
-                }
+                table_changes: dict[str, TableChange] = {}
+                for name in spec.table_names:
+                    try:
+                        if name in spec.partitioned_tables:
+                            if build_out.is_incremental:
+                                d_staged = dirty_staged_paths[name]
+                                d_pub = [p for sp in d_staged if (p := output_dir / name / sp.name).is_file()]
+                                change = compare_table(con, name, spec.table_keys[name], d_pub, d_staged)
+                                unchanged_rows = sum(
+                                    rc for _, rc in build_out.unchanged_partitions.get(name, {}).values()
+                                )
+                                change.rows_before += unchanged_rows
+                                change.rows_after += unchanged_rows
+                                table_changes[name] = change
+                            else:
+                                pub_dir = output_dir / name
+                                if pub_dir.is_dir() and (pub_parts := sorted(pub_dir.glob("*.parquet"))):
+                                    pub_paths = pub_parts
+                                elif (legacy_pub := output_dir / f"{name}.parquet").is_file():
+                                    pub_paths = [legacy_pub]
+                                else:
+                                    pub_paths = []
+                                table_changes[name] = compare_table(
+                                    con, name, spec.table_keys[name], pub_paths, staged_partition_paths[name]
+                                )
+                        else:
+                            table_changes[name] = compare_table(
+                                con,
+                                name,
+                                spec.table_keys[name],
+                                [pub] if (pub := output_dir / f"{name}.parquet").is_file() else [],
+                                [staged_dir / f"{name}.parquet"],
+                            )
+                    except duckdb.Error as error:
+                        table_changes[name] = TableChange(name, not_compared=str(error).partition("\n")[0])
             finally:
                 con.close()
 
@@ -375,22 +501,31 @@ def find_market_layer_damage(
         if output_dir.exists() and any(output_dir.rglob("*.parquet")):
             return f"{spec.layer_name}/ has parquet files without {spec.state_file}"
         return None
-    expected_files = {lake.relative_posix_path(output_dir / f"{name}.parquet") for name in spec.table_names}
     recorded_files: set[str] = set()
     for name in spec.table_names:
         if (record := state.tables.get(name)) is None or not record.files:
             return f"{spec.state_file} is missing {name}"
-        if not (output_dir / f"{name}.parquet").is_file():
-            return f"{spec.layer_name}/{name}.parquet is missing"
-        for rel in record.files:
-            if not (lake.root_dir / rel).is_file():
-                return f"{rel} is missing"
+        if name in spec.partitioned_tables:
+            prefix = f"{spec.layer_name}/{name}/{name}_"
+            if not (output_dir / name).is_dir():
+                return f"{spec.layer_name}/{name}/ is missing"
+            if (output_dir / f"{name}.parquet").exists():
+                return f"{spec.layer_name}/{name}.parquet collides with partitioned {name}/"
+            for rel in record.files:
+                if not rel.startswith(prefix) or not rel.endswith(".parquet"):
+                    return f"{spec.state_file} has invalid partition path {rel} for {name}"
+                if not (lake.root_dir / rel).is_file():
+                    return f"{rel} is missing"
+        else:
+            expected_rel = lake.relative_posix_path(output_dir / f"{name}.parquet")
+            if set(record.files) != {expected_rel}:
+                return f"{spec.state_file} files do not match expected {spec.layer_name} tables"
+            if not (output_dir / f"{name}.parquet").is_file():
+                return f"{spec.layer_name}/{name}.parquet is missing"
         recorded_files.update(record.files)
-    if recorded_files != expected_files:
-        return f"{spec.state_file} files do not match expected {spec.layer_name} tables"
     if output_dir.exists():
         for pq in sorted(output_dir.rglob("*.parquet")):
-            if (rel := lake.relative_posix_path(pq)) not in expected_files:
+            if (rel := lake.relative_posix_path(pq)) not in recorded_files:
                 return f"untracked file {rel}"
     return None
 
@@ -455,6 +590,15 @@ def verify_market_layer_tables(
         if (record := state.tables.get(name)) is None or not record.files:
             errors.append(f"{spec.layer_name}: missing or empty state record for {name}")
             continue
+        if name in spec.partitioned_tables:
+            prefix = f"{spec.layer_name}/{name}/{name}_"
+            if not (output_dir / name).is_dir():
+                errors.append(f"{spec.layer_name}/{name}/ is missing")
+            if (output_dir / f"{name}.parquet").exists():
+                errors.append(f"{spec.layer_name}/{name}.parquet collides with partitioned {name}/")
+            for rel_path in record.files:
+                if not rel_path.startswith(prefix) or not rel_path.endswith(".parquet"):
+                    errors.append(f"{spec.layer_name}: invalid partition path {rel_path} for {name}")
         recorded_files.update(record.files)
         for rel_path, expected_sha in record.files.items():
             if not (target := lake.root_dir / rel_path).is_file():
@@ -473,9 +617,14 @@ def verify_market_layer_tables(
         try:
             for name in spec.table_names:
                 recorded_rows = state.tables[name].rows
-                pq = sql_path(output_dir / f"{name}.parquet")
+                if name in spec.partitioned_tables:
+                    pq = sql_path(output_dir / name / "*.parquet")
+                    read_expr = f"read_parquet('{pq}', union_by_name=true)"
+                else:
+                    pq = sql_path(output_dir / f"{name}.parquet")
+                    read_expr = f"read_parquet('{pq}')"
                 try:
-                    actual_rows = int(con.execute(f"SELECT count(*) FROM read_parquet('{pq}')").fetchall()[0][0])
+                    actual_rows = int(con.execute(f"SELECT count(*) FROM {read_expr}").fetchall()[0][0])
                 except duckdb.Error as error:
                     errors.append(f"{spec.layer_name}/{name}: cannot be read ({error}); run {spec.build_command}")
                     continue
@@ -512,6 +661,7 @@ __all__ = [
     "CheckOutcome",
     "CheckReport",
     "DataCheck",
+    "MarketLayerBuildOutput",
     "MarketLayerBuildSummary",
     "MarketLayerSpec",
     "bad_unit_float_sql",

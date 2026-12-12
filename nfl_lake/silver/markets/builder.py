@@ -22,6 +22,7 @@ from nfl_lake.silver.markets.entities import EntityResolver
 
 SILVER_MARKET_TABLE_NAMES: tuple[str, ...] = ("market_event", "market_quote", "market_orderbook", "market_settlement")
 _CHUNKED_TABLES: tuple[str, ...] = ("market_quote", "market_orderbook")
+_PARTITIONED_TABLES: frozenset[str] = frozenset(_CHUNKED_TABLES)
 _TABLE_KEYS: dict[str, tuple[str, ...]] = {
     "market_event": ("source_name", "source_event_id"),
     "market_quote": ("source_name", "source_market_id", "selection_key", "captured_at_utc"),
@@ -39,7 +40,8 @@ _TABLE_SCHEMAS: dict[str, dict[str, pl.DataType]] = {
         "game_id:s season:i week:i kickoff_utc:t team:s gsis_id:s player_name:s entity_match_state:s "
         "market_type:s prop_stat:s game_period:s is_alternate:b selection_side:s line_value:f "
         "american_odds:i decimal_odds:f implied_probability:f vig_free_probability:f bid_price:f "
-        "ask_price:f bid_ask_spread:f volume_usd:f open_interest_contracts:f is_pre_kickoff:b"
+        "ask_price:f bid_ask_spread:f volume_usd:f open_interest_contracts:f is_pre_kickoff:b "
+        "last_seen_at_utc:t observation_count:i"
     ),
     "market_orderbook": checks.parse_polars_schema(
         "source_name:s source_event_id:s source_market_id:s token_side:s captured_at_utc:t "
@@ -53,6 +55,40 @@ _TABLE_SCHEMAS: dict[str, dict[str, pl.DataType]] = {
         "settlement_source:s settlement_value:f graded_stat_value:f settled_at_utc:t"
     ),
 }
+_SCD2_STATE_COLS: tuple[str, ...] = (
+    "game_id",
+    "team",
+    "gsis_id",
+    "entity_match_state",
+    "market_type",
+    "prop_stat",
+    "game_period",
+    "is_alternate",
+    "selection_side",
+    "line_value",
+    "american_odds",
+    "decimal_odds",
+    "implied_probability",
+    "vig_free_probability",
+    "bid_price",
+    "ask_price",
+    "is_pre_kickoff",
+)
+_QUOTE_FIRST_COLS: tuple[str, ...] = tuple(
+    c
+    for c in _TABLE_SCHEMAS["market_quote"]
+    if c
+    not in {
+        "source_name",
+        "source_market_id",
+        "selection_key",
+        "captured_at_utc",
+        "last_seen_at_utc",
+        "observation_count",
+        "volume_usd",
+        "open_interest_contracts",
+    }
+)
 _SILVER_NFL_INPUT_TABLES = ("game.parquet", "player.parquet", "player_week_availability.parquet", "player_game.parquet")
 _PLAYER_PROP_STAT_TEXT = (
     "passing_yards:passing_yards passing_tds:passing_tds passing_attempts:attempts "
@@ -97,17 +133,67 @@ _LAYER_SPEC = checks.MarketLayerSpec(
     error_type=SilverMarketsBuildFailed,
     summary_type=SilverMarketsBuildSummary,
     recovery_restores_fn=store.recovery_restores_recorded_markets_silver,
+    partitioned_tables=_PARTITIONED_TABLES,
 )
 
 
-def _collect_bronze_market_inputs(lake: store.LakeStore) -> dict[str, str]:
-    return {
-        lake.relative_posix_path(pq): store.compute_file_sha256(pq)
-        for subdir in ("observations", "blobs")
-        if (root := lake.markets_dir / subdir).is_dir()
-        for pq in sorted(root.rglob("*.parquet"))
-        if pq.is_file()
-    }
+def _bronze_input_stats_path(lake: store.LakeStore) -> Path:
+    return lake.root_dir / "_cache" / "silver_markets" / "bronze_input_stats.json"
+
+
+def _is_valid_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdefABCDEF" for c in value)
+
+
+def _load_stat_cache(path: Path) -> dict[str, tuple[int, int, str]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    cache: dict[str, tuple[int, int, str]] = {}
+    for rel, entry in raw.items():
+        if not isinstance(rel, str) or not isinstance(entry, Mapping):
+            continue
+        size, mtime_ns, sha = entry.get("size"), entry.get("mtime_ns"), entry.get("sha256")
+        if (
+            isinstance(size, int)
+            and not isinstance(size, bool)
+            and isinstance(mtime_ns, int)
+            and not isinstance(mtime_ns, bool)
+            and _is_valid_sha256_hex(sha)
+        ):
+            cache[rel] = (size, mtime_ns, sha)
+    return cache
+
+
+def _collect_bronze_market_inputs(
+    lake: store.LakeStore,
+    *,
+    bypass_stat_cache: bool = False,
+    stats_out: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    cache_path = _bronze_input_stats_path(lake)
+    cached = _load_stat_cache(cache_path) if (not bypass_stat_cache and cache_path.is_file()) else {}
+    inputs: dict[str, str] = {}
+    for subdir in ("observations", "blobs"):
+        if not (root := lake.markets_dir / subdir).is_dir():
+            continue
+        for pq in sorted(root.rglob("*.parquet")):
+            if not pq.is_file():
+                continue
+            st = pq.stat()
+            rel = lake.relative_posix_path(pq)
+            hit = cached.get(rel)
+            if hit is not None and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+                sha = hit[2]
+            else:
+                sha = store.compute_file_sha256(pq)
+            inputs[rel] = sha
+            if stats_out is not None:
+                stats_out[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha}
+    return inputs
 
 
 def _collect_silver_nfl_inputs(lake: store.LakeStore) -> dict[str, str]:
@@ -163,9 +249,9 @@ def _grade_single_quote(
     return None, None
 
 
-def _grade_bovada_settlements(lake: store.LakeStore, quotes_df: pl.DataFrame) -> pl.DataFrame:
+def _grade_bovada_settlements(lake: store.LakeStore, quote_frames: Iterable[pl.DataFrame]) -> pl.DataFrame:
     empty = pl.DataFrame(schema=_TABLE_SCHEMAS["market_settlement"])
-    if quotes_df.is_empty() or not (game_path := lake.silver_nfl_dir / "game.parquet").is_file():
+    if not (game_path := lake.silver_nfl_dir / "game.parquet").is_file():
         return empty
     game_cols = ["game_id", "season", "week", "away_team", "home_team", "away_score", "home_score", "kickoff_utc"]
     played = pl.read_parquet(game_path, columns=game_cols).filter(
@@ -174,9 +260,18 @@ def _grade_bovada_settlements(lake: store.LakeStore, quotes_df: pl.DataFrame) ->
     if played.is_empty():
         return empty
     played_games = {str(r["game_id"]): r for r in played.iter_rows(named=True)}
+    played_ids = list(played_games)
+    bov_parts = [
+        filtered
+        for df in quote_frames
+        if not df.is_empty()
+        and not (filtered := df.filter(_BOVADA_PRE_GAME_EXPR & pl.col("game_id").is_in(played_ids))).is_empty()
+    ]
+    if not bov_parts:
+        return empty
     latest_bov = (
-        quotes_df.filter(_BOVADA_PRE_GAME_EXPR & pl.col("game_id").is_in(list(played_games)))
-        .sort("captured_at_utc")
+        (bov_parts[0] if len(bov_parts) == 1 else pl.concat(bov_parts, how="vertical"))
+        .sort(["last_seen_at_utc", "captured_at_utc"])
         .unique(subset=["source_name", "source_market_id", "selection_key"], keep="last", maintain_order=True)
     )
     if latest_bov.is_empty():
@@ -230,12 +325,90 @@ def _to_sorted_frame(name: str, rows: Iterable[dict[str, Any]]) -> pl.DataFrame:
     return pl.DataFrame(row_list, schema=schema).sort(keys) if (row_list := list(rows)) else pl.DataFrame(schema=schema)
 
 
-def _concat_and_sort(name: str, parts: list[pl.DataFrame]) -> pl.DataFrame:
-    if not parts:
-        return pl.DataFrame(schema=_TABLE_SCHEMAS[name])
-    combined = parts[0] if len(parts) == 1 else pl.concat(parts, how="vertical")
-    parts.clear()
-    return combined.sort(list(_TABLE_KEYS[name]))
+def _collapse_market_quote_scd2(frame: pl.DataFrame) -> pl.DataFrame:
+    if frame.is_empty():
+        return pl.DataFrame(schema=_TABLE_SCHEMAS["market_quote"])
+    names = set(frame.columns)
+    last_seen_expr = (
+        (
+            pl.col("last_seen_at_utc").fill_null(pl.col("captured_at_utc"))
+            if "last_seen_at_utc" in names
+            else pl.col("captured_at_utc")
+        )
+        .cast(pl.Datetime("us", "UTC"))
+        .alias("last_seen_at_utc")
+    )
+    obs_count_expr = (
+        (pl.col("observation_count").fill_null(1) if "observation_count" in names else pl.lit(1))
+        .cast(pl.Int32)
+        .alias("observation_count")
+    )
+    pk_cols = ["source_name", "source_market_id", "selection_key", "captured_at_utc"]
+    series_cols = ["source_name", "source_market_id", "selection_key", "_utc_day"]
+    deduped = (
+        frame.with_columns(last_seen_expr, obs_count_expr)
+        .with_row_index("_ord")
+        .sort([*pk_cols, "_ord"])
+        .unique(subset=pk_cols, keep="last", maintain_order=True)
+        .drop("_ord")
+        .with_columns(pl.col("captured_at_utc").dt.date().alias("_utc_day"))
+    )
+    first_in_series = pl.int_range(pl.len()).over(series_cols) == 0
+    state_changed = pl.any_horizontal(
+        [pl.col(c).ne_missing(pl.col(c).shift(1).over(series_cols)) for c in _SCD2_STATE_COLS]
+    )
+    is_new_run = first_in_series | state_changed
+    return (
+        deduped.with_columns(is_new_run.cum_sum().alias("_run_id"))
+        .group_by([*series_cols, "_run_id"])
+        .agg(
+            pl.col("captured_at_utc").first(),
+            pl.col("last_seen_at_utc").max(),
+            pl.col("observation_count").sum().cast(pl.Int32),
+            *(
+                pl.col(c).sort_by(["last_seen_at_utc", "captured_at_utc"]).last()
+                for c in ("volume_usd", "open_interest_contracts")
+            ),
+            *(pl.col(c).first() for c in _QUOTE_FIRST_COLS),
+        )
+        .select(list(_TABLE_SCHEMAS["market_quote"]))
+        .sort(pk_cols)
+    )
+
+
+def _partition_chunks_by_utc_day(table: str, chunks: list[pl.DataFrame]) -> dict[str, pl.DataFrame]:
+    if not chunks:
+        return {}
+    by_day: dict[str, list[pl.DataFrame]] = {}
+    for chunk in chunks:
+        if chunk.is_empty():
+            continue
+        partitioned = chunk.with_columns(
+            pl.col("captured_at_utc").dt.strftime("%Y-%m-%d").alias("_utc_day")
+        ).partition_by("_utc_day", as_dict=True, include_key=False)
+        for key, part in partitioned.items():
+            by_day.setdefault(str(key[0]), []).append(part)
+    chunks.clear()
+    keys = list(_TABLE_KEYS[table])
+    out: dict[str, pl.DataFrame] = {}
+    for day_str in sorted(by_day):
+        parts = by_day[day_str]
+        if len(parts) == 1:
+            df = parts[0]
+            out[day_str] = df if table == "market_quote" else df.sort(keys)
+        else:
+            combined = pl.concat(parts, how="vertical")
+            if table == "market_quote":
+                out[day_str] = _collapse_market_quote_scd2(combined)
+            else:
+                out[day_str] = (
+                    combined.with_row_index("_ord")
+                    .sort([*keys, "_ord"])
+                    .unique(subset=keys, keep="last", maintain_order=True)
+                    .drop("_ord")
+                    .sort(keys)
+                )
+    return out
 
 
 def _merge_settlement_frames(base: pl.DataFrame, additions: Sequence[pl.DataFrame]) -> pl.DataFrame:
@@ -299,10 +472,13 @@ def _load_observations_and_blob_index(
 
 def _parse_bronze_markets(
     lake: store.LakeStore, poly_token_index: dict[str, dict[str, Any]], *, obs_paths: Sequence[str] | None = None
-) -> dict[str, pl.DataFrame]:
+) -> tuple[dict[str, pl.DataFrame], dict[str, dict[str, pl.DataFrame]]]:
     observations, ref_counts, blob_files = _load_observations_and_blob_index(lake, obs_paths)
     if not blob_files:
-        return {name: pl.DataFrame(schema=schema) for name, schema in _TABLE_SCHEMAS.items()}
+        return (
+            {name: pl.DataFrame(schema=_TABLE_SCHEMAS[name]) for name in ("market_event", "market_settlement")},
+            {name: {} for name in _CHUNKED_TABLES},
+        )
 
     resolver = EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
     decoded_cache: OrderedDict[tuple[str, str], object] = OrderedDict()
@@ -351,10 +527,11 @@ def _parse_bronze_markets(
     def _flush(table: str) -> None:
         if not (buf := buffers[table]):
             return
+        df = pl.DataFrame(buf, schema=_TABLE_SCHEMAS[table])
         chunks[table].append(
-            pl.DataFrame(buf, schema=_TABLE_SCHEMAS[table]).unique(
-                subset=list(_TABLE_KEYS[table]), keep="last", maintain_order=True
-            )
+            _collapse_market_quote_scd2(df)
+            if table == "market_quote"
+            else df.unique(subset=list(_TABLE_KEYS[table]), keep="last", maintain_order=True)
         )
         buf.clear()
 
@@ -425,17 +602,27 @@ def _parse_bronze_markets(
     events.clear()
     settlements.clear()
     gc.collect()
-    return {
-        "market_event": event_df,
-        "market_quote": _concat_and_sort("market_quote", chunks["market_quote"]),
-        "market_orderbook": _concat_and_sort("market_orderbook", chunks["market_orderbook"]),
-        "market_settlement": settle_df,
-    }
+    return (
+        {"market_event": event_df, "market_settlement": settle_df},
+        {
+            "market_quote": _partition_chunks_by_utc_day("market_quote", chunks["market_quote"]),
+            "market_orderbook": _partition_chunks_by_utc_day("market_orderbook", chunks["market_orderbook"]),
+        },
+    )
 
 
 def _try_load_incremental_baseline(
     lake: store.LakeStore, bronze_inputs: Mapping[str, str], silver_nfl_inputs: Mapping[str, str]
-) -> tuple[dict[str, pl.DataFrame], dict[str, dict[str, Any]], list[str]] | None:
+) -> (
+    tuple[
+        store.MarketsSilverState,
+        dict[str, pl.DataFrame],
+        dict[str, dict[str, tuple[str, int]]],
+        dict[str, dict[str, Any]],
+        list[str],
+    ]
+    | None
+):
     obs_pfx, blob_pfx = "bronze/markets/observations/", "bronze/markets/blobs/"
     try:
         prior = lake.load_markets_silver_state()
@@ -460,35 +647,59 @@ def _try_load_incremental_baseline(
         ):
             return None
         poly_token_index = _convert_token_index(raw_tok, serialize=False)
-        existing_frames: dict[str, pl.DataFrame] = {}
-        for name in SILVER_MARKET_TABLE_NAMES:
+        existing_single: dict[str, pl.DataFrame] = {}
+        existing_partitions: dict[str, dict[str, tuple[str, int]]] = {}
+        for name in ("market_event", "market_settlement"):
             rec = prior.tables.get(name)
+            expected_rel = lake.relative_posix_path(lake.silver_markets_dir / f"{name}.parquet")
             if (
                 not rec
-                or not rec.files
-                or any(
-                    not (t := lake.root_dir / rel).is_file() or store.compute_file_sha256(t) != s
-                    for rel, s in rec.files.items()
-                )
+                or set(rec.files) != {expected_rel}
+                or not (path := lake.root_dir / expected_rel).is_file()
+                or store.compute_file_sha256(path) != rec.files[expected_rel]
             ):
                 return None
-            df = pl.read_parquet(lake.silver_markets_dir / f"{name}.parquet")
+            df = pl.read_parquet(path)
             if df.schema != _TABLE_SCHEMAS[name] or df.height != rec.rows:
                 return None
-            existing_frames[name] = df
+            existing_single[name] = df
+        for name in _CHUNKED_TABLES:
+            rec = prior.tables.get(name)
+            if not rec or not rec.files:
+                return None
+            parts: dict[str, tuple[str, int]] = {}
+            total_rows = 0
+            empty_name = f"{name}_empty.parquet"
+            for rel, expected_sha in rec.files.items():
+                if not (path := lake.root_dir / rel).is_file():
+                    return None
+                if pl.read_parquet_schema(path) != _TABLE_SCHEMAS[name]:
+                    return None
+                row_count = int(pl.scan_parquet(path).select(pl.len()).collect().item())
+                total_rows += row_count
+                if path.name != empty_name:
+                    parts[rel] = (expected_sha, row_count)
+            if total_rows != rec.rows:
+                return None
+            existing_partitions[name] = parts
     except OSError, ValueError, TypeError, pl.exceptions.PolarsError:
         return None
-    return existing_frames, poly_token_index, new_obs
+    return prior, existing_single, existing_partitions, poly_token_index, new_obs
 
 
 def _merge_incremental_frames(
-    lake: store.LakeStore, existing_frames: Mapping[str, pl.DataFrame], delta_frames: Mapping[str, pl.DataFrame]
-) -> dict[str, pl.DataFrame]:
-    merged: dict[str, pl.DataFrame] = {}
-    if not (delta_ev := delta_frames["market_event"]).is_empty():
-        comb = pl.concat([existing_frames["market_event"], delta_ev], how="vertical").with_row_index("_ord")
+    lake: store.LakeStore,
+    prior: store.MarketsSilverState,
+    existing_single: Mapping[str, pl.DataFrame],
+    existing_partitions: Mapping[str, Mapping[str, tuple[str, int]]],
+    delta_single: Mapping[str, pl.DataFrame],
+    delta_days: Mapping[str, Mapping[str, pl.DataFrame]],
+) -> checks.MarketLayerBuildOutput | None:
+    single_frames: dict[str, pl.DataFrame] = {}
+    if not (delta_ev := delta_single["market_event"]).is_empty():
+        comb = pl.concat([existing_single["market_event"], delta_ev], how="vertical").with_row_index("_ord")
         first_ts = comb.group_by(["source_name", "source_event_id"]).agg(pl.col("first_captured_at_utc").min())
-        merged["market_event"] = (
+        single_frames["market_event"] = (
             comb.sort(["latest_captured_at_utc", "_ord"])
             .unique(subset=["source_name", "source_event_id"], keep="last", maintain_order=True)
             .drop(["_ord", "first_captured_at_utc"])
@@ -497,59 +708,143 @@ def _merge_incremental_frames(
             .sort(list(_TABLE_KEYS["market_event"]))
         )
     else:
-        merged["market_event"] = existing_frames["market_event"]
+        single_frames["market_event"] = existing_single["market_event"]
 
+    dirty_partitions: dict[str, dict[str, pl.DataFrame]] = {}
+    unchanged_partitions: dict[str, dict[str, tuple[str, int]]] = {}
     for name in _CHUNKED_TABLES:
-        if not (delta_df := delta_frames[name]).is_empty():
-            keys = list(_TABLE_KEYS[name])
-            kept = existing_frames[name].join(delta_df.select(keys), on=keys, how="anti")
-            merged[name] = pl.concat([kept, delta_df], how="vertical").sort(keys)
-        else:
-            merged[name] = existing_frames[name]
+        prior_files = prior.tables[name].files
+        keys = list(_TABLE_KEYS[name])
+        dirty_map: dict[str, pl.DataFrame] = {}
+        for dt_str, delta_day in sorted(delta_days[name].items()):
+            stem = f"{name}_{dt_str}"
+            part_path = lake.silver_markets_dir / name / f"{stem}.parquet"
+            if part_path.is_file():
+                rel = lake.relative_posix_path(part_path)
+                if rel not in prior_files or store.compute_file_sha256(part_path) != prior_files[rel]:
+                    return None
+                try:
+                    existing_day = pl.read_parquet(part_path)
+                except OSError, pl.exceptions.PolarsError:
+                    return None
+                if existing_day.schema != _TABLE_SCHEMAS[name]:
+                    return None
+                if name == "market_quote" and not delta_day.is_empty() and not existing_day.is_empty():
+                    series_keys = ["source_name", "source_market_id", "selection_key"]
+                    max_seen = existing_day.group_by(series_keys).agg(
+                        pl.col("last_seen_at_utc").max().alias("_max_seen")
+                    )
+                    min_cap = delta_day.group_by(series_keys).agg(pl.col("captured_at_utc").min().alias("_min_cap"))
+                    if (
+                        not min_cap.join(max_seen, on=series_keys, how="inner")
+                        .filter(pl.col("_min_cap") <= pl.col("_max_seen"))
+                        .is_empty()
+                    ):
+                        return None
+                kept = existing_day.join(delta_day.select(keys), on=keys, how="anti")
+                combined = pl.concat([kept, delta_day], how="vertical").sort(keys)
+                dirty_map[stem] = _collapse_market_quote_scd2(combined) if name == "market_quote" else combined
+            else:
+                dirty_map[stem] = delta_day
+        dirty_rels = {
+            lake.relative_posix_path(lake.silver_markets_dir / name / f"{stem}.parquet") for stem in dirty_map
+        }
+        unchanged_map = {rel: info for rel, info in existing_partitions[name].items() if rel not in dirty_rels}
+        if not dirty_map and not unchanged_map:
+            dirty_map = {f"{name}_empty": pl.DataFrame(schema=_TABLE_SCHEMAS[name])}
+        dirty_partitions[name] = dirty_map
+        unchanged_partitions[name] = unchanged_map
 
+    delta_quotes = [df for df in delta_days["market_quote"].values() if not df.is_empty()]
     affected_gids = (
-        delta_frames["market_quote"]
+        (delta_quotes[0] if len(delta_quotes) == 1 else pl.concat(delta_quotes, how="vertical"))
         .filter(_BOVADA_PRE_GAME_EXPR & pl.col("game_id").is_not_null())
         .get_column("game_id")
         .unique()
         .to_list()
+        if delta_quotes
+        else []
     )
-    existing_settle, settle_parts = existing_frames["market_settlement"], [delta_frames["market_settlement"]]
-    if affected_gids:
-        existing_settle = existing_settle.filter(
-            ~(
-                (pl.col("source_name") == "bovada")
-                & (pl.col("settlement_source") == "silver_nfl_boxscore")
-                & pl.col("game_id").is_in(affected_gids)
+    existing_settle = existing_single["market_settlement"]
+    settle_parts: list[pl.DataFrame] = [delta_single["market_settlement"]]
+    if affected_gids and (game_path := lake.silver_nfl_dir / "game.parquet").is_file():
+        played_gids = set(
+            pl.read_parquet(game_path, columns=["game_id", "home_score", "away_score"])
+            .filter(pl.col("home_score").is_not_null() & pl.col("away_score").is_not_null())
+            .get_column("game_id")
+            .cast(pl.String)
+            .to_list()
+        )
+        if affected_played_gids := [gid for gid in affected_gids if str(gid) in played_gids]:
+            quote_sources: list[pl.DataFrame] = [
+                df.filter(_BOVADA_PRE_GAME_EXPR & pl.col("game_id").is_in(affected_played_gids))
+                for df in dirty_partitions["market_quote"].values()
+                if not df.is_empty()
+            ]
+            if unchanged_quote_paths := [lake.root_dir / rel for rel in unchanged_partitions["market_quote"]]:
+                quote_sources.append(
+                    pl.scan_parquet(unchanged_quote_paths)
+                    .filter(_BOVADA_PRE_GAME_EXPR & pl.col("game_id").is_in(affected_played_gids))
+                    .collect()
+                )
+            existing_settle = existing_settle.filter(
+                ~(
+                    (pl.col("source_name") == "bovada")
+                    & (pl.col("settlement_source") == "silver_nfl_boxscore")
+                    & pl.col("game_id").is_in(affected_played_gids)
+                )
             )
-        )
-        settle_parts.insert(
-            0, _grade_bovada_settlements(lake, merged["market_quote"].filter(pl.col("game_id").is_in(affected_gids)))
-        )
-    merged["market_settlement"] = _merge_settlement_frames(existing_settle, settle_parts)
-    return merged
+            settle_parts.insert(0, _grade_bovada_settlements(lake, quote_sources))
+    single_frames["market_settlement"] = _merge_settlement_frames(existing_settle, settle_parts)
+    return checks.MarketLayerBuildOutput(
+        single_file_frames=single_frames,
+        dirty_partition_frames=dirty_partitions,
+        unchanged_partitions=unchanged_partitions,
+        is_incremental=True,
+    )
 
 
 def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False) -> SilverMarketsBuildSummary:
     """Build, validate, diff, and atomically publish `data/silver/markets/` tables."""
 
-    def _build() -> tuple[dict[str, pl.DataFrame], Callable[..., Any], Callable[[str], None] | None]:
-        bronze_inputs, silver_nfl_inputs = _collect_bronze_market_inputs(lake), _collect_silver_nfl_inputs(lake)
+    def _build() -> tuple[checks.MarketLayerBuildOutput, Callable[..., Any], Callable[[str], None] | None]:
+        bronze_stats: dict[str, dict[str, Any]] = {}
+        bronze_inputs = _collect_bronze_market_inputs(lake, stats_out=bronze_stats)
+        silver_nfl_inputs = _collect_silver_nfl_inputs(lake)
+        output: checks.MarketLayerBuildOutput | None = None
         if (baseline := _try_load_incremental_baseline(lake, bronze_inputs, silver_nfl_inputs)) is not None:
-            existing_frames, poly_token_index, new_obs = baseline
-            frames = (
-                _merge_incremental_frames(
-                    lake, existing_frames, _parse_bronze_markets(lake, poly_token_index, obs_paths=new_obs)
-                )
-                if new_obs
-                else dict(existing_frames)
+            prior, existing_single, existing_partitions, poly_token_index, new_obs = baseline
+            if new_obs:
+                delta_single, delta_days = _parse_bronze_markets(lake, poly_token_index, obs_paths=new_obs)
+            else:
+                delta_single = {
+                    n: pl.DataFrame(schema=_TABLE_SCHEMAS[n]) for n in ("market_event", "market_settlement")
+                }
+                delta_days = {n: {} for n in _CHUNKED_TABLES}
+            output = _merge_incremental_frames(
+                lake, prior, existing_single, existing_partitions, delta_single, delta_days
             )
             build_mode, parsed_obs_count = "incremental", len(new_obs)
-        else:
+        if output is None:
             poly_token_index = {}
-            frames = _parse_bronze_markets(lake, poly_token_index)
-            frames["market_settlement"] = _merge_settlement_frames(
-                frames["market_settlement"], (_grade_bovada_settlements(lake, frames["market_quote"]),)
+            single_frames, day_maps = _parse_bronze_markets(lake, poly_token_index)
+            single_frames["market_settlement"] = _merge_settlement_frames(
+                single_frames["market_settlement"],
+                (_grade_bovada_settlements(lake, day_maps["market_quote"].values()),),
+            )
+            dirty_partitions = {
+                name: (
+                    {f"{name}_{dt_str}": df for dt_str, df in sorted(day_maps[name].items())}
+                    if day_maps[name]
+                    else {f"{name}_empty": pl.DataFrame(schema=_TABLE_SCHEMAS[name])}
+                )
+                for name in _CHUNKED_TABLES
+            }
+            output = checks.MarketLayerBuildOutput(
+                single_file_frames=single_frames,
+                dirty_partition_frames=dirty_partitions,
+                unchanged_partitions={},
+                is_incremental=False,
             )
             build_mode = "full"
             parsed_obs_count = sum(1 for k in bronze_inputs if k.startswith("bronze/markets/observations/"))
@@ -574,8 +869,9 @@ def build_silver_markets_tables(lake: store.LakeStore, *, dry_run: bool = False)
                     "tokens": _convert_token_index(poly_token_index, serialize=True),
                 },
             )
+            store.write_json_atomic(_bronze_input_stats_path(lake), bronze_stats)
 
-        return frames, _make_state, _post_publish
+        return output, _make_state, _post_publish
 
     return checks.publish_market_layer(lake, _LAYER_SPEC, _build, dry_run=dry_run)
 
@@ -592,6 +888,14 @@ def silver_markets_was_built_by_this_code(state: store.MarketsSilverState) -> bo
 
 _INPUT_SOURCES = (
     ("bronze/markets", _collect_bronze_market_inputs, lambda s: s.bronze_market_inputs),
+    ("silver/nfl", _collect_silver_nfl_inputs, lambda s: s.silver_nfl_inputs),
+)
+_DEEP_INPUT_SOURCES = (
+    (
+        "bronze/markets",
+        lambda lake: _collect_bronze_market_inputs(lake, bypass_stat_cache=True),
+        lambda s: s.bronze_market_inputs,
+    ),
     ("silver/nfl", _collect_silver_nfl_inputs, lambda s: s.silver_nfl_inputs),
 )
 
@@ -616,4 +920,6 @@ def verify_silver_markets_tables(
     lake: store.LakeStore, *, deep: bool = False, snapshot: bool = False
 ) -> tuple[int, list[str]]:
     """Verify published `silver/markets/` files and DuckDB checks against `manifest/markets_silver_state.json`."""
-    return checks.verify_market_layer_tables(lake, _LAYER_SPEC, _INPUT_SOURCES, deep=deep, snapshot=snapshot)
+    return checks.verify_market_layer_tables(
+        lake, _LAYER_SPEC, _DEEP_INPUT_SOURCES if deep else _INPUT_SOURCES, deep=deep, snapshot=snapshot
+    )

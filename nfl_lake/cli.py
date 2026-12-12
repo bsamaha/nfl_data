@@ -883,7 +883,11 @@ def _cmd_markets_refresh(args: argparse.Namespace) -> None:
     _print_build_summary(
         silver_markets.build_silver_markets_tables(lake, dry_run=args.dry_run), "silver/markets", "silver/markets table"
     )
-    if args.dry_run and not (lake.silver_markets_dir / "market_quote.parquet").is_file():
+    qdir = lake.silver_markets_dir / "market_quote"
+    has_quotes = (qdir.is_dir() and any(qdir.glob("*.parquet"))) or (
+        lake.silver_markets_dir / "market_quote.parquet"
+    ).is_file()
+    if args.dry_run and not has_quotes:
         print("dry run: gold/market_signals would build after silver/markets publishes")
         return
     _print_build_summary(
