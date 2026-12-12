@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 from nfl_lake.bronze.streams.cadence import CAPTURE_JOB_NAMES
 from nfl_lake.bronze.streams.config import PolymarketWatchlistConfig
@@ -20,19 +19,22 @@ from .base import (
     SourceBackfillResult,
     SourceJobResult,
     StreamRunContext,
+    capture_batch_items,
     capture_endpoint_json,
     collect_worker_results,
     cooldown_job_result,
     finalize_job_result,
     is_cooldown_error,
     load_cached_json_cursor,
-    parse_int_cursor,
+    load_or_run_discovery,
+    paginate_endpoint,
     parse_optional_float,
     parse_utc_iso,
     record_cycle_and_watermark,
+    resolve_entity_backfill_window,
     run_ordered_source_jobs,
-    run_workers,
     save_cached_json_cursor,
+    source_max_workers,
 )
 
 _MAX_GAMMA_PAGES = 250
@@ -304,46 +306,32 @@ class PolymarketSource:
         page_limit = wl.gamma_page_limit
         previous_cache = load_cached_json_cursor(context.spool, self.source_name, "events", cache_key)
 
-        endpoint_results: list[CapturedEndpointResult] = []
-        raw_events: list[Mapping[str, object]] = []
-        extra_notes: list[str] = []
-        truncated = False
-        used_not_modified = False
-
-        for page_index in range(_MAX_GAMMA_PAGES):
-            offset = page_index * page_limit
-            request_key = cache_key if page_index == 0 else f"{cache_key}:offset:{offset}"
-            result = capture_endpoint_json(
-                context,
-                source_name=self.source_name,
-                endpoint_name="events",
-                job_name=job_name,
-                query_params={
-                    "tag_slug": wl.gamma_tag_slug,
-                    "active": wl.require_active,
-                    "closed": wl.require_closed,
-                    "limit": page_limit,
-                    "offset": offset,
-                },
-                request_key=request_key,
-                assess_payload=_assess_events_payload,
-                is_empty_valid=True,
-                schema_scope_key="events",
-                persist_endpoint_state=page_index == 0,
-            )
-            endpoint_results.append(result)
-            if not result.succeeded:
-                break
-            if result.not_modified:
-                used_not_modified = page_index == 0
-                break
-            page_events = _extract_events_list(result.payload)
-            raw_events.extend(page_events)
-            if len(page_events) < page_limit:
-                break
-        else:
-            truncated = True
-            extra_notes.append("gamma_events_pagination_truncated")
+        endpoint_results, extra_notes, truncated = paginate_endpoint(
+            context,
+            source_name=self.source_name,
+            endpoint_name="events",
+            job_name=job_name,
+            base_query={
+                "tag_slug": wl.gamma_tag_slug,
+                "active": wl.require_active,
+                "closed": wl.require_closed,
+            },
+            base_request_key=cache_key,
+            assess_payload=_assess_events_payload,
+            max_pages=_MAX_GAMMA_PAGES,
+            truncated_note="gamma_events_pagination_truncated",
+            page_limit=page_limit,
+            extract_items=_extract_events_list,
+            is_empty_valid=True,
+            schema_scope_key="events",
+        )
+        used_not_modified = bool(endpoint_results and endpoint_results[0].not_modified)
+        raw_events = [
+            event
+            for result in endpoint_results
+            if result.succeeded and not result.not_modified
+            for event in _extract_events_list(result.payload)
+        ]
 
         if used_not_modified and previous_cache is not None:
             event_ids = {str(e) for e in previous_cache.get("event_ids", []) if e}
@@ -465,16 +453,16 @@ class PolymarketSource:
         self, context: StreamRunContext
     ) -> tuple[list[str], list[CapturedEndpointResult], datetime | None]:
         wl = context.watchlist.polymarket
-        for cache_key in (_EVENTS_SNAPSHOT_CACHE_KEY, _EVENTS_CATALOG_KEY):
-            cached = load_cached_json_cursor(context.spool, self.source_name, "events", cache_key)
-            if cached is not None:
-                return _tokens_from_cache(cached, wl), [], None
-
-        snapshot_result = self._run_snapshot(replace(context, cycle_id=f"{context.cycle_id}_snapshot"))
-        if snapshot_result.cycle_status == "cooldown":
-            return [], list(snapshot_result.endpoint_results), snapshot_result.cooldown_until_utc
-        refreshed = load_cached_json_cursor(context.spool, self.source_name, "events", _EVENTS_SNAPSHOT_CACHE_KEY)
-        return _tokens_from_cache(refreshed, wl), list(snapshot_result.endpoint_results), None
+        return load_or_run_discovery(
+            context,
+            source_name=self.source_name,
+            endpoint_name="events",
+            cache_keys=(_EVENTS_SNAPSHOT_CACHE_KEY, _EVENTS_CATALOG_KEY),
+            extract=lambda cached: _tokens_from_cache(cached, wl),
+            run_discovery=self._run_snapshot,
+            discovery_job_name="snapshot",
+            fallback=_tokens_from_cache(None, wl),
+        )
 
     def _run_depth(self, context: StreamRunContext) -> SourceJobResult:
         started_at_utc = context.now_utc()
@@ -485,36 +473,31 @@ class PolymarketSource:
                 self.source_name, "depth", discovery_results, discovery_cooldown, "snapshot_autodiscover_cooldown"
             )
 
-        source_cfg = context.streams_catalog.get_source(self.source_name)
-        endpoint_cfg = source_cfg.endpoints["books"]
+        endpoint_cfg = context.streams_catalog.get_source(self.source_name).endpoints["books"]
         batch_size = (
             min(wl.books_batch_size, endpoint_cfg.batch_size) if endpoint_cfg.batch_size else wl.books_batch_size
         )
         batches = [token_ids[i : i + batch_size] for i in range(0, len(token_ids), batch_size)]
 
-        stop_event = threading.Event()
-        max_workers = source_cfg.max_workers if context.transport.uses_live_pool else 1
-
-        def _fetch_one_batch(batch: list[str]) -> CapturedEndpointResult | None:
-            if stop_event.is_set():
-                return None
-            result = capture_endpoint_json(
+        endpoint_results = [
+            result
+            for _, result in capture_batch_items(
                 context,
-                source_name=self.source_name,
-                endpoint_name="books",
-                job_name="depth",
-                json_body=[{"token_id": token_id} for token_id in batch],
-                request_key=compute_books_batch_request_key(batch),
-                assess_payload=_assess_books_payload,
-                is_empty_valid=True,
-                schema_scope_key="books",
-                persist_endpoint_state=False,
+                batches,
+                lambda batch: {
+                    "source_name": self.source_name,
+                    "endpoint_name": "books",
+                    "job_name": "depth",
+                    "json_body": [{"token_id": token_id} for token_id in batch],
+                    "request_key": compute_books_batch_request_key(batch),
+                    "assess_payload": _assess_books_payload,
+                    "is_empty_valid": True,
+                    "schema_scope_key": "books",
+                    "persist_endpoint_state": False,
+                },
+                max_workers=source_max_workers(context, self.source_name),
             )
-            if not result.succeeded and is_cooldown_error(result.error_kind):
-                stop_event.set()
-            return result
-
-        endpoint_results = [r for r in run_workers(batches, _fetch_one_batch, max_workers, stop_event) if r is not None]
+        ]
         completeness, blocked, cooldown_until_utc, detail_notes = collect_worker_results(endpoint_results)
 
         return finalize_job_result(
@@ -540,8 +523,8 @@ class PolymarketSource:
         wl = context.watchlist.polymarket
         window_end_utc = started_at_utc
         end_ts = int(window_end_utc.timestamp())
+        end_ts_str = str(end_ts)
         default_start_utc = window_end_utc - timedelta(days=wl.backfill_lookback_days)
-        default_start_ts = int(default_start_utc.timestamp())
 
         tracker = BackfillTracker(context, self.source_name, started_at_utc, window_end_utc)
 
@@ -555,38 +538,37 @@ class PolymarketSource:
                 discovered_conditions.update(str(c) for c in cached.get("condition_ids", []) if c)
 
         page_limit = wl.gamma_page_limit
-        end_date_min = default_start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         closed_ts_target = token_closed_ts if wl.enable_prices_history_backfill else None
-        for page_index in range(min(_MAX_GAMMA_PAGES, _MAX_BACKFILL_CLOSED_PAGES)):
+        closed_steps, _, _ = paginate_endpoint(
+            context,
+            source_name=self.source_name,
+            endpoint_name="events",
+            job_name="backfill",
+            base_query={
+                "tag_slug": wl.gamma_tag_slug,
+                "closed": True,
+                "end_date_min": default_start_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+            base_request_key="backfill:closed_events",
+            assess_payload=_assess_events_payload,
+            max_pages=min(_MAX_GAMMA_PAGES, _MAX_BACKFILL_CLOSED_PAGES),
+            page_limit=page_limit,
+            extract_items=_extract_events_list,
+            is_empty_valid=True,
+            next_cursor=end_ts_str,
+            schema_scope_key="events",
+            offset_in_first_key=True,
+        )
+        for page_index, step in enumerate(closed_steps):
             offset = page_index * page_limit
-            result = capture_endpoint_json(
-                context,
-                source_name=self.source_name,
-                endpoint_name="events",
-                job_name="backfill",
-                query_params={
-                    "tag_slug": wl.gamma_tag_slug,
-                    "closed": True,
-                    "end_date_min": end_date_min,
-                    "limit": page_limit,
-                    "offset": offset,
-                },
-                request_key=f"backfill:closed_events:offset:{offset}",
-                assess_payload=_assess_events_payload,
-                is_empty_valid=True,
-                next_cursor=str(end_ts),
-                schema_scope_key="events",
-                persist_endpoint_state=page_index == 0,
-            )
             if not tracker.record_step(
-                "events", f"closed_events:offset:{offset}", default_start_utc, result, str(offset)
+                "events", f"closed_events:offset:{offset}", default_start_utc, step, str(offset)
             ):
                 break
-            if result.not_modified:
+            if step.not_modified:
                 break
-            page_events = _extract_events_list(result.payload)
             _, closed_tokens, closed_conditions, _ = _filter_gamma_events(
-                page_events,
+                _extract_events_list(step.payload),
                 wl,
                 allow_closed=True,
                 collect_depth=False,
@@ -594,60 +576,55 @@ class PolymarketSource:
             )
             discovered_tokens |= closed_tokens
             discovered_conditions |= closed_conditions
-            if len(page_events) < page_limit:
-                break
 
         if not tracker.blocked and wl.enable_prices_history_backfill:
             pinned_list = [tok for t in wl.pinned_token_ids if (tok := t.strip())]
             pinned_tokens = set(pinned_list)
             ordered_tokens = [*dict.fromkeys(pinned_list), *sorted(discovered_tokens - pinned_tokens)]
-            attempted_tokens = 0
-            consecutive_gone = 0
+            token_tasks: list[tuple[str, int, datetime]] = []
             for token_id in ordered_tokens:
-                history_key = f"prices_history:{token_id}"
-                history_state = context.spool.get_endpoint_state(self.source_name, "prices_history", history_key)
-                prev_end_ts = parse_int_cursor(history_state.last_cursor if history_state is not None else None)
-                closed_ts = token_closed_ts.get(token_id)
-                if (
-                    token_id not in pinned_tokens
-                    and prev_end_ts is not None
-                    and closed_ts is not None
-                    and closed_ts < prev_end_ts
-                ):
-                    continue
-                start_ts = max(default_start_ts, prev_end_ts) if prev_end_ts is not None else default_start_ts
-                if start_ts >= end_ts:
-                    continue
-                if attempted_tokens >= _MAX_BACKFILL_TOKENS:
-                    break
-                attempted_tokens += 1
-                token_start_utc = datetime.fromtimestamp(start_ts, tz=UTC)
-                result = capture_endpoint_json(
-                    context,
-                    source_name=self.source_name,
-                    endpoint_name="prices_history",
-                    job_name="backfill",
-                    query_params={
-                        "token_id": token_id,
-                        "startTs": start_ts,
-                        "endTs": end_ts,
-                        "fidelity": wl.prices_history_fidelity,
-                    },
-                    request_key=history_key,
-                    assess_payload=_assess_prices_history_payload,
-                    is_empty_valid=True,
-                    next_cursor=str(end_ts),
-                    schema_scope_key="prices_history",
+                window = resolve_entity_backfill_window(
+                    context.spool,
+                    self.source_name,
+                    "prices_history",
+                    f"prices_history:{token_id}",
+                    default_start_utc=default_start_utc,
+                    end_ts=end_ts,
+                    closed_ts=token_closed_ts.get(token_id),
+                    is_pinned=token_id in pinned_tokens,
                 )
-                consecutive_gone = consecutive_gone + 1 if result.error_kind == "http_gone" else 0
-                if (
-                    not tracker.record_step("prices_history", token_id, token_start_utc, result, str(end_ts))
-                    and tracker.blocked
-                ):
+                if window is None:
+                    continue
+                token_tasks.append((token_id, window[0], window[1]))
+                if len(token_tasks) >= _MAX_BACKFILL_TOKENS:
                     break
-                if consecutive_gone >= _MAX_CONSECUTIVE_HTTP_GONE:
-                    tracker.detail_notes.append("prices_history_short_circuit:http_gone")
-                    break
+            tracker.record_batch(
+                token_tasks,
+                endpoint_name="prices_history",
+                describe=lambda task: (
+                    task[0],
+                    task[2],
+                    {
+                        "source_name": self.source_name,
+                        "endpoint_name": "prices_history",
+                        "job_name": "backfill",
+                        "query_params": {
+                            "token_id": task[0],
+                            "startTs": task[1],
+                            "endTs": end_ts,
+                            "fidelity": wl.prices_history_fidelity,
+                        },
+                        "request_key": f"prices_history:{task[0]}",
+                        "assess_payload": _assess_prices_history_payload,
+                        "is_empty_valid": True,
+                        "next_cursor": end_ts_str,
+                        "schema_scope_key": "prices_history",
+                    },
+                ),
+                cursor_value=end_ts_str,
+                max_consecutive_gone=_MAX_CONSECUTIVE_HTTP_GONE,
+                gone_note="prices_history_short_circuit:http_gone",
+            )
 
         if not tracker.blocked:
             if wl.pinned_event_ids:
@@ -664,24 +641,26 @@ class PolymarketSource:
             else:
                 data_api_queries = [(f"tag:{wl.gamma_tag_slug}", {"limit": 100})]
 
-            for entity_key, query_params in data_api_queries:
-                result = capture_endpoint_json(
-                    context,
-                    source_name=self.source_name,
-                    endpoint_name="data_api_v2",
-                    job_name="backfill",
-                    query_params=query_params,
-                    request_key=f"data_api_v2:{entity_key}",
-                    assess_payload=_assess_data_api_payload,
-                    is_empty_valid=True,
-                    next_cursor=str(end_ts),
-                    schema_scope_key="data_api_v2",
-                )
-                if (
-                    not tracker.record_step("data_api_v2", entity_key, default_start_utc, result, str(end_ts))
-                    and tracker.blocked
-                ):
-                    break
+            tracker.record_batch(
+                data_api_queries,
+                endpoint_name="data_api_v2",
+                describe=lambda item: (
+                    item[0],
+                    default_start_utc,
+                    {
+                        "source_name": self.source_name,
+                        "endpoint_name": "data_api_v2",
+                        "job_name": "backfill",
+                        "query_params": item[1],
+                        "request_key": f"data_api_v2:{item[0]}",
+                        "assess_payload": _assess_data_api_payload,
+                        "is_empty_valid": True,
+                        "next_cursor": end_ts_str,
+                        "schema_scope_key": "data_api_v2",
+                    },
+                ),
+                cursor_value=end_ts_str,
+            )
 
         return tracker.finalize()
 

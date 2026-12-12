@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
 
 from nfl_lake.bronze.streams.config import KalshiWatchlistConfig
-from nfl_lake.bronze.streams.spool import EndpointStateRecord
 
 from .base import (
     BackfillTracker,
@@ -17,18 +15,21 @@ from .base import (
     SourceBackfillResult,
     SourceJobResult,
     StreamRunContext,
-    capture_endpoint_json,
+    capture_batch_items,
     collect_worker_results,
+    cooldown_backfill_result,
     cooldown_job_result,
     finalize_job_result,
-    is_cooldown_error,
     load_cached_json_cursor,
-    parse_int_cursor,
+    load_or_run_discovery,
+    paginate_endpoint,
     parse_optional_float,
     parse_utc_iso,
+    resolve_entity_backfill_window,
     run_ordered_source_jobs,
     run_workers,
     save_cached_json_cursor,
+    source_max_workers,
     summarize_endpoint_results,
 )
 
@@ -141,113 +142,10 @@ def _iter_cached_markets(
     return items
 
 
-def _next_cursor_step(
-    payload: object,
-    seen_cursors: set[str],
-    repeat_note: str,
-    notes: list[str],
-) -> tuple[str | None, bool]:
-    next_cursor = payload.get("cursor") if isinstance(payload, Mapping) else None
-    if not isinstance(next_cursor, str) or not next_cursor.strip():
-        return None, False
-    if next_cursor in seen_cursors:
-        notes.append(repeat_note)
-        return None, True
-    seen_cursors.add(next_cursor)
-    return next_cursor, False
-
-
-def _paginate_endpoint(
-    context: StreamRunContext,
-    *,
-    source_name: str,
-    endpoint_name: str,
-    job_name: str,
-    base_query: Mapping[str, str | int | bool | None],
-    base_request_key: str,
-    assess_payload: Callable[[object], CompletenessAssessment],
-    repeat_note: str,
-    truncated_note: str,
-    first_page_cursor: str | None = None,
-    schema_scope_key: str | None = None,
-    stop_event: threading.Event | None = None,
-) -> tuple[list[CapturedEndpointResult], list[str], bool]:
-    results: list[CapturedEndpointResult] = []
-    notes: list[str] = []
-    seen_cursors: set[str] = set()
-    cursor: str | None = None
-    if stop_event is not None and stop_event.is_set():
-        return results, notes, True
-
-    def _page0_cursor(payload: object, existing: EndpointStateRecord | None) -> str | None:
-        raw_next = payload.get("cursor") if isinstance(payload, Mapping) else None
-        if isinstance(raw_next, str) and raw_next.strip():
-            return existing.last_cursor if existing is not None else None
-        return first_page_cursor
-
-    for page_index in range(_MAX_PAGINATION_PAGES):
-        if stop_event is not None and stop_event.is_set():
-            return results, notes, True
-        query_params = dict(base_query)
-        request_key = base_request_key if page_index == 0 else f"{base_request_key}:cursor:{cursor}"
-        if cursor:
-            query_params["cursor"] = cursor
-
-        result = capture_endpoint_json(
-            context,
-            source_name=source_name,
-            endpoint_name=endpoint_name,
-            job_name=job_name,
-            query_params=query_params,
-            request_key=request_key,
-            assess_payload=assess_payload,
-            is_empty_valid=False,
-            compute_cursor=_page0_cursor if first_page_cursor is not None and page_index == 0 else None,
-            schema_scope_key=schema_scope_key,
-            persist_endpoint_state=page_index == 0,
-        )
-        results.append(result)
-
-        if not result.succeeded:
-            if stop_event is not None and is_cooldown_error(result.error_kind):
-                stop_event.set()
-            return results, notes, False
-        if result.not_modified:
-            return results, notes, False
-
-        cursor, repeated = _next_cursor_step(result.payload, seen_cursors, repeat_note, notes)
-        if repeated:
-            return results, notes, True
-        if cursor is None:
-            if first_page_cursor is not None and page_index > 0:
-                existing_base = context.spool.get_endpoint_state(source_name, endpoint_name, base_request_key)
-                if existing_base is not None:
-                    context.spool.upsert_endpoint_state(
-                        source_name=source_name,
-                        endpoint_name=endpoint_name,
-                        request_key=base_request_key,
-                        last_payload_sha256=existing_base.last_payload_sha256,
-                        etag=existing_base.etag,
-                        last_modified=existing_base.last_modified,
-                        last_schema_fingerprint=existing_base.last_schema_fingerprint,
-                        last_schema_json=existing_base.last_schema_json,
-                        last_captured_at_utc=existing_base.last_captured_at_utc,
-                        last_cursor=first_page_cursor,
-                    )
-            return results, notes, False
-
-    notes.append(truncated_note)
-    return results, notes, True
-
-
 class KalshiSource:
     """Kalshi `KXNFL*` NFL market discovery, snapshot, orderbook depth, and backfill plugin."""
 
     source_name = "kalshi"
-
-    def _max_workers(self, context: StreamRunContext) -> int:
-        source_cfg = context.streams_catalog.get_source(self.source_name)
-        return source_cfg.max_workers if context.transport.uses_live_pool else 1
 
     def run_jobs(self, context: StreamRunContext, job_names: Sequence[str]) -> SourceJobResult:
         """Execute one or more due capture jobs in dependency order (`catalog` -> `snapshot` -> `depth`)."""
@@ -266,7 +164,7 @@ class KalshiSource:
             [str(t) for t in previous_cache.get("series_tickers", [])] if previous_cache is not None else []
         )
 
-        endpoint_results, page_notes, page_partial = _paginate_endpoint(
+        endpoint_results, page_notes, page_partial = paginate_endpoint(
             context,
             source_name=self.source_name,
             endpoint_name="series",
@@ -274,6 +172,7 @@ class KalshiSource:
             base_query={"category": wl.series_category},
             base_request_key=_SERIES_CATALOG_KEY,
             assess_payload=_assess_series_payload,
+            max_pages=_MAX_PAGINATION_PAGES,
             repeat_note="repeating_series_cursor",
             truncated_note="series_pagination_truncated",
             schema_scope_key="series",
@@ -332,16 +231,16 @@ class KalshiSource:
         self, context: StreamRunContext
     ) -> tuple[list[str], list[CapturedEndpointResult], datetime | None]:
         wl = context.watchlist.kalshi
-        cached = load_cached_json_cursor(context.spool, self.source_name, "series", _SERIES_CATALOG_KEY)
-        if cached is not None:
-            return _merge_allowed_series(cached.get("series_tickers", []), wl), [], None
-
-        catalog_result = self._run_catalog(replace(context, cycle_id=f"{context.cycle_id}_catalog"))
-        if catalog_result.cycle_status == "cooldown":
-            return [], list(catalog_result.endpoint_results), catalog_result.cooldown_until_utc
-        refreshed = load_cached_json_cursor(context.spool, self.source_name, "series", _SERIES_CATALOG_KEY)
-        raw_tickers = refreshed.get("series_tickers", []) if refreshed is not None else []
-        return _merge_allowed_series(raw_tickers, wl), list(catalog_result.endpoint_results), None
+        return load_or_run_discovery(
+            context,
+            source_name=self.source_name,
+            endpoint_name="series",
+            cache_keys=(_SERIES_CATALOG_KEY,),
+            extract=lambda c: _merge_allowed_series(c.get("series_tickers", []), wl),
+            run_discovery=self._run_catalog,
+            discovery_job_name="catalog",
+            fallback=_merge_allowed_series([], wl),
+        )
 
     def _run_snapshot(self, context: StreamRunContext) -> SourceJobResult:
         started_at_utc = context.now_utc()
@@ -358,7 +257,7 @@ class KalshiSource:
         def _fetch_one_series(
             series_ticker: str,
         ) -> tuple[str, list[CapturedEndpointResult], list[str], bool]:
-            results, notes, partial = _paginate_endpoint(
+            results, notes, partial = paginate_endpoint(
                 context,
                 source_name=self.source_name,
                 endpoint_name="markets",
@@ -366,6 +265,7 @@ class KalshiSource:
                 base_query={"series_ticker": series_ticker, "status": "open", "limit": 1000},
                 base_request_key=f"markets:open:{series_ticker}",
                 assess_payload=_assess_markets_payload,
+                max_pages=_MAX_PAGINATION_PAGES,
                 repeat_note=f"repeating_markets_cursor:{series_ticker}",
                 truncated_note=f"markets_pagination_truncated:{series_ticker}",
                 schema_scope_key="markets",
@@ -373,7 +273,9 @@ class KalshiSource:
             )
             return series_ticker, results, notes, partial
 
-        series_outputs = run_workers(snapshot_series, _fetch_one_series, self._max_workers(context), stop_event)
+        series_outputs = run_workers(
+            snapshot_series, _fetch_one_series, source_max_workers(context, self.source_name), stop_event
+        )
 
         previous_by_series: dict[str, list[dict[str, object]]] = {}
         if any(s_results and s_results[0].not_modified for _, s_results, _, _ in series_outputs):
@@ -456,19 +358,16 @@ class KalshiSource:
     def _load_or_discover_open_markets(
         self, context: StreamRunContext
     ) -> tuple[list[dict[str, object]], list[CapturedEndpointResult], datetime | None]:
-        def _extract_cached() -> list[dict[str, object]] | None:
-            cached = load_cached_json_cursor(context.spool, self.source_name, "markets", _MARKETS_SNAPSHOT_CACHE_KEY)
-            if cached is None:
-                return None
-            return [dict(e) for e in cached.get("markets", []) if isinstance(e, Mapping) and e.get("ticker")]
-
-        if (entries := _extract_cached()) is not None:
-            return entries, [], None
-
-        snapshot_result = self._run_snapshot(replace(context, cycle_id=f"{context.cycle_id}_snapshot"))
-        if snapshot_result.cycle_status == "cooldown":
-            return [], list(snapshot_result.endpoint_results), snapshot_result.cooldown_until_utc
-        return _extract_cached() or [], list(snapshot_result.endpoint_results), None
+        return load_or_run_discovery(
+            context,
+            source_name=self.source_name,
+            endpoint_name="markets",
+            cache_keys=(_MARKETS_SNAPSHOT_CACHE_KEY,),
+            extract=lambda c: [dict(e) for e in c.get("markets", []) if isinstance(e, Mapping) and e.get("ticker")],
+            run_discovery=self._run_snapshot,
+            discovery_job_name="snapshot",
+            fallback=[],
+        )
 
     def _run_depth(self, context: StreamRunContext) -> SourceJobResult:
         started_at_utc = context.now_utc()
@@ -522,30 +421,23 @@ class KalshiSource:
         ranked_candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
         target_tickers = (pinned_tickers + [item[2] for item in ranked_candidates])[: wl.max_depth_markets]
 
-        stop_event = threading.Event()
-
-        def _fetch_one_book(ticker: str) -> CapturedEndpointResult | None:
-            if stop_event.is_set():
-                return None
-            result = capture_endpoint_json(
-                context,
-                source_name=self.source_name,
-                endpoint_name="orderbook",
-                job_name="depth",
-                path_params={"ticker": ticker},
-                request_key=f"orderbook:{ticker}",
-                assess_payload=_assess_orderbook_payload,
-                is_empty_valid=False,
-                schema_scope_key="orderbook",
-            )
-            if not result.succeeded and is_cooldown_error(result.error_kind):
-                stop_event.set()
-            return result
-
         endpoint_results = [
-            r
-            for r in run_workers(target_tickers, _fetch_one_book, self._max_workers(context), stop_event)
-            if r is not None
+            result
+            for _, result in capture_batch_items(
+                context,
+                target_tickers,
+                lambda ticker: {
+                    "source_name": self.source_name,
+                    "endpoint_name": "orderbook",
+                    "job_name": "depth",
+                    "path_params": {"ticker": ticker},
+                    "request_key": f"orderbook:{ticker}",
+                    "assess_payload": _assess_orderbook_payload,
+                    "is_empty_valid": False,
+                    "schema_scope_key": "orderbook",
+                },
+                max_workers=source_max_workers(context, self.source_name),
+            )
         ]
         completeness, blocked, cooldown_until_utc, detail_notes = collect_worker_results(endpoint_results)
 
@@ -572,52 +464,40 @@ class KalshiSource:
         wl = context.watchlist.kalshi
         series_tickers, discovery_results, discovery_cooldown = self._load_or_discover_series(context)
         if discovery_cooldown is not None:
-            ok_c, _, err_c, wire_b, _ = summarize_endpoint_results(discovery_results)
-            return SourceBackfillResult(
-                self.source_name,
-                "cooldown",
-                "partial",
-                len(discovery_results),
-                ok_c,
-                err_c,
-                wire_b,
-                0,
-                0,
-                "catalog_autodiscover_cooldown",
-                discovery_cooldown,
+            return cooldown_backfill_result(
+                self.source_name, discovery_results, discovery_cooldown, "catalog_autodiscover_cooldown"
             )
 
         window_end_utc = started_at_utc
         end_ts = int(window_end_utc.timestamp())
         end_ts_str = str(end_ts)
         default_start_utc = window_end_utc - timedelta(days=wl.backfill_lookback_days)
-        default_start_ts = int(default_start_utc.timestamp())
 
         tracker = BackfillTracker(context, self.source_name, started_at_utc, window_end_utc, discovery_results)
         stop_event = threading.Event()
-        max_workers = self._max_workers(context)
+        max_workers = source_max_workers(context, self.source_name)
 
-        series_tasks: list[tuple[str, datetime, int]] = []
-        for series_ticker in series_tickers:
-            settled_state = context.spool.get_endpoint_state(
-                self.source_name, "markets", f"backfill:settled:{series_ticker}"
+        series_tasks = [
+            (series_ticker, window[1], window[0])
+            for series_ticker in series_tickers
+            if (
+                window := resolve_entity_backfill_window(
+                    context.spool,
+                    self.source_name,
+                    "markets",
+                    f"backfill:settled:{series_ticker}",
+                    default_start_utc=default_start_utc,
+                    end_ts=end_ts,
+                )
             )
-            prev_settled_ts = parse_int_cursor(settled_state.last_cursor if settled_state is not None else None)
-            series_start_ts = (
-                max(default_start_ts, prev_settled_ts) if prev_settled_ts is not None else default_start_ts
-            )
-            series_start_utc = (
-                datetime.fromtimestamp(series_start_ts, tz=UTC) if prev_settled_ts is not None else default_start_utc
-            )
-            if series_start_ts >= end_ts or series_start_utc >= window_end_utc:
-                continue
-            series_tasks.append((series_ticker, series_start_utc, series_start_ts))
+            is not None
+        ]
 
         def _fetch_settled_series(
             task: tuple[str, datetime, int],
         ) -> tuple[str, datetime, list[CapturedEndpointResult], list[str], bool]:
             series_ticker, series_start_utc, min_settled_ts = task
-            results, notes, partial = _paginate_endpoint(
+            results, notes, partial = paginate_endpoint(
                 context,
                 source_name=self.source_name,
                 endpoint_name="markets",
@@ -630,6 +510,7 @@ class KalshiSource:
                 },
                 base_request_key=f"backfill:settled:{series_ticker}",
                 assess_payload=_assess_markets_payload,
+                max_pages=_MAX_PAGINATION_PAGES,
                 repeat_note=f"repeating_settled_cursor:{series_ticker}",
                 truncated_note=f"settled_pagination_truncated:{series_ticker}",
                 first_page_cursor=end_ts_str,
@@ -683,49 +564,47 @@ class KalshiSource:
 
             candle_tasks: list[tuple[str, str, int, datetime]] = []
             for series_ticker, market_ticker in ordered_markets:
-                candle_key = f"candlesticks:{series_ticker}:{market_ticker}"
-                candle_state = context.spool.get_endpoint_state(self.source_name, "candlesticks", candle_key)
-                prev_end_ts = parse_int_cursor(candle_state.last_cursor if candle_state is not None else None)
-                start_ts = max(default_start_ts, prev_end_ts) if prev_end_ts is not None else default_start_ts
-                if start_ts >= end_ts:
+                window = resolve_entity_backfill_window(
+                    context.spool,
+                    self.source_name,
+                    "candlesticks",
+                    f"candlesticks:{series_ticker}:{market_ticker}",
+                    default_start_utc=default_start_utc,
+                    end_ts=end_ts,
+                )
+                if window is None:
                     continue
-                candle_tasks.append((series_ticker, market_ticker, start_ts, datetime.fromtimestamp(start_ts, tz=UTC)))
+                candle_tasks.append((series_ticker, market_ticker, window[0], window[1]))
                 if len(candle_tasks) >= _MAX_BACKFILL_CANDLESTICKS:
                     break
 
-            def _fetch_one_candlestick(
-                task: tuple[str, str, int, datetime],
-            ) -> tuple[str, str, datetime, CapturedEndpointResult] | None:
-                if stop_event.is_set():
-                    return None
-                series_ticker, market_ticker, start_ts, entity_start_utc = task
-                result = capture_endpoint_json(
-                    context,
-                    source_name=self.source_name,
-                    endpoint_name="candlesticks",
-                    job_name="backfill",
-                    path_params={"series_ticker": series_ticker, "ticker": market_ticker},
-                    query_params={
-                        "start_ts": start_ts,
-                        "end_ts": end_ts,
-                        "period_interval": wl.candlestick_period_interval_minutes,
+            tracker.record_batch(
+                candle_tasks,
+                endpoint_name="candlesticks",
+                describe=lambda task: (
+                    f"{task[0]}:{task[1]}",
+                    task[3],
+                    {
+                        "source_name": self.source_name,
+                        "endpoint_name": "candlesticks",
+                        "job_name": "backfill",
+                        "path_params": {"series_ticker": task[0], "ticker": task[1]},
+                        "query_params": {
+                            "start_ts": task[2],
+                            "end_ts": end_ts,
+                            "period_interval": wl.candlestick_period_interval_minutes,
+                        },
+                        "request_key": f"candlesticks:{task[0]}:{task[1]}",
+                        "assess_payload": _assess_candlesticks_payload,
+                        "is_empty_valid": False,
+                        "next_cursor": end_ts_str,
+                        "schema_scope_key": "candlesticks",
                     },
-                    request_key=f"candlesticks:{series_ticker}:{market_ticker}",
-                    assess_payload=_assess_candlesticks_payload,
-                    is_empty_valid=False,
-                    next_cursor=end_ts_str,
-                    schema_scope_key="candlesticks",
-                )
-                if not result.succeeded and is_cooldown_error(result.error_kind):
-                    stop_event.set()
-                return series_ticker, market_ticker, entity_start_utc, result
-
-            for item in run_workers(candle_tasks, _fetch_one_candlestick, max_workers, stop_event):
-                if item is not None:
-                    series_ticker, market_ticker, entity_start_utc, result = item
-                    tracker.record_step(
-                        "candlesticks", f"{series_ticker}:{market_ticker}", entity_start_utc, result, end_ts_str
-                    )
+                ),
+                cursor_value=end_ts_str,
+                max_workers=max_workers,
+                stop_event=stop_event,
+            )
 
         return tracker.finalize()
 
