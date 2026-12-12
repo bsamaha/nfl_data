@@ -291,7 +291,7 @@ Terms the meanings use:
 | `team_implied_total` | - | The team's points the lines imply: half the sum of `total_line` and `favored_by` |
 | `opponent_implied_total` | - | The opponent's points the lines imply |
 | `team_vig_free_win_probability` | - | The team's chance to win from the two moneylines, with the bookmaker's margin taken out |
-| `line_as_of_utc` | - | UTC capture timestamp of the betting line when recorded in `silver.dfs_game_line`, else `kickoff_utc` when `favored_by` or `total_line` is populated |
+| `line_as_of_utc` | - | UTC time the betting line was captured; empty on every row while the line is the schedule file's, which has no capture time |
 | `injury_report_has_game_statuses` | - | The team's injury report of that week gives a player a game status (`Out`, `Doubtful` or `Questionable`). For a game not yet played it is false until such a report is out, and also when the report lists nobody, which the table cannot tell apart |
 | `projected_starting_qb_id` | - | The quarterback projected to start, chosen before kickoff: the highest-ranked quarterback on the game's offensive depth chart who is a candidate in `player_game_features`, with those ruled `Out` or `Doubtful`, and in 2016 those with another roster status, put last; empty when the chart lists no such quarterback |
 | `is_projected_qb_change` | - | `projected_starting_qb_id` is not the quarterback who started the team's previous game, which for its first game of a season is its last game of the season before: a playoff game for a playoff team, else a last regular-season game in which a team out of the playoffs may rest its starter. So it is true far more often on first games than on later games, as the starter does change more often then (`docs/DATA_VERIFICATION.md` Section 3.4); empty when either is unknown |
@@ -496,7 +496,7 @@ Terms the meanings use:
 
 ## Gold projection tables (`data/gold/projections/`)
 
-`gold build projections` reads solely from `data/gold/features/` and `catalog/draftkings.yml` and writes two strictly pre-kickoff walk-forward DraftKings Classic projection tables covering `2018+` played games and all unplayed next-game rows (`2016–2017` serve strictly as initial training warm-up), exposed under the `gold` schema in `connect_lake`, `query`, and `profile`. Every column passes `catalog/vocabulary.yml` strict `projections` schema audit with zero baseline exceptions.
+`gold build projections` reads `data/gold/features/`, `catalog/draftkings.yml` and, when present, the game-day roster flags of `data/silver/dfs/dfs_pregame_roster.parquet`, and writes two strictly pre-kickoff walk-forward DraftKings Classic projection tables covering `2018+` played games and all unplayed next-game rows (`2016–2017` serve strictly as initial training warm-up), exposed under the `gold` schema in `connect_lake`, `query`, and `profile`. Every column passes `catalog/vocabulary.yml` strict `projections` schema audit with zero baseline exceptions.
 
 ### Columns of `team_game_projections` (`key: game_id, team`)
 
@@ -504,7 +504,7 @@ Terms the meanings use:
 |---|---|---|
 | `projection_run_id` | `VARCHAR` | Content-addressed identifier of the projection inputs, code, and DraftKings rules |
 | `model_id` | `VARCHAR` | Projection model identifier (`classic_walk_forward_ridge_v1`) |
-| `projection_as_of_utc` | `TIMESTAMPTZ` | Point-in-time UTC cutoff strictly before the week's earliest kickoff (`min(kickoff_utc) - 1s`) |
+| `projection_as_of_utc` | `TIMESTAMPTZ` | UTC time by which the row's roster information was known: one second before its own kickoff when its team-game used game-day roster flags, else the week's earliest kickoff less one second (played) or the build time (still to kick off); the injury report and betting line are not timed |
 | `game_id` | `VARCHAR` | Schedule game identifier |
 | `team` | `VARCHAR` | Current 32-team franchise code |
 | `opponent` | `VARCHAR` | Opposing franchise code |
@@ -513,17 +513,22 @@ Terms the meanings use:
 | `game_type` | `VARCHAR` | `REG`, `WC`, `DIV`, `CON`, or `SB` |
 | `kickoff_utc` | `TIMESTAMPTZ` | Game kickoff time in UTC |
 | `pool_entity_type` | `VARCHAR` | Constant `'DST'` for DraftKings pool alignment |
+| `has_final_injury_report` | `BOOLEAN` | Whether the team's injury report for the week lists game statuses |
 | `team_implied_total` | `DOUBLE` | Pre-kickoff Vegas implied team total |
 | `opponent_implied_total` | `DOUBLE` | Pre-kickoff Vegas implied opponent total |
 | `favored_by` | `DOUBLE` | Spread favoring the team (negative for underdog) |
 | `total_line` | `DOUBLE` | Game over/under total line |
 | `implied_team_skill_draftkings_points` | `DOUBLE` | Walk-forward Vegas-implied team skill DraftKings points target; empty when `team_implied_total` is empty |
 | `projected_team_skill_draftkings_points` | `DOUBLE` | Sum of reconciled `projected_draftkings_offense_points` across the team's candidates |
+| `projected_before_inactives_team_skill_draftkings_points` | `DOUBLE` | Sum of `projected_before_inactives_draftkings_offense_points` across the team's candidates |
 | `projected_team_reconciliation_factor` | `DOUBLE` | Vegas team shrinkage multiplier applied to the team's skill projections (`[0.80, 1.25]`) |
 | `projected_draftkings_dst_points` | `DOUBLE` | Expected DraftKings Classic DST points (walk-forward recency-weighted Ridge) |
-| `projected_draftkings_dst_points_p50` | `DOUBLE` | 50th percentile DST points (empirical heteroscedastic residual quantile) |
+| `projected_draftkings_dst_points_p10` | `DOUBLE` | 10th percentile DST points (empirical heteroscedastic residual quantile) |
+| `projected_draftkings_dst_points_p25` | `DOUBLE` | 25th percentile DST points |
+| `projected_draftkings_dst_points_p50` | `DOUBLE` | 50th percentile DST points |
 | `projected_draftkings_dst_points_p75` | `DOUBLE` | 75th percentile DST points |
 | `projected_draftkings_dst_points_p90` | `DOUBLE` | 90th percentile DST points |
+| `projected_draftkings_dst_points_p95` | `DOUBLE` | 95th percentile DST points |
 | `projected_draftkings_dst_points_standard_deviation` | `DOUBLE` | Predictive standard deviation of DST points |
 
 ### Columns of `player_game_projections` (`key: game_id, gsis_id`)
@@ -532,7 +537,7 @@ Terms the meanings use:
 |---|---|---|
 | `projection_run_id` | `VARCHAR` | Content-addressed identifier of the projection inputs, code, and DraftKings rules |
 | `model_id` | `VARCHAR` | Projection model identifier (`classic_walk_forward_ridge_v1`) |
-| `projection_as_of_utc` | `TIMESTAMPTZ` | Point-in-time UTC cutoff strictly before the week's earliest kickoff |
+| `projection_as_of_utc` | `TIMESTAMPTZ` | UTC time by which the row's roster information was known: one second before its own kickoff when its team-game used game-day roster flags, else the week's earliest kickoff less one second (played) or the build time (still to kick off); the injury report and betting line are not timed |
 | `game_id` | `VARCHAR` | Schedule game identifier |
 | `gsis_id` | `VARCHAR` | Canonical NFL player identifier |
 | `full_name` | `VARCHAR` | Player display name from `player_game_features` |
@@ -544,19 +549,31 @@ Terms the meanings use:
 | `opponent` | `VARCHAR` | Opposing franchise code |
 | `classic_position` | `VARCHAR` | `QB`, `RB`, `WR`, or `TE` |
 | `pool_entity_type` | `VARCHAR` | Constant `'PLAYER'` for DraftKings pool alignment |
+| `has_final_injury_report` | `BOOLEAN` | Whether the team's injury report for the week lists game statuses |
 | `on_active_roster` | `BOOLEAN` | Whether the week's roster lists the player `ACT` or `INA` |
 | `report_status` | `VARCHAR` | Pre-kickoff injury game status (`Out`, `Doubtful`, `Questionable`, `Note`, or empty) |
 | `is_listed_starter` | `BOOLEAN` | Listed starter from `player_game_features` |
 | `is_projected_starting_qb` | `BOOLEAN` | Projected starting quarterback from `player_game_features` |
 | `team_implied_total` | `DOUBLE` | Pre-kickoff Vegas implied team total |
-| `projected_plays_offense_probability` | `DOUBLE` | Calibrated probability of taking an offensive snap (`[0, 1]`; exact `0.0` when `NOT on_active_roster` or `report_status = 'Out'`) |
+| `projected_plays_offense_probability` | `DOUBLE` | Calibrated probability of taking an offensive snap (`[0, 1]`; exact `0.0` when `NOT on_active_roster`, `report_status = 'Out'`, or the played game's roster lists the player inactive) |
 | `projected_draftkings_offense_points_if_plays` | `DOUBLE` | Conditional expected DraftKings offense points given taking an offensive snap (`>= 0`; exact `0.0` when ineligible) |
 | `projected_team_reconciliation_factor` | `DOUBLE` | Team Vegas reconciliation multiplier matching `team_game_projections` |
 | `projected_draftkings_offense_points` | `DOUBLE` | Final reconciled unconditional expected DraftKings Classic offense points (`probability * conditional_points * reconciliation_factor`) |
-| `projected_draftkings_offense_points_p50` | `DOUBLE` | Unconditional 50th percentile (zero-inflated empirical mixture quantile) |
+| `projected_draftkings_offense_points_p10` | `DOUBLE` | Unconditional 10th percentile (zero-inflated empirical mixture quantile) |
+| `projected_draftkings_offense_points_p25` | `DOUBLE` | Unconditional 25th percentile |
+| `projected_draftkings_offense_points_p50` | `DOUBLE` | Unconditional 50th percentile |
 | `projected_draftkings_offense_points_p75` | `DOUBLE` | Unconditional 75th percentile |
 | `projected_draftkings_offense_points_p90` | `DOUBLE` | Unconditional 90th percentile |
+| `projected_draftkings_offense_points_p95` | `DOUBLE` | Unconditional 95th percentile |
 | `projected_draftkings_offense_points_standard_deviation` | `DOUBLE` | Unconditional predictive standard deviation via the law of total variance |
+| `projected_before_inactives_draftkings_offense_points` | `DOUBLE` | The same projection made without the game-day roster flags of the row's own game; equal to `projected_draftkings_offense_points` on games not yet played |
+| `projected_before_inactives_draftkings_offense_points_p10` | `DOUBLE` | 10th percentile of the projection made without the game-day roster flags |
+| `projected_before_inactives_draftkings_offense_points_p25` | `DOUBLE` | 25th percentile of the projection made without the game-day roster flags |
+| `projected_before_inactives_draftkings_offense_points_p50` | `DOUBLE` | 50th percentile of the projection made without the game-day roster flags |
+| `projected_before_inactives_draftkings_offense_points_p75` | `DOUBLE` | 75th percentile of the projection made without the game-day roster flags |
+| `projected_before_inactives_draftkings_offense_points_p90` | `DOUBLE` | 90th percentile of the projection made without the game-day roster flags |
+| `projected_before_inactives_draftkings_offense_points_p95` | `DOUBLE` | 95th percentile of the projection made without the game-day roster flags |
+| `projected_before_inactives_draftkings_offense_points_standard_deviation` | `DOUBLE` | Standard deviation of the projection made without the game-day roster flags |
 
 ## Bronze market streams (`data/bronze/markets/`)
 
