@@ -28,8 +28,8 @@ _QUOTE_SCAN_TEXT = (
 )
 _QUOTE_SCAN_COLUMNS = _QUOTE_SCAN_TEXT.split()
 _BOUNDARY_TEXT = (
-    "game_id _scope _ekey _prop source_name _alt captured_at_utc selection_side line_value american_odds "
-    "implied_probability vig_free_probability bid_ask_spread volume_usd"
+    "game_id _scope _ekey _prop source_name _alt captured_at_utc last_seen_at_utc selection_side line_value "
+    "american_odds implied_probability vig_free_probability bid_ask_spread volume_usd"
 )
 _BOUNDARY_COLUMNS = _BOUNDARY_TEXT.split()
 _SIGNALS_SCHEMA = checks.parse_polars_schema(
@@ -127,20 +127,36 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
     if not (quote_files := checks.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote")):
         return pl.DataFrame(schema=_SIGNALS_SCHEMA)
 
+    lf = pl.scan_parquet(quote_files)
+    schema_names = set(lf.collect_schema().names())
+    select_exprs: list[pl.Expr] = [
+        *(pl.col(c) for c in _QUOTE_SCAN_COLUMNS),
+        (
+            pl.col("last_seen_at_utc").fill_null(pl.col("captured_at_utc")).alias("last_seen_at_utc")
+            if "last_seen_at_utc" in schema_names
+            else pl.col("captured_at_utc").alias("last_seen_at_utc")
+        ),
+        (
+            pl.col("observation_count").fill_null(1).cast(pl.Int32).alias("observation_count")
+            if "observation_count" in schema_names
+            else pl.lit(1, dtype=pl.Int32).alias("observation_count")
+        ),
+    ]
+
     team_ok, is_alt, mtype = _non_empty("team"), pl.col("is_alternate").fill_null(False), pl.col("market_type")
     is_ml, is_sp = (mtype == "moneyline") & team_ok, (mtype == "spread") & team_ok & ~is_alt
     is_tot, is_pp = (
         (mtype == "total") & ~is_alt,
         (mtype == "player_prop") & _non_empty("gsis_id") & _non_empty("prop_stat"),
     )
-    ts_col = pl.col("captured_at_utc")
+    open_ts, last_ts = pl.col("captured_at_utc"), pl.col("last_seen_at_utc")
     bucketed = (
-        pl.scan_parquet(quote_files)
-        .select(_QUOTE_SCAN_COLUMNS)
+        lf.select(select_exprs)
         .filter(
             pl.col("is_pre_kickoff").eq(True).fill_null(False)
             & pl.col("game_id").is_not_null()
             & as_of_polars_expr(PerGameKickoffCutoff(), timestamp_col="captured_at_utc", kickoff_col="kickoff_utc")
+            & as_of_polars_expr(PerGameKickoffCutoff(), timestamp_col="last_seen_at_utc", kickoff_col="kickoff_utc")
             & (pl.col("game_period") == "game")
             & (is_ml | is_sp | is_tot | is_pp)
         )
@@ -162,9 +178,9 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
         *(pl.col(c).first() for c in ("season", "week", "kickoff_utc", "gsis_id")),
         pl.col("team").filter(team_ok).first().alias("team"),
         pl.col("player_name").filter(_non_empty("player_name")).first().alias("player_name"),
-        ts_col.min().alias("first_ts"),
-        ts_col.max().alias("latest_ts"),
-        ts_col.n_unique().alias("obs_count"),
+        open_ts.min().alias("first_ts"),
+        last_ts.max().alias("latest_ts"),
+        pl.col("observation_count").sum().cast(pl.Int32).alias("obs_count"),
         (bov_main_expr & (pl.col("selection_side") == "home")).any().alias("bov_has_home"),
         (bov_main_expr & (pl.col("selection_side") == "away")).any().alias("bov_has_away"),
     )
@@ -181,14 +197,14 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
     elig_lf = bucketed.filter((pl.col("source_name") == "bovada") | exch_elig)
     group_cols = [*bucket_cols, "source_name", "_alt"]
     ts_bounds_lf = elig_lf.group_by(group_cols).agg(
-        ts_col.min().alias("_min_ts"),
-        ts_col.max().alias("_max_ts"),
+        open_ts.min().alias("_min_ts"),
+        last_ts.max().alias("_max_ts"),
     )
     boundary_lf = (
         elig_lf.join(ts_bounds_lf, on=group_cols, how="inner")
         .filter(
-            ((pl.col("source_name") == "bovada") & ((ts_col == pl.col("_min_ts")) | (ts_col == pl.col("_max_ts"))))
-            | ((pl.col("source_name") != "bovada") & (ts_col == pl.col("_max_ts")))
+            ((pl.col("source_name") == "bovada") & ((open_ts == pl.col("_min_ts")) | (last_ts == pl.col("_max_ts"))))
+            | ((pl.col("source_name") != "bovada") & (last_ts == pl.col("_max_ts")))
         )
         .select(_BOUNDARY_COLUMNS)
     )
@@ -221,21 +237,22 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
             pri, opp = ("yes", "no") if prop in _BINARY_PROP_STATS else ("over", "under")
 
         if bov_target := (bov_main or (bov_alt if prop in _BINARY_PROP_STATS else [])):
-            t0, t1 = min(r["captured_at_utc"] for r in bov_target), max(r["captured_at_utc"] for r in bov_target)
+            t0 = min(r["captured_at_utc"] for r in bov_target)
+            t1 = max(r["last_seen_at_utc"] for r in bov_target)
             open_line, open_prob, _, _ = _pick_bovada_snapshot(
                 [r for r in bov_target if r["captured_at_utc"] == t0], pri, opp
             )
             lat_line, lat_prob, over_odds, under_odds = _pick_bovada_snapshot(
-                [r for r in bov_target if r["captured_at_utc"] == t1], pri, opp
+                [r for r in bov_target if r["last_seen_at_utc"] == t1], pri, opp
             )
         else:
             open_line = lat_line = open_prob = lat_prob = over_odds = under_odds = None
 
-        alt_ts = max((r["captured_at_utc"] for r in bov_alt), default=None)
+        alt_ts = max((r["last_seen_at_utc"] for r in bov_alt), default=None)
         alts = [
             r
             for r in bov_alt
-            if r["captured_at_utc"] == alt_ts
+            if r["last_seen_at_utc"] == alt_ts
             and r.get("selection_side") in {"over", "yes"}
             and r.get("line_value") is not None
         ]
@@ -373,7 +390,7 @@ MARKET_SIGNALS_LAYER_SPEC = layer.LayerSpec(
 def build_market_signals_tables(lake: store.LakeStore, *, dry_run: bool = False) -> MarketSignalsBuildSummary:
     """Build, validate, diff, and atomically publish `data/gold/market_signals/`."""
 
-    def _build() -> tuple[dict[str, pl.DataFrame], Callable[..., Any], Callable[[str], None] | None]:
+    def _build() -> tuple[dict[str, pl.DataFrame], Callable[..., Any], None]:
         if not (silver_inputs := _collect_silver_markets_inputs(lake)):
             raise MarketSignalsBuildFailed(
                 "silver/markets/ has no published market tables; run `silver build markets` first"

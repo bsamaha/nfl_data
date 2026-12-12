@@ -111,11 +111,22 @@ def build_silver_markets_checks() -> tuple[DataCheck, ...]:
         DataCheck(
             "markets_pre_kickoff_flag_strict",
             "error",
-            "Every row marked is_pre_kickoff = true strictly satisfies captured_at_utc < kickoff_utc.",
+            "Every row marked is_pre_kickoff = true strictly precedes kickoff_utc.",
             "SELECT source_name, source_market_id, captured_at_utc, kickoff_utc FROM silver_markets.market_quote "
-            "WHERE is_pre_kickoff = true AND (kickoff_utc IS NULL OR captured_at_utc >= kickoff_utc) UNION ALL "
+            "WHERE is_pre_kickoff = true AND (kickoff_utc IS NULL OR captured_at_utc >= kickoff_utc "
+            "OR last_seen_at_utc >= kickoff_utc) UNION ALL "
             "SELECT source_name, source_market_id, captured_at_utc, kickoff_utc FROM silver_markets.market_orderbook "
             "WHERE is_pre_kickoff = true AND (kickoff_utc IS NULL OR captured_at_utc >= kickoff_utc)",
+        ),
+        DataCheck(
+            "markets_quote_valid_scd2_intervals",
+            "error",
+            "Every quote interval has valid UTC-day-local last_seen_at_utc >= captured_at_utc and observation_count >= 1.",
+            "SELECT source_name, source_market_id, selection_key, captured_at_utc, last_seen_at_utc, observation_count "
+            "FROM silver_markets.market_quote "
+            "WHERE last_seen_at_utc IS NULL OR last_seen_at_utc < captured_at_utc "
+            "OR strftime(captured_at_utc, '%Y-%m-%d') != strftime(last_seen_at_utc, '%Y-%m-%d') "
+            "OR observation_count IS NULL OR observation_count < 1",
         ),
         DataCheck(
             "markets_bovada_game_match_complete",

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -177,6 +180,7 @@ def test_cli_silver_gold_markets_and_snapshot_roundtrip(tmp_path: Path, monkeypa
     cli_main(["silver", "build", "markets"])
     assert (lake.silver_markets_dir / "market_quote").is_dir()
     assert any((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
+    assert not (lake.silver_markets_dir / "market_quote.parquet").exists()
 
     cli_main(["gold", "build", "market-signals", "--dry-run"])
     assert not (lake.gold_market_signals_dir / "market_slate_signals.parquet").exists()
@@ -202,6 +206,10 @@ def test_cli_silver_gold_markets_and_snapshot_roundtrip(tmp_path: Path, monkeypa
     )
     assert lake.create_snapshot(name="snap_m2", note="milestone2").snapshot_id == "snap_m2"
     assert not lake.verify_snapshot("snap_m2").errors
+    assert market_signals.verify_market_signals_tables(lake.snapshot_store("snap_m2"), deep=True, snapshot=True) == (
+        1,
+        [],
+    )
     with connect_lake(lake.root_dir, snapshot="snap_m2") as con:
         assert con.execute("SELECT COUNT(*) FROM gold.market_slate_signals").fetchall()[0][0] >= 3
 
@@ -350,14 +358,19 @@ def test_market_signals_tracks_only_market_quote_and_verifies_code_and_upstream_
     state = lake.load_market_signals_state()
     assert state is not None
     expected_quote_inputs = {
-        lake.relative_posix_path(p) for p in sorted((lake.silver_markets_dir / "market_quote").glob("*.parquet"))
+        lake.relative_posix_path(p) for p in sorted((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
     }
-    assert expected_quote_inputs and set(state.markets_silver_inputs) == expected_quote_inputs
+    assert expected_quote_inputs == {
+        "silver/markets/market_quote/quote_2026-12-05.parquet",
+        "silver/markets/market_quote/quote_2026-12-06.parquet",
+    }
+    assert set(state.markets_silver_inputs) == expected_quote_inputs
 
     unused_paths = [
         lake.silver_markets_dir / "market_event.parquet",
         *sorted((lake.silver_markets_dir / "market_orderbook").glob("*.parquet")),
     ]
+    assert unused_paths
     for unused_path in unused_paths:
         pl.read_parquet(unused_path).write_parquet(unused_path, compression="uncompressed")
     assert market_signals.market_signals_needs_rebuild(lake) is None
@@ -369,7 +382,7 @@ def test_market_signals_tracks_only_market_quote_and_verifies_code_and_upstream_
     assert market_signals.verify_market_signals_tables(lake, deep=False, snapshot=True) == (1, [])
     lake.save_market_signals_state(state)
 
-    q_path = min((lake.silver_markets_dir / "market_quote").glob("*.parquet"))
+    q_path = min((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
     pl.read_parquet(q_path).write_parquet(q_path, compression="uncompressed")
     assert market_signals.market_signals_needs_rebuild(lake) is not None
     checked_q, errors_q = market_signals.verify_market_signals_tables(lake, deep=False)
@@ -396,7 +409,7 @@ def test_status_reports_upstream_staleness_with_code_mismatch_for_market_layers(
     sig_state = lake.load_market_signals_state()
     assert sig_state is not None
     lake.save_market_signals_state(sig_state.model_copy(update={"code_sha256": "0" * 64}))
-    q_path = min((lake.silver_markets_dir / "market_quote").glob("*.parquet"))
+    q_path = min((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
     pl.read_parquet(q_path).write_parquet(q_path, compression="uncompressed")
 
     catalog_path = tmp_path / "datasets.yml"
@@ -411,6 +424,276 @@ def test_status_reports_upstream_staleness_with_code_mismatch_for_market_layers(
     sig_lines = [line for line in status.stdout.splitlines() if line.startswith("gold/market_signals")]
     assert any("silver/markets" in line and "input" in line and q_path.name in line for line in sig_lines)
     assert any("--dry-run" in line for line in sig_lines)
+
+
+def test_gold_market_signals_scd2_boundary_staggered_sides_and_obs_count(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake, include_kc_la=False)
+    spool = StreamSpool(lake)
+
+    t1 = datetime(2026, 12, 5, 14, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 6, 16, 0, tzinfo=UTC)
+    t3 = datetime(2026, 12, 6, 17, 0, tzinfo=UTC)
+    t4 = datetime(2026, 12, 6, 17, 30, tzinfo=UTC)
+
+    snaps = [
+        (t1, "245.5", "-110", "-110", "-350", "+280"),
+        (t2, "252.5", "-110", "-110", "-400", "+320"),
+        (t3, "252.5", "-120", "-110", "-400", "+320"),
+        (t4, "252.5", "-120", "-110", "-400", "+320"),
+    ]
+    for idx, (ts, *args) in enumerate(snaps):
+        spool_observation(spool, f"c_bov_{idx}", "bovada", "coupon", _bovada_snapshot(*args), ts)
+    compact_market_spool(lake, include_open_hour=True, now_utc=t4 + timedelta(minutes=15))
+
+    assert build_silver_markets_tables(lake, dry_run=False).published
+    assert market_signals.build_market_signals_tables(lake, dry_run=False).published
+
+    signals = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    allen = signals.filter(
+        (pl.col("entity_scope") == "player")
+        & (pl.col("gsis_id") == "00-0034857")
+        & (pl.col("prop_stat") == "passing_yards")
+    ).to_dicts()
+    assert len(allen) == 1
+    row = allen[0]
+    assert row["first_captured_at_utc"] == t1
+    assert row["latest_captured_at_utc"] == t4
+    assert row["bovada_opening_line_value"] == 245.5
+    assert row["bovada_latest_line_value"] == 252.5
+    assert row["bovada_line_steam_delta"] == 7.0
+    assert row["bovada_latest_over_american_odds"] == -120
+    assert row["bovada_latest_under_american_odds"] == -110
+    assert row["observation_count"] == 16
+
+
+def test_gold_market_signals_legacy_single_file_market_quote_fallback(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    lake.silver_markets_dir.mkdir(parents=True, exist_ok=True)
+    t_open = datetime(2026, 12, 6, 14, 0, tzinfo=UTC)
+    t_latest = datetime(2026, 12, 6, 17, 30, tzinfo=UTC)
+
+    legacy_schema = {
+        "source_name": pl.String,
+        "source_event_id": pl.String,
+        "source_market_id": pl.String,
+        "selection_key": pl.String,
+        "captured_at_utc": pl.Datetime("us", "UTC"),
+        "game_id": pl.String,
+        "season": pl.Int32,
+        "week": pl.Int32,
+        "kickoff_utc": pl.Datetime("us", "UTC"),
+        "team": pl.String,
+        "gsis_id": pl.String,
+        "player_name": pl.String,
+        "entity_match_state": pl.String,
+        "market_type": pl.String,
+        "prop_stat": pl.String,
+        "game_period": pl.String,
+        "is_alternate": pl.Boolean,
+        "selection_side": pl.String,
+        "line_value": pl.Float64,
+        "american_odds": pl.Int32,
+        "decimal_odds": pl.Float64,
+        "implied_probability": pl.Float64,
+        "vig_free_probability": pl.Float64,
+        "bid_price": pl.Float64,
+        "ask_price": pl.Float64,
+        "bid_ask_spread": pl.Float64,
+        "volume_usd": pl.Float64,
+        "open_interest_contracts": pl.Float64,
+        "is_pre_kickoff": pl.Boolean,
+    }
+    legacy_rows = [
+        (
+            "bovada",
+            "ev_1",
+            "m_py",
+            "over:245.5",
+            t_open,
+            "2026_13_BUF_NE",
+            2026,
+            13,
+            BUF_NE_KICKOFF,
+            "BUF",
+            "00-0034857",
+            "Josh Allen",
+            "matched",
+            "player_prop",
+            "passing_yards",
+            "game",
+            False,
+            "over",
+            245.5,
+            -110,
+            1.909091,
+            0.52381,
+            0.50,
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+        ),
+        (
+            "bovada",
+            "ev_1",
+            "m_py",
+            "under:245.5",
+            t_open,
+            "2026_13_BUF_NE",
+            2026,
+            13,
+            BUF_NE_KICKOFF,
+            "BUF",
+            "00-0034857",
+            "Josh Allen",
+            "matched",
+            "player_prop",
+            "passing_yards",
+            "game",
+            False,
+            "under",
+            245.5,
+            -110,
+            1.909091,
+            0.52381,
+            0.50,
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+        ),
+        (
+            "bovada",
+            "ev_1",
+            "m_py",
+            "over:255.5",
+            t_latest,
+            "2026_13_BUF_NE",
+            2026,
+            13,
+            BUF_NE_KICKOFF,
+            "BUF",
+            "00-0034857",
+            "Josh Allen",
+            "matched",
+            "player_prop",
+            "passing_yards",
+            "game",
+            False,
+            "over",
+            255.5,
+            -120,
+            1.833333,
+            0.545455,
+            0.52,
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+        ),
+        (
+            "bovada",
+            "ev_1",
+            "m_py",
+            "under:255.5",
+            t_latest,
+            "2026_13_BUF_NE",
+            2026,
+            13,
+            BUF_NE_KICKOFF,
+            "BUF",
+            "00-0034857",
+            "Josh Allen",
+            "matched",
+            "player_prop",
+            "passing_yards",
+            "game",
+            False,
+            "under",
+            255.5,
+            100,
+            2.0,
+            0.50,
+            0.48,
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+        ),
+    ]
+    legacy_path = lake.silver_markets_dir / "market_quote.parquet"
+    pl.DataFrame(legacy_rows, schema=legacy_schema, orient="row").write_parquet(legacy_path)
+
+    summary = market_signals.build_market_signals_tables(lake, dry_run=False)
+    assert summary.published and not summary.check_report.errors
+    assert market_signals.verify_market_signals_tables(lake, deep=True) == (1, [])
+    state = lake.load_market_signals_state()
+    assert state is not None
+    assert set(state.markets_silver_inputs) == {"silver/markets/market_quote.parquet"}
+
+    signals = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    assert signals.height == 1
+    row = signals.to_dicts()[0]
+    assert row["first_captured_at_utc"] == t_open
+    assert row["latest_captured_at_utc"] == t_latest
+    assert row["observation_count"] == 4
+    assert row["bovada_opening_line_value"] == 245.5
+    assert row["bovada_latest_line_value"] == 255.5
+    assert row["bovada_line_steam_delta"] == 10.0
+
+
+def test_gold_market_signals_stat_cache_and_deep_tamper_detection(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    _seed_two_timestamp_lake(lake)
+    assert build_silver_markets_tables(lake, dry_run=False).published
+
+    q_part = lake.silver_markets_dir / "market_quote" / "quote_2026-12-06.parquet"
+    pl.read_parquet(q_part).write_parquet(q_part, compression="uncompressed")
+
+    stat_cache = store.sha256_cache_path(lake.root_dir)
+    stat_cache.unlink(missing_ok=True)
+    assert market_signals.build_market_signals_tables(lake, dry_run=True).dry_run
+    assert not stat_cache.exists()
+
+    assert market_signals.build_market_signals_tables(lake, dry_run=False).published
+    assert stat_cache.is_file()
+    q_rel = lake.relative_posix_path(q_part)
+    with contextlib.closing(sqlite3.connect(str(stat_cache), timeout=5.0)) as conn:
+        cached_rows = conn.execute("SELECT rel_path, sha256 FROM sha256_cache WHERE rel_path = ?", (q_rel,)).fetchall()
+    assert len(cached_rows) == 1
+
+    stat_cache.unlink()
+    assert market_signals.verify_market_signals_tables(lake, deep=False) == (1, [])
+    assert not stat_cache.exists()
+
+    assert market_signals.build_market_signals_tables(lake, dry_run=False).published
+    assert stat_cache.is_file()
+
+    orig_stat = q_part.stat()
+    pl.read_parquet(q_part).with_columns(
+        pl.when(pl.col("player_name") == "Josh Allen")
+        .then(pl.lit("Josh Bllen"))
+        .otherwise(pl.col("player_name"))
+        .alias("player_name")
+    ).write_parquet(q_part, compression="uncompressed")
+    os.utime(q_part, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    tampered_stat = q_part.stat()
+    assert tampered_stat.st_size == orig_stat.st_size
+    assert tampered_stat.st_mtime_ns == orig_stat.st_mtime_ns
+
+    assert market_signals.verify_market_signals_tables(lake, deep=False) == (1, [])
+    checked_deep, errors_deep = market_signals.verify_market_signals_tables(lake, deep=True)
+    assert checked_deep == 1
+    assert len(errors_deep) == 1 and q_rel in errors_deep[0]
 
 
 def test_gold_market_signals_partitioned_single_file_parity_and_refresh_dry_run(tmp_path: Path, run_cli) -> None:

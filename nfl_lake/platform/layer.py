@@ -27,6 +27,7 @@ from nfl_lake.platform.store import (
     publish_layer,
     recover_interrupted_layer_publish,
     recovery_restores_recorded_layer,
+    use_sha256_cache,
     utc_now,
 )
 from nfl_lake.silver.nfl.checks import CheckOutcome, CheckReport, DataCheck, format_check_outcome, run_checks
@@ -96,6 +97,7 @@ class StagedLayerTables:
     make_state: Callable[[str, str, dict[str, CoreTableRecord]], Any]
     post_publish: Callable[[str], None] | None = None
     known_file_rows: Mapping[Path, int] = field(default_factory=dict)
+    dirty_view_paths: Mapping[str, Sequence[Path]] | None = None
 
 
 @dataclass(frozen=True)
@@ -138,18 +140,27 @@ def register_layer_views(
     error_type: type[Exception],
     *,
     table_names: Sequence[str] | None = None,
+    dirty_view_paths: Mapping[str, Sequence[Path]] | None = None,
 ) -> None:
     """Create `<lock_resource>.<table>` DuckDB views over Parquet files in `folder`."""
     schema = spec.lock_resource
     connection.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
     for table_name in spec.table_names if table_names is None else table_names:
-        pq_source = resolve_table_parquet_source(folder, table_name)
-        if pq_source is None:
-            raise error_type(f"{spec.layer_name}/{table_name}: no parquet file(s) found in {folder}")
-        connection.execute(
-            f"CREATE OR REPLACE VIEW {schema}.{table_name} AS "
-            f"SELECT * FROM read_parquet('{sql_path(pq_source)}', union_by_name=true)"
-        )
+        if dirty_view_paths is not None and table_name in dirty_view_paths:
+            if paths := dirty_view_paths[table_name]:
+                file_list = ", ".join(f"'{sql_path(p)}'" for p in paths)
+                view_sql = f"SELECT * FROM read_parquet([{file_list}], union_by_name=true)"
+            else:
+                pq_files = resolve_table_parquet_files(folder, table_name)
+                if not pq_files:
+                    raise error_type(f"{spec.layer_name}/{table_name}: no parquet file(s) found in {folder}")
+                view_sql = f"SELECT * FROM read_parquet('{sql_path(pq_files[0])}', union_by_name=true) WHERE false"
+        else:
+            pq_source = resolve_table_parquet_source(folder, table_name)
+            if pq_source is None:
+                raise error_type(f"{spec.layer_name}/{table_name}: no parquet file(s) found in {folder}")
+            view_sql = f"SELECT * FROM read_parquet('{sql_path(pq_source)}', union_by_name=true)"
+        connection.execute(f"CREATE OR REPLACE VIEW {schema}.{table_name} AS {view_sql}")
 
 
 def layer_was_built_by_this_code(spec: LayerSpec, state: Any) -> bool:
@@ -330,125 +341,134 @@ def verify_layer_tables(
     format_check_errors: bool = False,
 ) -> tuple[int, list[str]]:
     """Verify published layer files, row counts, code/input freshness, and DuckDB checks against state."""
-    output_dir, state = spec.output_dir(lake), spec.load_state_fn(lake)
-    if state is None:
-        if not snapshot and output_dir.exists() and any(output_dir.rglob("*.parquet")):
-            return 0, [
-                (
-                    f"{spec.layer_name}/ holds files that manifest/{spec.state_filename} does not record; "
+    with use_sha256_cache(lake.root_dir, bypass_cache=deep, read_only=True):
+        output_dir, state = spec.output_dir(lake), spec.load_state_fn(lake)
+        if state is None:
+            if not snapshot and output_dir.exists() and any(output_dir.rglob("*.parquet")):
+                return 0, [
+                    (
+                        f"{spec.layer_name}/ holds files that manifest/{spec.state_filename} does not record; "
+                        f"run {spec.build_command}"
+                    )
+                ]
+            return 0, []
+
+        errors: list[str] = []
+        checked_files = 0
+        recorded_files: set[str] = set()
+        deep_targets: list[tuple[str, Path, str]] = []
+        for name in spec.table_names:
+            record = state.tables.get(name)
+            if record is None or not record.files:
+                errors.append(
+                    f"{spec.layer_name}/{name}: no files recorded in manifest/{spec.state_filename}; "
                     f"run {spec.build_command}"
                 )
-            ]
-        return 0, []
-
-    errors: list[str] = []
-    checked_files = 0
-    recorded_files: set[str] = set()
-    deep_targets: list[tuple[str, Path, str]] = []
-    for name in spec.table_names:
-        record = state.tables.get(name)
-        if record is None or not record.files:
-            errors.append(
-                f"{spec.layer_name}/{name}: no files recorded in manifest/{spec.state_filename}; "
-                f"run {spec.build_command}"
-            )
-            continue
-        recorded_files.update(record.files)
-        for rel_path, expected_sha256 in sorted(record.files.items()):
-            checked_files += 1
-            target = lake.root_dir / rel_path
-            if not target.is_file():
-                errors.append(f"{rel_path}: file is missing; run {spec.build_command} to rebuild it")
-            elif deep:
-                deep_targets.append((rel_path, target, expected_sha256))
-    if deep_targets:
-        try:
-            digests = hash_files_sha256(
-                [target for _, target, _ in deep_targets],
-                lake_root=lake.root_dir,
-                bypass_cache=True,
-                read_only=lake.read_only,
-            )
-        except OSError as error:
-            errors.append(f"{spec.layer_name}: file cannot be read ({type(error).__name__}); run {spec.build_command}")
-        else:
-            for rel_path, target, expected_sha256 in deep_targets:
-                if digests[target] != expected_sha256:
-                    errors.append(
-                        f"{rel_path}: file no longer matches its recorded checksum; run {spec.build_command} to rebuild it"
-                    )
-    if output_dir.exists():
-        for pq in sorted(output_dir.rglob("*.parquet")):
-            if (rel_path := lake.relative_posix_path(pq)) not in recorded_files:
-                errors.append(f"{rel_path}: untracked file on disk; run {spec.build_command} to clean up")
-    if errors:
-        return checked_files, errors
-
-    con = open_utc_duckdb()
-    try:
-        for name in spec.table_names:
-            recorded_rows = state.tables[name].rows
-            pq_source = resolve_table_parquet_source(output_dir, name)
-            if pq_source is None:
-                errors.append(f"{spec.layer_name}/{name}: no parquet files found; run {spec.build_command}")
                 continue
+            recorded_files.update(record.files)
+            for rel_path, expected_sha256 in sorted(record.files.items()):
+                checked_files += 1
+                target = lake.root_dir / rel_path
+                if not target.is_file():
+                    errors.append(f"{rel_path}: file is missing; run {spec.build_command} to rebuild it")
+                elif deep:
+                    deep_targets.append((rel_path, target, expected_sha256))
+        if deep_targets:
             try:
-                actual_rows = int(
-                    con.execute(
-                        f"SELECT count(*) FROM read_parquet('{sql_path(pq_source)}', union_by_name=true)"
-                    ).fetchall()[0][0]
+                digests = hash_files_sha256(
+                    [target for _, target, _ in deep_targets],
+                    lake_root=lake.root_dir,
+                    bypass_cache=True,
+                    read_only=lake.read_only,
                 )
-            except duckdb.Error as error:
-                errors.append(f"{spec.layer_name}/{name}: cannot be read ({error}); run {spec.build_command}")
-                continue
-            if actual_rows != recorded_rows:
+            except OSError as error:
                 errors.append(
-                    f"{spec.layer_name}/{name}: has {actual_rows} rows, recorded {recorded_rows}; run {spec.build_command}"
+                    f"{spec.layer_name}: file cannot be read ({type(error).__name__}); run {spec.build_command}"
                 )
-        if errors:
-            return checked_files, errors
-
-        if not snapshot:
-            if not layer_was_built_by_this_code(spec, state):
-                errors.append(
-                    f"{spec.layer_name} was built at {state.built_at} by other {spec.code_mismatch_subject} "
-                    f"than this checkout's; run {spec.build_command}"
-                )
-            if not errors and spec.forbid_legacy_single_file:
-                for name in spec.partitioned_tables:
-                    if (output_dir / f"{name}.parquet").is_file():
+            else:
+                for rel_path, target, expected_sha256 in deep_targets:
+                    if digests[target] != expected_sha256:
                         errors.append(
-                            f"{spec.layer_name}/{name} uses legacy single-file layout; run {spec.build_command}"
+                            f"{rel_path}: file no longer matches its recorded checksum; run {spec.build_command} to rebuild it"
                         )
-        if not errors and not skip_input_checks:
-            for inp in spec.input_specs:
-                if snapshot and inp.snapshot_optional_dir is not None and not inp.snapshot_optional_dir(lake).exists():
-                    continue
-                if changed := inp.list_changed(lake, state):
-                    err_name = inp.error_name or inp.name
-                    errors.append(
-                        f"{spec.layer_name} was built at {state.built_at} from earlier {err_name} inputs "
-                        f"({len(changed)} file(s) changed, such as {changed[0]}); run {spec.build_command}"
-                    )
-                    break
+        if output_dir.exists():
+            for pq in sorted(output_dir.rglob("*.parquet")):
+                if (rel_path := lake.relative_posix_path(pq)) not in recorded_files:
+                    errors.append(f"{rel_path}: untracked file on disk; run {spec.build_command} to clean up")
         if errors:
             return checked_files, errors
 
-        if spec.register_views_in_verify:
-            register_layer_views(con, spec, output_dir, ValueError)
-        outcomes: list[CheckOutcome] = []
-        if run_extra_checks is not None:
-            outcomes.extend(run_extra_checks(con, state))
-        elif build_checks is not None:
-            outcomes.extend(run_checks(con, build_checks(con, state)).outcomes)
-        report = CheckReport(outcomes=outcomes)
-        if format_check_errors:
-            errors.extend(format_check_outcome(outcome) for outcome in report.errors)
-        else:
-            errors.extend(f"{spec.layer_name} check {e.name} failed ({e.failure_count} rows)" for e in report.errors)
-    finally:
-        con.close()
-    return checked_files, errors
+        con = open_utc_duckdb()
+        try:
+            for name in spec.table_names:
+                recorded_rows = state.tables[name].rows
+                pq_source = resolve_table_parquet_source(output_dir, name)
+                if pq_source is None:
+                    errors.append(f"{spec.layer_name}/{name}: no parquet files found; run {spec.build_command}")
+                    continue
+                try:
+                    actual_rows = int(
+                        con.execute(
+                            f"SELECT count(*) FROM read_parquet('{sql_path(pq_source)}', union_by_name=true)"
+                        ).fetchall()[0][0]
+                    )
+                except duckdb.Error as error:
+                    errors.append(f"{spec.layer_name}/{name}: cannot be read ({error}); run {spec.build_command}")
+                    continue
+                if actual_rows != recorded_rows:
+                    errors.append(
+                        f"{spec.layer_name}/{name}: has {actual_rows} rows, recorded {recorded_rows}; run {spec.build_command}"
+                    )
+            if errors:
+                return checked_files, errors
+
+            if not snapshot:
+                if not layer_was_built_by_this_code(spec, state):
+                    errors.append(
+                        f"{spec.layer_name} was built at {state.built_at} by other {spec.code_mismatch_subject} "
+                        f"than this checkout's; run {spec.build_command}"
+                    )
+                if not errors and spec.forbid_legacy_single_file:
+                    for name in spec.partitioned_tables:
+                        if (output_dir / f"{name}.parquet").is_file():
+                            errors.append(
+                                f"{spec.layer_name}/{name} uses legacy single-file layout; run {spec.build_command}"
+                            )
+            if not errors and not skip_input_checks:
+                for inp in spec.input_specs:
+                    if (
+                        snapshot
+                        and inp.snapshot_optional_dir is not None
+                        and not inp.snapshot_optional_dir(lake).exists()
+                    ):
+                        continue
+                    if changed := inp.list_changed(lake, state):
+                        err_name = inp.error_name or inp.name
+                        errors.append(
+                            f"{spec.layer_name} was built at {state.built_at} from earlier {err_name} inputs "
+                            f"({len(changed)} file(s) changed, such as {changed[0]}); run {spec.build_command}"
+                        )
+                        break
+            if errors:
+                return checked_files, errors
+
+            if spec.register_views_in_verify:
+                register_layer_views(con, spec, output_dir, ValueError)
+            outcomes: list[CheckOutcome] = []
+            if run_extra_checks is not None:
+                outcomes.extend(run_extra_checks(con, state))
+            elif build_checks is not None:
+                outcomes.extend(run_checks(con, build_checks(con, state)).outcomes)
+            report = CheckReport(outcomes=outcomes)
+            if format_check_errors:
+                errors.extend(format_check_outcome(outcome) for outcome in report.errors)
+            else:
+                errors.extend(
+                    f"{spec.layer_name} check {e.name} failed ({e.failure_count} rows)" for e in report.errors
+                )
+        finally:
+            con.close()
+        return checked_files, errors
 
 
 def assemble_quality_report(
@@ -605,7 +625,10 @@ def publish_frame_layer[SummaryT: LayerBuildSummary](
     run_id = f"{run_id_prefix}_{utc_now():%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
     staged_dir, output_dir = lake.staging_dir / run_id, spec.output_dir(lake)
 
-    with lake.acquire_lock(spec.lock_resource):
+    with (
+        lake.acquire_lock(spec.lock_resource),
+        use_sha256_cache(lake.root_dir, read_only=dry_run or lake.read_only),
+    ):
         recovery_note = None if dry_run else recover_interrupted_layer_publish(lake, spec.layer_key)
         try:
             prior_state = spec.load_state_fn(lake)
@@ -643,7 +666,7 @@ def publish_frame_layer[SummaryT: LayerBuildSummary](
 
             con = open_utc_duckdb()
             try:
-                register_layer_views(con, spec, staged_dir, error_type)
+                register_layer_views(con, spec, staged_dir, error_type, dirty_view_paths=staged.dirty_view_paths)
                 if run_checks_fn is not None:
                     check_report = run_checks_fn(con)
                 else:

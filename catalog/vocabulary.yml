@@ -141,7 +141,13 @@ canonical_keys:
     description: Draw index within a simulation_run_id.
   captured_at_utc:
     data_type: TIMESTAMP WITH TIME ZONE
-    description: UTC timestamp when a market stream observation, DLQ record, or backfill payload was captured.
+    description: UTC timestamp when a market stream observation, DLQ record, backfill payload, or SCD-2 quote interval started.
+  last_seen_at_utc:
+    data_type: TIMESTAMP WITH TIME ZONE
+    description: UTC timestamp when an unchanged SCD-2 market quote interval was last observed.
+  observation_count:
+    data_type: INTEGER
+    description: Number of captured observations collapsed into one SCD-2 market quote interval or signal aggregate.
   source_name:
     data_type: VARCHAR
     description: Canonical market stream source identifier (`bovada`, `kalshi`, `polymarket`).
