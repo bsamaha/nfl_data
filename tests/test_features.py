@@ -2686,3 +2686,503 @@ def test_features_known_before_kickoff_single_pass_matches_naive_two_pass_diff(
                 assert single_pass_rows == []
             else:
                 assert len(single_pass_rows) > 0
+
+
+def test_available_ranking_newly_promoted_starter_returning_crowding_and_vacated_carry_gain(multiweek_lake: LakeStore):
+    stats_path = multiweek_lake.clean_file_path("stats_player_week", "stats_player_week_2025.parquet")
+    snaps_path = multiweek_lake.clean_file_path("snap_counts", "snap_counts_2025.parquet")
+    team_path = multiweek_lake.clean_file_path("stats_team_week", "stats_team_week_2025.parquet")
+    injuries_path = multiweek_lake.clean_file_path("injuries", "injuries_2025.parquet")
+
+    stats = pl.read_parquet(stats_path)
+    kc_rb1_w1 = (pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("player_id") == "00-KCRB1")
+    kc_rb2_w1 = stats.filter(kc_rb1_w1).with_columns(
+        pl.lit("00-KCRB2").alias("player_id"),
+        pl.lit("KC RB2").alias("player_display_name"),
+        pl.lit(4, dtype=stats.schema["carries"]).alias("carries"),
+        pl.lit(15, dtype=stats.schema["rushing_yards"]).alias("rushing_yards"),
+        pl.lit(0, dtype=stats.schema["rushing_tds"]).alias("rushing_tds"),
+        pl.lit(0, dtype=stats.schema["receptions"]).alias("receptions"),
+        pl.lit(0, dtype=stats.schema["targets"]).alias("targets"),
+        pl.lit(0, dtype=stats.schema["receiving_yards"]).alias("receiving_yards"),
+        pl.lit(0.0).alias("target_share"),
+        pl.lit(0.0).alias("air_yards_share"),
+        pl.lit(0.0).alias("wopr"),
+        pl.lit(1.5).alias("fantasy_points_ppr"),
+    )
+    kc_rb1_w3 = (pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("player_id") == "00-KCRB1")
+    stats_updated = pl.concat(
+        [
+            stats.with_columns(
+                pl.when(kc_rb1_w1)
+                .then(pl.lit(18, dtype=stats.schema["carries"]))
+                .otherwise(pl.col("carries"))
+                .alias("carries"),
+                pl.when(kc_rb1_w1)
+                .then(pl.lit(90, dtype=stats.schema["rushing_yards"]))
+                .otherwise(pl.col("rushing_yards"))
+                .alias("rushing_yards"),
+                pl.when(kc_rb1_w1)
+                .then(pl.col("fantasy_points_ppr") - 1.5)
+                .otherwise(pl.col("fantasy_points_ppr"))
+                .alias("fantasy_points_ppr"),
+                pl.when(kc_rb1_w3).then(pl.lit("00-KCRB2")).otherwise(pl.col("player_id")).alias("player_id"),
+                pl.when(kc_rb1_w3)
+                .then(pl.lit("KC RB2"))
+                .otherwise(pl.col("player_display_name"))
+                .alias("player_display_name"),
+            ),
+            kc_rb2_w1,
+        ]
+    )
+    stats_updated.write_parquet(stats_path)
+
+    snaps = pl.read_parquet(snaps_path)
+    kc_rb1_w1_snap = (pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("pfr_player_id") == "KCRB1P")
+    kc_rb1_w3_snap = (pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("pfr_player_id") == "KCRB1P")
+    kc_rb2_w1_snap = snaps.filter(kc_rb1_w1_snap).with_columns(
+        pl.lit("KCRB2P").alias("pfr_player_id"),
+        pl.lit("KCRB2P").alias("player"),
+        pl.lit(15, dtype=snaps.schema["offense_snaps"]).alias("offense_snaps"),
+        pl.lit(0.25, dtype=snaps.schema["offense_pct"]).alias("offense_pct"),
+    )
+    pl.concat(
+        [
+            snaps.with_columns(
+                pl.when(kc_rb1_w1_snap)
+                .then(pl.lit(45, dtype=snaps.schema["offense_snaps"]))
+                .otherwise(pl.col("offense_snaps"))
+                .alias("offense_snaps"),
+                pl.when(kc_rb1_w1_snap)
+                .then(pl.lit(0.75, dtype=snaps.schema["offense_pct"]))
+                .otherwise(pl.col("offense_pct"))
+                .alias("offense_pct"),
+                pl.when(kc_rb1_w3_snap)
+                .then(pl.lit("KCRB2P"))
+                .otherwise(pl.col("pfr_player_id"))
+                .alias("pfr_player_id"),
+                pl.when(kc_rb1_w3_snap).then(pl.lit("KCRB2P")).otherwise(pl.col("player")).alias("player"),
+            ),
+            kc_rb2_w1_snap,
+        ]
+    ).write_parquet(snaps_path)
+
+    injuries = pl.read_parquet(injuries_path)
+    kc_rb1_w3_out = injuries.filter((pl.col("week") == 2) & (pl.col("gsis_id") == "00-KCRB1")).with_columns(
+        pl.lit(3, dtype=injuries.schema["week"]).alias("week"),
+        pl.lit(datetime(2025, 9, 19, 19, 30, tzinfo=UTC)).alias("date_modified"),
+    )
+    pl.concat([injuries, kc_rb1_w3_out]).write_parquet(injuries_path)
+
+    pbp_path = multiweek_lake.clean_file_path("pbp", "play_by_play_2025.parquet")
+    pl.read_parquet(pbp_path).with_columns(
+        pl.when((pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("rusher_player_id") == "00-KCRB1"))
+        .then(pl.lit("00-KCRB2"))
+        .otherwise(pl.col("rusher_player_id"))
+        .alias("rusher_player_id")
+    ).write_parquet(pbp_path)
+    pl.read_parquet(team_path).write_parquet(team_path)
+
+    _, player_features = _rebuild_multiweek(multiweek_lake)
+    by_key = {
+        (row["game_id"], row["gsis_id"]): row
+        for row in player_features.filter(pl.col("team") == "KC").iter_rows(named=True)
+    }
+
+    rb1_w2 = by_key[("2025_02_BUF_KC", "00-KCRB1")]
+    rb2_w2 = by_key[("2025_02_BUF_KC", "00-KCRB2")]
+    wr1_w2 = by_key[("2025_02_BUF_KC", "00-KCWR1")]
+    assert (rb1_w2["position_order_rank"], rb1_w2["is_listed_starter"]) == (1, True)
+    assert (
+        rb1_w2["available_position_order_rank"],
+        rb1_w2["is_available_listed_starter"],
+        rb1_w2["is_newly_promoted_starter"],
+    ) == (2, False, False)
+    assert (rb2_w2["position_order_rank"], rb2_w2["is_listed_starter"]) == (2, False)
+    assert (
+        rb2_w2["available_position_order_rank"],
+        rb2_w2["is_available_listed_starter"],
+        rb2_w2["is_newly_promoted_starter"],
+    ) == (1, True, True)
+    assert rb1_w2["renormalized_vacated_carry_share_gain"] == 0.0
+    assert rb2_w2["renormalized_vacated_carry_share_gain"] == pytest.approx(18.0 / 24.0)
+    assert wr1_w2["renormalized_vacated_carry_share_gain"] == 0.0
+
+    rb2_w3 = by_key[("2025_03_KC_BUF", "00-KCRB2")]
+    assert (rb2_w3["is_available_listed_starter"], rb2_w3["is_newly_promoted_starter"]) == (True, False)
+
+    rb1_w4 = by_key[("2025_04_KC_MIA", "00-KCRB1")]
+    rb2_w4 = by_key[("2025_04_KC_MIA", "00-KCRB2")]
+    wr1_w4 = by_key[("2025_04_KC_MIA", "00-KCWR1")]
+    assert rb1_w4["consecutive_team_games_missed"] == 2
+    assert (
+        rb1_w4["available_position_order_rank"],
+        rb1_w4["is_available_listed_starter"],
+        rb1_w4["is_newly_promoted_starter"],
+    ) == (1, True, False)
+    assert rb1_w4["same_position_returning_carry_share"] == 0.0
+    assert rb2_w4["same_position_returning_carry_share"] == pytest.approx(18.0 / 24.0)
+    assert rb2_w4["same_position_returning_snap_share"] == pytest.approx(0.75)
+    assert rb2_w4["same_position_returning_target_share"] == pytest.approx(5.0 / 30.0)
+    assert (
+        wr1_w4["same_position_returning_carry_share"],
+        wr1_w4["same_position_returning_snap_share"],
+        wr1_w4["same_position_returning_target_share"],
+    ) == (0.0, 0.0, 0.0)
+
+
+def test_neutral_tempo_ftn_pfr_endzone_adot_weight_and_outlier_bounds(multiweek_lake: LakeStore):
+    players_path = multiweek_lake.clean_file_path("players", "players.parquet")
+    players_df = pl.read_parquet(players_path)
+    players_df = pl.concat(
+        [
+            players_df.with_columns(
+                pl.when(pl.col("gsis_id") == "00-KCTE1")
+                .then(pl.lit(255, dtype=pl.Int32))
+                .when(pl.col("gsis_id") == "00-KCWR2")
+                .then(pl.lit(0, dtype=pl.Int32))
+                .otherwise(pl.lit(205, dtype=pl.Int32))
+                .alias("weight")
+            ),
+            pl.DataFrame(
+                [
+                    (
+                        "00-BUFLB1",
+                        "BUF LB1",
+                        "LB",
+                        "BUF",
+                        "BUF",
+                        "BUFLB1P",
+                        "8991",
+                        2021,
+                        2025,
+                        "1999-04-15",
+                        2,
+                        45,
+                        240,
+                    ),
+                    ("00-BUFS1", "BUF S1", "DB", "BUF", "BUF", "BUFS1P", "8992", 2021, 2025, "1999-04-15", 2, 45, 208),
+                    (
+                        "00-BUFCB1",
+                        "BUF CB1",
+                        "DB",
+                        "BUF",
+                        "BUF",
+                        "BUFCB1P",
+                        "8993",
+                        2021,
+                        2025,
+                        "1999-04-15",
+                        2,
+                        45,
+                        192,
+                    ),
+                ],
+                schema=players_df.schema | {"weight": pl.Int32},
+                orient="row",
+            ),
+        ]
+    )
+    players_df.write_parquet(players_path)
+
+    rosters_path = multiweek_lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    rosters_df = pl.read_parquet(rosters_path)
+    def_roster_rows = pl.DataFrame(
+        [
+            (
+                2025,
+                1,
+                "REG",
+                "BUF",
+                "00-BUFLB1",
+                "8991",
+                "BUF LB1",
+                "BUFLB1P",
+                "LB",
+                "ILB",
+                "ACT",
+                "A01",
+                50,
+                "SB1",
+                "YB1",
+            ),
+            (2025, 1, "REG", "BUF", "00-BUFS1", "8992", "BUF S1", "BUFS1P", "DB", "FS", "ACT", "A01", 21, "SB2", "YB2"),
+            (
+                2025,
+                1,
+                "REG",
+                "BUF",
+                "00-BUFCB1",
+                "8993",
+                "BUF CB1",
+                "BUFCB1P",
+                "DB",
+                "CB",
+                "ACT",
+                "A01",
+                27,
+                "SB3",
+                "YB3",
+            ),
+        ],
+        schema=rosters_df.schema,
+        orient="row",
+    )
+    pl.concat([rosters_df, def_roster_rows]).write_parquet(rosters_path)
+
+    snaps_path = multiweek_lake.clean_file_path("snap_counts", "snap_counts_2025.parquet")
+    snaps_df = pl.read_parquet(snaps_path)
+    def_snap_rows = pl.DataFrame(
+        [
+            ("2025_01_KC_BUF", 2025, "BUF", "KC", "BUFLB1P", "LB", 0, 0.0, "BUFLB1P", 60, 1.0, 0, 0.0),
+            ("2025_01_KC_BUF", 2025, "BUF", "KC", "BUFS1P", "FS", 0, 0.0, "BUFS1P", 60, 1.0, 0, 0.0),
+            ("2025_01_KC_BUF", 2025, "BUF", "KC", "BUFCB1P", "CB", 0, 0.0, "BUFCB1P", 60, 1.0, 0, 0.0),
+        ],
+        schema=snaps_df.schema,
+        orient="row",
+    )
+    pl.concat([snaps_df, def_snap_rows]).write_parquet(snaps_path)
+
+    pfr_def_path = multiweek_lake.clean_file_path("pfr_week_def", "advstats_week_def_2025.parquet")
+    pfr_def_df = pl.read_parquet(pfr_def_path)
+    buf_def_rows = pl.DataFrame(
+        {
+            "game_id": ["2025_01_KC_BUF"] * 3,
+            "pfr_player_id": ["BUFLB1P", "BUFS1P", "BUFCB1P"],
+            "season": [2025] * 3,
+            "week": [1] * 3,
+            "team": ["BUF"] * 3,
+            "opponent": ["KC"] * 3,
+            **{
+                col: [0.0, 0.0, 0.0]
+                for col in pfr_def_df.columns
+                if col not in ("game_id", "pfr_player_id", "season", "week", "team", "opponent")
+            },
+        }
+    ).with_columns(
+        pl.Series("def_yards_allowed", [40.0, 35.0, 90.0]),
+        pl.Series("def_pressures", [2.0, 1.0, 0.0]),
+    )
+    pl.concat([pfr_def_df, buf_def_rows], how="diagonal_relaxed").write_parquet(pfr_def_path)
+
+    pfr_pass_path = multiweek_lake.clean_file_path("pfr_week_pass", "advstats_week_pass_2025.parquet")
+    pl.read_parquet(pfr_pass_path).with_columns(pl.lit(1.0).alias("times_pressured")).write_parquet(pfr_pass_path)
+
+    pbp_path = multiweek_lake.clean_file_path("pbp", "play_by_play_2025.parquet")
+    pbp_df = pl.read_parquet(pbp_path)
+    extra_w1_plays = (
+        pbp_df.filter(pl.col("game_id") == "2025_01_KC_BUF")
+        .head(4)
+        .with_columns(
+            pl.Series("play_id", [10.0, 11.0, 12.0, 13.0]),
+            pl.Series("order_sequence", [10.0, 11.0, 12.0, 13.0]),
+            pl.Series("posteam", ["KC", "KC", "KC", "KC"]),
+            pl.Series("defteam", ["BUF", "BUF", "BUF", "BUF"]),
+            pl.Series("play_type", ["pass", "pass", "pass", "run"]),
+            pl.Series("pass_attempt", [1, 1, 1, 0], dtype=pbp_df.schema["pass_attempt"]),
+            pl.Series("rush_attempt", [0, 0, 0, 1], dtype=pbp_df.schema["rush_attempt"]),
+            pl.Series("qb_dropback", [1.0, 1.0, 1.0, 0.0]),
+            pl.Series("pass", [1.0, 1.0, 1.0, 0.0]),
+            pl.Series("sack", [0.0, 0.0, 0.0, 0.0]),
+            pl.Series("interception", [0, 0, 0, 0], dtype=pbp_df.schema["interception"]),
+            pl.Series("pass_touchdown", [0, 0, 0, 0], dtype=pbp_df.schema["pass_touchdown"]),
+            pl.Series("rush_touchdown", [0, 0, 0, 0], dtype=pbp_df.schema["rush_touchdown"]),
+            pl.Series("touchdown", [0, 0, 0, 0], dtype=pbp_df.schema["touchdown"]),
+            pl.Series("passing_yards", [0.0, 0.0, 0.0, 0.0]),
+            pl.Series("rushing_yards", [0.0, 0.0, 0.0, 0.0]),
+            pl.Series("passer_player_id", ["00-KCQB1", "00-KCQB1", "00-KCQB1", None]),
+            pl.Series("passer_id", ["00-KCQB1", "00-KCQB1", "00-KCQB1", None]),
+            pl.Series("rusher_player_id", [None, None, None, "00-KCQB1"]),
+            pl.Series("receiver_player_id", ["00-KCWR1", "00-KCWR1", "00-KCTE1", None]),
+            pl.Series("yardline_100", [15.0, 30.0, 40.0, 1.0]),
+            pl.Series("qtr", [2, 2, 2, 2], dtype=pbp_df.schema["qtr"]),
+            pl.Series("wp", [0.5, 0.5, 0.5, 0.5]),
+        )
+    )
+    pbp_aug = pl.concat([pbp_df, extra_w1_plays]).with_columns(
+        pl.lit(1.0).alias("fixed_drive"),
+        pl.when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id") == 3.0))
+        .then(pl.lit(2400.0))
+        .when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id") == 10.0))
+        .then(pl.lit(2370.0))
+        .when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id") == 11.0))
+        .then(pl.lit(2346.0))
+        .when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id") == 12.0))
+        .then(pl.lit(2320.0))
+        .when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id") == 13.0))
+        .then(pl.lit(2290.0))
+        .when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id") == 1.0))
+        .then(pl.lit(3500.0))
+        .when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id") == 2.0))
+        .then(pl.lit(2600.0))
+        .otherwise(pl.lit(3000.0) - pl.col("play_id") * 25.0)
+        .alias("game_seconds_remaining"),
+        pl.when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id").is_in([10.0, 12.0])))
+        .then(pl.lit(1.0))
+        .otherwise(pl.lit(0.0))
+        .alias("qb_hit"),
+        pl.when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id") == 10.0))
+        .then(pl.lit(18.0))
+        .when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id") == 11.0))
+        .then(pl.lit(6.0))
+        .when((pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("play_id") == 12.0))
+        .then(pl.lit(-2.0))
+        .otherwise(pl.lit(None, dtype=pl.Float64))
+        .alias("air_yards"),
+    )
+    pbp_aug.write_parquet(pbp_path)
+
+    ftn_overrides = {
+        ("2025_01_KC_BUF", 10): ("1", 6, 1, 5, False, True, False),
+        ("2025_01_KC_BUF", 11): ("DES", 8, 0, 4, True, False, False),
+        ("2025_01_KC_BUF", 12): ("CHK", 15, 63, 14, False, False, False),
+        ("2025_01_KC_BUF", 13): (None, 0, 0, 4, False, False, True),
+    }
+    ftn_rows = []
+    for play in pbp_aug.iter_rows(named=True):
+        key = (play["game_id"], int(play["play_id"]))
+        is_pass = play["play_type"] == "pass"
+        read_thrown, box, blitz, rushers, is_screen, is_intw, is_sneak = ftn_overrides.get(
+            key, ("2" if is_pass else None, 7, 0, 4, False, False, False)
+        )
+        ftn_rows.append(
+            (
+                play["game_id"],
+                "M",
+                "S" if is_pass else "U",
+                read_thrown,
+                int(play["play_id"]),
+                int(play["season"]),
+                int(play["week"]),
+                1,
+                box,
+                blitz,
+                rushers,
+                False,
+                False,
+                False,
+                is_screen,
+                False,
+                False,
+                False,
+                is_intw,
+                False,
+                is_pass,
+                False,
+                False,
+                False,
+                is_sneak,
+                False,
+            )
+        )
+    write_clean(
+        multiweek_lake,
+        "ftn_charting",
+        "ftn_charting_2025.parquet",
+        pl.DataFrame(ftn_rows, schema=fake_league.FTN_SCHEMA, orient="row"),
+    )
+
+    team_features, player_features = _rebuild_multiweek(multiweek_lake)
+    t_by_key = {(r["game_id"], r["team"]): r for r in team_features.iter_rows(named=True)}
+    p_by_key = {(r["game_id"], r["gsis_id"]): r for r in player_features.iter_rows(named=True)}
+
+    kc_w1 = t_by_key[("2025_01_KC_BUF", "KC")]
+    assert kc_w1["off_neutral_seconds_per_play_l8"] is None
+    assert kc_w1["off_qb_hit_rate_l8"] is None
+    assert kc_w1["def_ftn_blitz_rate_l8"] is None
+    assert kc_w1["def_pfr_linebacker_safety_yards_allowed_l8"] is None
+
+    kc_w2 = t_by_key[("2025_02_BUF_KC", "KC")]
+    buf_w2 = t_by_key[("2025_02_BUF_KC", "BUF")]
+    assert kc_w2["off_neutral_seconds_per_play_l8"] == pytest.approx((30.0 + 24.0 + 26.0 + 30.0) / 4.0)
+    assert kc_w2["off_qb_hit_rate_l8"] == pytest.approx(2.0 / 4.0)
+    assert buf_w2["opponent_off_qb_hit_rate_l8"] == pytest.approx(2.0 / 4.0)
+    assert buf_w2["opponent_off_plays_per_game_l8"] == pytest.approx(kc_w2["off_plays_per_game_l8"])
+    assert buf_w2["def_ftn_blitz_rate_l8"] == pytest.approx(1.0 / 3.0)
+    assert buf_w2["def_ftn_box_defenders_l8"] == pytest.approx((7.0 + 7.0 + 6.0 + 8.0) / 4.0)
+    assert buf_w2["def_pfr_linebacker_safety_yards_allowed_l8"] == pytest.approx(75.0)
+    assert buf_w2["def_pfr_pressure_rate_l8"] == pytest.approx(1.0 / 4.0)
+    assert buf_w2["def_pass_rate_over_expected_faced_l8"] == pytest.approx(kc_w2["off_pass_rate_over_expected_l8"])
+
+    wr1_w2 = p_by_key[("2025_02_BUF_KC", "00-KCWR1")]
+    wr2_w2 = p_by_key[("2025_02_BUF_KC", "00-KCWR2")]
+    te1_w2 = p_by_key[("2025_02_BUF_KC", "00-KCTE1")]
+    qb1_w2 = p_by_key[("2025_02_BUF_KC", "00-KCQB1")]
+    assert (te1_w2["player_weight_pounds"], wr2_w2["player_weight_pounds"]) == (255, None)
+    assert wr1_w2["endzone_target_share_l8"] == pytest.approx(1.0)
+    assert wr1_w2["average_depth_of_target_l8"] == pytest.approx((18.0 + 6.0) / 2.0)
+    assert te1_w2["average_depth_of_target_l8"] == pytest.approx(-2.0)
+    assert wr1_w2["ftn_first_read_target_share_l8"] == pytest.approx(1.0)
+    assert wr1_w2["ftn_screen_target_rate_l8"] == pytest.approx(0.5)
+    assert te1_w2["ftn_checkdown_target_rate_l8"] == pytest.approx(1.0)
+    assert qb1_w2["ftn_qb_interception_worthy_rate_l8"] == pytest.approx(1.0 / 3.0)
+    assert qb1_w2["ftn_qb_sneaks_per_game_l8"] == pytest.approx(1.0)
+    assert wr1_w2["team_off_pass_rate_over_expected_l8"] == pytest.approx(kc_w2["off_pass_rate_over_expected_l8"])
+    assert wr1_w2["team_off_goalline_plays_per_game_l8"] == pytest.approx(kc_w2["off_goalline_plays_per_game_l8"])
+    assert wr1_w2["team_off_neutral_seconds_per_play_l8"] == pytest.approx(kc_w2["off_neutral_seconds_per_play_l8"])
+    assert wr1_w2["opponent_def_pass_rate_over_expected_faced_l8"] == pytest.approx(
+        buf_w2["def_pass_rate_over_expected_faced_l8"]
+    )
+    assert wr1_w2["opponent_def_pfr_linebacker_safety_yards_allowed_l8"] == pytest.approx(75.0)
+    assert wr1_w2["opponent_def_ftn_blitz_rate_l8"] == pytest.approx(1.0 / 3.0)
+    assert wr1_w2["opponent_def_ftn_box_defenders_l8"] == pytest.approx(7.0)
+    assert wr1_w2["opponent_def_pfr_pressure_rate_l8"] == pytest.approx(0.25)
+
+    w2_snap_before = player_features.filter(pl.col("game_id") == "2025_02_BUF_KC").drop(
+        [c for c in player_features.columns if c.startswith("realized_") or c in ("is_played", "in_player_game")]
+    )
+    pl.read_parquet(pbp_path).with_columns(
+        pl.when(pl.col("game_id") == "2025_02_BUF_KC").then(pl.lit(1.0)).otherwise(pl.col("qb_hit")).alias("qb_hit")
+    ).write_parquet(pbp_path)
+    _, player_features_after = _rebuild_multiweek(multiweek_lake)
+    w2_snap_after = player_features_after.filter(pl.col("game_id") == "2025_02_BUF_KC").drop(
+        [c for c in player_features_after.columns if c.startswith("realized_") or c in ("is_played", "in_player_game")]
+    )
+    assert w2_snap_after.equals(w2_snap_before)
+
+
+def test_ftn_and_pfr_features_are_null_before_onset_and_never_read_pbp_participation(league_build: LeagueBuild):
+    team_features = read_features(league_build.lake, "team_game_features")
+    player_features = read_features(league_build.lake, "player_game_features")
+
+    team_2016 = team_features.filter(pl.col("season") == 2016)
+    player_2016 = player_features.filter(pl.col("season") == 2016)
+    for col in (
+        "def_ftn_blitz_rate_l8",
+        "def_ftn_box_defenders_l8",
+        "def_pfr_linebacker_safety_yards_allowed_l8",
+        "def_pfr_pressure_rate_l8",
+    ):
+        assert team_2016[col].null_count() == team_2016.height
+    for col in (
+        "ftn_first_read_target_share_l8",
+        "ftn_checkdown_target_rate_l8",
+        "ftn_screen_target_rate_l8",
+        "ftn_qb_interception_worthy_rate_l8",
+        "ftn_qb_sneaks_per_game_l8",
+        "opponent_def_ftn_blitz_rate_l8",
+        "opponent_def_ftn_box_defenders_l8",
+        "opponent_def_pfr_linebacker_safety_yards_allowed_l8",
+        "opponent_def_pfr_pressure_rate_l8",
+    ):
+        assert player_2016[col].null_count() == player_2016.height
+
+    team_2025_w2 = team_features.filter((pl.col("season") == 2025) & (pl.col("week") >= 2))
+    player_2025_w2 = player_features.filter((pl.col("season") == 2025) & (pl.col("week") >= 2))
+    assert team_2025_w2["def_ftn_blitz_rate_l8"].is_not_null().all()
+    assert team_2025_w2["def_ftn_box_defenders_l8"].is_not_null().all()
+    assert player_2025_w2["ftn_first_read_target_share_l8"].is_not_null().any()
+    assert player_2025_w2["ftn_qb_sneaks_per_game_l8"].is_not_null().any()
+
+    builder_source = (Path(__file__).parents[1] / "nfl_lake" / "gold" / "features" / "builder.py").read_text(
+        encoding="utf-8"
+    )
+    builder_tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", builder_source))
+    forbidden_2026_cols = set(
+        words(
+            "pbp_participation offense_personnel defense_personnel offense_formation defenders_in_box "
+            "offense_players defense_players number_of_pass_rushers time_to_throw ngs_air_yards "
+            "was_pressure defense_man_zone_type defense_coverage_type play_clock injury_report_modified_utc"
+        )
+    )
+    assert builder_tokens.isdisjoint(forbidden_2026_cols)

@@ -1641,3 +1641,397 @@ def test_expanding_ridge_incremental_cholesky_matches_dense_naive_ridge():
         te_inc = w_inc[0] + ((np.where(np.isnan(x_test), cm_inc, x_test) - m_inc) / s_inc) @ w_inc[1:]
         te_ref = w_ref[0] + ((np.where(np.isnan(x_test), cm_ref, x_test) - m_ref) / s_ref) @ w_ref[1:]
         np.testing.assert_allclose(te_inc, te_ref, atol=1e-10, rtol=0.0)
+
+
+def test_comparison_deduplicates_multi_slate_entities_and_computes_week_clustered_se(
+    baseline_projections_lake: LakeStore, tmp_path: Path
+):
+    lake = _copy_lake(baseline_projections_lake, tmp_path)
+    pp = pl.read_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
+    tp = pl.read_parquet(lake.gold_projections_dir / "team_game_projections.parquet")
+    pf = pl.read_parquet(lake.gold_features_dir / "player_game_features.parquet")
+    tf = pl.read_parquet(lake.gold_features_dir / "team_game_features.parquet")
+
+    played_p = pp.join(
+        pf.filter(pl.col("is_played")).select(["game_id", "gsis_id", "realized_draftkings_offense_points"]),
+        on=["game_id", "gsis_id"],
+    )
+    played_t = tp.join(
+        tf.filter(pl.col("is_played")).select(["game_id", "team", "realized_draftkings_dst_points"]),
+        on=["game_id", "team"],
+    )
+    weeks = played_t.select(["season", "week"]).unique().sort(["season", "week"])
+    assert weeks.height >= 2
+
+    slates = pl.concat(
+        [
+            weeks.with_columns(
+                (
+                    pl.lit(f"{prefix}_")
+                    + pl.col("season").cast(pl.String)
+                    + pl.lit("_w")
+                    + pl.col("week").cast(pl.String)
+                ).alias("slate_id"),
+                pl.lit("classic").alias("format"),
+                pl.lit(is_main).alias("is_main"),
+            )
+            for prefix, is_main in (("main", True), ("early", False), ("afternoon", False))
+        ]
+    )
+
+    vendor_frames: list[pl.DataFrame] = []
+    for prefix, shift in (("main", 0.5), ("early", 5.0), ("afternoon", 9.0)):
+        sub_slates = slates.filter(pl.col("slate_id").str.starts_with(f"{prefix}_")).select(
+            ["season", "week", "slate_id"]
+        )
+        vendor_frames.append(
+            played_p.join(sub_slates, on=["season", "week"]).select(
+                pl.col("slate_id"),
+                pl.col("game_id"),
+                pl.col("gsis_id"),
+                pl.col("team"),
+                pl.col("classic_position").alias("position"),
+                (pl.col("realized_draftkings_offense_points") + pl.col("week").cast(pl.Float64) * 0.1 + shift).alias(
+                    "at_slate_lock_projection"
+                ),
+            )
+        )
+        vendor_frames.append(
+            played_t.join(sub_slates, on=["season", "week"]).select(
+                pl.col("slate_id"),
+                pl.col("game_id"),
+                pl.lit(None, dtype=pl.String).alias("gsis_id"),
+                pl.col("team"),
+                pl.lit("DST").alias("position"),
+                (pl.col("realized_draftkings_dst_points") + pl.col("week").cast(pl.Float64) * 0.1 + shift).alias(
+                    "at_slate_lock_projection"
+                ),
+            )
+        )
+
+    dfs_dir = lake.silver_dfs_dir
+    dfs_dir.mkdir(parents=True, exist_ok=True)
+    slates.write_parquet(dfs_dir / "dfs_slate.parquet")
+    pl.concat(vendor_frames).write_parquet(dfs_dir / "dfs_vendor_projection.parquet")
+
+    main_report = compare_lake_vs_vendor_projections(lake, main_slate_only=True)
+    all_report = compare_lake_vs_vendor_projections(lake, main_slate_only=False)
+    expected_rows = played_p.height + played_t.height
+    assert main_report.overall.matched_rows == expected_rows
+    assert all_report.overall.matched_rows == expected_rows
+    assert all_report.overall.vendor_mean_absolute_error == pytest.approx(
+        main_report.overall.vendor_mean_absolute_error, abs=1e-12
+    )
+
+    skill_deltas = played_p.select(
+        pl.col("season"),
+        pl.col("week"),
+        (
+            (pl.col("projected_draftkings_offense_points") - pl.col("realized_draftkings_offense_points")).abs()
+            - (pl.col("week").cast(pl.Float64) * 0.1 + 0.5).abs()
+        ).alias("delta"),
+    )
+    dst_deltas = played_t.select(
+        pl.col("season"),
+        pl.col("week"),
+        (
+            (pl.col("projected_draftkings_dst_points") - pl.col("realized_draftkings_dst_points")).abs()
+            - (pl.col("week").cast(pl.Float64) * 0.1 + 0.5).abs()
+        ).alias("delta"),
+    )
+    all_deltas = pl.concat([skill_deltas, dst_deltas])
+    mean_d = float(all_deltas["delta"].mean())
+    n_total = float(all_deltas.height)
+    clusters = all_deltas.group_by(["season", "week"]).agg(
+        pl.len().alias("ng"),
+        pl.col("delta").sum().alias("sg"),
+    )
+    g_count = float(clusters.height)
+    centered_sq = float(clusters.select(((pl.col("sg") - pl.col("ng").cast(pl.Float64) * mean_d) ** 2).sum()).item())
+    expected_se = float(np.sqrt((g_count / (g_count - 1.0)) * centered_sq / (n_total * n_total)))
+    assert all_report.overall.mean_absolute_error_delta_standard_error == pytest.approx(expected_se, abs=1e-10)
+    assert all(row.mean_absolute_error_delta_standard_error > 0.0 for row in all_report.by_week)
+
+
+def test_prekickoff_weather_blocks_post_kickoff_readings_and_tracks_extra_inputs(
+    baseline_projections_lake: LakeStore, tmp_path: Path
+):
+    lake = _copy_lake(baseline_projections_lake, tmp_path)
+    features_dir = lake.features_dir
+    tf = pl.read_parquet(features_dir / "team_game_features.parquet")
+    games = tf.select(["game_id", "season", "kickoff_utc", "is_played"]).unique().sort(["kickoff_utc", "game_id"])
+
+    baseline_out = _run_model(features_dir, tmp_path / "no_weather")
+
+    post_only_path = tmp_path / "post_weather.parquet"
+    games.with_row_index("weather_id").select(
+        pl.col("weather_id").cast(pl.Int64),
+        pl.col("season").cast(pl.Int32),
+        pl.col("game_id"),
+        pl.lit(60, dtype=pl.Int32).alias("minutes_from_start"),
+        pl.lit("post_kickoff").alias("reading_kind"),
+        pl.lit(25.0).alias("wind_speed"),
+        pl.lit(40.0).alias("wind_gust"),
+        pl.lit(0.95).alias("precipitation_probability"),
+        pl.lit(False).alias("is_dome"),
+    ).write_parquet(post_only_path)
+
+    run_walk_forward_projection_model(
+        features_dir,
+        tmp_path / "post_weather_out",
+        "run_fixed",
+        live_as_of_utc=_FIXED_AS_OF,
+        weather_path=post_only_path,
+    )
+    for name in PROJECTION_TABLE_NAMES:
+        pl_testing.assert_frame_equal(
+            baseline_out[name], pl.read_parquet(tmp_path / "post_weather_out" / f"{name}.parquet")
+        )
+
+    mid_game = _a_game_in_the_middle_of_the_projected_seasons(features_dir)
+    lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
+    weather_path = lake.silver_dfs_dir / "dfs_weather.parquet"
+    weather_df = games.with_row_index("weather_id").select(
+        pl.col("weather_id").cast(pl.Int64),
+        pl.col("season").cast(pl.Int32),
+        pl.col("game_id"),
+        pl.lit(0, dtype=pl.Int32).alias("minutes_from_start"),
+        pl.lit("at_kickoff").alias("reading_kind"),
+        pl.lit(0.0).alias("wind_speed"),
+        pl.lit(0.0).alias("wind_gust"),
+        pl.lit(0.0).alias("precipitation_probability"),
+        pl.lit(False).alias("is_dome"),
+    )
+    weather_df.write_parquet(weather_path)
+
+    assert projections_needs_rebuild(lake) is not None
+    summary = build_projection_tables(lake)
+    assert summary.published and summary.report.passed
+    state = lake.load_projections_state()
+    assert state is not None
+    assert state.extra_inputs == {"silver/dfs/dfs_weather.parquet": compute_file_sha256(weather_path)}
+    assert projections_needs_rebuild(lake) is None
+
+    varied_weather_path = tmp_path / "varied_weather.parquet"
+    varied_weather_df = games.with_row_index("weather_id").select(
+        pl.col("weather_id").cast(pl.Int64),
+        pl.col("season").cast(pl.Int32),
+        pl.col("game_id"),
+        pl.lit(0, dtype=pl.Int32).alias("minutes_from_start"),
+        pl.lit("at_kickoff").alias("reading_kind"),
+        pl.when((pl.col("weather_id") % 3) == 0).then(pl.lit(22.0)).otherwise(pl.lit(6.0)).alias("wind_speed"),
+        pl.when((pl.col("weather_id") % 3) == 0).then(pl.lit(34.0)).otherwise(pl.lit(10.0)).alias("wind_gust"),
+        pl.when((pl.col("weather_id") % 4) == 0)
+        .then(pl.lit(0.80))
+        .otherwise(pl.lit(0.05))
+        .alias("precipitation_probability"),
+        pl.lit(False).alias("is_dome"),
+    )
+    varied_weather_df.write_parquet(varied_weather_path)
+
+    pre_out_1 = tmp_path / "pre_weather_1"
+    pre_out_2 = tmp_path / "pre_weather_2"
+    run_walk_forward_projection_model(
+        features_dir, pre_out_1, "run_fixed", live_as_of_utc=_FIXED_AS_OF, weather_path=varied_weather_path
+    )
+    changed_weather_path = tmp_path / "changed_weather.parquet"
+    varied_weather_df.with_columns(
+        pl.when(pl.col("game_id") == mid_game["game_id"])
+        .then(pl.lit(30.0))
+        .otherwise(pl.col("wind_speed"))
+        .alias("wind_speed"),
+        pl.when(pl.col("game_id") == mid_game["game_id"])
+        .then(pl.lit(48.0))
+        .otherwise(pl.col("wind_gust"))
+        .alias("wind_gust"),
+    ).write_parquet(changed_weather_path)
+    run_walk_forward_projection_model(
+        features_dir, pre_out_2, "run_fixed", live_as_of_utc=_FIXED_AS_OF, weather_path=changed_weather_path
+    )
+    frames_1 = {name: pl.read_parquet(pre_out_1 / f"{name}.parquet") for name in PROJECTION_TABLE_NAMES}
+    frames_2 = {name: pl.read_parquet(pre_out_2 / f"{name}.parquet") for name in PROJECTION_TABLE_NAMES}
+    earlier_games = (pl.col("kickoff_utc") <= mid_game["kickoff_utc"]) & (pl.col("game_id") != mid_game["game_id"])
+    assert _rows_that_differ(frames_1, frames_2, earlier_games) == 0
+    assert _rows_that_differ(frames_1, frames_2, pl.col("game_id") == mid_game["game_id"]) > 0
+
+
+def test_roster_anomalous_count_guard_and_qb_only_starter_lock_override(league_build: LeagueBuild, tmp_path: Path):
+    lake = league_build.copy_to(tmp_path).lake
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    last_week = _eligible_rows_of_last_played_week(pf)
+    wrs = last_week.filter((pl.col("classic_position") == "WR") & pl.col("is_listed_starter")).unique(
+        subset=["game_id"], keep="first", maintain_order=True
+    )
+    assert wrs.height >= 2
+    anomalous_wr, normal_wr = wrs.row(0, named=True), wrs.row(1, named=True)
+
+    _edit_features(
+        lake,
+        edit_player=lambda df: df.with_columns(
+            pl.when(
+                ((pl.col("game_id") == anomalous_wr["game_id"]) & (pl.col("gsis_id") == anomalous_wr["gsis_id"]))
+                | ((pl.col("game_id") == normal_wr["game_id"]) & (pl.col("gsis_id") == normal_wr["gsis_id"]))
+            )
+            .then(pl.lit("Questionable"))
+            .otherwise(pl.col("report_status"))
+            .alias("report_status"),
+            pl.when((pl.col("game_id") == normal_wr["game_id"]) & (pl.col("gsis_id") == normal_wr["gsis_id"]))
+            .then(pl.lit(0.0))
+            .otherwise(pl.col("realized_draftkings_offense_points"))
+            .alias("realized_draftkings_offense_points"),
+            pl.when((pl.col("game_id") == normal_wr["game_id"]) & (pl.col("gsis_id") == normal_wr["gsis_id"]))
+            .then(pl.lit(False))
+            .otherwise(pl.col("realized_played_offense_snap"))
+            .alias("realized_played_offense_snap"),
+        ),
+    )
+
+    pf_updated = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    last_week_updated = _eligible_rows_of_last_played_week(pf_updated)
+    qb_game_rows = last_week_updated.filter(
+        (pl.col("classic_position") == "QB")
+        & (~pl.col("game_id").is_in([anomalous_wr["game_id"], normal_wr["game_id"]]))
+    ).sort(["game_id", "team", "position_order_rank", "gsis_id"])
+    qb_team = (
+        qb_game_rows.group_by(["game_id", "team"])
+        .agg(pl.len().alias("n"), pl.col("is_projected_starting_qb").any().alias("has_starter"))
+        .filter((pl.col("n") >= 2) & pl.col("has_starter"))
+        .sort(["game_id", "team"])
+        .row(0, named=True)
+    )
+    team_qbs = qb_game_rows.filter((pl.col("game_id") == qb_team["game_id"]) & (pl.col("team") == qb_team["team"]))
+    qb_starter = team_qbs.filter(pl.col("is_projected_starting_qb")).row(0, named=True)
+    qb_backup = team_qbs.filter(~pl.col("is_projected_starting_qb")).row(0, named=True)
+
+    rb_game_rows = last_week_updated.filter(
+        (pl.col("classic_position") == "RB")
+        & (pl.col("report_status").is_null())
+        & (pl.col("prior_offense_games_l8") > 0)
+        & (~pl.col("game_id").is_in([anomalous_wr["game_id"], normal_wr["game_id"], qb_team["game_id"]]))
+    ).sort(["game_id", "team", "position_order_rank", "gsis_id"])
+    rb_team = (
+        rb_game_rows.group_by(["game_id", "team"])
+        .agg(pl.len().alias("n"), pl.col("is_listed_starter").any().alias("has_starter"))
+        .filter((pl.col("n") >= 2) & pl.col("has_starter"))
+        .sort(["game_id", "team"])
+        .row(0, named=True)
+    )
+    team_rbs = rb_game_rows.filter((pl.col("game_id") == rb_team["game_id"]) & (pl.col("team") == rb_team["team"]))
+    rb_starter = team_rbs.filter(pl.col("is_listed_starter")).row(0, named=True)
+    rb_backup = team_rbs.filter(~pl.col("is_listed_starter")).row(0, named=True)
+
+    earlier_qbs = pf_updated.filter(
+        pl.col("is_played")
+        & (pl.col("season") >= PROJECTION_MIN_SEASON)
+        & (pl.col("kickoff_utc") < last_week_updated["kickoff_utc"].min())
+        & (pl.col("classic_position") == "QB")
+    ).select(
+        pl.col("game_id"),
+        pl.col("gsis_id"),
+        pl.when(pl.col("realized_played_offense_snap").fill_null(False))
+        .then(pl.lit("Active"))
+        .otherwise(pl.lit("Inactive"))
+        .alias("active_status"),
+        pl.col("is_projected_starting_qb").fill_null(False).alias("is_starter"),
+        pl.col("kickoff_utc"),
+        pl.col("kickoff_utc").alias("slate_start_time_utc"),
+        pl.lit(True).alias("known_at_main_lock"),
+    )
+
+    anomalous_filler = [
+        {
+            "game_id": anomalous_wr["game_id"],
+            "gsis_id": f"SYN-ACT-{i:03d}",
+            "active_status": "Active",
+            "is_starter": False,
+            "kickoff_utc": anomalous_wr["kickoff_utc"],
+            "slate_start_time_utc": anomalous_wr["kickoff_utc"],
+            "known_at_main_lock": True,
+        }
+        for i in range(100)
+    ]
+
+    _write_roster(
+        lake,
+        [
+            *earlier_qbs.to_dicts(),
+            *anomalous_filler,
+            _roster_row(anomalous_wr),
+            _roster_row(normal_wr),
+            {**_roster_row(qb_starter), "active_status": "Active", "is_starter": False},
+            {**_roster_row(qb_backup), "active_status": "Active", "is_starter": True},
+            {**_roster_row(rb_starter), "active_status": "Active", "is_starter": False},
+            {**_roster_row(rb_backup), "active_status": "Active", "is_starter": True},
+        ],
+    )
+
+    summary = build_projection_tables(lake)
+    assert summary.published and summary.report.passed
+    pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
+
+    def row_of(target: dict) -> dict:
+        return pp.filter((pl.col("game_id") == target["game_id"]) & (pl.col("gsis_id") == target["gsis_id"])).row(
+            0, named=True
+        )
+
+    anomalous_proj = row_of(anomalous_wr)
+    normal_proj = row_of(normal_wr)
+    assert anomalous_proj["projected_draftkings_offense_points"] > 0.0
+    assert normal_proj["projected_draftkings_offense_points"] == 0.0
+    assert normal_proj["projected_before_inactives_draftkings_offense_points"] > 0.0
+
+    qb_starter_proj = row_of(qb_starter)
+    qb_backup_proj = row_of(qb_backup)
+    assert (
+        qb_backup_proj["projected_draftkings_offense_points"]
+        > (qb_backup_proj["projected_before_inactives_draftkings_offense_points"])
+    )
+    assert (
+        qb_starter_proj["projected_draftkings_offense_points"]
+        < (qb_starter_proj["projected_before_inactives_draftkings_offense_points"])
+    )
+
+    rb_starter_proj = row_of(rb_starter)
+    rb_backup_proj = row_of(rb_backup)
+    assert rb_starter_proj["projected_draftkings_offense_points"] == pytest.approx(
+        rb_starter_proj["projected_before_inactives_draftkings_offense_points"], abs=1e-12
+    )
+    assert rb_backup_proj["projected_draftkings_offense_points"] == pytest.approx(
+        rb_backup_proj["projected_before_inactives_draftkings_offense_points"], abs=1e-12
+    )
+
+
+def test_available_effective_ranking_promotes_backup_when_starter_inactive(league_build: LeagueBuild, tmp_path: Path):
+    lake = league_build.copy_to(tmp_path).lake
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    last_week = _eligible_rows_of_last_played_week(pf)
+    rbs = last_week.filter(pl.col("classic_position") == "RB").sort(
+        ["game_id", "team", "position_order_rank", "gsis_id"]
+    )
+    rb_team = (
+        rbs.group_by(["game_id", "team"])
+        .agg(pl.len().alias("n"), pl.col("is_listed_starter").any().alias("has_starter"))
+        .filter((pl.col("n") >= 2) & pl.col("has_starter"))
+        .sort(["game_id", "team"])
+        .row(0, named=True)
+    )
+    team_rbs = rbs.filter((pl.col("game_id") == rb_team["game_id"]) & (pl.col("team") == rb_team["team"]))
+    rb1 = team_rbs.filter(pl.col("is_listed_starter")).row(0, named=True)
+    rb2 = team_rbs.filter(~pl.col("is_listed_starter")).row(0, named=True)
+
+    _write_roster(lake, [_roster_row(rb1)])
+    summary = build_projection_tables(lake)
+    assert summary.published and summary.report.passed
+    pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
+
+    rb1_proj = pp.filter((pl.col("game_id") == rb1["game_id"]) & (pl.col("gsis_id") == rb1["gsis_id"])).row(
+        0, named=True
+    )
+    rb2_proj = pp.filter((pl.col("game_id") == rb2["game_id"]) & (pl.col("gsis_id") == rb2["gsis_id"])).row(
+        0, named=True
+    )
+    assert rb1_proj["projected_draftkings_offense_points"] == 0.0
+    assert (
+        rb2_proj["projected_draftkings_offense_points"]
+        > (rb2_proj["projected_before_inactives_draftkings_offense_points"])
+    )

@@ -112,9 +112,11 @@ def compare_lake_vs_vendor_projections(
             slate_join = f"JOIN read_parquet('{sql_path(resolved_slates)}') s USING (slate_id)"
             slate_where = "s.format = 'classic'" + (" AND coalesce(s.is_main, false)" if main_slate_only else "")
             slate_scope = "classic_main" if main_slate_only else "classic_all"
+            dedup_order = f"coalesce(s.is_main, false) DESC, {slate_expr} ASC, v.{vendor_col} DESC"
         else:
             slate_expr = "CAST(v.slate_id AS VARCHAR)" if "slate_id" in vendor_cols else "'default'"
             slate_join, slate_where, slate_scope = "", "TRUE", "custom_vendor"
+            dedup_order = f"{slate_expr} ASC, v.{vendor_col} DESC"
 
         scored_cols = (
             "season, week, entity_position, "
@@ -122,21 +124,16 @@ def compare_lake_vs_vendor_projections(
             "abs(lake_points - realized_points) AS lake_abs_err, abs(vendor_points - realized_points) AS vendor_abs_err, "
             "abs(lake_points - realized_points) - abs(vendor_points - realized_points) AS abs_err_delta"
         )
-        agg_cols = (
-            "count(*), avg(lake_abs_err), avg(vendor_abs_err), avg(abs_err_delta), "
-            "coalesce(stddev_samp(abs_err_delta) / sqrt(count(*)), 0.0), "
-            "sqrt(avg(lake_err * lake_err)), sqrt(avg(vendor_err * vendor_err)), avg(lake_err), avg(vendor_err)"
-        )
         rows = connection.execute(
             f"""
             WITH vendor_rows AS (
-                SELECT {slate_expr} AS slate_id, v.game_id, v.gsis_id, v.team, v.position,
+                SELECT v.game_id, v.gsis_id, v.team, v.position,
                        CAST(v.{vendor_col} AS DOUBLE) AS vendor_points
                 FROM {vendor_reader} v {slate_join}
                 WHERE {slate_where} AND v.{vendor_col} IS NOT NULL
                 QUALIFY row_number() OVER (
-                    PARTITION BY {slate_expr}, v.game_id, coalesce(v.gsis_id, v.team), v.position
-                    ORDER BY v.{vendor_col} DESC
+                    PARTITION BY v.game_id, coalesce(v.gsis_id, v.team), v.position
+                    ORDER BY {dedup_order}
                 ) = 1
             ),
             scored_skill AS MATERIALIZED (
@@ -163,16 +160,59 @@ def compare_lake_vs_vendor_projections(
             ),
             scored AS NOT MATERIALIZED (
                 SELECT * FROM scored_skill UNION ALL SELECT * FROM scored_dst
+            ),
+            segment_rows AS NOT MATERIALIZED (
+                SELECT 0 AS grp, 0 AS ord1, 0 AS ord2, 'ALL' AS segment, * FROM scored
+                UNION ALL
+                SELECT 1, CASE entity_position WHEN 'QB' THEN 1 WHEN 'RB' THEN 2 WHEN 'WR' THEN 3 WHEN 'TE' THEN 4 ELSE 5 END,
+                       0, entity_position, * FROM scored
+                UNION ALL
+                SELECT 2, season, week, CAST(season AS VARCHAR) || '_W' || lpad(CAST(week AS VARCHAR), 2, '0'), *
+                FROM scored
+            ),
+            segment_summary AS MATERIALIZED (
+                SELECT grp, ord1, ord2, segment,
+                       count(*) AS n_rows,
+                       avg(lake_abs_err) AS lake_mae,
+                       avg(vendor_abs_err) AS vendor_mae,
+                       avg(abs_err_delta) AS mean_delta,
+                       coalesce(stddev_samp(abs_err_delta) / sqrt(count(*)), 0.0) AS iid_se,
+                       sqrt(avg(lake_err * lake_err)) AS lake_rmse,
+                       sqrt(avg(vendor_err * vendor_err)) AS vendor_rmse,
+                       avg(lake_err) AS lake_bias,
+                       avg(vendor_err) AS vendor_bias
+                FROM segment_rows
+                GROUP BY grp, ord1, ord2, segment
+            ),
+            week_clusters AS (
+                SELECT grp, ord1, ord2, segment, season, week,
+                       count(*) AS cluster_n,
+                       sum(abs_err_delta) AS cluster_sum
+                FROM segment_rows
+                GROUP BY grp, ord1, ord2, segment, season, week
+            ),
+            clustered_se AS (
+                SELECT c.grp, c.ord1, c.ord2, c.segment,
+                       CASE
+                           WHEN count(*) > 1 THEN sqrt(
+                               greatest(
+                                   0.0,
+                                   (CAST(count(*) AS DOUBLE) / (count(*) - 1.0))
+                                   * sum(pow(c.cluster_sum - c.cluster_n * s.mean_delta, 2))
+                                   / (CAST(s.n_rows AS DOUBLE) * CAST(s.n_rows AS DOUBLE))
+                               )
+                           )
+                           ELSE s.iid_se
+                       END AS delta_se
+                FROM week_clusters c
+                JOIN segment_summary s USING (grp, ord1, ord2, segment)
+                GROUP BY c.grp, c.ord1, c.ord2, c.segment, s.n_rows, s.iid_se
             )
-            SELECT 0 AS grp, 0 AS ord1, 0 AS ord2, 'ALL' AS segment, {agg_cols} FROM scored HAVING count(*) > 0
-            UNION ALL
-            SELECT 1, CASE entity_position WHEN 'QB' THEN 1 WHEN 'RB' THEN 2 WHEN 'WR' THEN 3 WHEN 'TE' THEN 4 ELSE 5 END,
-                   0, entity_position, {agg_cols}
-            FROM scored GROUP BY entity_position
-            UNION ALL
-            SELECT 2, season, week, CAST(season AS VARCHAR) || '_W' || lpad(CAST(week AS VARCHAR), 2, '0'), {agg_cols}
-            FROM scored GROUP BY season, week
-            ORDER BY grp, ord1, ord2
+            SELECT s.grp, s.ord1, s.ord2, s.segment, s.n_rows, s.lake_mae, s.vendor_mae, s.mean_delta,
+                   coalesce(se.delta_se, s.iid_se, 0.0), s.lake_rmse, s.vendor_rmse, s.lake_bias, s.vendor_bias
+            FROM segment_summary s
+            JOIN clustered_se se USING (grp, ord1, ord2, segment)
+            ORDER BY s.grp, s.ord1, s.ord2
             """
         ).fetchall()
     finally:
