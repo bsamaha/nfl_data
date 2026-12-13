@@ -6,10 +6,12 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import polars as pl
 
+from nfl_lake.bronze.streams.config import load_streams_catalog
 from nfl_lake.platform import layer, store
 from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
 from nfl_lake.platform.sql import split_names
@@ -37,6 +39,7 @@ _SIGNALS_SCHEMA = checks.parse_polars_schema(
     "first_captured_at_utc:t latest_captured_at_utc:t observation_count:i "
     "bovada_opening_line_value:f bovada_latest_line_value:f bovada_line_steam_delta:f "
     "bovada_opening_vig_free_probability:f bovada_latest_vig_free_probability:f bovada_probability_steam_delta:f "
+    "bovada_opening_raw_implied_probability:f bovada_latest_raw_implied_probability:f "
     "bovada_latest_over_american_odds:i bovada_latest_under_american_odds:i "
     "bovada_alternate_line_count:i bovada_max_alternate_line_value:f bovada_max_alternate_implied_probability:f "
     "kalshi_latest_probability:f kalshi_latest_bid_ask_spread:f kalshi_latest_volume_usd:f "
@@ -54,23 +57,29 @@ class MarketSignalsBuildSummary(layer.LayerBuildSummary):
     """Result summary for `build_market_signals_tables`."""
 
 
+def _finite_float(val: Any) -> float | None:
+    if val is not None and math.isfinite(fval := float(val)):
+        return fval
+    return None
+
+
 def _effective_prob(row: Mapping[str, Any]) -> float | None:
     for col in ("vig_free_probability", "implied_probability"):
-        if (val := row.get(col)) is not None and math.isfinite(fval := float(val)):
+        if (fval := _finite_float(row.get(col))) is not None:
             return fval
     return None
 
 
 def _pick_bovada_snapshot(
     rows: list[dict[str, Any]], primary: str, opposite: str | None
-) -> tuple[float | None, float | None, int | None, int | None]:
+) -> tuple[float | None, float | None, float | None, int | None, int | None]:
     by_line: dict[float | None, dict[str, dict[str, Any]]] = defaultdict(dict)
     for row in rows:
         if (side := row.get("selection_side")) in {primary, opposite}:
             by_line[row.get("line_value")][str(side)] = row
     valid = [(line, sides) for line, sides in by_line.items() if primary in sides]
     if not valid:
-        return None, None, None, None
+        return None, None, None, None, None
     line, sides = min(
         valid,
         key=lambda item: (
@@ -83,7 +92,8 @@ def _pick_bovada_snapshot(
     pri_am, opp_am = pri.get("american_odds"), opp.get("american_odds") if opp else None
     return (
         float(line) if line is not None else None,
-        _effective_prob(pri),
+        _finite_float(pri.get("vig_free_probability")),
+        _finite_float(pri.get("implied_probability")),
         int(pri_am) if pri_am is not None else None,
         int(opp_am) if opp_am is not None else None,
     )
@@ -123,9 +133,15 @@ def _when_chain(pairs: Sequence[tuple[pl.Expr, pl.Expr]], default: pl.Expr, alia
     return expr.otherwise(default).alias(alias)
 
 
-def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
+def _enabled_consensus_sources(streams_catalog_path: Path | None = None) -> frozenset[str]:
+    catalog = load_streams_catalog(streams_catalog_path)
+    return frozenset(src for src, cfg in catalog.sources.items() if cfg.enabled)
+
+
+def _build_signals_frame(lake: store.LakeStore, *, streams_catalog_path: Path | None = None) -> pl.DataFrame:
     if not (quote_files := checks.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote")):
         return pl.DataFrame(schema=_SIGNALS_SCHEMA)
+    enabled_sources = _enabled_consensus_sources(streams_catalog_path)
 
     lf = pl.scan_parquet(quote_files)
     schema_names = set(lf.collect_schema().names())
@@ -239,14 +255,14 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
         if bov_target := (bov_main or (bov_alt if prop in _BINARY_PROP_STATS else [])):
             t0 = min(r["captured_at_utc"] for r in bov_target)
             t1 = max(r["last_seen_at_utc"] for r in bov_target)
-            open_line, open_prob, _, _ = _pick_bovada_snapshot(
+            open_line, open_prob, open_raw_prob, _, _ = _pick_bovada_snapshot(
                 [r for r in bov_target if r["captured_at_utc"] == t0], pri, opp
             )
-            lat_line, lat_prob, over_odds, under_odds = _pick_bovada_snapshot(
+            lat_line, lat_prob, lat_raw_prob, over_odds, under_odds = _pick_bovada_snapshot(
                 [r for r in bov_target if r["last_seen_at_utc"] == t1], pri, opp
             )
         else:
-            open_line = lat_line = open_prob = lat_prob = over_odds = under_odds = None
+            open_line = lat_line = open_prob = lat_prob = open_raw_prob = lat_raw_prob = over_odds = under_odds = None
 
         alt_ts = max((r["last_seen_at_utc"] for r in bov_alt), default=None)
         alts = [
@@ -268,17 +284,17 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
                 if opp_p is not None:
                     kal_p, kal_sp, kal_v = 1.0 - opp_p, opp_sp, opp_v
         poly_p, poly_sp, poly_v = _pick_exchange_quote(rows, "polymarket", lat_line, match_line)
-        if all(v is None for v in (lat_prob, lat_line, kal_p, poly_p)):
+        if all(v is None for v in (lat_prob, lat_raw_prob, lat_line, kal_p, poly_p)):
             continue
 
         contrib = [
             p
-            for p in (
-                lat_prob,
-                kal_p if kal_sp is not None and kal_sp <= _MAX_LIQUID_EXCHANGE_SPREAD else None,
-                poly_p if poly_sp is not None and poly_sp <= _MAX_LIQUID_EXCHANGE_SPREAD else None,
+            for src, p in (
+                ("bovada", lat_prob),
+                ("kalshi", kal_p if kal_sp is not None and kal_sp <= _MAX_LIQUID_EXCHANGE_SPREAD else None),
+                ("polymarket", poly_p if poly_sp is not None and poly_sp <= _MAX_LIQUID_EXCHANGE_SPREAD else None),
             )
-            if p is not None
+            if p is not None and src in enabled_sources
         ]
         top_imp = top_alt.get("implied_probability") if top_alt else None
         line_steam = (lat_line - open_line) if (lat_line is not None and open_line is not None) else None
@@ -304,6 +320,8 @@ def _build_signals_frame(lake: store.LakeStore) -> pl.DataFrame:
                 "bovada_opening_vig_free_probability": open_prob,
                 "bovada_latest_vig_free_probability": lat_prob,
                 "bovada_probability_steam_delta": prob_steam,
+                "bovada_opening_raw_implied_probability": open_raw_prob,
+                "bovada_latest_raw_implied_probability": lat_raw_prob,
                 "bovada_latest_over_american_odds": over_odds,
                 "bovada_latest_under_american_odds": under_odds,
                 "bovada_alternate_line_count": len({float(r["line_value"]) for r in alts}),
@@ -329,6 +347,7 @@ def build_market_signals_checks() -> tuple[checks.DataCheck, ...]:
     """Return publish-time DuckDB data quality checks for `gold/market_signals/`."""
     prob_cols = split_names(
         "bovada_opening_vig_free_probability bovada_latest_vig_free_probability "
+        "bovada_opening_raw_implied_probability bovada_latest_raw_implied_probability "
         "bovada_max_alternate_implied_probability kalshi_latest_probability "
         "polymarket_latest_probability consensus_vig_free_probability"
     )
@@ -387,7 +406,9 @@ MARKET_SIGNALS_LAYER_SPEC = layer.LayerSpec(
 )
 
 
-def build_market_signals_tables(lake: store.LakeStore, *, dry_run: bool = False) -> MarketSignalsBuildSummary:
+def build_market_signals_tables(
+    lake: store.LakeStore, *, dry_run: bool = False, streams_catalog_path: Path | None = None
+) -> MarketSignalsBuildSummary:
     """Build, validate, diff, and atomically publish `data/gold/market_signals/`."""
 
     def _build() -> tuple[dict[str, pl.DataFrame], Callable[..., Any], None]:
@@ -395,7 +416,7 @@ def build_market_signals_tables(lake: store.LakeStore, *, dry_run: bool = False)
             raise MarketSignalsBuildFailed(
                 "silver/markets/ has no published market tables; run `silver build markets` first"
             )
-        frames = {"market_slate_signals": _build_signals_frame(lake)}
+        frames = {"market_slate_signals": _build_signals_frame(lake, streams_catalog_path=streams_catalog_path)}
 
         def _make_state(run_id: str, built_at: str, tables: dict[str, Any]) -> store.MarketSignalsState:
             return store.MarketSignalsState(

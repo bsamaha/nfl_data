@@ -236,13 +236,28 @@ def test_tick_coalescer_immediate_flush_triggers_and_timer_due() -> None:
     deltas: list[tuple[str, float]] = []
     coalescer = TickCoalescer(
         flush_interval_seconds=5.0,
-        immediate_flush_probability_delta=0.01,
+        immediate_flush_probability_delta=0.05,
+        immediate_flush_max_spread=0.10,
+        immediate_flush_cooldown_seconds=1.0,
         max_events=3,
+        allowed_asset_ids={"tok1", "a1", "a2", "a3"},
         clock=clock.monotonic,
         utc_clock=clock.utc_now,
         on_probability_delta=lambda asset_id, delta: deltas.append((asset_id, delta)),
     )
 
+    assert coalescer.ingest({"event_type": "new_market", "market": "cond2", "asset_id": "tok1"}) is None
+    assert (
+        coalescer.ingest(
+            {"event_type": "best_bid_ask", "asset_id": "not_subscribed", "best_bid": "0.10", "best_ask": "0.12"}
+        )
+        is None
+    )
+
+    assert (
+        coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok1", "best_bid": "0.49", "best_ask": "0.51"})
+        is None
+    )
     assert (
         coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok1", "best_bid": "0.49", "best_ask": "0.51"})
         is None
@@ -256,26 +271,32 @@ def test_tick_coalescer_immediate_flush_triggers_and_timer_due() -> None:
     assert timed_batch.item_count == 1
     assert coalescer.last_emitted_probability("tok1") == 0.50
 
+    clock.advance(0.5)
     assert (
-        coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok1", "best_bid": "0.495", "best_ask": "0.515"})
+        coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok1", "best_bid": "0.55", "best_ask": "0.57"})
+        is None
+    )
+    clock.advance(0.5)
+    assert (
+        coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok1", "best_bid": "0.45", "best_ask": "0.57"})
+        is None
+    )
+    assert (
+        coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok1", "best_bid": "0.52", "best_ask": "0.54"})
         is None
     )
     jump_batch = coalescer.ingest(
-        {"event_type": "best_bid_ask", "asset_id": "tok1", "best_bid": "0.51", "best_ask": "0.53"}
+        {"event_type": "best_bid_ask", "asset_id": "tok1", "best_bid": "0.56", "best_ask": "0.58"}
     )
     assert jump_batch is not None
-    assert round(jump_batch.max_probability_delta, 6) == 0.02
-    assert coalescer.last_emitted_probability("tok1") == 0.52
-    assert len(deltas) == 2
-    assert round(deltas[-1][1], 6) == 0.02
+    assert round(jump_batch.max_probability_delta, 6) == 0.07
+    assert round(coalescer.last_emitted_probability("tok1") or 0.0, 6) == 0.57
+    assert len(deltas) == 4
+    assert round(deltas[-1][1], 6) == 0.07
 
     resolved_batch = coalescer.ingest({"event_type": "market_resolved", "asset_id": "tok1", "winning_outcome": "Yes"})
     assert resolved_batch is not None
     assert resolved_batch.events[0]["event_type"] == "market_resolved"
-
-    new_market_batch = coalescer.ingest({"event_type": "new_market", "market": "cond2"})
-    assert new_market_batch is not None
-    assert new_market_batch.events[0]["event_type"] == "new_market"
 
     assert coalescer.ingest({"event_type": "last_trade_price", "asset_id": "a1", "price": "0.20"}) is None
     assert coalescer.ingest({"event_type": "last_trade_price", "asset_id": "a2", "price": "0.30"}) is None
@@ -301,7 +322,7 @@ def test_ws_feed_500_token_chunking_and_spool_zstd_persistence(tmp_path: Path) -
             [
                 json.dumps(
                     {
-                        "event_type": "market_resolved" if idx == 0 else "new_market",
+                        "event_type": "market_resolved",
                         "asset_id": f"tok_{idx:04d}",
                     }
                 )
@@ -454,7 +475,9 @@ def test_ws_feed_ping_pong_json_list_and_dlq_on_malformed_frames(tmp_path: Path)
             "123",
             "[1, 2]",
             b"\xff\xfe",
-            json.dumps([{"event_type": "new_market", "asset_id": "t_list"}]),
+            json.dumps({"event_type": "new_market", "asset_id": "t_list"}),
+            json.dumps({"event_type": "best_bid_ask", "asset_id": "other_tok", "best_bid": "0.40", "best_ask": "0.42"}),
+            json.dumps([{"event_type": "market_resolved", "asset_id": "t_list"}]),
         ]
     )
 
@@ -631,23 +654,41 @@ def test_tick_coalescer_ieee754_exact_one_cent_pairs_trigger_immediate_flush() -
     for cents in range(100):
         coalescer = TickCoalescer(
             immediate_flush_probability_delta=0.01,
+            immediate_flush_max_spread=0.10,
+            immediate_flush_cooldown_seconds=1.0,
             clock=clock.monotonic,
             utc_clock=clock.utc_now,
         )
         start_price = cents / 100.0
         next_price = (cents + 1) / 100.0
-        assert coalescer.ingest({"event_type": "last_trade_price", "asset_id": "tok", "price": start_price}) is None
-        batch = coalescer.ingest({"event_type": "last_trade_price", "asset_id": "tok", "price": next_price})
+        assert (
+            coalescer.ingest(
+                {"event_type": "best_bid_ask", "asset_id": "tok", "best_bid": start_price, "best_ask": start_price}
+            )
+            is None
+        )
+        clock.advance(1.0)
+        batch = coalescer.ingest(
+            {"event_type": "best_bid_ask", "asset_id": "tok", "best_bid": next_price, "best_ask": next_price}
+        )
         assert batch is not None
-        assert batch.item_count == 2
+        assert batch.item_count == 1
 
     coalescer = TickCoalescer(
         immediate_flush_probability_delta=0.01,
+        immediate_flush_max_spread=0.10,
+        immediate_flush_cooldown_seconds=1.0,
         clock=clock.monotonic,
         utc_clock=clock.utc_now,
     )
-    assert coalescer.ingest({"event_type": "last_trade_price", "asset_id": "tok", "price": 0.50}) is None
-    assert coalescer.ingest({"event_type": "last_trade_price", "asset_id": "tok", "price": 0.509}) is None
+    assert (
+        coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok", "best_bid": 0.50, "best_ask": 0.50}) is None
+    )
+    clock.advance(1.0)
+    assert (
+        coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok", "best_bid": 0.509, "best_ask": 0.509})
+        is None
+    )
 
 
 @pytest.mark.parametrize("use_cancel", [False, True])

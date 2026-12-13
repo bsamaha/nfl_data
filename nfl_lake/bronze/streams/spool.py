@@ -393,7 +393,6 @@ class StreamSpool:
     def __init__(self, lake: LakeStore) -> None:
         self.lake = lake
         self.db_path: Path = lake.markets_spool_db_path
-        self.blobs_dir: Path = lake.markets_spool_blobs_dir
         self._schema_ready = False
         self._write_lock = threading.RLock()
         self._conn_lock = threading.Lock()
@@ -468,7 +467,6 @@ class StreamSpool:
                 return
             self._require_writable()
             _mkdir_concurrent_safe(self.db_path.parent)
-            _mkdir_concurrent_safe(self.blobs_dir)
             deadline = time.monotonic() + 15.0
             backoff = 0.01
             while True:
@@ -536,16 +534,12 @@ class StreamSpool:
             except sqlite3.OperationalError:
                 return None
 
-    def blob_file_path(self, payload_sha256: str) -> Path:
-        """Return the `_spool/blobs/<sha[:2]>/<sha>.zst` path for a SHA-256 hex digest."""
-        return self.blobs_dir / payload_sha256[:2] / f"{payload_sha256}.zst"
-
     def read_blob_bytes(self, payload_sha256: str) -> bytes:
-        """Read and decompress a spooled Zstd blob from `known_blobs.payload_zstd` or a legacy `.zst` file."""
+        """Read and decompress a spooled Zstd blob from `known_blobs.payload_zstd`."""
         row = self._fetch_one("SELECT payload_zstd FROM known_blobs WHERE payload_sha256 = ?", (payload_sha256,))
-        if row is not None and row[0] is not None:
-            return zstd.decompress(bytes(row[0]))
-        return zstd.decompress(self.blob_file_path(payload_sha256).read_bytes())
+        if row is None or row[0] is None:
+            raise FileNotFoundError(f"missing spooled blob for {payload_sha256}")
+        return zstd.decompress(bytes(row[0]))
 
     def _lookup_known_blob(self, payload_sha256: str) -> BlobWriteResult | None:
         with self._cache_lock:
@@ -1137,25 +1131,82 @@ class StreamSpool:
             )
 
     def mark_compacted(self, *, compacted_at_utc: datetime, ids_by_table: Mapping[str, Sequence[str]]) -> None:
-        """Atomically mark compacted blobs (retaining `known_blobs` rows) and delete compacted spool rows."""
+        """Delete compacted `ws_market` blobs, null non-WS blob payloads, and clear compacted spool rows."""
         compacted_iso = _format_sqlite_utc(compacted_at_utc)
-        with self._write_transaction() as connection:
-            for chunk in _chunked(ids_by_table.get("blobs", ())):
-                placeholders = ",".join("?" for _ in chunk)
-                connection.execute(
-                    f"UPDATE known_blobs SET compacted_at_utc = ?, payload_zstd = NULL "
-                    f"WHERE payload_sha256 IN ({placeholders})",
-                    (compacted_iso, *chunk),
-                )
-            for key, spec in MARKET_TABLE_SPECS.items():
-                if key == "blobs":
-                    continue
-                for chunk in _chunked(ids_by_table.get(key, ())):
+        deleted_ws_shas: list[str] = []
+        with self._write_lock:
+            with self._write_transaction() as connection:
+                for chunk in _chunked(ids_by_table.get("blobs", ())):
                     placeholders = ",".join("?" for _ in chunk)
-                    connection.execute(
-                        f"DELETE FROM {spec.sqlite_table} WHERE {spec.primary_key} IN ({placeholders})",
+                    ws_rows = connection.execute(
+                        f"SELECT payload_sha256 FROM known_blobs "
+                        f"WHERE endpoint_name = 'ws_market' AND payload_sha256 IN ({placeholders})",
                         tuple(chunk),
+                    ).fetchall()
+                    deleted_ws_shas.extend(str(r[0]) for r in ws_rows)
+                    if ws_rows:
+                        connection.execute(
+                            f"DELETE FROM known_blobs WHERE endpoint_name = 'ws_market' "
+                            f"AND payload_sha256 IN ({placeholders})",
+                            tuple(chunk),
+                        )
+                    connection.execute(
+                        f"UPDATE known_blobs SET compacted_at_utc = ?, payload_zstd = NULL "
+                        f"WHERE endpoint_name != 'ws_market' AND payload_sha256 IN ({placeholders})",
+                        (compacted_iso, *chunk),
                     )
+                for key, spec in MARKET_TABLE_SPECS.items():
+                    if key == "blobs":
+                        continue
+                    for chunk in _chunked(ids_by_table.get(key, ())):
+                        placeholders = ",".join("?" for _ in chunk)
+                        connection.execute(
+                            f"DELETE FROM {spec.sqlite_table} WHERE {spec.primary_key} IN ({placeholders})",
+                            tuple(chunk),
+                        )
+            if deleted_ws_shas:
+                with self._cache_lock:
+                    for sha in deleted_ws_shas:
+                        self._known_blobs.pop(sha, None)
+
+    def delete_compacted_ws_known_blobs(self) -> int:
+        """Delete already-compacted `ws_market` rows from `known_blobs` and return deleted count."""
+        self._require_writable()
+        if not self.db_path.is_file():
+            return 0
+        with self._write_lock:
+            with self._write_transaction() as connection:
+                ws_shas = [
+                    str(r[0])
+                    for r in connection.execute(
+                        "SELECT payload_sha256 FROM known_blobs "
+                        "WHERE endpoint_name = 'ws_market' AND compacted_at_utc IS NOT NULL"
+                    ).fetchall()
+                ]
+                cursor = connection.execute(
+                    "DELETE FROM known_blobs WHERE endpoint_name = 'ws_market' AND compacted_at_utc IS NOT NULL"
+                )
+                deleted = max(0, int(cursor.rowcount))
+            if ws_shas:
+                with self._cache_lock:
+                    for sha in ws_shas:
+                        self._known_blobs.pop(sha, None)
+        return deleted
+
+    def reclaim_space(self) -> None:
+        """Truncate the SQLite WAL and `VACUUM` the spool database to reclaim freed pages."""
+        self._require_writable()
+        if not self.db_path.is_file():
+            return
+        with self._write_lock:
+            self.close()
+            connection = self._connect()
+            try:
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                connection.execute("VACUUM")
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            finally:
+                connection.close()
 
     def get_status_summary(self) -> SpoolStatusSummary:
         """Return aggregate and per-source spool backlog, circuit breaker, cooldown, and watermark status."""

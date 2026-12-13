@@ -158,7 +158,7 @@ def test_gold_market_signals_strict_pre_kickoff_steam_and_consensus(tmp_path: Pa
     ).to_dicts()
     assert len(buf_ml) == 1
     ml = buf_ml[0]
-    assert ml["contributing_source_count"] == 3 and 0.75 < ml["consensus_vig_free_probability"] < 0.85
+    assert ml["contributing_source_count"] == 2 and 0.75 < ml["consensus_vig_free_probability"] < 0.85
     assert ml["kalshi_latest_probability"] == pytest.approx(0.80, abs=1e-6)
     assert ml["polymarket_latest_probability"] == pytest.approx(0.80, abs=1e-6)
 
@@ -281,7 +281,18 @@ def test_gold_spread_underdog_matches_kalshi_opponent_complement(tmp_path: Path)
     assert spreads["NE"]["bovada_latest_line_value"] == 8.5
     assert spreads["NE"]["kalshi_latest_probability"] == pytest.approx(0.48, abs=1e-6)
     assert spreads["NE"]["kalshi_latest_bid_ask_spread"] == pytest.approx(0.02, abs=1e-6)
-    assert spreads["NE"]["contributing_source_count"] == 2
+    assert spreads["NE"]["contributing_source_count"] == 1
+
+    enabled_data = load_streams_catalog().model_dump(mode="json")
+    enabled_data["sources"]["kalshi"]["enabled"] = True
+    enabled_catalog = tmp_path / "streams_kalshi_enabled.yml"
+    enabled_catalog.write_text(yaml.safe_dump(enabled_data), encoding="utf-8")
+    assert market_signals.build_market_signals_tables(lake, streams_catalog_path=enabled_catalog).published
+    enabled_signals = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    ne_enabled = enabled_signals.filter(
+        (pl.col("entity_scope") == "team") & (pl.col("entity_key") == "NE") & (pl.col("prop_stat") == "spread")
+    ).to_dicts()[0]
+    assert ne_enabled["contributing_source_count"] == 2
 
 
 def test_cli_markets_refresh_exits_nonzero_when_source_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -715,3 +726,99 @@ def test_gold_market_signals_partitioned_single_file_parity_and_refresh_dry_run(
     assert market_signals.build_market_signals_tables(single_lake, dry_run=False).published
     single_df = pl.read_parquet(single_lake.gold_market_signals_dir / "market_slate_signals.parquet")
     assert single_df.equals(part_df)
+
+
+def test_gold_yes_only_td_props_and_paused_kalshi_consensus(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path / "lake")
+    seed_silver_nfl(lake, include_kc_la=False)
+    spool = StreamSpool(lake)
+    t_open = datetime(2026, 12, 6, 15, 0, tzinfo=UTC)
+    t_latest = datetime(2026, 12, 6, 17, 0, tzinfo=UTC)
+
+    for cid, ts, td_odds in (("c_td_1", t_open, "-110"), ("c_td_2", t_latest, "-120")):
+        bov_td = [
+            {
+                "events": [
+                    bovada_event(
+                        "bov_buf_ne",
+                        "Buffalo Bills @ New England Patriots",
+                        BUF_NE_KICKOFF,
+                        "Buffalo Bills",
+                        "New England Patriots",
+                        [
+                            (
+                                "Game Lines",
+                                bovada_market(
+                                    "m_ml",
+                                    "Moneyline",
+                                    [
+                                        ("o_a", "Buffalo Bills", "-400", "A"),
+                                        ("o_h", "New England Patriots", "+300", "H"),
+                                    ],
+                                ),
+                            ),
+                            (
+                                "Touchdown Scorers",
+                                bovada_market(
+                                    "m_atd",
+                                    "Anytime Touchdown Scorer",
+                                    [("o_atd", "Josh Allen (BUF)", td_odds, "Y")],
+                                ),
+                            ),
+                        ],
+                    )
+                ]
+            }
+        ]
+        spool_observation(spool, cid, "bovada", "coupon", bov_td, ts, items=2)
+
+    kal_payload = {
+        "markets": [
+            kalshi_market(
+                "KXNFLGAME-26DEC06BUFNE-BUF",
+                "Buffalo at New England Winner",
+                "0.79",
+                "0.81",
+                volume_fp="5000.0",
+            )
+        ]
+    }
+    spool_observation(spool, "c_kal", "kalshi", "markets", kal_payload, t_latest, items=1)
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_latest + timedelta(minutes=10))
+    assert build_silver_markets_tables(lake).published
+    assert market_signals.build_market_signals_tables(lake).published
+
+    signals = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    td_rows = signals.filter((pl.col("gsis_id") == "00-0034857") & (pl.col("prop_stat") == "anytime_td")).to_dicts()
+    assert len(td_rows) == 1
+    td = td_rows[0]
+    assert td["bovada_opening_vig_free_probability"] is None
+    assert td["bovada_latest_vig_free_probability"] is None
+    assert td["bovada_probability_steam_delta"] is None
+    assert td["bovada_opening_raw_implied_probability"] == pytest.approx(110.0 / 210.0, abs=1e-5)
+    assert td["bovada_latest_raw_implied_probability"] == pytest.approx(120.0 / 220.0, abs=1e-5)
+    assert td["consensus_vig_free_probability"] is None
+    assert td["contributing_source_count"] == 0
+
+    ml_paused = signals.filter(
+        (pl.col("entity_scope") == "team") & (pl.col("entity_key") == "BUF") & (pl.col("prop_stat") == "moneyline")
+    ).to_dicts()[0]
+    assert ml_paused["kalshi_latest_probability"] == pytest.approx(0.80, abs=1e-6)
+    assert ml_paused["contributing_source_count"] == 1
+    assert ml_paused["consensus_vig_free_probability"] == pytest.approx(
+        ml_paused["bovada_latest_vig_free_probability"], abs=1e-9
+    )
+
+    enabled_data = load_streams_catalog().model_dump(mode="json")
+    enabled_data["sources"]["kalshi"]["enabled"] = True
+    enabled_catalog = tmp_path / "streams_enabled.yml"
+    enabled_catalog.write_text(yaml.safe_dump(enabled_data), encoding="utf-8")
+    assert market_signals.build_market_signals_tables(lake, streams_catalog_path=enabled_catalog).published
+    signals_enabled = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    ml_enabled = signals_enabled.filter(
+        (pl.col("entity_scope") == "team") & (pl.col("entity_key") == "BUF") & (pl.col("prop_stat") == "moneyline")
+    ).to_dicts()[0]
+    assert ml_enabled["contributing_source_count"] == 2
+    assert ml_enabled["consensus_vig_free_probability"] == pytest.approx(
+        0.5 * (ml_enabled["bovada_latest_vig_free_probability"] + 0.80), abs=1e-9
+    )

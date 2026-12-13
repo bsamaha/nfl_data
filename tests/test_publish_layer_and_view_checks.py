@@ -581,7 +581,7 @@ def test_markets_and_signals_rollback_sidecar_and_dry_run(tmp_path: Path) -> Non
 
     before_markets = relative_checksums_under(lake.silver_markets_dir)
     before_markets_state = (lake.manifest_dir / "markets_silver_state.json").read_bytes()
-    sidecar_path = lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.json"
+    sidecar_path = lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.parquet"
     assert sidecar_path.is_file()
     before_sidecar = sidecar_path.read_bytes()
 

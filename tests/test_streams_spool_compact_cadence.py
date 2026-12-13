@@ -29,7 +29,12 @@ from nfl_lake.bronze.streams.cadence import (
     is_backfill_due,
     load_upcoming_kickoffs,
 )
-from nfl_lake.bronze.streams.compact import compact_market_spool
+from nfl_lake.bronze.streams.compact import (
+    BUNDLE_INDEX_SCHEMA,
+    OBSERVATIONS_SCHEMA,
+    compact_market_spool,
+    migrate_market_storage,
+)
 from nfl_lake.bronze.streams.config import (
     CadenceConfig,
     TieredCadenceConfig,
@@ -115,8 +120,7 @@ def test_spool_wal_mode_cross_source_blob_dedupe_and_304_heartbeat(lake: LakeSto
     assert spool.read_blob_bytes(first_empty.payload_sha256) == empty_payload
     assert spool.read_blob_bytes(event_blob.payload_sha256) == event_payload
 
-    zst_files = list(lake.markets_spool_blobs_dir.rglob("*.zst"))
-    assert zst_files == []
+    assert not lake.markets_spool_blobs_dir.exists()
     stored_payloads = _known_blob_payloads(lake.markets_spool_db_path)
     assert len(stored_payloads) == 2
     assert stored_payloads[first_empty.payload_sha256] is not None
@@ -175,7 +179,7 @@ def test_spool_wal_mode_cross_source_blob_dedupe_and_304_heartbeat(lake: LakeSto
     )
 
     assert obs_200 != obs_304
-    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+    assert not lake.markets_spool_blobs_dir.exists()
     assert len(_known_blob_payloads(lake.markets_spool_db_path)) == 2
 
     batch = spool.load_uncompacted_batch("2026-12-04T13", include_open_hour=True)
@@ -279,7 +283,7 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
     pre_compact_blobs = _known_blob_payloads(lake.markets_spool_db_path)
     assert pre_compact_blobs[closed_sha] is not None
     assert pre_compact_blobs[open_sha] is not None
-    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+    assert not lake.markets_spool_blobs_dir.exists()
 
     summary_closed = compact_market_spool(lake, include_open_hour=False, now_utc=open_hour_ts)
     assert summary_closed.compacted_hours == ("2026-12-04T13",)
@@ -298,7 +302,7 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
     post_closed_blobs = _known_blob_payloads(lake.markets_spool_db_path)
     assert post_closed_blobs[closed_sha] is None
     assert post_closed_blobs[open_sha] is not None
-    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+    assert not lake.markets_spool_blobs_dir.exists()
 
     dedupe_after_compact = spool.write_blob_if_new(
         closed_payload,
@@ -308,18 +312,23 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
     )
     assert dedupe_after_compact.was_new is False
     assert _known_blob_payloads(lake.markets_spool_db_path)[closed_sha] is None
-    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+    assert not lake.markets_spool_blobs_dir.exists()
 
-    # Verify Parquet schemas: Datetime('us', 'UTC') for all *_utc columns and Binary for payload_zstd.
     obs_parquet = next((lake.markets_dir / "observations").rglob("*.parquet"))
     obs_frame = pl.read_parquet(obs_parquet)
     assert obs_frame.schema["captured_at_utc"] == pl.Datetime("us", "UTC")
 
-    blobs_parquet = next((lake.markets_dir / "blobs").rglob("*.parquet"))
-    blobs_frame = pl.read_parquet(blobs_parquet)
-    assert blobs_frame.schema["first_seen_utc"] == pl.Datetime("us", "UTC")
-    assert blobs_frame.schema["payload_zstd"] == pl.Binary
-    assert zstd.decompress(blobs_frame["payload_zstd"][0]) == closed_payload
+    index_parquet = next((lake.markets_dir / "bundles").rglob("index_*.parquet"))
+    index_frame = pl.read_parquet(index_parquet)
+    assert index_frame.schema == BUNDLE_INDEX_SCHEMA
+    assert index_frame.schema["first_seen_utc"] == pl.Datetime("us", "UTC")
+    idx_row = index_frame.to_dicts()[0]
+    bundle_file = lake.markets_dir / idx_row["bundle_rel_path"]
+    with open(bundle_file, "rb") as handle:
+        handle.seek(int(idx_row["block_offset"]))
+        raw_block = zstd.decompress(handle.read(int(idx_row["block_length"])))
+    item_bytes = raw_block[int(idx_row["item_offset"]) : int(idx_row["item_offset"]) + int(idx_row["item_length"])]
+    assert item_bytes == closed_payload
 
     cycles_frame = pl.read_parquet(next((lake.markets_dir / "cycles").rglob("*.parquet")))
     assert cycles_frame.schema["started_at_utc"] == pl.Datetime("us", "UTC")
@@ -348,7 +357,7 @@ def test_compact_closed_vs_open_hour_preserves_staging_retains_known_blobs_and_q
     assert summary_open.table_row_counts == {"observations": 1, "blobs": 1}
     assert summary_open.unlinked_blobs == 1
     assert _known_blob_payloads(lake.markets_spool_db_path)[open_sha] is None
-    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+    assert not lake.markets_spool_blobs_dir.exists()
 
     counts = _sqlite_row_counts(lake.markets_spool_db_path)
     assert counts["known_blobs"] == 2
@@ -424,11 +433,11 @@ def test_compact_empty_spool_and_duckdb_empty_fallback_views(lake: LakeStore) ->
     compact_market_spool(lake, include_open_hour=False, now_utc=t0 + timedelta(hours=2))
 
     with connect_lake(lake.root_dir) as conn:
-        for table_name in ("cycles", "backfill", "dlq", "drift"):
+        for table_name in ("blobs", "cycles", "backfill", "dlq", "drift"):
             empty_res = run_read_only_query(conn, f"SELECT count(*) FROM bronze_markets.{table_name}")
             assert empty_res.rows == ((0,),)
-        blobs_res = run_read_only_query(conn, "SELECT payload_sha256 FROM bronze_markets.blobs")
-        assert blobs_res.rows == ((hashlib.sha256(b"{}").hexdigest(),),)
+    index_df = pl.read_parquet(list((lake.markets_dir / "bundles").rglob("index_*.parquet")))
+    assert index_df["payload_sha256"].to_list() == [hashlib.sha256(b"{}").hexdigest()]
 
 
 def test_cadence_kickoff_source_priority_and_windows(lake: LakeStore) -> None:
@@ -631,7 +640,7 @@ def test_profile_mixed_populated_and_empty_bronze_markets_tables(lake: LakeStore
             assert profile.table == f"bronze_markets.{table_name}"
             assert profile.has_season is False
             assert profile.entries
-            expected_rows = 2 if table_name in {"observations", "blobs"} else 0
+            expected_rows = 2 if table_name == "observations" else 0
             assert all(entry.row_count == expected_rows for entry in profile.entries)
             formatted = format_table_profile(profile, "json")
             assert json.loads(formatted)["table"] == f"bronze_markets.{table_name}"
@@ -702,76 +711,210 @@ def test_concurrent_multiprocess_spool_initialization_and_blob_dedupe(tmp_path: 
         summary = spool.get_status_summary()
         assert summary.total_known_blobs == 1 + worker_count
         assert summary.uncompacted_blobs == 1 + worker_count
-        assert list(spool.blobs_dir.rglob("*.zst")) == []
+        assert not fresh_root.joinpath("bronze", "markets", "_spool", "blobs").exists()
         inline_blobs = _known_blob_payloads(spool.db_path)
         assert len(inline_blobs) == 1 + worker_count
         assert all(raw is not None for raw in inline_blobs.values())
         assert _read_sqlite_journal_mode(spool.db_path) == "wal"
 
 
-def test_legacy_disk_blob_migration_read_compact_and_unlink(lake: LakeStore) -> None:
-    legacy_payload = b'{"legacy_market":"nfl-wk14"}'
-    legacy_sha = hashlib.sha256(legacy_payload).hexdigest()
-    legacy_compressed = zstd.compress(legacy_payload)
-    captured_at = datetime(2026, 12, 4, 10, 30, 0, tzinfo=UTC)
-
-    lake.markets_spool_db_path.parent.mkdir(parents=True, exist_ok=True)
-    legacy_conn = sqlite3.connect(lake.markets_spool_db_path)
-    try:
-        legacy_conn.execute(
-            """
-            CREATE TABLE known_blobs (
-                payload_sha256 TEXT PRIMARY KEY,
-                raw_byte_length INTEGER NOT NULL,
-                zstd_byte_length INTEGER NOT NULL,
-                first_seen_utc TEXT NOT NULL,
-                utc_hour TEXT NOT NULL,
-                source_name TEXT NOT NULL,
-                endpoint_name TEXT NOT NULL,
-                compacted_at_utc TEXT
-            )
-            """
-        )
-        legacy_conn.execute(
-            """
-            INSERT INTO known_blobs (
-                payload_sha256, raw_byte_length, zstd_byte_length,
-                first_seen_utc, utc_hour, source_name, endpoint_name, compacted_at_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-            """,
-            (
-                legacy_sha,
-                len(legacy_payload),
-                len(legacy_compressed),
-                "2026-12-04T10:30:00.000000Z",
-                "2026-12-04T10",
-                "kalshi",
-                "markets",
-            ),
-        )
-        legacy_conn.commit()
-    finally:
-        legacy_conn.close()
-
+def test_ws_market_compaction_deletes_known_blobs_and_reclaims_space(lake: LakeStore) -> None:
+    t0 = datetime(2026, 12, 4, 10, 15, 0, tzinfo=UTC)
     with StreamSpool(lake) as spool:
-        legacy_path = spool.blob_file_path(legacy_sha)
-        legacy_path.parent.mkdir(parents=True, exist_ok=True)
-        legacy_path.write_bytes(legacy_compressed)
+        bov_sha = spool_observation(
+            spool,
+            "cyc_bov",
+            "bovada",
+            "coupon",
+            {"events": [{"id": "g1"}]},
+            t0,
+            request_key="coupon",
+        )
+        ws_sha = spool_observation(
+            spool,
+            "cyc_ws",
+            "polymarket",
+            "ws_market",
+            [{"event_type": "best_bid_ask", "asset_id": "tok_1", "best_bid": "0.49", "best_ask": "0.51"}],
+            t0,
+            job="stream",
+            request_key="ws_market:1",
+        )
 
-        spool.ensure_schema()
-        assert spool.read_blob_bytes(legacy_sha) == legacy_payload
-        assert _known_blob_payloads(lake.markets_spool_db_path)[legacy_sha] is None
+    summary = compact_market_spool(lake, include_open_hour=False, now_utc=t0 + timedelta(hours=2))
+    assert summary.table_row_counts == {"observations": 2, "blobs": 2}
+    remaining = _known_blob_payloads(lake.markets_spool_db_path)
+    assert bov_sha in remaining and remaining[bov_sha] is None
+    assert ws_sha not in remaining
 
-    summary = compact_market_spool(lake, include_open_hour=False, now_utc=captured_at + timedelta(hours=2))
-    assert summary.compacted_hours == ("2026-12-04T10",)
-    assert summary.table_row_counts == {"blobs": 1}
-    assert summary.unlinked_blobs == 1
-    assert not (lake.markets_spool_blobs_dir / legacy_sha[:2] / f"{legacy_sha}.zst").exists()
-    assert not (lake.markets_spool_blobs_dir / legacy_sha[:2]).exists()
 
-    blobs_frame = pl.read_parquet(next((lake.markets_dir / "blobs").rglob("*.parquet")))
-    assert blobs_frame["payload_sha256"][0] == legacy_sha
-    assert zstd.decompress(blobs_frame["payload_zstd"][0]) == legacy_payload
+def test_migrate_market_storage_dry_run_and_live_migration(lake: LakeStore) -> None:
+    t_day = datetime(2026, 12, 4, 13, 0, 0, tzinfo=UTC)
+    bov_payload = b'{"events":[{"id":"bov_1"}]}'
+    bov_sha = hashlib.sha256(bov_payload).hexdigest()
+    bov_blobs_path = lake.markets_dir / "blobs" / "source=bovada" / "dt=2026-12-04" / "hr=13" / "part_old.parquet"
+    bov_blobs_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        [
+            {
+                "payload_sha256": bov_sha,
+                "source_name": "bovada",
+                "endpoint_name": "coupon",
+                "raw_byte_length": len(bov_payload),
+                "zstd_byte_length": len(zstd.compress(bov_payload)),
+                "first_seen_utc": t_day,
+                "payload_zstd": zstd.compress(bov_payload),
+            }
+        ],
+        schema={
+            "payload_sha256": pl.String,
+            "source_name": pl.String,
+            "endpoint_name": pl.String,
+            "raw_byte_length": pl.Int64,
+            "zstd_byte_length": pl.Int64,
+            "first_seen_utc": pl.Datetime("us", "UTC"),
+            "payload_zstd": pl.Binary,
+        },
+    ).write_parquet(bov_blobs_path, compression="zstd")
+    bov_obs_path = lake.markets_dir / "observations" / "source=bovada" / "dt=2026-12-04" / "hr=13" / "part_old.parquet"
+    bov_obs_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        [
+            {
+                "observation_id": "bov_obs_0",
+                "cycle_id": "bov_cyc_0",
+                "source_name": "bovada",
+                "endpoint_name": "coupon",
+                "job_name": "snapshot",
+                "request_url": "https://www.bovada.lv/coupon",
+                "request_key": "coupon",
+                "captured_at_utc": t_day,
+                "utc_hour": t_day.strftime("%Y-%m-%dT%H"),
+                "http_status": 200,
+                "not_modified": False,
+                "payload_sha256": bov_sha,
+                "previous_sha256": None,
+                "wire_bytes": len(bov_payload),
+                "raw_byte_length": len(bov_payload),
+                "elapsed_ms": 0.0,
+                "completeness_status": "complete",
+                "completeness_detail": None,
+                "item_count": 1,
+                "schema_fingerprint": None,
+                "etag": None,
+                "last_modified": None,
+            }
+        ],
+        schema=OBSERVATIONS_SCHEMA,
+    ).write_parquet(bov_obs_path, compression="zstd")
+
+    ws_events = [
+        (t_day + timedelta(seconds=1), [{"event_type": "new_market", "asset_id": "tok_spam"}]),
+        (
+            t_day + timedelta(seconds=2),
+            [{"event_type": "best_bid_ask", "asset_id": "tok_a", "best_bid": "0.49", "best_ask": "0.51"}],
+        ),
+        (
+            t_day + timedelta(seconds=3),
+            [{"event_type": "best_bid_ask", "asset_id": "tok_a", "best_bid": "0.49", "best_ask": "0.51"}],
+        ),
+        (
+            t_day + timedelta(seconds=4),
+            [{"event_type": "best_bid_ask", "asset_id": "tok_a", "best_bid": "0.50", "best_ask": "0.52"}],
+        ),
+    ]
+    ws_obs_rows: list[dict[str, object]] = []
+    ws_blob_rows: list[dict[str, object]] = []
+    for idx, (ts, batch_ev) in enumerate(ws_events):
+        raw = json.dumps(batch_ev).encode("utf-8")
+        sha = hashlib.sha256(raw).hexdigest()
+        comp = zstd.compress(raw)
+        ws_obs_rows.append(
+            {
+                "observation_id": f"ws_obs_{idx}",
+                "cycle_id": f"ws_cyc_{idx}",
+                "source_name": "polymarket",
+                "endpoint_name": "ws_market",
+                "job_name": "stream",
+                "request_url": "wss://ws-subscriptions-clob.polymarket.com/ws/market",
+                "request_key": f"ws_market:{idx}",
+                "captured_at_utc": ts,
+                "utc_hour": ts.strftime("%Y-%m-%dT%H"),
+                "http_status": 200,
+                "not_modified": False,
+                "payload_sha256": sha,
+                "previous_sha256": None,
+                "wire_bytes": len(raw),
+                "raw_byte_length": len(raw),
+                "elapsed_ms": 0.0,
+                "completeness_status": "complete",
+                "completeness_detail": None,
+                "item_count": len(batch_ev),
+                "schema_fingerprint": None,
+                "etag": None,
+                "last_modified": None,
+            }
+        )
+        ws_blob_rows.append(
+            {
+                "payload_sha256": sha,
+                "source_name": "polymarket",
+                "endpoint_name": "ws_market",
+                "raw_byte_length": len(raw),
+                "zstd_byte_length": len(comp),
+                "first_seen_utc": ts,
+                "payload_zstd": comp,
+            }
+        )
+    ws_obs_path = (
+        lake.markets_dir / "observations" / "source=polymarket" / "dt=2026-12-04" / "hr=13" / "part_old.parquet"
+    )
+    ws_obs_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(ws_obs_rows).with_columns(pl.col("captured_at_utc").cast(pl.Datetime("us", "UTC"))).write_parquet(
+        ws_obs_path
+    )
+    ws_blobs_path = lake.markets_dir / "blobs" / "source=polymarket" / "dt=2026-12-04" / "hr=13" / "part_old.parquet"
+    ws_blobs_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(ws_blob_rows).with_columns(pl.col("first_seen_utc").cast(pl.Datetime("us", "UTC"))).write_parquet(
+        ws_blobs_path
+    )
+
+    legacy_shard = lake.markets_spool_blobs_dir / bov_sha[:2] / f"{bov_sha}.zst"
+    legacy_shard.parent.mkdir(parents=True, exist_ok=True)
+    legacy_shard.write_bytes(zstd.compress(bov_payload))
+    legacy_sidecar = lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.json"
+    legacy_sidecar.parent.mkdir(parents=True, exist_ok=True)
+    legacy_sidecar.write_text("{}", encoding="utf-8")
+
+    dry = migrate_market_storage(lake, include_open_day=True, dry_run=True)
+    assert dry.dry_run is True
+    assert dry.removed_blob_parquet_files == 2
+    assert dry.removed_legacy_blob_shards == 1
+    assert dry.removed_legacy_token_index_json is True
+    assert legacy_shard.is_file() and legacy_sidecar.is_file() and bov_blobs_path.is_file()
+
+    live = migrate_market_storage(lake, include_open_day=True, dry_run=False)
+    assert live.dry_run is False
+    assert live.migrated_bundle_days == 2
+    assert live.ws_observations_before == 4
+    assert live.ws_observations_after == 1
+    assert not legacy_shard.exists() and not legacy_sidecar.exists()
+    assert not (lake.markets_dir / "blobs").exists()
+
+    bundles_dir = lake.markets_dir / "bundles"
+    idx_frames = pl.read_parquet(list(bundles_dir.rglob("index_*.parquet")))
+    assert set(idx_frames["source_name"].to_list()) == {"bovada", "polymarket"}
+    migrated_obs = pl.read_parquet(list((lake.markets_dir / "observations" / "source=polymarket").rglob("*.parquet")))
+    assert migrated_obs.height == 1
+    ws_idx = idx_frames.filter(pl.col("source_name") == "polymarket").to_dicts()[0]
+    assert migrated_obs["payload_sha256"][0] == ws_idx["payload_sha256"]
+    with open(lake.markets_dir / ws_idx["bundle_rel_path"], "rb") as handle:
+        handle.seek(int(ws_idx["block_offset"]))
+        block = zstd.decompress(handle.read(int(ws_idx["block_length"])))
+    ws_raw = block[int(ws_idx["item_offset"]) : int(ws_idx["item_offset"]) + int(ws_idx["item_length"])]
+    decoded = json.loads(ws_raw.decode("utf-8"))
+    events = decoded["events"]
+    assert len(events) == 1 and events[0]["best_bid"] == "0.50" and events[0]["best_ask"] == "0.52"
 
 
 def test_record_capture_batch_atomicity_shared_schema_scope_and_rollback(lake: LakeStore) -> None:
@@ -1005,7 +1148,7 @@ def test_multithreaded_pooled_spool_writes_and_close(lake: LakeStore) -> None:
     spool.close()
     assert summary.uncompacted_observations == worker_count * writes_per_worker
     assert summary.total_known_blobs == worker_count * writes_per_worker
-    assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+    assert not lake.markets_spool_blobs_dir.exists()
 
 
 def test_load_upcoming_kickoffs_and_three_tier_classification(lake: LakeStore) -> None:

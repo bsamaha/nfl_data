@@ -95,7 +95,7 @@ sources:
       url: "wss://ws-subscriptions-clob.polymarket.com/ws/market"
       ping_interval_seconds: 10.0
       flush_interval_seconds: 5.0
-      immediate_flush_probability_delta: 0.01
+      immediate_flush_probability_delta: 0.05
       reconnect_base_seconds: 1.0
       reconnect_max_seconds: 60.0
       max_subscriptions_per_conn: 500

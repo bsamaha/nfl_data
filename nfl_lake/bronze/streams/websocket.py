@@ -12,6 +12,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -29,7 +30,9 @@ from nfl_lake.platform.store import LakeLocked, LakeStore, utc_now
 logger = logging.getLogger("nfl_lake")
 
 _COALESCED_EVENT_TYPES = frozenset({"book", "best_bid_ask", "price_change"})
-_IMMEDIATE_EVENT_TYPES = frozenset({"market_resolved", "new_market"})
+_IMMEDIATE_EVENT_TYPES = frozenset({"market_resolved"})
+_DROPPED_EVENT_TYPES = frozenset({"new_market"})
+_BBO_EVENT_TYPES = frozenset({"best_bid_ask", "price_change"})
 _MAX_WS_FRAME_BYTES = 4 * 1024 * 1024
 _DLQ_SNIPPET_BYTES = 2048
 _FLOAT_COMPARISON_EPS = 1e-12
@@ -75,9 +78,34 @@ def _level_price(level: object) -> float | None:
     return None
 
 
+def _extract_event_bbo(event: Mapping[str, Any]) -> tuple[float | None, float | None]:
+    raw_bid = event.get("best_bid") if event.get("best_bid") is not None else event.get("bid")
+    raw_ask = event.get("best_ask") if event.get("best_ask") is not None else event.get("ask")
+    return _safe_unit_float(raw_bid), _safe_unit_float(raw_ask)
+
+
+def _extract_event_spread(event: Mapping[str, Any]) -> float | None:
+    bid, ask = _extract_event_bbo(event)
+    if bid is not None and ask is not None and bid <= ask:
+        return ask - bid
+    bids = event.get("bids")
+    asks = event.get("asks")
+    if isinstance(bids, list) and isinstance(asks, list):
+        best_bid: float | None = None
+        for item in bids:
+            if (p := _level_price(item)) is not None and (best_bid is None or p > best_bid):
+                best_bid = p
+        best_ask: float | None = None
+        for item in asks:
+            if (p := _level_price(item)) is not None and (best_ask is None or p < best_ask):
+                best_ask = p
+        if best_bid is not None and best_ask is not None and best_bid <= best_ask:
+            return best_ask - best_bid
+    return None
+
+
 def _extract_event_probability(event: Mapping[str, Any]) -> float | None:
-    bid = _safe_unit_float(event.get("best_bid"))
-    ask = _safe_unit_float(event.get("best_ask"))
+    bid, ask = _extract_event_bbo(event)
     if bid is not None and ask is not None and bid <= ask:
         return 0.5 * (bid + ask)
     bids = event.get("bids")
@@ -96,6 +124,26 @@ def _extract_event_probability(event: Mapping[str, Any]) -> float | None:
     if (prob := _safe_unit_float(event.get("price"))) is not None:
         return prob
     return _safe_unit_float(event.get("last_trade_price"))
+
+
+def _resolved_asset_ids(event: Mapping[str, Any]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    out: list[str] = []
+    raw_list = event.get("assets_ids") if event.get("assets_ids") is not None else event.get("asset_ids")
+    if isinstance(raw_list, str):
+        try:
+            parsed = json.loads(raw_list)
+            raw_list = parsed if isinstance(parsed, list) else ()
+        except json.JSONDecodeError:
+            raw_list = ()
+    items: list[object] = [event.get("asset_id"), event.get("winning_asset_id")]
+    if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+        items.extend(raw_list)
+    for raw in items:
+        if raw is not None and (aid := str(raw).strip()) and aid not in seen:
+            seen.add(aid)
+            out.append(aid)
+    return tuple(out)
 
 
 async def wait_interruptible(sleep_fn: Callable[[float], Awaitable[Any]], delay: float, *events: asyncio.Event) -> None:
@@ -136,24 +184,37 @@ class TickCoalescer:
     def __init__(
         self,
         flush_interval_seconds: float = 5.0,
-        immediate_flush_probability_delta: float = 0.01,
+        immediate_flush_probability_delta: float = 0.05,
         max_events: int = 2000,
         clock: Callable[[], float] = time.monotonic,
         utc_clock: Callable[[], datetime] = utc_now,
         on_probability_delta: Callable[[str, float], None] | None = None,
+        *,
+        immediate_flush_max_spread: float = 0.10,
+        immediate_flush_cooldown_seconds: float = 1.0,
+        allowed_asset_ids: AbstractSet[str] | None = None,
     ) -> None:
         if flush_interval_seconds <= 0:
             raise ValueError("flush_interval_seconds must be > 0")
         if immediate_flush_probability_delta < 0:
             raise ValueError("immediate_flush_probability_delta must be >= 0")
+        if immediate_flush_max_spread < 0:
+            raise ValueError("immediate_flush_max_spread must be >= 0")
+        if immediate_flush_cooldown_seconds < 0:
+            raise ValueError("immediate_flush_cooldown_seconds must be >= 0")
         if max_events < 1:
             raise ValueError("max_events must be >= 1")
         self._flush_interval_seconds = float(flush_interval_seconds)
         self._immediate_flush_probability_delta = float(immediate_flush_probability_delta)
+        self._immediate_flush_max_spread = float(immediate_flush_max_spread)
+        self._immediate_flush_cooldown_seconds = float(immediate_flush_cooldown_seconds)
         self._max_events = int(max_events)
         self._clock = clock
         self._utc_clock = utc_clock
         self._on_probability_delta = on_probability_delta
+        self._allowed_asset_ids: frozenset[str] | None = (
+            frozenset(allowed_asset_ids) if allowed_asset_ids is not None else None
+        )
 
         self._coalesced: dict[tuple[str, str], tuple[int, datetime, dict[str, Any]]] = {}
         self._discrete: list[tuple[int, datetime, dict[str, Any]]] = []
@@ -162,8 +223,27 @@ class TickCoalescer:
         self._last_emitted_probability: dict[str, float] = {}
         self._window_initial_probability: dict[str, float] = {}
         self._pending_probabilities: dict[str, float] = {}
+        self._last_bbo: dict[str, tuple[float | None, float | None]] = {}
+        self._last_flush_mono: dict[str, float] = {}
+        self._pending_asset_ids: set[str] = set()
         self._max_probability_delta = 0.0
         self._cached_iso: tuple[datetime, str] | None = None
+
+    def set_allowed_asset_ids(self, asset_ids: AbstractSet[str] | None) -> None:
+        """Update the allowed asset-ID filter and prune tracking state for unsubscribed tokens."""
+        allowed = frozenset(asset_ids) if asset_ids is not None else None
+        self._allowed_asset_ids = allowed
+        if allowed is not None:
+            for cache in (
+                self._last_emitted_probability,
+                self._window_initial_probability,
+                self._pending_probabilities,
+                self._last_bbo,
+                self._last_flush_mono,
+            ):
+                for key in tuple(cache):
+                    if key not in allowed:
+                        del cache[key]
 
     @property
     def pending_count(self) -> int:
@@ -185,17 +265,41 @@ class TickCoalescer:
         self._cached_iso = (dt, iso)
         return iso
 
+    def _is_asset_allowed(self, event: Mapping[str, Any], event_type: str) -> bool:
+        allowed = self._allowed_asset_ids
+        if allowed is None:
+            return True
+        if event_type == "market_resolved":
+            return any(aid in allowed for aid in _resolved_asset_ids(event))
+        asset_id = str(event.get("asset_id") or "").strip()
+        return bool(asset_id and asset_id in allowed)
+
     def _buffer_item(self, item: dict[str, Any], received_dt: datetime) -> bool:
+        event_type = str(item.get("event_type") or item.get("type") or "").strip().lower()
+        if event_type in _DROPPED_EVENT_TYPES:
+            return False
+        asset_id = str(item.get("asset_id") or item.get("winning_asset_id") or item.get("market") or "").strip()
+        if event_type in _BBO_EVENT_TYPES:
+            bbo = _extract_event_bbo(item)
+            if bbo != (None, None):
+                if asset_id and self._last_bbo.get(asset_id) == bbo:
+                    return False
+                if asset_id:
+                    self._last_bbo[asset_id] = bbo
+
         if self._window_start is None:
             self._window_start = self._clock()
-        event_type = str(item.get("event_type") or "").strip()
-        asset_id = str(item.get("asset_id") or item.get("winning_asset_id") or item.get("market") or "").strip()
         self._seq += 1
         entry = (self._seq, received_dt, item)
         if event_type in _COALESCED_EVENT_TYPES:
             self._coalesced[(asset_id, event_type)] = entry
         else:
             self._discrete.append(entry)
+
+        if asset_id:
+            self._pending_asset_ids.add(asset_id)
+        if event_type == "market_resolved":
+            self._pending_asset_ids.update(_resolved_asset_ids(item))
 
         immediate_flush = event_type in _IMMEDIATE_EVENT_TYPES
         if asset_id and (new_mid := _extract_event_probability(item)) is not None:
@@ -208,7 +312,19 @@ class TickCoalescer:
                 if self._on_probability_delta is not None:
                     self._on_probability_delta(asset_id, delta)
                 if delta + _FLOAT_COMPARISON_EPS >= self._immediate_flush_probability_delta:
-                    immediate_flush = True
+                    spread = _extract_event_spread(item)
+                    last_flush = self._last_flush_mono.get(asset_id)
+                    now_mono = self._clock()
+                    cooldown_ok = (
+                        last_flush is None
+                        or (now_mono - last_flush) + _FLOAT_COMPARISON_EPS >= self._immediate_flush_cooldown_seconds
+                    )
+                    if (
+                        spread is not None
+                        and spread <= self._immediate_flush_max_spread + _FLOAT_COMPARISON_EPS
+                        and cooldown_ok
+                    ):
+                        immediate_flush = True
             else:
                 self._window_initial_probability[asset_id] = new_mid
             self._pending_probabilities[asset_id] = new_mid
@@ -216,7 +332,10 @@ class TickCoalescer:
         return immediate_flush or self.pending_count >= self._max_events
 
     def ingest(self, event: Mapping[str, Any]) -> CoalescedBatch | None:
-        """Tag, unpack, and buffer `event`; flush immediately on lifecycle events, probability jumps, or cap."""
+        """Filter, unpack, deduplicate BBOs, and buffer `event`; flush on lifecycle, meaningful move, or cap."""
+        event_type = str(event.get("event_type") or event.get("type") or "").strip().lower()
+        if event_type in _DROPPED_EVENT_TYPES:
+            return None
         received_dt = self._utc_clock()
         raw_changes = event.get("price_changes")
         if isinstance(raw_changes, list):
@@ -225,10 +344,19 @@ class TickCoalescer:
             base = {key: value for key, value in event.items() if key != "price_changes"}
             base.setdefault("event_type", "price_change")
             immediate_flush = False
+            allowed = self._allowed_asset_ids
             for change in raw_changes:
-                if isinstance(change, Mapping) and self._buffer_item({**base, **change}, received_dt):
+                if not isinstance(change, Mapping):
+                    continue
+                if allowed is not None:
+                    change_aid = str(change.get("asset_id") or "").strip()
+                    if not change_aid or change_aid not in allowed:
+                        continue
+                if self._buffer_item({**base, **change}, received_dt):
                     immediate_flush = True
             return self.flush() if immediate_flush else None
+        if not self._is_asset_allowed(event, event_type):
+            return None
         return self.flush() if self._buffer_item(dict(event), received_dt) else None
 
     def flush_due(self) -> CoalescedBatch | None:
@@ -251,6 +379,9 @@ class TickCoalescer:
             item["received_at_utc"] = format_iso(dt)
             events.append(item)
         max_delta = self._max_probability_delta
+        flush_mono = self._clock()
+        for aid in self._pending_asset_ids:
+            self._last_flush_mono[aid] = flush_mono
 
         self._coalesced.clear()
         self._discrete.clear()
@@ -259,6 +390,7 @@ class TickCoalescer:
         self._last_emitted_probability.update(self._pending_probabilities)
         self._pending_probabilities.clear()
         self._window_initial_probability.clear()
+        self._pending_asset_ids.clear()
 
         flushed_at = _ensure_utc_fast(self._utc_clock())
         envelope = {
@@ -347,6 +479,7 @@ class PolymarketClobWebSocketFeed:
             clock=clock,
             utc_clock=utc_clock,
             on_probability_delta=on_probability_delta,
+            allowed_asset_ids=frozenset(),
         )
         self._slots: dict[int, _ChunkSlot] = {}
         self._next_slot_id = 0
@@ -680,11 +813,13 @@ class PolymarketClobWebSocketFeed:
 
     async def _reconcile_subscriptions(self, desired_tokens: tuple[str, ...], stop_event: asyncio.Event) -> None:
         if not desired_tokens:
+            self._coalescer.set_allowed_asset_ids(frozenset())
             if self._slots:
                 await self._stop_slots(tuple(self._slots.values()))
             return
 
-        desired_set = set(desired_tokens)
+        desired_set = frozenset(desired_tokens)
+        self._coalescer.set_allowed_asset_ids(desired_set)
         already_assigned: set[str] = set()
         kept_by_slot: dict[int, list[str]] = {}
         removed_by_slot: dict[int, list[str]] = {}

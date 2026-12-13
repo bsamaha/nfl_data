@@ -1428,7 +1428,7 @@ def test_unchanged_sha_drift_skip_and_zero_endpoint_state_row_bloat(lake: LakeSt
         assert first.payload_sha256 == second.payload_sha256
         assert not first.has_drift and not second.has_drift
         assert spool.get_status_summary().total_known_blobs == 1
-        assert list(lake.markets_spool_blobs_dir.rglob("*.zst")) == []
+        assert not lake.markets_spool_blobs_dir.exists()
 
         spool.upsert_endpoint_state(
             source_name="bovada",
