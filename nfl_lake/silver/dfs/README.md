@@ -10,7 +10,7 @@ Zero network calls and zero API keys are used during build, verification, or lin
 | Player projections, 2026 only (`dfs/projections_dk_2026`) | 388 slates, 318 with projections. Each player has `last_update_time` and `update_history`. For September-November, every player's last update is before his own kickoff. |
 | Same files, late games | Before a player's own kickoff is after the main-slate lock for late-game players. `at_slate_lock_*` values are rebuilt from `last_update_time` and `update_history`. |
 | Contest-specific projected ownership (`dfs/projected_ownership_dk_2026`) | Not pre-lock. 277 of 297 files were computed after the slate started, 275 of them on 2026-12-03, by `coupled_field@2026-11-05`. Quarantined in `dfs_contest_projected_ownership_recomputed`. |
-| Real lineups (`dfs/contest_lineups_dk`) | 1,631 contests, all complete fields, none sampled. Each row has rank, username, points, payout, and player slots with id, salary, points, and ownership. |
+| Real lineups (`dfs/contest_lineups_dk`) | 1,631 contests, all complete fields, none sampled. Consolidated in `season=<YYYY>_<format>.parquet` with `contest_id`, `slate_id`, `points`, `payout`, `rank`, `username`, and `Int32` slot player IDs (salaries resolved from `dfs_salary`). |
 | Which contests have lineups | Before 2026: high-stakes rooms and Millionaire contests. Across 2020-2025, 16 contests sit in the $5-$33, under-5,000-entry range. 2026 has 147 (47 cash, 60 single-entry, 32 three-max, 8 four-to-twenty-max) plus 397 Showdown. |
 | Contest metadata (`dfs/contests_dk`) | 98,394 contests; 94,011 are 2026. Earlier seasons hold 34 to 1,219 each. |
 | Actual ownership (`dfs/contest_ownership_dk`) | 4,291 contests: 3,234 in 2026, 146-261 per season for 2021-2025. |

@@ -40,7 +40,7 @@ from nfl_lake.silver.dfs import (
     silver_dfs_needs_rebuild,
     verify_silver_dfs_tables,
 )
-from nfl_lake.silver.dfs.lineups import count_lineup_csv_bytes, count_lineup_csv_entries
+from nfl_lake.silver.dfs.lineups import CLASSIC_SLOTS, SHOWDOWN_SLOTS, contest_lineup_parquet_schema
 from nfl_lake.silver.dfs.state import (
     load_dfs_silver_state,
     save_dfs_silver_state,
@@ -53,14 +53,11 @@ ZERO_COL_STUB_PARQUET_BYTES = b"PAR1\x15\x00\x15\x00\x15\x00,\x15\x00\x15\x00\x1
 
 _BRONZE_SUBDIRS = (
     "dfs/slate_games_dk dfs/slate_players_dk dfs/player_stats_dk dfs/contests_dk dfs/contest_payouts_dk "
-    "dfs/contest_ownership_dk dfs/contest_lineups_dk/season=2026 dfs/projections_dk_2026 "
+    "dfs/contest_ownership_dk dfs/contest_lineups_dk dfs/projections_dk_2026 "
     "dfs/projected_ownership_dk_2026 nfl/games nfl/game_lines nfl/game_weathers nfl/game_player_props "
     "nfl/game_team_rosters_pre"
 )
 _QUANTILES = {f"p{q:02d}": float(q) for q in (5, 10, 15, 25, 50, 75, 85, 90, 95)}
-_HDR_PRE = "operator,operator_slate_id,slate_id,slate_name,contest_id,contest_name,slate_date,game_type,entry_fee,prize_pool,rank,username,points,payout"
-_CLASSIC_HDR = f"{_HDR_PRE},QB,RB1,RB2,WR1,WR2,WR3,TE,FLEX,DST,entry_id"
-_SHOWDOWN_HDR = f"{_HDR_PRE},CPT,FLEX1,FLEX2,FLEX3,FLEX4,FLEX5,entry_id"
 _COLS = {
     "sp": "id slate_id slate_game_id player_id team_id export_id external_id display_name position eligible_positions salary avg_points injury_status injury_details",
     "cf": "id external_id slate_id name entry_fee prize_pool entry_count max_entries max_entries_per_user paid_places first_prize guaranteed qualifier start_time contest_state status complete_file file_sampled",
@@ -116,10 +113,6 @@ def _proj_row(
         "last_update_time": last_ts,
         "update_history": history,
     }
-
-
-def _cell(name: str, pid: int, sal: int, fpts: float, own: int = 10) -> str:
-    return f'"{name} (id: {pid}, salary: {sal}, fpts: {fpts:.1f}, own: {own}%)"'
 
 
 def _seed_silver_nfl(lake: LakeStore) -> None:
@@ -181,6 +174,11 @@ def _seed_bronze_stat_api(lake: LakeStore) -> None:
         (7099, 9001, 6001, 999, 4, "8099", "1999", "Bills", "DST", "DST", 3200, 7.0, None, None),
         (7101, 9002, 6003, 107, 16, "8101", "1107", "Player 7", "CPT", "CPT", 15000, 22.5, None, None),
         (7102, 9002, 6003, 107, 16, "8102", "1107", "Player 7", "QB", "QB", 10000, 15.0, None, None),
+        *[
+            (7100 + i - 5, 9002, 6003, 100 + i, t_ids[i - 1], str(8100 + i - 5), str(1100 + i))
+            + (f"Player {i}", pos[i - 1], pos[i - 1], 5000 + i * 100, 12.5, None, None)
+            for i in range(8, 13)
+        ],
     ]
     sp_ov = {"injury_status": pl.String, "injury_details": pl.String}
     _write_pq(stat / "dfs/slate_players_dk/season=2026.parquet", sp_rows, _COLS["sp"], sp_ov)
@@ -214,22 +212,21 @@ def _seed_bronze_stat_api(lake: LakeStore) -> None:
     ]
     _write_pq(stat / "dfs/contest_ownership_dk/season=2026.parquet", own_rows, _COLS["own"], {"slot": pl.String})
 
-    c_mid_items = [(2, 15.0), (5, 12.0), (3, 18.0), (6, 14.0), (9, 20.0), (12, 15.5)]
-    c_mid = ",".join(_cell(f"Player {i}", 8000 + i, 5000 + i * 100, pts) for i, pts in c_mid_items)
-    dst = _cell("Bills", 8099, 3200, 10.0)
-    c_pre = "DraftKings,151307,9001,Sun Main,20001,NFL $20 Double Up,2026-09-13,classic,20.00,400.00"
-    c1 = f"{c_pre},1,alice,140.5,40.00,{_cell('Player 1', 8001, 5100, 22.0, 50)},{c_mid},{_cell('Player 8', 8008, 5800, 14.0)},{dst},1"
-    c2 = f"{c_pre},2,bob,120.0,0.00,{_cell('Player 4', 8004, 5400, 10.0)},{c_mid},{_cell('Player 11', 8011, 6100, 5.5)},{dst},2"
-    _write_zstd(stat / "dfs/contest_lineups_dk/season=2026/contest_20001.csv.zst", f"{_CLASSIC_HDR}\n{c1}\n{c2}")
-
-    s_pre = "DraftKings,151308,9002,Afternoon Showdown,20002,NFL Showdown KC vs LV,2026-09-13,showdown,5.00,10.00"
-    s_head = ",".join(
-        [_cell("Player 7", 8101, 15000, 30.0, 100)]
-        + [_cell(f"Player {i}", 8000 + i, 5000 + i * 100, 15.0, 50) for i in (8, 9, 10)]
+    classic_rows = [
+        ("20001", "9001", 140.5, 40.0, 1, "alice", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 8008, 8099),
+        ("20001", "9001", 120.0, 0.0, 2, "bob", 8004, 8002, 8005, 8003, 8006, 8009, 8012, 8011, 8099),
+    ]
+    pl.DataFrame(classic_rows, schema=contest_lineup_parquet_schema("classic"), orient="row").write_parquet(
+        stat / "dfs/contest_lineups_dk/season=2026_classic.parquet"
     )
-    s1 = f"{s_pre},1,charlie,99.5,10.00,{s_head},{_cell('Player 11', 8011, 6100, 12.5, 50)},{_cell('Player 12', 8012, 6200, 12.0, 50)},10"
-    s2 = f"{s_pre},2,dana,80.0,0.00,{s_head},{_cell('Player 11', 8011, 6100, 5.0, 50)},{_cell('Player 12', 8012, 6200, 0.0, 50)},11"
-    _write_zstd(stat / "dfs/contest_lineups_dk/season=2026/contest_20002.csv.zst", f"{_SHOWDOWN_HDR}\n{s1}\n{s2}")
+
+    sd_rows = [
+        ("20002", "9002", 99.5, 10.0, 1, "charlie", 8101, 8103, 8104, 8105, 8106, 8107),
+        ("20002", "9002", 80.0, 0.0, 2, "dana", 8101, 8103, 8104, 8105, 8106, 8107),
+    ]
+    pl.DataFrame(sd_rows, schema=contest_lineup_parquet_schema("showdown"), orient="row").write_parquet(
+        stat / "dfs/contest_lineups_dk/season=2026_showdown.parquet"
+    )
 
     own_games = [
         {"game_id": 5001, "kickoff": "2026-09-13T17:00:00Z"},
@@ -341,7 +338,9 @@ def test_build_verify_lineups_and_lock_rebuild(tmp_path: Path) -> None:
     salary_cols = set(pl.read_parquet_schema(dfs_dir / "dfs_salary.parquet"))
     assert "realized_draftkings_points" not in salary_cols and "fantasy_pts" not in salary_cols
     sal_df = pl.read_parquet(dfs_dir / "dfs_salary.parquet")
-    cap_sal = sal_df.filter((pl.col("slate_id") == "9002") & (pl.col("position") == "QB")).select("captain_salary")
+    cap_sal = sal_df.filter((pl.col("slate_id") == "9002") & (pl.col("slate_player_id") == "7102")).select(
+        "captain_salary"
+    )
     assert cap_sal.item() == 15000
 
     vp = pl.read_parquet(dfs_dir / "dfs_vendor_projection.parquet").sort("slate_player_id")
@@ -368,14 +367,17 @@ def test_build_verify_lineups_and_lock_rebuild(tmp_path: Path) -> None:
     assert known[("9002", "2026_01_KC_LV")] is True
 
     classic_lu = read_contest_lineups(lake.root_dir, 20001)
-    assert classic_lu.contest_format == "classic" and classic_lu.entry_count == 2 and len(classic_lu.slots) == 9
+    assert classic_lu.contest_format == "classic" and classic_lu.entry_count == 2 and classic_lu.slots == CLASSIC_SLOTS
     assert classic_lu.player_ids.shape == (2, 9) and classic_lu.salaries.shape == (2, 9)
+    assert classic_lu.salaries[0].tolist() == [5100, 5200, 5500, 5300, 5600, 5900, 6200, 5800, 3200]
+    assert classic_lu.salaries[1].tolist() == [5400, 5200, 5500, 5300, 5600, 5900, 6200, 6100, 3200]
     assert np.allclose(classic_lu.lineup_points, [140.5, 120.0]) and np.allclose(classic_lu.payouts, [40.0, 0.0])
     assert classic_lu.usernames is None and classic_lu.user_hashes[0] == hashlib.sha256(b"alice").hexdigest()
 
     sd_lu = read_contest_lineups(lake.root_dir, "20002", include_usernames=True)
-    assert sd_lu.contest_format == "showdown" and len(sd_lu.slots) == 6
+    assert sd_lu.contest_format == "showdown" and sd_lu.slots == SHOWDOWN_SLOTS
     assert sd_lu.player_ids.shape == (2, 6) and sd_lu.usernames == ("charlie", "dana")
+    assert sd_lu.salaries[0].tolist() == [15000, 5800, 5900, 6000, 6100, 6200]
 
     with connect_lake(lake.root_dir) as conn:
         res = run_read_only_query(conn, "SELECT contest_id, room_label FROM silver.dfs_contest ORDER BY contest_id")
@@ -402,8 +404,8 @@ def test_cli_silver_build_dfs_and_verify_failure(
     cli.main(["status"])
     assert "silver/dfs" in capsys.readouterr().out
 
-    bad_lu = lake.bronze_dir / "stat_api/dfs/contest_lineups_dk/season=2026/contest_20001.csv.zst"
-    _write_zstd(bad_lu, f"{_CLASSIC_HDR}\n")
+    bad_lu = lake.bronze_dir / "stat_api/dfs/contest_lineups_dk/season=2026_classic.parquet"
+    pl.read_parquet(bad_lu).head(1).write_parquet(bad_lu)
     with pytest.raises(DfsSilverBuildFailed):
         build_silver_dfs_tables(lake)
 
@@ -530,23 +532,23 @@ def test_state_recovery_damage_and_rebuild_paths(tmp_path: Path) -> None:
     assert not bak_dir.exists() and w_p.is_file() and verify_silver_dfs_tables(lake)[1] == []
 
 
-def test_read_contest_lineups_errors_and_edge_csvs(tmp_path: Path) -> None:
+def test_read_contest_lineups_errors_and_empty_or_invalid_parquet(tmp_path: Path) -> None:
     lake = _seed_and_build(tmp_path)
     with pytest.raises(KeyError):
         read_contest_lineups(lake.root_dir, "999999")
     with pytest.raises(FileNotFoundError):
         read_contest_lineups(lake.root_dir, "20003")
 
-    lu_p = lake.bronze_dir / "stat_api/dfs/contest_lineups_dk/season=2026/contest_20001.csv.zst"
-    orig_text = zstd.decompress(lu_p.read_bytes()).decode("utf-8")
-    _write_zstd(lu_p, orig_text.replace("\n", "\n\n") + "\n\n")
-    assert count_lineup_csv_entries(lu_p) == 2 and read_contest_lineups(lake.root_dir, 20001).entry_count == 2
-
-    _write_zstd(lu_p, f"{_CLASSIC_HDR}\n")
+    lu_p = lake.bronze_dir / "stat_api/dfs/contest_lineups_dk/season=2026_classic.parquet"
+    pl.DataFrame(schema=contest_lineup_parquet_schema("classic")).write_parquet(lu_p)
     empty_lu = read_contest_lineups(lake.root_dir, 20001)
-    assert count_lineup_csv_entries(lu_p) == 0 and empty_lu.entry_count == 0 and empty_lu.player_ids.shape == (0, 9)
+    assert empty_lu.entry_count == 0 and empty_lu.player_ids.shape == (0, 9) and empty_lu.salaries.shape == (0, 9)
 
-    _write_zstd(lu_p, "bad_a,bad_b\n1,2\n")
+    pl.DataFrame({"contest_id": ["20001"], "bad_salary": [5000]}).write_parquet(lu_p)
+    with pytest.raises(ValueError):
+        read_contest_lineups(lake.root_dir, 20001)
+
+    pl.DataFrame({"bad_a": [1], "bad_b": [2]}).write_parquet(lu_p)
     with pytest.raises(ValueError):
         read_contest_lineups(lake.root_dir, 20001)
 
@@ -681,44 +683,34 @@ def test_silver_dfs_damage_verify_hashes_and_stat_cache(tmp_path: Path, run_cli)
     assert status.exit_code == 0 and "silver/dfs" in status.stdout
 
 
-def test_count_lineup_csv_newline_scan_and_polars_fallback_parity(tmp_path: Path) -> None:
-    def _polars_expected(raw: bytes) -> int:
-        if not raw or not raw.strip():
-            return 0
-        has_blank = b"\n\n" in raw or b"\r\n\r\n" in raw
-        cols = None if has_blank else [0]
-        df = pl.read_csv(raw, columns=cols, infer_schema_length=0, encoding="utf8-lossy", truncate_ragged_lines=True)
-        return df.filter(~pl.all_horizontal(pl.all().is_null())).height if has_blank else df.height
+def test_consolidated_lineups_parquet_multi_contest_salary_join_and_schema_guards(tmp_path: Path) -> None:
+    lake = _seed_and_build(tmp_path)
+    lu_p = lake.bronze_dir / "stat_api/dfs/contest_lineups_dk/season=2026_classic.parquet"
+    orig_df = pl.read_parquet(lu_p)
+    extra_row = pl.DataFrame(
+        [("20003", "9001", 110.0, 0.0, 1, "carol", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 999999, 8099)],
+        schema=contest_lineup_parquet_schema("classic"),
+        orient="row",
+    )
+    pl.concat([orig_df, extra_row]).write_parquet(lu_p)
 
-    row_escaped = '1,"alpha ""bravo"", charlie",100\n'
-    large_rows = "".join(f'{i},"Player {i} (id: {i}, salary: 5000, fpts: 10.0, own: 5%)",{i}\n' for i in range(6000))
-    samples = [
-        b"",
-        b"   \n \t\r\n",
-        f"{_CLASSIC_HDR}\n".encode(),
-        f"{_CLASSIC_HDR}\r\n".encode(),
-        _CLASSIC_HDR.encode(),
-        f"{_CLASSIC_HDR}\n1,a\n2,b\n".encode(),
-        f"{_CLASSIC_HDR}\r\n1,a\r\n2,b".encode(),
-        f"a,b,c\n{row_escaped}{row_escaped}".encode(),
-        f"{_CLASSIC_HDR}\n\n1,a\n\n2,b\n\n".encode(),
-        f"{_CLASSIC_HDR}\r\n\r\n1,a\r\n\r\n".encode(),
-        f"{_CLASSIC_HDR}\n   \n1,a\n".encode(),
-        b'h1,h2\n"multi\nline",1\n"plain",2\n',
-        b"h1,h2\r1,2\r3,4\r",
-        f"{_CLASSIC_HDR}\n{large_rows}".encode(),
-    ]
-    for index, raw in enumerate(samples):
-        compressed = zstd.compress(raw)
-        path = tmp_path / f"sample_{index}.csv.zst"
-        path.write_bytes(compressed)
-        expected = _polars_expected(raw)
-        assert count_lineup_csv_bytes(compressed) == expected
-        assert count_lineup_csv_entries(path) == expected
+    lu_20001 = read_contest_lineups(lake.root_dir, "20001")
+    assert lu_20001.entry_count == 2
+    assert lu_20001.usernames is None
 
-    malformed = zstd.compress(b'h1,h2\n"unclosed,2\n"next",3\n')
-    malformed_path = tmp_path / "malformed.csv.zst"
-    malformed_path.write_bytes(malformed)
-    for fn in (lambda: count_lineup_csv_bytes(malformed), lambda: count_lineup_csv_entries(malformed_path)):
-        with pytest.raises(pl.exceptions.ComputeError):
-            fn()
+    sal_p = silver_dfs_dir(lake) / "dfs_salary.parquet"
+    sal_orig = sal_p.read_bytes()
+    sal_p.unlink()
+    with pytest.raises(FileNotFoundError):
+        read_contest_lineups(lake.root_dir, "20001")
+    sal_p.write_bytes(sal_orig)
+
+    orig_df.with_columns(pl.lit(5000, dtype=pl.Int32).alias("QB_salary")).write_parquet(lu_p)
+    with pytest.raises(DfsSilverBuildFailed):
+        build_silver_dfs_tables(lake)
+    orig_df.write_parquet(lu_p)
+
+    legacy_csv = lake.bronze_dir / "stat_api/dfs/contest_lineups_dk/season=2026/contest_20001.csv.zst"
+    _write_zstd(legacy_csv, "contest_id\n20001\n")
+    with pytest.raises(DfsSilverBuildFailed):
+        build_silver_dfs_tables(lake)

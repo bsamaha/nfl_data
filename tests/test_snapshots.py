@@ -27,7 +27,6 @@ from nfl_lake.bronze.batch.source import LocalFolderSource
 from nfl_lake.platform.query import connect_lake, run_read_only_query
 from nfl_lake.platform.store import (
     LakeStore,
-    SnapshotFileEntry,
     SnapshotRecord,
     compute_file_sha256,
     create_snapshot,
@@ -544,61 +543,49 @@ def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_an
     assert lines[1][run_end:].startswith("  ") and lines[1].endswith("snapshot_note")
 
 
-def test_legacy_full_snapshot_with_bronze_on_disk_verifies_datasets_and_queries(mirrored_lake: IngestedLake, run_cli):
-    lake_root, catalog_path = mirrored_lake.lake.root_dir, mirrored_lake.catalog_path
-    lake = LakeStore(lake_root)
-    snap_dir = lake.snapshots_dir / "legacy_full_v1"
-    shutil.copytree(lake.bronze_nflverse_dir, snap_dir / "bronze" / "nflverse")
-    shutil.copytree(lake.silver_dir, snap_dir / "silver")
-    (snap_dir / "manifest").mkdir(parents=True, exist_ok=True)
-    for manifest_name in ("ingest_manifest.json", "core_state.json", "quality_report.json"):
-        src = lake.manifest_dir / manifest_name
-        if src.is_file():
-            shutil.copyfile(src, snap_dir / "manifest" / manifest_name)
+def _can_hardlink(folder: Path) -> bool:
+    probe_src = folder / "_hardlink_probe_src"
+    probe_dst = folder / "_hardlink_probe_dst"
+    probe_src.write_bytes(b"1")
+    try:
+        os.link(probe_src, probe_dst)
+    except OSError:
+        return False
+    finally:
+        probe_dst.unlink(missing_ok=True)
+        probe_src.unlink(missing_ok=True)
+    return True
 
-    entries = [
-        SnapshotFileEntry(
-            relative_path=p.relative_to(snap_dir).as_posix(), size_bytes=p.stat().st_size, sha256=compute_file_sha256(p)
-        )
-        for p in sorted(snap_dir.rglob("*"))
-        if p.is_file()
-    ]
-    core_state = lake.load_core_state()
-    assert core_state is not None
-    record = SnapshotRecord(
-        snapshot_id="legacy_full_v1",
-        created_at="2026-01-01T00:00:00Z",
-        snapshot_format="legacy_full",
-        core_run_id=core_state.run_id,
-        core_built_at=core_state.built_at,
-        code_sha256=core_state.code_sha256,
-        bronze_clean_checksums={
-            p: s for p, s in core_state.clean_inputs.items() if p.startswith("bronze/nflverse/clean/")
-        },
-        file_count=len(entries),
-        total_bytes=sum(e.size_bytes for e in entries),
-        files=entries,
-    )
-    (snap_dir / "snapshot.json").write_text(record.model_dump_json(indent=1), encoding="utf-8")
 
-    assert verify_snapshot(lake, "legacy_full_v1").valid
-    for verify_args in (
-        ("verify", "--catalog", str(catalog_path), "--snapshot", "legacy_full_v1"),
-        ("verify", "--catalog", str(catalog_path), "--snapshot", "legacy_full_v1", "--deep"),
-        ("verify", "--catalog", str(catalog_path), "--snapshot", "legacy_full_v1", "--datasets", "schedules"),
-    ):
-        assert run_cli(lake_root, *verify_args)[0] == 0
+def test_snapshot_hardlinks_same_volume_and_falls_back_on_oserror(mirrored_lake: IngestedLake, tmp_path: Path):
+    lake = LakeStore(mirrored_lake.lake.root_dir)
+    src_game = lake.core_dir / "game.parquet"
 
-    code, out, err = run_cli(
-        lake_root,
-        "query",
-        "SELECT count(*) AS n FROM bronze_nflverse.expected_fantasy_points_week",
-        "--snapshot",
-        "legacy_full_v1",
-        "--format",
-        "json",
-    )
-    assert code == 0 and err == "" and json.loads(out)[0]["n"] > 0
+    if _can_hardlink(tmp_path):
+        linked = create_snapshot(lake, name="hardlinked")
+        assert linked.snapshot_format == "medallion_lean" and verify_snapshot(lake, "hardlinked").valid
+        snap_game = lake.snapshot_dir("hardlinked") / "silver" / "nfl" / "game.parquet"
+        assert os.stat(snap_game).st_ino == os.stat(src_game).st_ino
+    else:
+        link_calls: list[tuple[Path, Path]] = []
+
+        def _recording_link(src: Path, dst: Path) -> None:
+            link_calls.append((src, dst))
+            shutil.copyfile(src, dst)
+
+        linked = create_snapshot(lake, name="hardlinked", link_file=_recording_link)
+        assert linked.snapshot_format == "medallion_lean" and verify_snapshot(lake, "hardlinked").valid
+        assert len(link_calls) == linked.file_count
+        assert any(src == src_game for src, _ in link_calls)
+
+    def _raise_exdev(_src: Path, _dst: Path) -> None:
+        raise OSError("cross-device link")
+
+    copied = create_snapshot(lake, name="copied_fallback", link_file=_raise_exdev)
+    assert copied.snapshot_format == "medallion_lean" and verify_snapshot(lake, "copied_fallback").valid
+    fallback_game = lake.snapshot_dir("copied_fallback") / "silver" / "nfl" / "game.parquet"
+    assert os.stat(fallback_game).st_ino != os.stat(src_game).st_ino
+    assert fallback_game.read_bytes() == src_game.read_bytes()
 
 
 def test_create_snapshot_and_verify_deep_bypass_sha256_cache_on_silent_corruption(mirrored_lake: IngestedLake, run_cli):

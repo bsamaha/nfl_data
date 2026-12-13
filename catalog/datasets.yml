@@ -55,7 +55,7 @@ datasets:
     release: players
     file_pattern: players.parquet
     key: [gsis_id]
-    raw_history: all
+    raw_history: none
 
   # Every season before 2016 has hundreds of duplicate rows or more, so ingest starts in 2016.
   # A few rows a season have a null or empty gsis_id; they are set aside.

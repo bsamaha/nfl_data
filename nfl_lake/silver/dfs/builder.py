@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
@@ -23,11 +22,11 @@ from nfl_lake.platform.sql import (
 )
 from nfl_lake.silver.dfs import state as dfs_state
 from nfl_lake.silver.dfs.checks import run_silver_dfs_checks
-from nfl_lake.silver.dfs.lineups import count_lineup_csv_bytes
+from nfl_lake.silver.dfs.lineups import validate_lineup_parquet_schema
 from nfl_lake.silver.dfs.rake_analysis import RAKE_SUMMARY_SCHEMA, compute_2026_fill_and_rake_summary
 from nfl_lake.silver.markets.entities import normalize_player_name, normalize_team_code
 
-_CONTEST_FILE_ID_RE = re.compile(r"contest_(\d+)\.csv\.zst$")
+_CONTEST_LINEUPS_PARQUET_RE = re.compile(r"^season=\d{4}_(classic|showdown)\.parquet$")
 _RAKE_TABLE = "dfs_contest_rake_summary_2026"
 _CORE_TABLES = tuple(n for n in dfs_state.SILVER_DFS_TABLE_NAMES if n != _RAKE_TABLE)
 _QUANTILES = ("p05", "p10", "p15", "p25", "p50", "p75", "p85", "p90", "p95")
@@ -191,24 +190,50 @@ def _scan_bronze_stat_api(lake: store.LakeStore) -> tuple[dict[str, str], dict[s
     if not paths:
         return {}, {}
     lu_dir = stat_dir / "dfs" / "contest_lineups_dk"
+    if lu_dir.is_dir() and any(p.name.endswith(".csv.zst") for p in paths if p.is_relative_to(lu_dir)):
+        raise dfs_state.DfsSilverBuildFailed(
+            "legacy .csv.zst contest lineup files found under bronze/stat_api/dfs/contest_lineups_dk; "
+            "run migrate-storage first"
+        )
 
-    def _work(path: Path) -> tuple[str, tuple[str, int] | None]:
-        if path.is_relative_to(lu_dir) and (m := _CONTEST_FILE_ID_RE.search(path.name)):
-            raw = path.read_bytes()
-            return hashlib.sha256(raw).hexdigest(), (m.group(1), count_lineup_csv_bytes(raw))
-        return store.compute_file_sha256(path), None
+    def _scan_lineup_file(path: Path) -> list[tuple[str, int]]:
+        match = _CONTEST_LINEUPS_PARQUET_RE.fullmatch(path.name)
+        if match is None or path.parent != lu_dir:
+            raise dfs_state.DfsSilverBuildFailed(
+                f"unexpected contest lineup file layout {path}; expected season=<YYYY>_<format>.parquet"
+            )
+        try:
+            validate_lineup_parquet_schema(pl.read_parquet_schema(path), expected_format=match.group(1))
+            counts = (
+                pl.scan_parquet(path)
+                .select(pl.col("contest_id").cast(pl.String))
+                .group_by("contest_id")
+                .len()
+                .collect()
+            )
+        except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+            raise dfs_state.DfsSilverBuildFailed(f"unreadable contest lineup Parquet {path}: {error}") from error
+        return [(str(cid), int(cnt)) for cid, cnt in counts.iter_rows() if cid is not None]
 
-    workers = resolve_max_threads(len(paths), default_cap=16)
-    if workers == 1:
-        results = [_work(p) for p in paths]
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(_work, paths))
-    inputs, lineups = {}, {}
-    for path, (digest, info) in zip(paths, results, strict=True):
-        inputs[rel := lake.relative_posix_path(path)] = digest
-        if info is not None:
-            lineups[info[0]] = (rel, info[1])
+    digests = store.hash_files_sha256(paths, lake_root=lake.root_dir, read_only=True)
+    inputs = {lake.relative_posix_path(path): digests[path] for path in paths}
+    lu_paths = [p for p in paths if p.is_relative_to(lu_dir)]
+    lineups: dict[str, tuple[str, int]] = {}
+    if lu_paths:
+        workers = resolve_max_threads(len(lu_paths), default_cap=16)
+        if workers == 1:
+            per_file_counts = [_scan_lineup_file(p) for p in lu_paths]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                per_file_counts = list(pool.map(_scan_lineup_file, lu_paths))
+        for path, rows in zip(lu_paths, per_file_counts, strict=True):
+            rel = lake.relative_posix_path(path)
+            for cid, cnt in rows:
+                if cid in lineups:
+                    raise dfs_state.DfsSilverBuildFailed(
+                        f"duplicate contest_id {cid} across contest lineup Parquet files"
+                    )
+                lineups[cid] = (rel, cnt)
     return inputs, lineups
 
 

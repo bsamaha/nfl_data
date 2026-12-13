@@ -8,7 +8,9 @@ import json
 import os
 import shutil
 import socket
+import tarfile
 from collections.abc import Iterator
+from compression import zstd
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,13 +30,13 @@ from conftest import (
 )
 
 from nfl_lake.bronze.batch.catalog import load_catalog
-from nfl_lake.bronze.batch.ingest import run_update
+from nfl_lake.bronze.batch.ingest import run_update, verify_lake
 from nfl_lake.bronze.batch.source import LocalFolderSource
 from nfl_lake.bronze.streams.compact import compact_market_spool
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.gold.features.builder import build_feature_tables, features_was_built_by_this_code
 from nfl_lake.gold.projections.builder import build_projection_tables, projections_was_built_by_this_code
-from nfl_lake.platform.migrate import MigrationSummary, migrate
+from nfl_lake.platform.migrate import MigrationSummary, StorageMigrationSummary, migrate, migrate_storage
 from nfl_lake.platform.store import (
     CoreState,
     CoreTableRecord,
@@ -350,7 +352,7 @@ def test_migrate_dry_run_and_live_with_legacy_snapshot_and_idempotency(
     assert (snap_dir / "gold" / "features").is_dir()
     assert (snap_dir / "gold" / "projections").is_dir()
     snap_record = SnapshotRecord.model_validate_json((snap_dir / "snapshot.json").read_text(encoding="utf-8"))
-    assert snap_record.snapshot_format == "legacy_full"
+    assert snap_record.snapshot_format == "medallion_lean"
     assert snap_record.code_sha256 == LEGACY_CORE_HASH
     assert snap_record.features_code_sha256 == LEGACY_FEATURES_HASH
     assert snap_record.projections_code_sha256 == LEGACY_PROJECTIONS_HASH
@@ -961,3 +963,158 @@ def test_collector_lock_paths_allow_snapshot_while_blocking_migrate(
     _convert_medallion_copy_to_legacy(migrate_copy.lake, include_legacy_snapshot=False)
     with migrate_copy.lake.acquire_lock("collector"), pytest.raises(LakeLocked):
         migrate(migrate_copy.lake)
+
+
+def test_migrate_storage_converts_lineups_bundles_json_cleans_players_and_stale_files(
+    full_medallion_lake: FullMedallionLake, tmp_path: Path
+) -> None:
+    copy = full_medallion_lake.copy_to(tmp_path)
+    lake = copy.lake
+    stat_dir = lake.bronze_dir / "stat_api"
+    lu_dir = stat_dir / "dfs" / "contest_lineups_dk" / "season=2026"
+    lu_dir.mkdir(parents=True, exist_ok=True)
+
+    c_hdr = (
+        "operator,operator_slate_id,slate_id,slate_name,contest_id,contest_name,slate_date,game_type,"
+        "entry_fee,prize_pool,rank,username,points,payout,QB,RB1,RB2,WR1,WR2,WR3,TE,FLEX,DST,entry_id"
+    )
+    c_mid = ",".join(
+        f'"Player {i} (id: {8000 + i}, salary: {5000 + i * 100}, fpts: 12.0, own: 10%)"' for i in (2, 5, 3, 6, 9, 12, 8)
+    )
+    c1 = f'DraftKings,151307,9001,Sun Main,199990001,Double Up,2026-09-13,classic,20.00,400.00,1,alice,140.5,40.00,"Player 1 (id: 8001, salary: 5100, fpts: 22.0, own: 50%)",{c_mid},"Bills (id: 8099, salary: 3200, fpts: 10.0, own: 10%)",1'
+    c2 = f'DraftKings,151307,9001,Sun Main,199990001,Double Up,2026-09-13,classic,20.00,400.00,2,bob,120.0,0.00,"Player 4 (id: 8004, salary: 5400, fpts: 10.0, own: 10%)",{c_mid},"Bills (id: 8099, salary: 3200, fpts: 10.0, own: 10%)",2'
+    (lu_dir / "contest_20001.csv.zst").write_bytes(zstd.compress(f"{c_hdr}\n{c1}\n{c2}\n".encode()))
+
+    s_hdr = (
+        "operator,operator_slate_id,slate_id,slate_name,contest_id,contest_name,slate_date,game_type,"
+        "entry_fee,prize_pool,rank,username,points,payout,CPT,FLEX1,FLEX2,FLEX3,FLEX4,FLEX5,entry_id"
+    )
+    s_row = (
+        "DraftKings,151308,9002,Showdown,199990002,Showdown,2026-09-13,showdown,5.00,10.00,1,charlie,99.5,10.00,"
+        '"Player 7 (id: 8101, salary: 15000, fpts: 30.0, own: 100%)","Player 8 (id: 8008, salary: 5800, fpts: 15.0, own: 50%)",'
+        '"Player 9 (id: 8009, salary: 5900, fpts: 15.0, own: 50%)","Player 10 (id: 8010, salary: 6000, fpts: 15.0, own: 50%)",'
+        '"Player 11 (id: 8011, salary: 6100, fpts: 15.0, own: 50%)","Player 12 (id: 8012, salary: 6200, fpts: 15.0, own: 50%)",10'
+    )
+    (lu_dir / "contest_20002.csv.zst").write_bytes(zstd.compress(f"{s_hdr}\n{s_row}\n".encode()))
+    (lu_dir / "contest_20003.csv.zst").write_bytes(zstd.compress(f"{c_hdr}\n".encode()))
+
+    standings_dir = stat_dir / "dfs" / "contest_standings_dk" / "season=2021"
+    standings_dir.mkdir(parents=True, exist_ok=True)
+    (standings_dir / "contest_100_meta.json").write_text('{"contest":{"contest_id":100}}', encoding="utf-8")
+    proj_dir = stat_dir / "dfs" / "projections_dk_2026"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    proj_zst = proj_dir / "slate_9001.json.zst"
+    proj_zst.write_bytes(zstd.compress(b'{"projection_status":"available"}'))
+
+    raw_players_file = lake.raw_dir / "players" / "players" / "20261201T000000Z_deadbeef1234.parquet"
+    raw_players_file.parent.mkdir(parents=True, exist_ok=True)
+    raw_players_file.write_bytes(b"raw_players_stub")
+    manifest = lake.load_ingest_manifest()
+    manifest["players/players.parquet"]["raw_path"] = lake.relative_posix_path(raw_players_file)
+    lake.save_ingest_manifest(manifest)
+
+    for cache_dir, filename in (
+        ("gold_features", "dfs_game_line.sha256"),
+        ("gold_projections", "dfs_pregame_roster.sha256"),
+    ):
+        p = lake.cache_dir / cache_dir / filename
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("0" * 64, encoding="utf-8")
+    (lake.manifest_dir / "ingest_manifest.json.bak").write_text("bak", encoding="utf-8")
+    (lake.snapshots_dir / "baseline_2026_wk12").mkdir(parents=True, exist_ok=True)
+    (lake.snapshots_dir / "baseline_2026_wk12" / "snapshot.json").write_text("{}", encoding="utf-8")
+
+    with lake.acquire_lock("silver_dfs"), pytest.raises(LakeLocked):
+        migrate_storage(lake)
+    lake.silver_dfs_backup_dir.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError):
+        migrate_storage(lake)
+    lake.silver_dfs_backup_dir.rmdir()
+
+    before_checksums = relative_checksums_under(lake.root_dir)
+    dry = migrate_storage(lake, include_open_day=True, dry_run=True)
+    assert dry.dry_run and dry.include_open_day
+    assert dry.removed_lineup_csv_files == 3
+    assert dry.converted_lineup_files == (
+        "bronze/stat_api/dfs/contest_lineups_dk/season=2026_classic.parquet",
+        "bronze/stat_api/dfs/contest_lineups_dk/season=2026_showdown.parquet",
+    )
+    assert dry.removed_stat_api_json_files == 1
+    assert dry.removed_raw_player_files == 1
+    assert dry.removed_snapshots == ("baseline_2026_wk12",)
+    assert relative_checksums_under(lake.root_dir) == before_checksums
+
+    res = migrate_storage(lake, include_open_day=True)
+    assert not res.dry_run and res.removed_lineup_csv_files == 3
+    assert not lu_dir.exists()
+    assert not (stat_dir / "dfs" / "contest_standings_dk" / "season=2021" / "contest_100_meta.json").exists()
+    assert proj_zst.is_file()
+    assert not (lake.raw_dir / "players").exists()
+    assert (lake.raw_dir / "schedules").is_dir()
+    assert lake.load_ingest_manifest()["players/players.parquet"]["raw_path"] is None
+    assert not (lake.cache_dir / "gold_features").exists()
+    assert not (lake.cache_dir / "gold_projections").exists()
+    assert not (lake.manifest_dir / "ingest_manifest.json.bak").exists()
+    assert not (lake.snapshots_dir / "baseline_2026_wk12").exists()
+
+    classic_pq = stat_dir / "dfs" / "contest_lineups_dk" / "season=2026_classic.parquet"
+    showdown_pq = stat_dir / "dfs" / "contest_lineups_dk" / "season=2026_showdown.parquet"
+    classic_df = pl.read_parquet(classic_pq)
+    showdown_df = pl.read_parquet(showdown_pq)
+    assert classic_df.schema == {
+        "contest_id": pl.String,
+        "slate_id": pl.String,
+        "points": pl.Float64,
+        "payout": pl.Float64,
+        "rank": pl.Int32,
+        "username": pl.String,
+        "QB": pl.Int32,
+        "RB1": pl.Int32,
+        "RB2": pl.Int32,
+        "WR1": pl.Int32,
+        "WR2": pl.Int32,
+        "WR3": pl.Int32,
+        "TE": pl.Int32,
+        "FLEX": pl.Int32,
+        "DST": pl.Int32,
+    }
+    assert classic_df["contest_id"].to_list() == ["20001", "20001"]
+    assert classic_df["QB"].to_list() == [8001, 8004]
+    assert showdown_df.schema == {
+        "contest_id": pl.String,
+        "slate_id": pl.String,
+        "points": pl.Float64,
+        "payout": pl.Float64,
+        "rank": pl.Int32,
+        "username": pl.String,
+        "CPT": pl.Int32,
+        "FLEX1": pl.Int32,
+        "FLEX2": pl.Int32,
+        "FLEX3": pl.Int32,
+        "FLEX4": pl.Int32,
+        "FLEX5": pl.Int32,
+    }
+    assert showdown_df["contest_id"].to_list() == ["20002"] and showdown_df["CPT"].to_list() == [8101]
+
+    bundle = stat_dir / "dfs" / "contest_standings_dk" / "contest_meta.tar.zst"
+    assert bundle.is_file()
+    with zstd.open(bundle, "rb") as zf, tarfile.open(fileobj=zf, mode="r:") as tf:
+        assert tf.getnames() == ["season=2021/contest_100_meta.json"]
+
+    rerun = migrate_storage(lake, include_open_day=True)
+    assert rerun == StorageMigrationSummary(
+        root_dir=str(lake.root_dir),
+        dry_run=False,
+        include_open_day=True,
+        converted_lineup_files=(),
+        removed_lineup_csv_files=0,
+        bundled_stat_api_json_dirs=(),
+        removed_stat_api_json_files=0,
+        removed_raw_player_files=0,
+        removed_stale_files=(),
+        removed_snapshots=(),
+        market_migration=rerun.market_migration,
+    )
+
+    assert load_catalog(REPO_CATALOG).get_dataset("players").raw_history == "none"
+    assert verify_lake(load_catalog(copy.catalog_path), lake, dataset_names=["players"], deep=True)[1] == []

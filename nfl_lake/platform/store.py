@@ -635,7 +635,7 @@ class SnapshotFileEntry(_CoreRecord):
 class SnapshotRecord(_CoreRecord):
     snapshot_id: str
     created_at: str
-    snapshot_format: Literal["legacy_full", "medallion_lean"] = "medallion_lean"
+    snapshot_format: Literal["medallion_lean"] = "medallion_lean"
     core_run_id: str | None = None
     core_built_at: str | None = None
     features_run_id: str | None = None
@@ -1117,8 +1117,14 @@ class LakeStore:
     def snapshot_store(self, snapshot_id: str) -> LakeStore:
         return snapshot_store(self, snapshot_id)
 
-    def create_snapshot(self, name: str | None = None, note: str | None = None) -> SnapshotRecord:
-        return create_snapshot(self, name=name, note=note)
+    def create_snapshot(
+        self,
+        name: str | None = None,
+        note: str | None = None,
+        *,
+        link_file: Callable[[Path, Path], None] = os.link,
+    ) -> SnapshotRecord:
+        return create_snapshot(self, name=name, note=note, link_file=link_file)
 
     def list_snapshots(self) -> SnapshotListing:
         return list_snapshots(self)
@@ -1656,6 +1662,14 @@ def _collect_bronze_market_watermarks(lake: LakeStore) -> dict[str, dict[str, ob
         hours_by_src: dict[str, set[str]] = {}
         blob_files_by_src: dict[str, int] = {}
         for tdir in sorted(p for p in lake.markets_dir.iterdir() if p.is_dir() and not p.name.startswith("_")):
+            if tdir.name == "bundles":
+                for dt_dir in sorted(tdir.glob("source=*/dt=*")):
+                    if not dt_dir.is_dir():
+                        continue
+                    n_bundles = sum(1 for p in dt_dir.iterdir() if p.is_file() and p.name.endswith(".ldm.zst"))
+                    if n_bundles and (src := dt_dir.parent.name.removeprefix("source=")):
+                        blob_files_by_src[src] = blob_files_by_src.get(src, 0) + n_bundles
+                continue
             for hr_dir in sorted(tdir.glob("source=*/dt=*/hr=*")):
                 if not hr_dir.is_dir():
                     continue
@@ -1710,7 +1724,20 @@ def _collect_optional_snapshot_layer(
     return None, [], [], False
 
 
-def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None = None) -> SnapshotRecord:
+def _hardlink_or_copyfile(src_path: Path, dst_path: Path, *, link_file: Callable[[Path, Path], None] = os.link) -> None:
+    try:
+        link_file(src_path, dst_path)
+    except OSError:
+        shutil.copyfile(src_path, dst_path)
+
+
+def create_snapshot(
+    lake: LakeStore,
+    name: str | None = None,
+    note: str | None = None,
+    *,
+    link_file: Callable[[Path, Path], None] = os.link,
+) -> SnapshotRecord:
     """Create a lean immutable consumer snapshot under `snapshots/<snapshot_id>/`."""
     lake._require_writable()
     if name is not None:
@@ -1775,14 +1802,10 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
             lake, "features", reject_untracked_without_state=True, bypass_cache=True
         )
         assert features_state is None or isinstance(features_state, FeaturesState)
-        if features_state is not None:
-            _check_extra_stale(
-                features_state,
-                list_changed_core_inputs(lake, features_state),
-                "silver/dfs/dfs_game_line.parquet",
-                "gold/features/",
-                "silver/nfl/",
-                "gold build features",
+        if features_state is not None and (stale := list_changed_core_inputs(lake, features_state)):
+            raise ValueError(
+                f"cannot create snapshot: gold/features/ is behind silver/nfl/ ({', '.join(stale)}); "
+                "run gold build features first"
             )
 
         miss_feat_err = (
@@ -1900,7 +1923,7 @@ def create_snapshot(lake: LakeStore, name: str | None = None, note: str | None =
                 rel_posix = lake.relative_posix_path(src_path)
                 dst_path = staged_dir / rel_posix
                 dst_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src_path, dst_path)
+                _hardlink_or_copyfile(src_path, dst_path, link_file=link_file)
                 copied_paths.append((rel_posix, dst_path))
             digests = hash_files_sha256([dst for _, dst in copied_paths], bypass_cache=True)
             entries = sorted(
