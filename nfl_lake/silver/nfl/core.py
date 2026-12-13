@@ -902,6 +902,34 @@ def _build_player_week_availability_table(
         if "date_modified" in injury_columns
         else "CAST(NULL AS TIMESTAMPTZ)"
     )
+    inactives_dir = clean_dir.parent.parent / "intake" / "gameday_inactives"
+    inactive_files = sorted(inactives_dir.rglob("*.parquet")) if inactives_dir.is_dir() else []
+    if inactive_files:
+        inactive_paths_sql = ", ".join(f"'{sql_path(path)}'" for path in inactive_files)
+        gameday_cte = f""",
+        gameday_inactives AS (
+            SELECT CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week, {normalize_franchise_code_sql("team")} AS team,
+                   NULLIF(trim(gsis_id), '') AS gsis_id, upper(trim(game_status)) AS gameday_status,
+                   coalesce(CAST(published_at_utc AS TIMESTAMPTZ), CAST(captured_at_utc AS TIMESTAMPTZ)) AS gameday_status_published_utc
+            FROM read_parquet([{inactive_paths_sql}], union_by_name=true)
+            WHERE season IS NOT NULL AND week IS NOT NULL AND NULLIF(trim(team), '') IS NOT NULL AND NULLIF(trim(gsis_id), '') IS NOT NULL
+            QUALIFY row_number() OVER (
+                PARTITION BY CAST(season AS INTEGER), CAST(week AS INTEGER), {normalize_franchise_code_sql("team")}, NULLIF(trim(gsis_id), '')
+                ORDER BY CAST(captured_at_utc AS TIMESTAMPTZ) DESC NULLS LAST, CAST(published_at_utc AS TIMESTAMPTZ) DESC NULLS LAST, (upper(trim(game_status)) = 'INACTIVE') DESC
+            ) = 1
+        )"""
+        gameday_select = ", gi.gameday_status, gi.gameday_status_published_utc"
+        gameday_join = (
+            "LEFT JOIN gameday_inactives gi ON gi.season = coalesce(wr.season, inj.season) "
+            "AND gi.week = coalesce(wr.week, inj.week) AND gi.team = coalesce(wr.team, inj.team) "
+            "AND gi.gsis_id = coalesce(wr.gsis_id, inj.gsis_id)"
+        )
+    else:
+        gameday_cte = ""
+        gameday_select = (
+            ", CAST(NULL AS VARCHAR) AS gameday_status, CAST(NULL AS TIMESTAMPTZ) AS gameday_status_published_utc"
+        )
+        gameday_join = ""
     query = f"""
         WITH wr AS (
             SELECT CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week, game_type, {normalize_franchise_code_sql("team")} AS team,
@@ -922,18 +950,19 @@ def _build_player_week_availability_table(
             SELECT lower(label) AS label_key, first(label ORDER BY regexp_matches(label, '^[A-Z]') DESC, uses DESC, label) AS spelling
             FROM (SELECT label, count(*) AS uses FROM (SELECT unnest([report_primary_injury, report_secondary_injury, practice_primary_injury, practice_secondary_injury]) AS label FROM inj) WHERE label IS NOT NULL GROUP BY label)
             GROUP BY lower(label)
-        )
+        ){gameday_cte}
         SELECT coalesce(wr.season, inj.season) AS season, coalesce(wr.week, inj.week) AS week, coalesce(wr.game_type, inj.game_type) AS game_type,
                coalesce(wr.team, inj.team) AS team, coalesce(wr.gsis_id, inj.gsis_id) AS gsis_id, coalesce(wr.position, inj.position) AS roster_position,
                wr.depth_chart_position AS roster_depth_chart_position, wr.roster_status, wr.status_description_abbr, wr.jersey_number,
                coalesce(rp.spelling, inj.report_primary_injury) AS report_primary_injury, coalesce(rs.spelling, inj.report_secondary_injury) AS report_secondary_injury,
                inj.report_status, coalesce(pp.spelling, inj.practice_primary_injury) AS practice_primary_injury,
-               coalesce(ps.spelling, inj.practice_secondary_injury) AS practice_secondary_injury, inj.practice_status, inj.injury_report_modified_utc
+               coalesce(ps.spelling, inj.practice_secondary_injury) AS practice_secondary_injury, inj.practice_status, inj.injury_report_modified_utc{gameday_select}
         FROM wr FULL OUTER JOIN inj USING (season, week, team, gsis_id)
         LEFT JOIN injury_label rp ON rp.label_key = lower(inj.report_primary_injury)
         LEFT JOIN injury_label rs ON rs.label_key = lower(inj.report_secondary_injury)
         LEFT JOIN injury_label pp ON pp.label_key = lower(inj.practice_primary_injury)
         LEFT JOIN injury_label ps ON ps.label_key = lower(inj.practice_secondary_injury)
+        {gameday_join}
         ORDER BY season, week, team, gsis_id
     """
     return write_cleaned_text_parquet(connection, query, staged_core_dir / "player_week_availability.parquet")

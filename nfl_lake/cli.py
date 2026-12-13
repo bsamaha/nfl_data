@@ -22,6 +22,7 @@ from typing import Any, Literal, NoReturn
 import duckdb
 import yaml
 
+from .bronze import intake as bronze_intake
 from .bronze.batch import catalog as batch_catalog
 from .bronze.batch import ingest as batch_ingest
 from .bronze.batch import source as batch_source
@@ -218,6 +219,7 @@ def _handle_cli_errors() -> Iterator[None]:
         store.LakeLocked,
         store.LakeWriterMismatch,
         batch_source.SourceError,
+        bronze_intake.IntakeError,
         ValueError,
         KeyError,
         OSError,
@@ -405,6 +407,42 @@ def _cmd_bronze_stream(args: argparse.Namespace) -> None:
     )
     if summary.state == "error":
         _exit_with_errors([summary.last_error or "bronze stream failed"])
+
+
+def _cmd_bronze_intake_injuries(args: argparse.Namespace) -> None:
+    summary = bronze_intake.capture_injury_trajectory(_open_lake(), season=args.season, week=args.week)
+    print(
+        f"bronze intake injuries: season={summary.season} week={summary.week} "
+        f"rows={summary.row_count} path={summary.output_path}"
+    )
+
+
+def _cmd_bronze_intake_inactives(args: argparse.Namespace) -> None:
+    summary = bronze_intake.capture_gameday_inactives(
+        _open_lake(),
+        season=args.season,
+        week=args.week,
+        event_ids=args.event_ids or None,
+        include_played=args.include_played,
+    )
+    print(
+        f"bronze intake inactives: season={summary.season} week={summary.week} games={summary.game_count} "
+        f"rows={summary.row_count} resolved={summary.resolved_count} unresolved={summary.unresolved_count} "
+        f"path={summary.output_path}"
+    )
+
+
+def _cmd_bronze_intake_weather(args: argparse.Namespace) -> None:
+    summary = bronze_intake.capture_nws_weather(
+        _open_lake(),
+        season=args.season,
+        week=args.week,
+        teams=args.teams,
+    )
+    print(
+        f"bronze intake weather: season={summary.season} week={summary.week} "
+        f"teams={len(summary.written_files)} dir={summary.output_dir}"
+    )
 
 
 def _format_season_list(seasons: list[int]) -> str:
@@ -1121,25 +1159,41 @@ def _cmd_verify(args: argparse.Namespace) -> None:
     print(f"verified {checked} file(s): ok")
 
 
-def _print_migration_summary(summary: lake_migrate.MigrationSummary) -> None:
+def _print_storage_migration_summary(summary: lake_migrate.StorageMigrationSummary) -> None:
     prefix = "dry run: " if summary.dry_run else ""
-    if summary.already_migrated:
-        print(f"{prefix}{summary.root_dir} is already in medallion layout")
-        return
-    print(f"{prefix}{'would migrate' if summary.dry_run else 'migrated'} {summary.root_dir}")
-    for legacy_rel, medallion_rel in summary.moved_directories:
-        print(f"  move {legacy_rel}/ -> {medallion_rel}/")
-    for label, items in (
-        ("create {}/", summary.created_directories),
-        ("rewrite manifest/{}", summary.rewritten_manifests),
-        ("migrate snapshot {}", summary.migrated_snapshots),
-    ):
-        for item in items:
-            print(f"  {label.format(item)}")
+    print(
+        f"{prefix}{'would migrate' if summary.dry_run else 'migrated'} storage at {summary.root_dir} "
+        f"(include_open_day={summary.include_open_day})"
+    )
+    print(
+        f"  lineups: {len(summary.converted_lineup_files)} parquet file(s), "
+        f"{summary.removed_lineup_csv_files} csv.zst removed"
+    )
+    print(
+        f"  stat_api_json: {len(summary.bundled_stat_api_json_dirs)} dir(s), "
+        f"{summary.removed_stat_api_json_files} json removed"
+    )
+    print(f"  raw_players_removed={summary.removed_raw_player_files}")
+    if summary.removed_stale_files:
+        print(f"  stale_files_removed={len(summary.removed_stale_files)}")
+    if summary.removed_snapshots:
+        print(f"  snapshots_removed={','.join(summary.removed_snapshots)}")
+    if (mkt := summary.market_migration) is not None:
+        print(
+            f"  markets: bundles={len(mkt.written_bundle_files)} (days={mkt.migrated_bundle_days}), "
+            f"ws_hours={mkt.re_coalesced_ws_hours}, ws_obs={mkt.ws_observations_before}->{mkt.ws_observations_after}, "
+            f"removed_blobs={mkt.removed_blob_parquet_files}, removed_shards={mkt.removed_legacy_blob_shards}"
+        )
 
 
-def _cmd_migrate(args: argparse.Namespace) -> None:
-    _print_migration_summary(lake_migrate.migrate(_open_lake(), dry_run=args.dry_run))
+def _cmd_migrate_storage(args: argparse.Namespace) -> None:
+    _print_storage_migration_summary(
+        lake_migrate.migrate_storage(
+            _open_lake(),
+            include_open_day=args.include_open_day,
+            dry_run=args.dry_run,
+        )
+    )
 
 
 def _try_unlink(path: Path) -> bool:
@@ -1164,9 +1218,6 @@ def _cmd_unlock(args: argparse.Namespace) -> None:
         for takeover_path in sorted(lake.locks_dir.glob("*.lock.takeover")):
             takeover_path.unlink(missing_ok=True)
         removed.extend(lf for lf in sorted(lake.locks_dir.glob("*.lock")) if _try_unlink(lf))
-    (lake.root_dir / ".lake.lock.takeover").unlink(missing_ok=True)
-    if _try_unlink(legacy_lock := lake.root_dir / ".lake.lock"):
-        removed.append(legacy_lock)
 
     for msg in [f"removed {lf}" for lf in removed] if removed else ["no lock to remove"]:
         print(msg)
@@ -1316,6 +1367,50 @@ def _build_parser() -> argparse.ArgumentParser:
     bronze_stream.add_argument(
         "--max-seconds", type=_parse_positive_float, default=None, help="Stop cleanly after N seconds."
     )
+    intake_subs = add_group(
+        bronze_subs,
+        "intake",
+        "bronze_intake_target",
+        "Capture public ground-truth injury trajectory, gameday inactives, and NOAA NWS weather.",
+    )
+    intake_injuries = add_command(
+        intake_subs,
+        "injuries",
+        _cmd_bronze_intake_injuries,
+        "Archive nflverse injuries + weekly_rosters trajectory snapshot.",
+    )
+    intake_injuries.add_argument("--season", type=int, default=None, help="NFL season year.")
+    intake_injuries.add_argument("--week", type=int, default=None, help="NFL week number.")
+
+    intake_inactives = add_command(
+        intake_subs,
+        "inactives",
+        _cmd_bronze_intake_inactives,
+        "Capture public ESPN gameday active/inactive statuses.",
+    )
+    intake_inactives.add_argument("--season", type=int, default=None, help="NFL season year.")
+    intake_inactives.add_argument("--week", type=int, default=None, help="NFL week number.")
+    intake_inactives.add_argument(
+        "--event-id", dest="event_ids", action="append", default=[], help="Explicit ESPN event ID(s)."
+    )
+    intake_inactives.add_argument(
+        "--include-played", action="store_true", help="Include games with home_score already recorded."
+    )
+
+    intake_weather = add_command(
+        intake_subs,
+        "weather",
+        _cmd_bronze_intake_weather,
+        "Capture pre-lock NOAA NWS hourly stadium forecasts.",
+    )
+    intake_weather.add_argument("--season", type=int, default=None, help="NFL season year.")
+    intake_weather.add_argument("--week", type=int, default=None, help="NFL week number.")
+    intake_weather.add_argument(
+        "--teams",
+        type=partial(_parse_csv_names, item_label="team"),
+        default=None,
+        help="Comma-separated NFL team codes. Default: outdoor slate home teams.",
+    )
 
     silver_build = add_group(
         add_group(subparsers, "silver", "silver_command", "Build normalized Silver tables."),
@@ -1428,12 +1523,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     snap_verify.add_argument("snapshot_id", help="Snapshot identifier to verify.")
 
-    add_command(
+    migrate_storage_parser = add_command(
         subparsers,
-        "migrate",
-        _cmd_migrate,
-        "Migrate legacy flat layout and snapshots to Medallion layout.",
-        dry_run_help="Preview planned moves and manifest rewrites.",
+        "migrate-storage",
+        _cmd_migrate_storage,
+        "Run zero-legacy Wave 3 storage migration across Bronze lineups, stat_api bundles, markets, and raw players.",
+        dry_run_help="Preview planned storage migrations without changing files.",
+    )
+    migrate_storage_parser.add_argument(
+        "--include-open-day",
+        action="store_true",
+        help="Also bundle and migrate the current open UTC market day.",
     )
 
     unlock_parser = add_command(
@@ -1443,9 +1543,7 @@ def _build_parser() -> argparse.ArgumentParser:
     unlock_scope.add_argument(
         "--resource", help="Lock resource name to clear (e.g. nflverse, bovada, silver_nfl, snapshot, migrate)."
     )
-    unlock_scope.add_argument(
-        "--all", action="store_true", help="Clear all lock files under _locks/ and any legacy .lake.lock."
-    )
+    unlock_scope.add_argument("--all", action="store_true", help="Clear all lock files under _locks/.")
     return parser
 
 

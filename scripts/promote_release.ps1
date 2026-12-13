@@ -26,7 +26,8 @@ param(
     [string]$AfterPromote = "uv sync",
     [string]$TaskNamePattern = "NFLData_*",
     [string[]]$PersistentTaskNames = @("NFLData_StreamCollector"),
-    [int]$TaskWaitMinutes = 40
+    [int]$TaskWaitMinutes = 40,
+    [switch]$IncludeBronzeMarkets
 )
 
 $ErrorActionPreference = "Continue"
@@ -51,7 +52,10 @@ $BuiltInChecks = @(
     'uv run python -m nfl_lake bronze capture --job snapshot --sources bovada',
     'uv run python -m nfl_lake bronze compact --include-open-hour'
 )
-$LakeFoldersTheChecksRead = @("silver", "gold", "manifest", "bronze\nflverse", "bronze\stat_api")
+$LakeFoldersTheChecksRead = @("silver", "gold", "manifest", "bronze\nflverse", "bronze\stat_api", "bronze\intake")
+if ($IncludeBronzeMarkets) {
+    $LakeFoldersTheChecksRead += "bronze\markets"
+}
 
 function Invoke-Git {
     param([Parameter(Mandatory = $true)][string]$WorkingDir, [Parameter(Mandatory = $true)][string[]]$GitArgs)

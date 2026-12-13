@@ -852,6 +852,16 @@ def build_silver_nfl_view_checks(
         q,
     )
 
+    if "gameday_status" in view_column_types(connection, "silver_nfl.player_week_availability"):
+        add(
+            "core_player_week_availability_gameday_status_valid",
+            "gameday_status in {'ACTIVE', 'INACTIVE'} with non-null gameday_status_published_utc",
+            "SELECT season, week, team, gsis_id, gameday_status, gameday_status_published_utc "
+            "FROM silver_nfl.player_week_availability "
+            "WHERE (gameday_status IS NOT NULL AND gameday_status NOT IN ('ACTIVE', 'INACTIVE')) "
+            "OR (gameday_status IS NOT NULL AND gameday_status_published_utc IS NULL)",
+        )
+
     q = "SELECT game_id, team, sum(coalesce(passing_tds, 0)) AS pass_tds, sum(coalesce(receiving_tds, 0)) AS rec_tds FROM silver_nfl.player_game GROUP BY game_id, team HAVING sum(coalesce(passing_tds, 0)) != sum(coalesce(receiving_tds, 0))"
     add("core_pass_td_equals_rec_td", "Within team-game, sum(passing_tds) == sum(receiving_tds)", q)
 

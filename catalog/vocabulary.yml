@@ -600,6 +600,7 @@ python_audit:
     - __main__
     - cli
     - bronze.__init__
+    - bronze.intake
     - bronze.batch.__init__
     - bronze.batch.catalog
     - bronze.batch.contract

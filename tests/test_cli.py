@@ -321,8 +321,11 @@ WRITING_COMMANDS = (
     ("gold", "build", "features"),
     ("markets", "refresh"),
     ("snapshot", "create"),
-    ("migrate",),
+    ("migrate-storage",),
     ("unlock",),
+    ("bronze", "intake", "injuries", "--season", "2026", "--week", "15"),
+    ("bronze", "intake", "inactives", "--season", "2026", "--week", "15"),
+    ("bronze", "intake", "weather", "--season", "2026", "--week", "15", "--teams", "BUF"),
 )
 
 
@@ -1080,3 +1083,44 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     assert hb_stale_daily.returncode != 0
     assert "ALERT:" in hb_stale_daily.stderr
     assert "NFLData_DailyBackfillAndSync" in hb_stale_daily.stderr
+
+
+def test_bronze_intake_cli_validation_and_error_exits(cli, lake):
+    assert command_refused(cli("bronze", "intake"), exit_code=2)
+    assert command_refused(cli("bronze", "intake", "injuries", "--season", "bad"), exit_code=2)
+    assert command_refused(cli("bronze", "intake", "weather", "--teams", ","), exit_code=2)
+
+    assert command_refused(cli("bronze", "intake", "injuries"), exit_code=1)
+    assert command_refused(cli("bronze", "intake", "inactives"), exit_code=1)
+    assert command_refused(
+        cli("bronze", "intake", "weather", "--season", "2026", "--week", "15", "--teams", "BAD"),
+        exit_code=1,
+    )
+    assert not lake.is_lock_held("intake")
+
+
+def test_migrate_storage_cli_dry_run_and_include_open_day(cli, lake, tmp_path):
+    del tmp_path
+    lu_dir = lake.bronze_dir / "stat_api" / "dfs" / "contest_lineups_dk" / "season=2026"
+    lu_dir.mkdir(parents=True, exist_ok=True)
+    header = (
+        "operator,operator_slate_id,slate_id,slate_name,contest_id,contest_name,slate_date,game_type,"
+        "entry_fee,prize_pool,rank,username,points,payout,QB,RB1,RB2,WR1,WR2,WR3,TE,FLEX,DST,entry_id"
+    )
+    mid = ",".join(
+        f'"Player {i} (id: {8000 + i}, salary: {5000 + i * 100}, fpts: 12.0, own: 10%)"' for i in (2, 5, 3, 6, 9, 12, 8)
+    )
+    row = f'DraftKings,151307,9001,Sun Main,199990001,Double Up,2026-09-13,classic,20.00,400.00,1,alice,140.5,40.00,"Player 1 (id: 8001, salary: 5100, fpts: 22.0, own: 50%)",{mid},"Bills (id: 8099, salary: 3200, fpts: 10.0, own: 10%)",1'
+    from compression import zstd
+
+    csv_zst = lu_dir / "contest_20001.csv.zst"
+    csv_zst.write_bytes(zstd.compress(f"{header}\n{row}\n".encode()))
+
+    dry_res = cli("migrate-storage", "--dry-run", "--include-open-day")
+    assert command_succeeded(dry_res), dry_res.output
+    assert csv_zst.is_file()
+
+    run_res = cli("migrate-storage", "--include-open-day")
+    assert command_succeeded(run_res), run_res.output
+    assert not csv_zst.exists()
+    assert (lake.bronze_dir / "stat_api" / "dfs" / "contest_lineups_dk" / "season=2026_classic.parquet").is_file()

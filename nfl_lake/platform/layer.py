@@ -65,7 +65,6 @@ class LayerSpec:
     partitioned_tables: Mapping[str, str] = field(default_factory=dict)
     was_built_by_this_code_fn: Callable[[Any], bool] | None = None
     require_state_if_files_exist: bool = True
-    forbid_legacy_single_file: bool = False
     only_if_primary_inputs_exist: bool = False
     damage_check_mode: Literal["exists", "row_count", "sha256"] = "sha256"
     register_views_in_verify: bool = False

@@ -201,8 +201,65 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
         "NFLData_StreamCollector",
         "NFLData_BronzeCompact",
         "NFLData_DailyBackfillAndSync",
+        "NFLData_InjuryTrajectory",
+        "NFLData_GamedayInactives",
+        "NFLData_NwsWeather",
     }
-    assert all("state=healthy" in line for line in healthy_statuses.values())
+    assert all(
+        "state=healthy" in healthy_statuses[k]
+        for k in ("NFLData_StreamCollector", "NFLData_BronzeCompact", "NFLData_DailyBackfillAndSync")
+    )
+    assert all(
+        "state=off_window_idle" in healthy_statuses[k]
+        for k in ("NFLData_InjuryTrajectory", "NFLData_GamedayInactives", "NFLData_NwsWeather")
+    )
+
+    require_missing_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow", "-RequireIntakeJobs")
+    assert require_missing_proc.returncode == 1
+    assert "NFLData_InjuryTrajectory" in require_missing_proc.stderr
+    assert "NFLData_GamedayInactives" in require_missing_proc.stderr
+    assert "NFLData_NwsWeather" in require_missing_proc.stderr
+
+    all_healthy_status = {
+        **healthy_status,
+        "NFLData_InjuryTrajectory": {
+            "finished_at_utc": "2026-10-16T22:00:00Z",
+            "last_success_at_utc": "2026-10-16T22:00:00Z",
+            "exit_code": 0,
+            "succeeded": True,
+        },
+        "NFLData_GamedayInactives": {
+            "finished_at_utc": "2026-10-18T16:30:00Z",
+            "last_success_at_utc": "2026-10-18T16:30:00Z",
+            "exit_code": 0,
+            "succeeded": True,
+        },
+        "NFLData_NwsWeather": {
+            "finished_at_utc": "2026-10-18T15:30:00Z",
+            "last_success_at_utc": "2026-10-18T15:30:00Z",
+            "exit_code": 0,
+            "succeeded": True,
+        },
+    }
+    status_path.write_text(json.dumps(all_healthy_status), encoding="utf-8")
+    all_healthy_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow", "-RequireIntakeJobs")
+    assert all_healthy_proc.returncode == 0, all_healthy_proc.stderr
+    assert all("state=healthy" in line for line in _parse_status_lines(all_healthy_proc.stdout).values())
+
+    intake_fail_status = dict(all_healthy_status)
+    intake_fail_status["NFLData_NwsWeather"] = {
+        "finished_at_utc": "2026-10-18T17:45:00Z",
+        "last_success_at_utc": "2026-10-18T15:30:00Z",
+        "exit_code": 1,
+        "succeeded": False,
+    }
+    status_path.write_text(json.dumps(intake_fail_status), encoding="utf-8")
+    intake_fail_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow")
+    assert intake_fail_proc.returncode == 1
+    assert "NFLData_NwsWeather" in intake_fail_proc.stderr
+    assert "state=failed" in _parse_status_lines(intake_fail_proc.stdout)["NFLData_NwsWeather"]
+
+    status_path.write_text(json.dumps(healthy_status), encoding="utf-8")
 
     recent_fail_payload = dict(healthy_status)
     recent_fail_payload["NFLData_DailyBackfillAndSync"] = {
@@ -335,13 +392,24 @@ def test_install_and_uninstall_scripts_parse_cleanly_and_register_stream_collect
     assert re.search(r"-RestartCount\s+999", install_text)
     assert re.search(r"-RestartInterval\s+\(New-TimeSpan\s+-Minutes\s+1\)", install_text)
     assert re.search(r"-m\s+nfl_lake\s+bronze\s+stream", install_text)
-    for kept_task in ("NFLData_BronzeCompact", "NFLData_DailyBackfillAndSync", "NFLData_JobHeartbeat"):
+    for kept_task in (
+        "NFLData_BronzeCompact",
+        "NFLData_DailyBackfillAndSync",
+        "NFLData_InjuryTrajectory",
+        "NFLData_GamedayInactives",
+        "NFLData_NwsWeather",
+        "NFLData_JobHeartbeat",
+    ):
         assert kept_task in install_text
+    assert re.search(r"-m\s+nfl_lake\s+bronze\s+intake\s+injuries", install_text)
+    assert re.search(r"-m\s+nfl_lake\s+bronze\s+intake\s+inactives", install_text)
+    assert re.search(r"-m\s+nfl_lake\s+bronze\s+intake\s+weather", install_text)
 
     promote_text = (SCRIPTS_DIR / "promote_release.ps1").read_text(encoding="utf-8")
     assert "NFLData_StreamCollector" in promote_text
     assert "Stop-ScheduledTask" in promote_text
     assert "Start-ScheduledTask" in promote_text
+    assert "IncludeBronzeMarkets" in promote_text
 
     uninstall_text = (SCRIPTS_DIR / "uninstall_tasks.ps1").read_text(encoding="utf-8")
     for removed_task in (
@@ -523,3 +591,55 @@ def test_promote_works_on_its_own_repo_when_the_environment_names_another(tmp_pa
     assert _git(release, "rev-parse", "HEAD") == master_commit
     assert _git(other_repo, "for-each-ref") == other_refs_before
     assert len(_git(other_repo, "worktree", "list").splitlines()) == 1
+
+
+def test_promote_copies_bronze_markets_only_when_include_bronze_markets_is_set(tmp_path):
+    repo, release, _, master_commit = _repo_with_release_one_commit_behind_master(tmp_path)
+    market_marker = tmp_path / "lake" / "bronze" / "markets" / "bundles" / "sample.txt"
+    market_marker.parent.mkdir(parents=True)
+    market_marker.write_text("bundle\n", encoding="utf-8")
+
+    check_without = (
+        "if (Test-Path -LiteralPath (Join-Path $env:NFL_LAKE_ROOT 'bronze/markets/bundles/sample.txt')) { exit 6 }"
+    )
+    res_without = _run_promote(tmp_path, repo, [check_without])
+    assert res_without.returncode == 0, res_without.stdout + res_without.stderr
+    assert _git(release, "rev-parse", "HEAD") == master_commit
+
+    (repo / "version.txt").write_text("third\n", encoding="utf-8")
+    _git(repo, "commit", "--quiet", "-am", "third")
+    third_commit = _git(repo, "rev-parse", "HEAD")
+
+    checks_file = tmp_path / "checks_with_markets.txt"
+    checks_file.write_text(
+        "if (-not (Test-Path -LiteralPath (Join-Path $env:NFL_LAKE_ROOT 'bronze/markets/bundles/sample.txt'))) { exit 7 }\n",
+        encoding="utf-8",
+    )
+    res_with = subprocess.run(
+        [
+            *PS_BASE,
+            "-File",
+            str(SCRIPTS_DIR / "promote_release.ps1"),
+            "-RepoRoot",
+            str(repo),
+            "-LakeRoot",
+            str(tmp_path / "lake"),
+            "-ScratchRoot",
+            str(tmp_path / "scratch_with"),
+            "-ChecksFile",
+            str(checks_file),
+            "-AfterPromote",
+            "exit 0",
+            "-TaskNamePattern",
+            "NoScheduledTaskHasThisName_*",
+            "-IncludeBronzeMarkets",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+        env=_environment_without_git_variables(),
+    )
+    assert res_with.returncode == 0, res_with.stdout + res_with.stderr
+    assert _git(release, "rev-parse", "HEAD") == third_commit
