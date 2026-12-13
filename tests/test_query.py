@@ -114,7 +114,7 @@ def _write_sample_snapshot(lake: LakeStore, snapshot_id: str, game_frame: pl.Dat
     record = SnapshotRecord(
         snapshot_id=snapshot_id,
         created_at="2026-01-01T00:00:00Z",
-        snapshot_format="legacy_full",
+        snapshot_format="medallion_lean",
         file_count=len(entries),
         total_bytes=sum(entry.size_bytes for entry in entries),
         files=entries,

@@ -87,6 +87,7 @@ _GOVERNED_QUERY_MODULES = frozenset(
         "gold/projections/builder.py",
     }
 )
+_CLOCK_REQUIRED_MODULES = _GOVERNED_QUERY_MODULES - {"gold/features/builder.py"}
 _FAIL_OPEN_SQL_EXEMPTIONS: dict[tuple[str, str], str] = {
     ("platform/clock.py", "as_of_predicate_sql"): "Implements explicit allow_null_timestamp=True opt-in predicate.",
     (
@@ -263,7 +264,7 @@ def find_decision_clock_violations(source: str, rel_path: str) -> list[tuple[int
             ):
                 findings.append((node.lineno, "ungoverned_timestamp_compare"))
 
-    if rel_path in _GOVERNED_QUERY_MODULES and not _imports_clock(tree):
+    if rel_path in _CLOCK_REQUIRED_MODULES and not _imports_clock(tree):
         findings.append((1, "missing_clock_import"))
 
     return sorted(findings)
@@ -514,7 +515,7 @@ def test_silver_dfs_naive_timestamps_null_recomputed_and_classifications(tmp_pat
         "dfs/contests_dk",
         "dfs/contest_payouts_dk",
         "dfs/contest_ownership_dk",
-        "dfs/contest_lineups_dk/season=2026",
+        "dfs/contest_lineups_dk",
         "dfs/projections_dk_2026",
         "dfs/projected_ownership_dk_2026",
         "nfl/games",

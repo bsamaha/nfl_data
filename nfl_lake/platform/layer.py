@@ -226,10 +226,7 @@ def find_layer_damage(
         if record is None or not record.files:
             return f"manifest/{spec.state_filename} is missing {name}"
         part_prefix = spec.partitioned_tables.get(name)
-        single_path = output_dir / f"{name}.parquet"
-        single_rel = lake.relative_posix_path(single_path)
-        table_dir = output_dir / name
-        dir_has_parquets = table_dir.is_dir() and any(path.is_file() for path in table_dir.glob("*.parquet"))
+        single_rel = lake.relative_posix_path(output_dir / f"{name}.parquet")
         if part_prefix is not None:
             part_dir_rel = f"{spec.layer_name}/{name}/"
             is_partitioned_record = all(
@@ -238,12 +235,7 @@ def find_layer_damage(
                 and "/" not in rel.removeprefix(part_dir_rel)
                 for rel in record.files
             )
-            if spec.forbid_legacy_single_file:
-                if single_path.is_file() and dir_has_parquets:
-                    return f"{spec.layer_name}/{name} has both single file and partitioned directory"
-                if not (is_partitioned_record or set(record.files) == {single_rel}):
-                    return f"{spec.state_filename} files do not match expected {spec.layer_name} tables"
-            elif not is_partitioned_record:
+            if not is_partitioned_record:
                 return f"{spec.state_filename} files for {name} do not match expected {part_dir_rel}"
         elif set(record.files) != {single_rel}:
             return f"manifest/{spec.state_filename} files for {name} do not match expected {spec.layer_name}/{name}.parquet"
@@ -312,11 +304,6 @@ def layer_needs_rebuild(
         ):
             return None
         return f"{spec.layer_name}/ has not been built yet"
-    if spec.forbid_legacy_single_file:
-        output_dir = spec.output_dir(lake)
-        for name in spec.partitioned_tables:
-            if (output_dir / f"{name}.parquet").is_file():
-                return f"{spec.layer_name}/{name} uses legacy single-file layout"
     for inp in spec.input_specs:
         if inp.skip_in_rebuild_if_upstream_damaged is not None and inp.skip_in_rebuild_if_upstream_damaged(
             lake, after_recovery
@@ -422,18 +409,11 @@ def verify_layer_tables(
             if errors:
                 return checked_files, errors
 
-            if not snapshot:
-                if not layer_was_built_by_this_code(spec, state):
-                    errors.append(
-                        f"{spec.layer_name} was built at {state.built_at} by other {spec.code_mismatch_subject} "
-                        f"than this checkout's; run {spec.build_command}"
-                    )
-                if not errors and spec.forbid_legacy_single_file:
-                    for name in spec.partitioned_tables:
-                        if (output_dir / f"{name}.parquet").is_file():
-                            errors.append(
-                                f"{spec.layer_name}/{name} uses legacy single-file layout; run {spec.build_command}"
-                            )
+            if not snapshot and not layer_was_built_by_this_code(spec, state):
+                errors.append(
+                    f"{spec.layer_name} was built at {state.built_at} by other {spec.code_mismatch_subject} "
+                    f"than this checkout's; run {spec.build_command}"
+                )
             if not errors and not skip_input_checks:
                 for inp in spec.input_specs:
                     if (

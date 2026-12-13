@@ -45,6 +45,8 @@ from nfl_lake.gold.features.builder import (
 from nfl_lake.platform.changes import TableChange, format_table_change
 from nfl_lake.platform.sql import ExecutionBudget, use_execution_budget
 from nfl_lake.platform.store import (
+    CoreTableRecord,
+    DfsSilverState,
     LakeLocked,
     LakeStore,
     ProjectionsState,
@@ -2394,7 +2396,7 @@ def test_checks_catch_empty_columns_and_team_sack_and_fumble_mismatches(lake: La
         assert outcomes[check_name].failure_count == 1
 
 
-def test_features_extra_inputs_manifest_staleness_verify_snapshot_and_status(
+def test_features_ignores_dfs_game_line_and_clears_legacy_extra_inputs(
     league_build: LeagueBuild, tmp_path: Path, run_cli
 ):
     build = league_build.copy_to(tmp_path)
@@ -2437,37 +2439,39 @@ def test_features_extra_inputs_manifest_staleness_verify_snapshot_and_status(
         }
     ).write_parquet(dfs_line_path)
 
-    assert features_needs_rebuild(lake) is not None
-    assert verify_feature_tables(lake)[1]
-    with pytest.raises(ValueError):
-        create_snapshot(lake, name="blocked_by_extra_input")
+    assert features_needs_rebuild(lake) is None
+    assert verify_feature_tables(lake) == (2, [])
+    lake.save_dfs_silver_state(
+        DfsSilverState(
+            run_id="dfs_probe",
+            built_at="2020-01-01T12:00:00Z",
+            bronze_stat_api_inputs={},
+            silver_nfl_inputs={},
+            tables={
+                "dfs_game_line": CoreTableRecord(
+                    rows=1,
+                    files={"silver/dfs/dfs_game_line.parquet": compute_file_sha256(dfs_line_path)},
+                )
+            },
+        )
+    )
+    assert create_snapshot(lake, name="ignores_dfs_game_line").snapshot_id == "ignores_dfs_game_line"
 
     lake.save_features_state(lake.load_features_state().model_copy(update={"code_sha256": "0" * 64}))
     status = run_cli(lake.root_dir, "status", *build.catalog_option)
     assert status.exit_code == 0
     feat_lines = [line for line in status.stdout.splitlines() if "gold/features" in line]
-    assert any("silver/dfs/dfs_game_line.parquet" in line for line in feat_lines)
-    assert any("--dry-run" in line for line in feat_lines)
+    assert not any("dfs_game_line" in line for line in feat_lines)
 
     assert build_feature_tables(lake).published
     assert not (lake.root_dir / "_cache" / "gold_features").exists()
     rebuilt_state = lake.load_features_state()
     assert rebuilt_state is not None
-    assert rebuilt_state.extra_inputs == {"silver/dfs/dfs_game_line.parquet": compute_file_sha256(dfs_line_path)}
+    assert rebuilt_state.extra_inputs == {}
     assert features_needs_rebuild(lake) is None and verify_feature_tables(lake) == (2, [])
 
-    pl.DataFrame(
-        {
-            "game_id": [sample["game_id"]],
-            "captured_at_utc": [datetime(2020, 1, 2, 12, 0, tzinfo=UTC)],
-            "line_kind": ["pregame"],
-        }
-    ).write_parquet(dfs_line_path)
-    assert features_needs_rebuild(lake) is not None and verify_feature_tables(lake)[1]
-
-    assert build_feature_tables(lake).published
     dfs_line_path.unlink()
-    assert features_needs_rebuild(lake) is not None and verify_feature_tables(lake)[1]
+    assert features_needs_rebuild(lake) is None and verify_feature_tables(lake) == (2, [])
 
 
 def _play_inodes(lake: LakeStore, seasons: tuple[int, ...] = (2015, 2016, 2025)) -> dict[int, int]:

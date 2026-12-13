@@ -1,23 +1,27 @@
-"""Offline reader for compressed DraftKings contest lineup CSV files."""
+"""Offline reader and schema contract for consolidated DraftKings contest lineup Parquet files."""
 
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
-from compression import zstd
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import BinaryIO
 
 import numpy as np
 import polars as pl
 
-_CLASSIC_SLOTS = ("QB", "RB1", "RB2", "WR1", "WR2", "WR3", "TE", "FLEX", "DST")
-_SHOWDOWN_SLOTS = ("CPT", "FLEX1", "FLEX2", "FLEX3", "FLEX4", "FLEX5")
+CLASSIC_SLOTS: tuple[str, ...] = ("QB", "RB1", "RB2", "WR1", "WR2", "WR3", "TE", "FLEX", "DST")
+SHOWDOWN_SLOTS: tuple[str, ...] = ("CPT", "FLEX1", "FLEX2", "FLEX3", "FLEX4", "FLEX5")
+_META_SCHEMA: dict[str, pl.DataType] = {
+    "contest_id": pl.String,
+    "slate_id": pl.String,
+    "points": pl.Float64,
+    "payout": pl.Float64,
+    "rank": pl.Int32,
+    "username": pl.String,
+}
 _META_COLS = ("points", "payout", "rank", "username")
-_NUM_COLS = (("points", pl.Float64), ("payout", pl.Float64), ("rank", pl.Int32))
 
 
 @dataclass(frozen=True)
@@ -38,57 +42,35 @@ class ContestLineups:
     usernames: tuple[str, ...] | None = None
 
 
-def _read_csv_bytes(raw: bytes, columns: list[str] | list[int] | None = None) -> pl.DataFrame:
-    has_blank = b"\n\n" in raw or b"\r\n\r\n" in raw
-    cols = None if (has_blank and columns == [0]) else columns
-    df = pl.read_csv(raw, columns=cols, infer_schema_length=0, encoding="utf8-lossy", truncate_ragged_lines=True)
-    return df.filter(~pl.all_horizontal(pl.all().is_null())) if has_blank else df
+def contest_lineup_parquet_schema(contest_format: str) -> dict[str, pl.DataType]:
+    """Return the canonical consolidated Parquet schema for `classic` or `showdown` contest lineups."""
+    if contest_format == "classic":
+        slots = CLASSIC_SLOTS
+    elif contest_format == "showdown":
+        slots = SHOWDOWN_SLOTS
+    else:
+        raise ValueError(f"unsupported contest_format for lineups Parquet: {contest_format!r}")
+    return {**_META_SCHEMA, **dict.fromkeys(slots, pl.Int32)}
 
 
-def _count_csv_stream(stream: BinaryIO) -> int | None:
-    total = 0
-    saw_nonempty = False
-    tail = b""
-    while chunk := stream.read(262_144):
-        if tail:
-            chunk = tail + chunk
-        parts = chunk.split(b"\n")
-        tail = parts.pop()
-        for line in parts:
-            if line.endswith(b"\r"):
-                line = line[:-1]
-            if not line or line.isspace() or b"\r" in line or (line.count(34) & 1):
-                return None
-            saw_nonempty = True
-            total += 1
-    if tail:
-        if tail.endswith(b"\r"):
-            tail = tail[:-1]
-        if not tail or tail.isspace() or b"\r" in tail or (tail.count(34) & 1):
-            return None
-        saw_nonempty = True
-        total += 1
-    return max(total - 1, 0) if saw_nonempty else 0
-
-
-def count_lineup_csv_bytes(raw_zst: bytes) -> int:
-    """Return the exact number of entry rows in compressed `.csv.zst` bytes."""
-    with zstd.open(io.BytesIO(raw_zst), "rb") as stream:
-        counted = _count_csv_stream(stream)
-    if counted is not None:
-        return counted
-    raw = zstd.decompress(raw_zst)
-    return 0 if not raw or raw.isspace() else _read_csv_bytes(raw, [0]).height
-
-
-def count_lineup_csv_entries(file_path: Path) -> int:
-    """Return the exact number of entry rows in a `.csv.zst` lineup file."""
-    with zstd.open(file_path, "rb") as stream:
-        counted = _count_csv_stream(stream)
-    if counted is not None:
-        return counted
-    raw = zstd.decompress(file_path.read_bytes())
-    return 0 if not raw or raw.isspace() else _read_csv_bytes(raw, [0]).height
+def validate_lineup_parquet_schema(
+    schema: Mapping[str, pl.DataType], expected_format: str | None = None
+) -> tuple[str, tuple[str, ...]]:
+    """Validate consolidated contest lineup Parquet columns and return `(contest_format, slots)`."""
+    cols = set(schema)
+    if bad_sal := sorted(c for c in cols if c.endswith(("_salary", "_sal"))):
+        raise ValueError(f"contest lineup Parquet must not contain salary columns: {', '.join(bad_sal)}")
+    if missing_meta := sorted(k for k in _META_SCHEMA if k not in cols):
+        raise ValueError(f"contest lineup Parquet missing required column(s): {', '.join(missing_meta)}")
+    if set(CLASSIC_SLOTS).issubset(cols) and not set(SHOWDOWN_SLOTS).intersection(cols):
+        fmt, slots = "classic", CLASSIC_SLOTS
+    elif set(SHOWDOWN_SLOTS).issubset(cols) and not set(CLASSIC_SLOTS).intersection(cols):
+        fmt, slots = "showdown", SHOWDOWN_SLOTS
+    else:
+        raise ValueError(f"unrecognized contest lineup Parquet columns: {sorted(cols)!r}")
+    if expected_format is not None and fmt != expected_format:
+        raise ValueError(f"contest lineup Parquet format {fmt!r} does not match expected {expected_format!r}")
+    return fmt, slots
 
 
 @lru_cache(maxsize=16)
@@ -98,10 +80,30 @@ def _contest_index(pq: str, _mt: int, _sz: int) -> tuple[frozenset[str], dict[st
     return frozenset(df["contest_id"].to_list()), {c: (s or "", f or "classic", r) for c, s, f, r in lu.iter_rows()}
 
 
+@lru_cache(maxsize=64)
+def _slate_salary_map(sal_pq: str, _mt: int, _sz: int, slate_id: str) -> dict[int, int]:
+    df = (
+        pl.scan_parquet(sal_pq)
+        .filter(pl.col("slate_id") == slate_id)
+        .select(["operator_player_export_id", "salary"])
+        .collect()
+    )
+    out: dict[int, int] = {}
+    for exp_id, salary in df.iter_rows():
+        if exp_id is None or salary is None:
+            continue
+        try:
+            pid = int(str(exp_id).strip())
+        except ValueError:
+            continue
+        out[pid] = int(salary)
+    return out
+
+
 def read_contest_lineups(
     lake_root: Path | str, contest_id: str | int, *, include_usernames: bool = False
 ) -> ContestLineups:
-    """Load all entries for `contest_id` from `silver/dfs/dfs_contest.parquet` and its `.csv.zst` file."""
+    """Load all entries for `contest_id` from consolidated contest lineup Parquet and join `dfs_salary.parquet`."""
     root, cid = Path(lake_root), str(contest_id)
     contest_pq = root / "silver" / "dfs" / "dfs_contest.parquet"
     if not contest_pq.is_file():
@@ -112,46 +114,52 @@ def read_contest_lineups(
         raise KeyError(f"unknown contest_id: {cid}")
     if (meta := by_cid.get(cid)) is None:
         raise FileNotFoundError(f"contest {cid} has no lineup file")
-    slate_id, fmt, rel_path = meta
+    slate_id, _fmt, rel_path = meta
     if not (lineup_path := root / rel_path).is_file():
         raise FileNotFoundError(f"lineup file not found: {lineup_path}")
 
-    raw = zstd.decompress(lineup_path.read_bytes())
-    first = raw.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip("\r\n") if raw.strip() else ""
-    header = next(csv.reader([first]), []) if first else []
-    hset = set(header)
-    if not header:
-        slots = _SHOWDOWN_SLOTS if fmt == "showdown" else _CLASSIC_SLOTS
-    elif (slots := next((s for s in (_CLASSIC_SLOTS, _SHOWDOWN_SLOTS) if set(s).issubset(hset)), None)) is None:
-        raise ValueError(f"unrecognized contest lineup CSV header: {header!r}")
-    fmt = "showdown" if slots == _SHOWDOWN_SLOTS else "classic"
-    df = _read_csv_bytes(raw, [*slots, *(k for k in _META_COLS if k in hset)]) if header else pl.DataFrame()
-    n, n_slots, c = df.height, len(slots), pl.col
+    salary_pq = root / "silver" / "dfs" / "dfs_salary.parquet"
+    if not salary_pq.is_file():
+        raise FileNotFoundError(f"missing silver/dfs salary table: {salary_pq}")
+    sal_st = salary_pq.stat()
+
+    schema = pl.read_parquet_schema(lineup_path)
+    fmt, slots = validate_lineup_parquet_schema(schema)
+    selected_cols = [*slots, *_META_COLS]
+    df = pl.scan_parquet(lineup_path).filter(pl.col("contest_id") == cid).select(selected_cols).collect()
+    n, n_slots = df.height, len(slots)
     if n:
-        cols = set(df.columns)
-        specs = (("p", r"\bid:\s*(\d+)", pl.Int64), ("s", r"\bsalary:\s*(\d+)", pl.Int32))
-        slot_e = [
-            c(s).str.extract(p, 1).cast(t).fill_null(0).alias(f"{k}{i}")
-            for k, p, t in specs
+        sal_map = _slate_salary_map(str(salary_pq.resolve()), sal_st.st_mtime_ns, sal_st.st_size, slate_id)
+        pid_exprs = [pl.col(s).cast(pl.Int64).fill_null(0).alias(f"p{i}") for i, s in enumerate(slots)]
+        sal_exprs = [
+            pl.col(s)
+            .cast(pl.Int64)
+            .fill_null(0)
+            .replace_strict(sal_map, default=0, return_dtype=pl.Int32)
+            .alias(f"s{i}")
             for i, s in enumerate(slots)
         ]
-        num_e = [
-            (
-                c(k).str.strip_chars().cast(pl.Float64, strict=False).cast(t).fill_null(0)
-                if k in cols
-                else pl.lit(0, t)
-            ).alias(k)
-            for k, t in _NUM_COLS
+        num_exprs = [
+            pl.col("points").cast(pl.Float64).fill_null(0.0).alias("points"),
+            pl.col("payout").cast(pl.Float64).fill_null(0.0).alias("payout"),
+            pl.col("rank").cast(pl.Int32).fill_null(0).alias("rank"),
         ]
-        ex = df.select([*slot_e, *num_e])
+        ex = df.select([*pid_exprs, *sal_exprs, *num_exprs])
         pids = np.ascontiguousarray(ex.select([f"p{i}" for i in range(n_slots)]).to_numpy(), dtype=np.int64)
         sals = np.ascontiguousarray(ex.select([f"s{i}" for i in range(n_slots)]).to_numpy(), dtype=np.int32)
-        pts, pays, ranks = ex["points"].to_numpy(), ex["payout"].to_numpy(), ex["rank"].to_numpy()
+        pts = np.ascontiguousarray(ex["points"].to_numpy(), dtype=np.float64)
+        pays = np.ascontiguousarray(ex["payout"].to_numpy(), dtype=np.float64)
+        ranks = np.ascontiguousarray(ex["rank"].to_numpy(), dtype=np.int32)
+        names = df["username"].cast(pl.String).fill_null("").to_list()
     else:
-        pids, sals = np.empty((0, n_slots), dtype=np.int64), np.empty((0, n_slots), dtype=np.int32)
-        pts, pays, ranks = np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int32)
+        pids = np.empty((0, n_slots), dtype=np.int64)
+        sals = np.empty((0, n_slots), dtype=np.int32)
+        pts = np.empty(0, dtype=np.float64)
+        pays = np.empty(0, dtype=np.float64)
+        ranks = np.empty(0, dtype=np.int32)
+        names = []
 
-    names = df["username"].fill_null("").to_list() if n and "username" in df.columns else [""] * n
     hcache = {u: hashlib.sha256(u.encode("utf-8")).hexdigest() for u in set(names)}
-    hashes, unames = tuple(hcache[u] for u in names), (tuple(names) if include_usernames else None)
+    hashes = tuple(hcache[u] for u in names)
+    unames = tuple(names) if include_usernames else None
     return ContestLineups(cid, slate_id, fmt, n, slots, pids, sals, pts, pays, ranks, hashes, unames)

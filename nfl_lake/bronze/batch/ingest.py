@@ -328,7 +328,7 @@ def _decide_target_action(
     )
     if not needs_republish:
         return "skip"
-    return "rebuild_from_raw" if disk_integrity.has_stored_raw else "fetch"
+    return "rebuild_from_raw" if target.dataset.raw_history == "all" and disk_integrity.has_stored_raw else "fetch"
 
 
 def _fetch_one_target(
@@ -525,9 +525,12 @@ def _stage_one_target(
         for staged_path in (staged_clean_path, staged_set_aside_path, raw_snapshot_to_publish):
             if staged_path is not None:
                 staged_path.unlink()
-        refreshed_entry = previous_manifest_entry | {
+        refreshed_updates = {
             k: raw_metadata[k] for k in ("raw_sha256", "raw_size", "upstream_updated_at", "upstream_built_at")
         }
+        if target.dataset.raw_history != "all":
+            refreshed_updates["raw_path"] = None
+        refreshed_entry = previous_manifest_entry | refreshed_updates
         return StagedCleanFile(target, None, None, None, refreshed_entry, [])
 
     manifest_entry = {
@@ -891,6 +894,7 @@ def verify_lake(
             _verify_file_checksum(set_aside_path, recorded_set_aside_sha256, f"{file_id}: set-aside file", errors)
         if (
             deep
+            and dataset.raw_history == "all"
             and published_entry.get("raw_path")
             and not _is_valid_raw_snapshot(lake.root_dir / published_entry["raw_path"])
         ):

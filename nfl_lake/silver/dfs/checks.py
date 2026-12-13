@@ -129,7 +129,12 @@ _BRONZE_RECON_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("contest_payouts", "dfs_contest_payout", "count(*)", "dfs/contest_payouts_dk/*.parquet"),
     ("contests", "dfs_contest", "count(*)", "dfs/contests_dk/*.parquet"),
     ("game_lines", "dfs_game_line", "count(*)", "nfl/game_lines/*.parquet"),
-    ("lineup_files", "dfs_contest WHERE has_lineups = true", "count(*)", "dfs/contest_lineups_dk"),
+    (
+        "lineup_contests",
+        "dfs_contest WHERE has_lineups = true",
+        "count(DISTINCT contest_id)",
+        "dfs/contest_lineups_dk/*.parquet",
+    ),
     ("ownership_contests", "dfs_actual_ownership", "count(DISTINCT contest_id)", "dfs/contest_ownership_dk/*.parquet"),
     ("projected_slates", "dfs_vendor_projection", "count(DISTINCT slate_id)", "dfs/projections_dk_2026"),
     ("prop_rows", "dfs_props_consensus", "count(*)", "nfl/game_player_props/*.parquet"),
@@ -199,10 +204,7 @@ def _bronze_count(con: duckdb.DuckDBPyConnection, stat_dir: Path, source: str, e
     if source.endswith(".parquet"):
         read_sql = read_good_parquets_sql(con, sorted(stat_dir.glob(source)))
         return _scalar_int(con, f"SELECT {expr} FROM {read_sql}") if read_sql else 0
-    target = stat_dir / source
-    if source.endswith("projections_dk_2026"):
-        return _count_available_projection_slates(target)
-    return sum(1 for _ in target.rglob("*.csv.zst")) if target.is_dir() else 0
+    return _count_available_projection_slates(stat_dir / source)
 
 
 def run_silver_dfs_checks(
@@ -217,7 +219,19 @@ def run_silver_dfs_checks(
         rows = connection.execute(
             "SELECT contest_id, lineup_file_relative_path FROM silver_dfs.dfs_contest WHERE has_lineups = true"
         ).fetchall()
-        missing = [(str(c), str(r)) for c, r in rows if not r or not (lake.root_dir / str(r)).is_file()]
+        exists_cache: dict[str, bool] = {}
+        missing: list[tuple[str, str]] = []
+        for contest_id, rel_path in rows:
+            rel_str = str(rel_path or "")
+            if not rel_str:
+                missing.append((str(contest_id), rel_str))
+                continue
+            exists = exists_cache.get(rel_str)
+            if exists is None:
+                exists = (lake.root_dir / rel_str).is_file()
+                exists_cache[rel_str] = exists
+            if not exists:
+                missing.append((str(contest_id), rel_str))
         outcomes.append(
             CheckOutcome(
                 "dfs_contest_lineup_files_exist",

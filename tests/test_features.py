@@ -2350,7 +2350,7 @@ def test_line_as_of_utc_is_empty_for_the_schedules_untimed_line_whatever_dfs_gam
         }
     ).write_parquet(dfs_dir / "dfs_game_line.parquet")
 
-    assert features_needs_rebuild(lake) is not None
+    assert features_needs_rebuild(lake) is None
     summary = build_feature_tables(lake)
     assert summary.published
     team_after = read_features(lake, "team_game_features")

@@ -18,7 +18,6 @@ import duckdb
 
 from nfl_lake.platform import layer
 from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
-from nfl_lake.platform.clock import SlateLockCutoff, as_of_predicate_sql
 from nfl_lake.platform.draftkings import DEFAULT_DRAFTKINGS_PATH, load_draftkings_rules, register_draftkings_macros
 from nfl_lake.platform.sql import (
     STRICT_MIN_SEASON,
@@ -38,7 +37,6 @@ from nfl_lake.platform.store import (
     format_utc_iso,
     hash_features_code,
     list_changed_core_inputs,
-    list_changed_extra_inputs,
     recover_interrupted_layer_publish,
     utc_now,
 )
@@ -357,17 +355,6 @@ def features_was_built_by_this_code(features_state: FeaturesState) -> bool:
     return (
         features_state.code_sha256 == hash_features_code()
         and features_state.draftkings_sha256 == compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
-    )
-
-
-def _resolve_dfs_game_line_path(core_dir: Path) -> Path | None:
-    return next(
-        (
-            p / "dfs_game_line.parquet"
-            for p in (core_dir.parent / "dfs", *(x / "silver" / "dfs" for x in core_dir.parents[2:3]))
-            if (p / "dfs_game_line.parquet").is_file()
-        ),
-        None,
     )
 
 
@@ -1445,7 +1432,7 @@ def _write_core_as_it_stood_before(
     *,
     link_file: Callable[[Path, Path], None] = os.link,
 ) -> None:
-    """Truncate core and optional DFS lines to pre-kickoff state before `rebuilt` (docs/DATA_VERIFICATION.md 3.4)."""
+    """Truncate core tables to pre-kickoff state before `rebuilt` (docs/DATA_VERIFICATION.md 3.4)."""
     season, week, kickoff = rebuilt.season, rebuilt.week, rebuilt.first_kickoff_sql
     games = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
     games_before = f"(SELECT game_id FROM {games} WHERE kickoff_utc < {kickoff})"
@@ -1502,18 +1489,6 @@ def _write_core_as_it_stood_before(
                 connection.execute(
                     f"COPY (SELECT * FROM read_parquet('{sql_path(src_p)}') WHERE game_id IN {games_before} ORDER BY {key_order}) TO '{sql_path(dst)}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)"
                 )
-    if (dfs_line_p := _resolve_dfs_game_line_path(core_dir)) is not None:
-        cut_dfs = dest_dir.parent / "dfs" / "dfs_game_line.parquet"
-        cut_dfs.parent.mkdir(parents=True, exist_ok=True)
-        cut_pred = as_of_predicate_sql(
-            SlateLockCutoff(rebuilt.first_kickoff, enforce_per_game_kickoff=True),
-            alias="l",
-            timestamp_col="captured_at_utc",
-            kickoff_col="g.kickoff_utc",
-        )
-        connection.execute(
-            f"COPY (SELECT l.* FROM read_parquet('{sql_path(dfs_line_p)}') l JOIN {games} g USING (game_id) WHERE {cut_pred}) TO '{sql_path(cut_dfs)}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)"
-        )
 
 
 def _rebuild_before_kickoffs(
@@ -1866,19 +1841,6 @@ FEATURE_TABLE_NAMES = tuple(spec.name for spec in FEATURE_TABLE_SPECS)
 FEATURE_TABLE_KEYS = {spec.name: spec.key_columns for spec in FEATURE_TABLE_SPECS}
 
 
-def _collect_features_extra_inputs(lake: LakeStore) -> dict[str, str]:
-    p = lake.silver_dfs_dir / "dfs_game_line.parquet"
-    return {lake.relative_posix_path(p): compute_file_sha256(p)} if p.is_file() else {}
-
-
-def list_changed_features_extra_inputs(lake: LakeStore, features_state: FeaturesState | None = None) -> list[str]:
-    """Optional `silver/dfs` inputs for `gold/features` whose disk SHA-256 differs from `features_state.extra_inputs`."""
-    state = lake.load_features_state() if features_state is None else features_state
-    return list_changed_extra_inputs(
-        lake, {} if state is None else state.extra_inputs, _collect_features_extra_inputs(lake)
-    )
-
-
 def _silver_nfl_is_damaged(lake: LakeStore, after_recovery: bool) -> bool:
     return find_silver_nfl_damage(lake, after_recovery=after_recovery) is not None
 
@@ -1903,12 +1865,6 @@ FEATURES_LAYER_SPEC = layer.LayerSpec(
             list_changed_core_inputs,
             skip_in_rebuild_if_upstream_damaged=_silver_nfl_is_damaged,
             error_name="silver/nfl layer",
-        ),
-        layer.LayerInputSpec(
-            "silver/dfs",
-            list_changed_features_extra_inputs,
-            skip_in_rebuild_if_upstream_damaged=_silver_nfl_is_damaged,
-            error_name="silver/dfs input",
         ),
     ),
     upstream_layer_name="silver/nfl",
@@ -1943,15 +1899,14 @@ def build_feature_tables(
         published_state = lake.load_features_state() if find_features_damage(lake) is None else None
         shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
-            core_inputs, extra_inputs = _hash_core_inputs(lake), _collect_features_extra_inputs(lake)
+            core_inputs = _hash_core_inputs(lake)
             dk_sha, code_sha = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH), hash_features_code()
             rebuilt_same = published_state is not None and (
                 published_state.core_inputs,
-                published_state.extra_inputs,
                 published_state.code_sha256,
                 published_state.draftkings_sha256,
                 published_state.duckdb_version,
-            ) == (core_inputs, extra_inputs, code_sha, dk_sha, duckdb.__version__)
+            ) == (core_inputs, code_sha, dk_sha, duckdb.__version__)
             connection = open_utc_duckdb()
             try:
                 row_counts = build_tables(
@@ -1984,7 +1939,6 @@ def build_feature_tables(
                     built_at=format_utc_iso(utc_now()),
                     core_run_id=core_run_id,
                     core_inputs=core_inputs,
-                    extra_inputs=extra_inputs,
                     draftkings_sha256=dk_sha,
                     tables=tables,
                     code_sha256=code_sha,
