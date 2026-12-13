@@ -37,6 +37,7 @@ from nfl_lake.bronze.streams.drift import (
     detect_schema_drift,
     extract_schema_signature,
     is_empty_payload,
+    merge_schema_signatures,
     schema_fingerprint,
 )
 from nfl_lake.bronze.streams.sources.base import is_cooldown_error
@@ -162,8 +163,8 @@ def test_repo_streams_and_watchlist_catalogs_validate_and_resolve_urls(tmp_path:
     assert polymarket.base_url_for_endpoint("books") == "https://clob.polymarket.com"
     assert polymarket.base_url_for_endpoint("prices_history") == "https://data-api.polymarket.com"
     assert (
-        polymarket.resolve_endpoint_url("prices_history", query_params={"token_id": "t1", "startTs": 100, "endTs": 200})
-        == "https://data-api.polymarket.com/v2/prices-history?token_id=t1&startTs=100&endTs=200"
+        polymarket.resolve_endpoint_url("prices_history", query_params={"token_id": "t1", "start": 100, "end": 200})
+        == "https://data-api.polymarket.com/v2/prices-history?token_id=t1&start=100&end=200"
     )
     events_url = polymarket.resolve_endpoint_url(
         "events", query_params={"active": True, "closed": False, "tag_slug": "nfl"}
@@ -923,3 +924,130 @@ def test_websocket_tiered_cadence_and_ws_transport_rejection() -> None:
     with pytest.raises(ValueError):
         shipped_transport.request("polymarket", "ws_market")
     assert requests == []
+
+
+def test_union_schema_baseline_suppresses_page_shape_oscillation_while_catching_new_fields_and_type_conflicts() -> None:
+    page_a = extract_schema_signature([{"id": "1", "featuredOrder": 1, "note": None}])
+    page_b = extract_schema_signature([{"id": "2", "seriesSlug": "nfl", "note": "playoff"}])
+
+    merged = merge_schema_signatures(page_a, page_b)
+    assert merged["$[*].featuredOrder"] == ["number"]
+    assert merged["$[*].seriesSlug"] == ["str"]
+    assert merged["$[*].note"] == ["null", "str"]
+
+    assert detect_schema_drift(merged, page_a, allow_partial_subset=True).has_drift is False
+    assert detect_schema_drift(merged, page_b, allow_partial_subset=True).has_drift is False
+    kalshi_base = extract_schema_signature({"markets": [{"ticker": "A"}], "cursor": ""})
+    assert (
+        detect_schema_drift(
+            kalshi_base, extract_schema_signature({"markets": [], "cursor": ""}), allow_partial_subset=True
+        ).has_drift
+        is False
+    )
+
+    new_field_page = extract_schema_signature([{"id": "3", "brandNew": True}])
+    added_drift = detect_schema_drift(merged, new_field_page, allow_partial_subset=True)
+    assert added_drift.has_drift is True
+    assert added_drift.added_paths == ("$[*].brandNew",)
+    assert added_drift.removed_paths == ()
+
+    bad_type_page = extract_schema_signature([{"id": 999}])
+    type_drift = detect_schema_drift(merged, bad_type_page, allow_partial_subset=True)
+    assert type_drift.has_drift is True
+    assert type_drift.type_changes == {"$[*].id": (("str",), ("number",))}
+
+
+def test_half_open_canary_probe_serializes_concurrent_workers_without_spurious_rejections() -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    catalog = make_test_streams_catalog(
+        max_retries=0,
+        circuit_breaker_failure_threshold=2,
+        circuit_breaker_cooldown_seconds=300,
+    )
+    clock = FakeClock()
+    store = InMemoryTransportStateStore()
+    mode = {"status": "fail"}
+    canary_entered = threading.Event()
+    release_canary = threading.Event()
+    call_count = 0
+    call_lock = threading.Lock()
+
+    def handler(attempt: int, request: Any) -> Any:
+        nonlocal call_count
+        with call_lock:
+            call_count += 1
+            current = call_count
+        if mode["status"] == "fail":
+            raise make_http_error(request.full_url, 503, b"unavailable")
+        if current == 3:
+            canary_entered.set()
+            assert release_canary.wait(timeout=5.0)
+        return FakeHttpResponse(b'{"ok":true}')
+
+    open_url, _ = make_opener(handler)
+    transport = make_transport(catalog, open_url, clock, state_store=store)
+
+    for _ in range(2):
+        with pytest.raises(TransportError):
+            transport.request("alpha", "items")
+    assert store.get_circuit_breaker("alpha", "items").state == "open"
+
+    clock.advance(301.0)
+    mode["status"] = "ok"
+
+    def run_req(idx: int) -> int:
+        if idx > 0:
+            assert canary_entered.wait(timeout=5.0)
+        return transport.request("alpha", "items", request_key=f"k{idx}").http_status
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(run_req, i) for i in range(4)]
+        assert canary_entered.wait(timeout=5.0)
+        release_canary.set()
+        statuses = [fut.result(timeout=5.0) for fut in futures]
+
+    assert statuses == [200, 200, 200, 200]
+    assert store.get_circuit_breaker("alpha", "items").state == "closed"
+
+    fail_clock = FakeClock()
+    fail_store = InMemoryTransportStateStore()
+    fail_entered = threading.Event()
+    fail_release = threading.Event()
+    fail_calls = 0
+
+    def failing_canary_handler(attempt: int, request: Any) -> Any:
+        nonlocal fail_calls
+        with call_lock:
+            fail_calls += 1
+            current = fail_calls
+        if current == 3:
+            fail_entered.set()
+            assert fail_release.wait(timeout=5.0)
+        raise make_http_error(request.full_url, 503, b"still down")
+
+    fail_open_url, fail_requests = make_opener(failing_canary_handler)
+    fail_transport = make_transport(catalog, fail_open_url, fail_clock, state_store=fail_store)
+    for _ in range(2):
+        with pytest.raises(TransportError):
+            fail_transport.request("alpha", "items")
+    fail_clock.advance(301.0)
+
+    def run_fail_req(idx: int) -> str:
+        if idx > 0:
+            assert fail_entered.wait(timeout=5.0)
+        try:
+            fail_transport.request("alpha", "items", request_key=f"f{idx}")
+        except TransportError as exc:
+            return exc.error_kind
+        return "unexpected_ok"
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(run_fail_req, i) for i in range(4)]
+        assert fail_entered.wait(timeout=5.0)
+        fail_release.set()
+        outcomes = [fut.result(timeout=5.0) for fut in futures]
+
+    assert sorted(outcomes) == ["circuit_open", "circuit_open", "circuit_open", "http_server_error"]
+    assert len(fail_requests) == 3

@@ -18,6 +18,12 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 from nfl_lake.bronze.streams.config import ensure_utc
+from nfl_lake.bronze.streams.drift import (
+    merge_schema_signatures,
+)
+from nfl_lake.bronze.streams.drift import (
+    schema_fingerprint as compute_schema_fingerprint,
+)
 from nfl_lake.bronze.streams.transport import CircuitBreakerState, DlqWriteRecord, EndpointValidators
 from nfl_lake.platform.store import LakeStore, utc_now
 
@@ -902,6 +908,7 @@ class StreamSpool:
         state_schema_parsed: dict[str, Any] | None = None,
         last_cursor: str | None = None,
         schema_scope_key: str | None = None,
+        merge_schema_baseline: bool = False,
     ) -> CaptureBatchResult:
         """Atomically persist blob, observation, optional drift, and endpoint state in one SQLite transaction."""
         self._require_writable()
@@ -935,7 +942,23 @@ class StreamSpool:
         )
 
         blob_meta = {"source_name": source_name, "endpoint_name": endpoint_name, "captured_at_utc": captured_utc}
+        effective_schema_fp = state_schema_fingerprint
+        effective_schema_json = state_schema_json
+        effective_schema_parsed = state_schema_parsed
         with self._write_lock:
+            if (
+                write_shared_schema
+                and schema_scope_key is not None
+                and merge_schema_baseline
+                and effective_schema_parsed is not None
+            ):
+                _, _, latest_parsed = self.get_schema_baseline(source_name, endpoint_name, schema_scope_key)
+                if latest_parsed is not None:
+                    merged_sig = merge_schema_signatures(latest_parsed, effective_schema_parsed)
+                    if merged_sig != effective_schema_parsed:
+                        effective_schema_parsed = merged_sig
+                        effective_schema_fp = compute_schema_fingerprint(merged_sig)
+                        effective_schema_json = json.dumps(merged_sig, sort_keys=True, separators=(",", ":"))
             with self._write_transaction() as connection:
                 if payload_bytes is not None and compressed_payload is not None and effective_sha is not None:
                     blob_result = self._insert_known_blob_in_tx(
@@ -997,8 +1020,8 @@ class StreamSpool:
                             effective_sha,
                             etag,
                             last_modified,
-                            None if has_separate_schema_scope else state_schema_fingerprint,
-                            None if has_separate_schema_scope else state_schema_json,
+                            None if has_separate_schema_scope else effective_schema_fp,
+                            None if has_separate_schema_scope else effective_schema_json,
                             captured_iso,
                             last_cursor,
                         ),
@@ -1012,8 +1035,8 @@ class StreamSpool:
                             source_name,
                             endpoint_name,
                             schema_scope_key,
-                            state_schema_fingerprint,
-                            state_schema_json,
+                            effective_schema_fp,
+                            effective_schema_json,
                             captured_iso,
                         ),
                     )
@@ -1031,11 +1054,11 @@ class StreamSpool:
                 )
                 if schema_target is not None:
                     cache_key = (source_name, endpoint_name, schema_target)
-                    if state_schema_parsed is not None:
+                    if effective_schema_parsed is not None:
                         self._schema_cache[cache_key] = (
-                            state_schema_fingerprint,
-                            state_schema_json,
-                            state_schema_parsed,
+                            effective_schema_fp,
+                            effective_schema_json,
+                            effective_schema_parsed,
                         )
                     else:
                         self._schema_cache.pop(cache_key, None)

@@ -146,11 +146,23 @@ def schema_fingerprint(signature: Mapping[str, Sequence[str]]) -> str:
     return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def merge_schema_signatures(
+    baseline: Mapping[str, Sequence[str]],
+    current: Mapping[str, Sequence[str]],
+) -> dict[str, list[str]]:
+    """Return the path-wise sorted union of JSON types across `baseline` and `current`."""
+    merged: dict[str, set[str]] = {path: set(types) for path, types in baseline.items()}
+    for path, types in current.items():
+        merged.setdefault(path, set()).update(types)
+    return {path: sorted(types) for path, types in sorted(merged.items())}
+
+
 def detect_schema_drift(
     previous_signature: Mapping[str, Sequence[str]],
     current_signature: Mapping[str, Sequence[str]],
     *,
     is_empty_valid: bool = False,
+    allow_partial_subset: bool = False,
 ) -> SchemaDrift:
     """Compare two schema signatures, ignoring nullability oscillation when non-null types match."""
     if (
@@ -173,12 +185,15 @@ def detect_schema_drift(
             continue
         prev_nn = {name for name in prev_types if name != "null"}
         curr_nn = {name for name in curr_types if name != "null"}
-        if prev_nn and prev_nn == curr_nn:
+        if allow_partial_subset:
+            if curr_nn <= prev_nn:
+                continue
+        elif prev_nn and prev_nn == curr_nn:
             continue
         type_changes[path] = (prev_types, curr_types)
 
     return SchemaDrift(
         added_paths=tuple(sorted(current_paths - previous_paths)),
-        removed_paths=tuple(sorted(previous_paths - current_paths)),
+        removed_paths=() if allow_partial_subset else tuple(sorted(previous_paths - current_paths)),
         type_changes=type_changes,
     )

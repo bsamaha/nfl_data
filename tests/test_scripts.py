@@ -306,7 +306,7 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
 
 
 def test_install_and_uninstall_scripts_parse_cleanly_and_register_stream_collector():
-    script_names = ("install_tasks.ps1", "uninstall_tasks.ps1", "check_job_heartbeat.ps1")
+    script_names = ("install_tasks.ps1", "uninstall_tasks.ps1", "check_job_heartbeat.ps1", "promote_release.ps1")
     parse_checks = "\n".join(
         [
             f"$errs = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('{SCRIPTS_DIR / name}', [ref]$null, [ref]$errs); "
@@ -337,6 +337,11 @@ def test_install_and_uninstall_scripts_parse_cleanly_and_register_stream_collect
     assert re.search(r"-m\s+nfl_lake\s+bronze\s+stream", install_text)
     for kept_task in ("NFLData_BronzeCompact", "NFLData_DailyBackfillAndSync", "NFLData_JobHeartbeat"):
         assert kept_task in install_text
+
+    promote_text = (SCRIPTS_DIR / "promote_release.ps1").read_text(encoding="utf-8")
+    assert "NFLData_StreamCollector" in promote_text
+    assert "Stop-ScheduledTask" in promote_text
+    assert "Start-ScheduledTask" in promote_text
 
     uninstall_text = (SCRIPTS_DIR / "uninstall_tasks.ps1").read_text(encoding="utf-8")
     for removed_task in (
