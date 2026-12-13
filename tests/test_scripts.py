@@ -417,6 +417,9 @@ def test_install_and_uninstall_scripts_parse_cleanly_and_register_stream_collect
         "NFLData_BronzeCapture",
         "NFLData_BronzeCompact",
         "NFLData_DailyBackfillAndSync",
+        "NFLData_InjuryTrajectory",
+        "NFLData_GamedayInactives",
+        "NFLData_NwsWeather",
         "NFLData_JobHeartbeat",
     ):
         assert removed_task in uninstall_text
