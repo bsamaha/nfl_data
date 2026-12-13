@@ -26,7 +26,11 @@ from nfl_lake.bronze.batch.ingest import run_update
 from nfl_lake.bronze.batch.source import LocalFolderSource
 from nfl_lake.platform.query import connect_lake, run_read_only_query
 from nfl_lake.platform.store import (
+    CoreTableRecord,
+    DfsSilverState,
+    FeaturesState,
     LakeStore,
+    ProjectionsState,
     SnapshotRecord,
     compute_file_sha256,
     create_snapshot,
@@ -612,3 +616,86 @@ def test_create_snapshot_and_verify_deep_bypass_sha256_cache_on_silent_corruptio
     created = create_snapshot(lake, name="restored_snap")
     assert created.snapshot_id == "restored_snap" and verify_snapshot(lake, "restored_snap").valid
     assert run_cli(lake_root, "verify", "--catalog", str(catalog_path), "--deep")[0] == 0
+
+
+def test_create_snapshot_checks_all_projection_extra_inputs_including_dfs_weather(mirrored_lake: IngestedLake):
+    lake = LakeStore(mirrored_lake.lake.root_dir)
+    core_state = lake.load_core_state()
+    assert core_state is not None
+
+    lake.gold_features_dir.mkdir(parents=True, exist_ok=True)
+    feat_path = lake.gold_features_dir / "team_game_features.parquet"
+    pl.DataFrame({"game_id": [GAME_1]}).write_parquet(feat_path)
+    feat_rel = lake.relative_posix_path(feat_path)
+    feat_sha = compute_file_sha256(feat_path)
+    lake.save_features_state(
+        FeaturesState(
+            run_id="feat_probe",
+            built_at="2026-01-01T00:00:00Z",
+            core_run_id=core_state.run_id,
+            core_inputs=core_state.tables["game"].files,
+            draftkings_sha256="a" * 64,
+            tables={"team_game_features": CoreTableRecord(rows=1, files={feat_rel: feat_sha})},
+        )
+    )
+
+    lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
+    roster_path = lake.silver_dfs_dir / "dfs_pregame_roster.parquet"
+    weather_path = lake.silver_dfs_dir / "dfs_weather.parquet"
+    pl.DataFrame({"game_id": [GAME_1], "v": [1]}).write_parquet(roster_path)
+    pl.DataFrame({"game_id": [GAME_1], "v": [1]}).write_parquet(weather_path)
+    roster_rel = lake.relative_posix_path(roster_path)
+    weather_rel = lake.relative_posix_path(weather_path)
+    roster_sha = compute_file_sha256(roster_path)
+    weather_sha = compute_file_sha256(weather_path)
+    lake.save_dfs_silver_state(
+        DfsSilverState(
+            run_id="dfs_probe_1",
+            built_at="2026-01-01T00:00:00Z",
+            bronze_stat_api_inputs={},
+            silver_nfl_inputs={},
+            tables={
+                "dfs_pregame_roster": CoreTableRecord(rows=1, files={roster_rel: roster_sha}),
+                "dfs_weather": CoreTableRecord(rows=1, files={weather_rel: weather_sha}),
+            },
+        )
+    )
+
+    lake.gold_projections_dir.mkdir(parents=True, exist_ok=True)
+    proj_path = lake.gold_projections_dir / "player_game_projections.parquet"
+    pl.DataFrame({"game_id": [GAME_1]}).write_parquet(proj_path)
+    proj_rel = lake.relative_posix_path(proj_path)
+    proj_sha = compute_file_sha256(proj_path)
+    proj_state = ProjectionsState(
+        run_id="proj_probe",
+        built_at="2026-01-01T00:00:00Z",
+        features_run_id="feat_probe",
+        features_inputs={feat_rel: feat_sha},
+        draftkings_sha256="a" * 64,
+        model_id="m",
+        projection_run_id="p",
+        tables={"player_game_projections": CoreTableRecord(rows=1, files={proj_rel: proj_sha})},
+        extra_inputs={roster_rel: roster_sha, weather_rel: weather_sha},
+    )
+    lake.save_projections_state(proj_state)
+
+    created = create_snapshot(lake, name="with_dfs_extras")
+    assert created.snapshot_id == "with_dfs_extras" and verify_snapshot(lake, "with_dfs_extras").valid
+
+    pl.DataFrame({"game_id": [GAME_1], "v": [2]}).write_parquet(weather_path)
+    weather_sha_updated = compute_file_sha256(weather_path)
+    lake.save_dfs_silver_state(
+        DfsSilverState(
+            run_id="dfs_probe_2",
+            built_at="2026-01-01T00:01:00Z",
+            bronze_stat_api_inputs={},
+            silver_nfl_inputs={},
+            tables={
+                "dfs_pregame_roster": CoreTableRecord(rows=1, files={roster_rel: roster_sha}),
+                "dfs_weather": CoreTableRecord(rows=1, files={weather_rel: weather_sha_updated}),
+            },
+        )
+    )
+    with pytest.raises(ValueError):
+        create_snapshot(lake, name="stale_weather")
+    assert not (lake.snapshots_dir / "stale_weather").exists()

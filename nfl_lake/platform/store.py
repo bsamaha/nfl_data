@@ -1779,17 +1779,16 @@ def create_snapshot(
         def _check_extra_stale(
             state_obj: FeaturesState | ProjectionsState,
             upstream_stale: list[str],
-            extra_rel: str,
+            extra_rels: Sequence[str],
             layer_lbl: str,
             up_lbl: str,
             cmd: str,
         ) -> None:
-            extra_p = lake.root_dir / extra_rel
-            extra_cur = (
-                {extra_rel: compute_file_sha256(extra_p, lake_root=lake.root_dir, bypass_cache=True)}
-                if extra_p.is_file()
-                else {}
-            )
+            extra_cur = {
+                rel: compute_file_sha256(p, lake_root=lake.root_dir, bypass_cache=True)
+                for rel in extra_rels
+                if (p := lake.root_dir / rel).is_file()
+            }
             if stale := [
                 *upstream_stale,
                 *list_changed_extra_inputs(lake, state_obj.extra_inputs, extra_cur, bypass_cache=True),
@@ -1827,7 +1826,7 @@ def create_snapshot(
             _check_extra_stale(
                 projections_state,
                 list_changed_features_inputs(lake, projections_state),
-                "silver/dfs/dfs_pregame_roster.parquet",
+                ("silver/dfs/dfs_pregame_roster.parquet", "silver/dfs/dfs_weather.parquet"),
                 "gold/projections/",
                 "gold/features/",
                 "gold build projections",
