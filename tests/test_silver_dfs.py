@@ -676,3 +676,320 @@ def test_projection_slate_reconciliation_handles_json_variants(tmp_path: Path) -
         assert recon.failure_count == 1 and recon.sample_rows == [("projected_slates", 1, 5)]
     finally:
         con.close()
+
+
+def test_vendor_projection_ring_overflow_nulls_values_and_preserves_short_history(tmp_path: Path) -> None:
+    lake = LakeStore(tmp_path / "lake")
+    _seed_silver_nfl(lake)
+    _seed_bronze_stat_api(lake)
+
+    h7001 = [_hist("2026-09-13T16:30:00Z", (20.1, 11.5, 29.0, 0.17), (19.5, 11.0, 28.0, 0.16))]
+    h7007 = [
+        _hist("2026-09-13T16:45:00Z", (21.0, 12.5, 31.0, 0.19), (20.0, 12.0, 30.0, 0.18)),
+        *[_hist(f"2026-09-13T18:0{m}:00Z", (24.0, 14.0, 35.0, 0.22), (21.0, 12.5, 31.0, 0.19)) for m in range(1, 5)],
+    ]
+    h7008 = [
+        _hist(f"2026-09-13T18:1{m}:00Z", (16.5 + m, 9.0, 26.0, 0.15), (14.0 + m, 8.0 + m, 23.0 + m, 0.12 + 0.01 * m))
+        for m in range(4)
+    ]
+    h7009 = [
+        _hist(f"2026-09-13T18:2{m}:00Z", (15.5 + m, 7.0, 24.0, 0.13), (13.5 + m, 6.0, 22.0, 0.11)) for m in range(5)
+    ]
+    p_stats = [
+        _proj_row(1, "QB", "BUF", 5001, 6001, (5100, 20.5, 12.0, 30.0, 0.18, 6.0), "2026-09-13T16:50:00Z", h7001),
+        _proj_row(7, "QB", "KC", 5002, 6002, (5700, 24.0, 14.0, 35.0, 0.22, 7.0), "2026-09-13T20:10:00Z", h7007),
+        _proj_row(8, "RB", "KC", 5002, 6002, (5800, 19.5, 9.0, 26.0, 0.15, 5.0), "2026-09-13T19:30:00Z", h7008),
+        _proj_row(9, "WR", "KC", 5002, 6002, (5900, 19.5, 7.0, 24.0, 0.13, 4.5), "2026-09-13T19:45:00Z", h7009),
+    ]
+    _write_zstd(
+        lake.bronze_dir / "stat_api/dfs/projections_dk_2026/slate_9001.json.zst",
+        {"projection_status": "available", "slate": {"id": 9001, "external_id": "151307"}, "player_stats": p_stats},
+    )
+
+    summary = build_silver_dfs_tables(lake)
+    assert summary.published and summary.check_report.passed
+
+    vp_p = lake.silver_dfs_dir / "dfs_vendor_projection.parquet"
+    vp = pl.read_parquet(vp_p)
+    by_pid = {row["slate_player_id"]: row for row in vp.iter_rows(named=True)}
+
+    assert by_pid["7001"]["at_slate_lock_ring_overflow"] is False
+    assert by_pid["7001"]["at_slate_lock_projection"] == 20.5
+
+    assert by_pid["7007"]["at_slate_lock_ring_overflow"] is False
+    assert by_pid["7007"]["at_slate_lock_fallback_used"] is False
+    assert by_pid["7007"]["at_slate_lock_projection"] == 21.0
+    assert by_pid["7007"]["at_slate_lock_source_timestamp_utc"] == datetime(2026, 9, 13, 16, 45, tzinfo=UTC)
+
+    assert by_pid["7008"]["at_slate_lock_ring_overflow"] is False
+    assert by_pid["7008"]["at_slate_lock_fallback_used"] is True
+    assert by_pid["7008"]["at_slate_lock_source_timestamp_utc"] == datetime(2026, 9, 13, 17, 0, tzinfo=UTC)
+    assert by_pid["7008"]["at_slate_lock_projection"] == 14.0
+    assert by_pid["7008"]["at_slate_lock_floor"] == 8.0
+    assert by_pid["7008"]["at_slate_lock_ceiling"] == 23.0
+    assert by_pid["7008"]["at_slate_lock_projected_ownership"] == 0.12
+
+    assert by_pid["7009"]["at_slate_lock_ring_overflow"] is True
+    assert by_pid["7009"]["at_slate_lock_source_timestamp_utc"] is None
+    assert by_pid["7009"]["at_slate_lock_projection"] is None
+    assert by_pid["7009"]["at_slate_lock_floor"] is None
+    assert by_pid["7009"]["at_slate_lock_ceiling"] is None
+    assert by_pid["7009"]["at_slate_lock_projected_ownership"] is None
+
+    vp_orig = vp_p.read_bytes()
+    bad_val = (
+        pl.when(pl.col("slate_player_id") == "7009")
+        .then(13.5)
+        .otherwise(pl.col("at_slate_lock_projection"))
+        .alias("at_slate_lock_projection")
+    )
+    vp.with_columns(bad_val).write_parquet(vp_p)
+    assert "dfs_vendor_projection_ring_overflow_nulled" in _run_published_checks(lake)[0]
+    vp_p.write_bytes(vp_orig)
+
+    bad_ts = (
+        pl.when(pl.col("slate_player_id") == "7009")
+        .then(pl.col("slate_start_time_utc"))
+        .otherwise(pl.col("at_slate_lock_source_timestamp_utc"))
+        .alias("at_slate_lock_source_timestamp_utc")
+    )
+    vp.with_columns(bad_ts).write_parquet(vp_p)
+    assert "dfs_vendor_projection_ring_overflow_nulled" in _run_published_checks(lake)[0]
+    vp_p.write_bytes(vp_orig)
+
+
+def test_contest_lineup_score_integrity_classic_showdown_and_anomalies(tmp_path: Path) -> None:
+    lake = LakeStore(tmp_path / "lake")
+    _seed_silver_nfl(lake)
+    _seed_bronze_stat_api(lake)
+    stat = lake.bronze_dir / "stat_api"
+    t_early, t_late = "2026-09-13T17:00:00+00:00", "2026-09-13T20:25:00+00:00"
+
+    sl_rows = [
+        (9001, 151307, "classic", "Sun Main", "2026-09-13", t_early, 2, True),
+        (9002, 151308, "showdown", "Afternoon Showdown", "2026-09-13", t_late, 1, False),
+        (9003, 151309, "showdown", "Ungradable Showdown", "2026-09-13", t_late, 1, False),
+    ]
+    _write_pq(stat / "dfs/slates_dk.parquet", sl_rows, "id external_id game_type name date start_time game_count main")
+
+    pos = ["QB", "RB", "WR", "QB", "RB", "WR", "QB", "RB", "WR", "QB", "RB", "TE"]
+    ps_rows = [(7000 + i, 9001, 100 + i, pos[i - 1], 10.0 + i, "2026-09-13") for i in range(1, 13)]
+    ps_rows.append((7099, 9001, 999, "DST", 7.5, "2026-09-13"))
+    ps_rows.append((7102, 9002, 107, "QB", 19.5, "2026-09-13"))
+    ps_rows.extend((7100 + i - 5, 9002, 100 + i, pos[i - 1], 10.0 + i, "2026-09-13") for i in range(8, 13))
+    _write_pq(
+        stat / "dfs/player_stats_dk/season=2026.parquet",
+        ps_rows,
+        "id slate_id player_id position fantasy_pts slate_date",
+    )
+
+    cf_rows = [
+        (20001, 30001, 9001, "Clean Classic", 2000, 40000, 20, 23, 1, 10, 4000)
+        + (True, False, t_early, "Completed", "Completed", True, False),
+        (20002, 30002, 9002, "Clean Showdown", 500, 1000, 2, 20, 1, 1, 1000)
+        + (True, False, t_late, "Completed", "Completed", True, False),
+        (20003, 30003, 9001, "No Lineups", 500, 50000, 100, 110, 3, 20, 10000)
+        + (True, False, t_early, "Completed", "Completed", False, False),
+        (20004, 30004, 9001, "Corrupted Classic", 500, 1000, 2, 20, 1, 1, 1000)
+        + (True, False, t_early, "Completed", "Completed", True, False),
+        (20005, 30005, 9002, "Zero Points Showdown", 500, 1000, 2, 20, 1, 1, 1000)
+        + (True, False, t_late, "Completed", "Completed", True, False),
+        (20006, 30006, 9003, "No Realized Points", 500, 1000, 2, 20, 1, 1, 1000)
+        + (True, False, t_late, "Completed", "Completed", True, False),
+    ]
+    _write_pq(stat / "dfs/contests_dk/season=2026.parquet", cf_rows, _COLS["cf"])
+
+    classic_rows = [
+        (
+            "20001",
+            "9001",
+            136.6 if idx == 0 else 133.5,
+            40.0 if idx == 0 else 0.0,
+            idx + 1,
+            f"u{idx}",
+            8001,
+            8002,
+            8005,
+            8003,
+            8006,
+            8009,
+            8012,
+            8008,
+            8099,
+        )
+        for idx in range(20)
+    ]
+    classic_rows.extend(
+        [
+            ("20004", "9001", 200.0, 10.0, 1, "bad1", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 8008, 8099),
+            ("20004", "9001", 190.0, 0.0, 2, "bad2", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 8008, 8099),
+        ]
+    )
+    pl.DataFrame(classic_rows, schema=contest_lineup_parquet_schema("classic"), orient="row").write_parquet(
+        stat / "dfs/contest_lineups_dk/season=2026_classic.parquet"
+    )
+
+    sd_rows = [
+        ("20002", "9002", 129.25, 10.0, 1, "charlie", 8101, 8103, 8104, 8105, 8106, 8107),
+        ("20002", "9002", 129.35, 0.0, 2, "dana", 8101, 8103, 8104, 8105, 8106, 8107),
+        ("20005", "9002", 0.0, 0.0, 1, "zero1", 8101, 8103, 8104, 8105, 8106, 8107),
+        ("20005", "9002", 0.0, 0.0, 2, "zero2", 8101, 8103, 8104, 8105, 8106, 8107),
+        ("20006", "9003", 99.0, 10.0, 1, "ungr1", 8101, 8103, 8104, 8105, 8106, 8107),
+        ("20006", "9003", 88.0, 0.0, 2, "ungr2", 8101, 8103, 8104, 8105, 8106, 8107),
+    ]
+    pl.DataFrame(sd_rows, schema=contest_lineup_parquet_schema("showdown"), orient="row").write_parquet(
+        stat / "dfs/contest_lineups_dk/season=2026_showdown.parquet"
+    )
+
+    summary = build_silver_dfs_tables(lake)
+    assert summary.published and summary.check_report.passed
+
+    cf_p = lake.silver_dfs_dir / "dfs_contest.parquet"
+    cf_df = pl.read_parquet(cf_p)
+    by_cid = {row["contest_id"]: row for row in cf_df.iter_rows(named=True)}
+
+    assert by_cid["20001"]["lineup_score_integrity_ok"] is True
+    assert by_cid["20001"]["median_lineup_point_diff"] == pytest.approx(0.0)
+    assert by_cid["20001"]["pct_lineups_off_gt_2p5"] == pytest.approx(0.05)
+
+    assert by_cid["20002"]["lineup_score_integrity_ok"] is True
+    assert by_cid["20002"]["median_lineup_point_diff"] == pytest.approx(0.05)
+    assert by_cid["20002"]["pct_lineups_off_gt_2p5"] == pytest.approx(0.0)
+
+    assert by_cid["20003"]["lineup_score_integrity_ok"] is None
+    assert by_cid["20003"]["median_lineup_point_diff"] is None
+    assert by_cid["20003"]["pct_lineups_off_gt_2p5"] is None
+
+    assert by_cid["20004"]["lineup_score_integrity_ok"] is False
+    assert by_cid["20004"]["median_lineup_point_diff"] == pytest.approx(61.5)
+    assert by_cid["20004"]["pct_lineups_off_gt_2p5"] == pytest.approx(1.0)
+
+    assert by_cid["20005"]["lineup_score_integrity_ok"] is False
+    assert by_cid["20005"]["median_lineup_point_diff"] == pytest.approx(129.25)
+
+    assert by_cid["20006"]["lineup_score_integrity_ok"] is None
+    assert by_cid["20006"]["median_lineup_point_diff"] is None
+    assert by_cid["20006"]["pct_lineups_off_gt_2p5"] is None
+
+    cf_orig = cf_p.read_bytes()
+    cf_df.with_columns(
+        pl.when(pl.col("contest_id") == "20001")
+        .then(1.2)
+        .otherwise(pl.col("pct_lineups_off_gt_2p5"))
+        .alias("pct_lineups_off_gt_2p5")
+    ).write_parquet(cf_p)
+    assert "dfs_contest_lineup_score_integrity_valid" in _run_published_checks(lake)[0]
+    cf_p.write_bytes(cf_orig)
+
+    cf_df.with_columns(
+        pl.when(pl.col("contest_id") == "20004")
+        .then(True)
+        .otherwise(pl.col("lineup_score_integrity_ok"))
+        .alias("lineup_score_integrity_ok")
+    ).write_parquet(cf_p)
+    assert "dfs_contest_lineup_score_integrity_valid" in _run_published_checks(lake)[0]
+    cf_p.write_bytes(cf_orig)
+
+
+def test_dfs_slate_quarantine_columns_cross_week_in_game_and_preseason(tmp_path: Path) -> None:
+    lake = LakeStore(tmp_path / "lake")
+    _seed_silver_nfl(lake)
+    _seed_bronze_stat_api(lake)
+    stat = lake.bronze_dir / "stat_api"
+
+    games = [
+        ("2026_01_BUF_NE", 2026, "REG", 1, "BUF", "NE", 24, 17, datetime(2026, 9, 13, 17, 0, tzinfo=UTC)),
+        ("2026_01_KC_LV", 2026, "REG", 1, "KC", "LV", 31, 20, datetime(2026, 9, 13, 20, 25, tzinfo=UTC)),
+        ("2026_02_BUF_KC", 2026, "REG", 2, "BUF", "KC", 28, 24, datetime(2026, 9, 20, 17, 0, tzinfo=UTC)),
+    ]
+    _write_pq(
+        lake.silver_nfl_dir / "game.parquet",
+        games,
+        "game_id season game_type week away_team home_team away_score home_score kickoff_utc",
+        {"season": pl.Int32, "week": pl.Int32, "away_score": pl.Int32, "home_score": pl.Int32},
+    )
+
+    t_early = "2026-09-13T17:00:00+00:00"
+    t_late = "2026-09-13T20:25:00+00:00"
+    t_w2 = "2026-09-20T17:00:00+00:00"
+    t_pre = "2026-08-15T20:00:00+00:00"
+    g_rows = [
+        (5001, 2026, 1, "BUF", "NE", t_early, "regular_season"),
+        (5002, 2026, 1, "KC", "OAK", t_late, "regular_season"),
+        (5003, 2026, 2, "BUF", "KC", t_w2, "regular_season"),
+        (5004, 2026, 1, "ARI", "LV", t_pre, "preseason"),
+    ]
+    _write_pq(
+        stat / "nfl/games/season=2026.parquet", g_rows, "id season_id week away_team home_team game_time season_type"
+    )
+
+    sl_rows = [
+        (9001, 151307, "classic", "Sun Main", "2026-09-13", t_early, 2, True),
+        (9002, 151308, "showdown", "Afternoon Showdown", "2026-09-13", t_late, 1, False),
+        (9003, 151309, "classic", "Mon-Thu Cross Week", "2026-09-14", t_early, 2, False),
+        (9004, 151310, "In-Game Showdown", "2H KC vs LV", "2026-09-13", t_late, 1, False),
+        (9005, 151311, "classic", "Week 1 Classic", "2026-08-15", t_pre, 1, False),
+        (9006, 151312, "classic", "Empty Slate", "2026-09-13", t_early, 0, False),
+    ]
+    _write_pq(stat / "dfs/slates_dk.parquet", sl_rows, "id external_id game_type name date start_time game_count main")
+    sg_rows = [
+        (6001, 9001, 5001),
+        (6002, 9001, 5002),
+        (6003, 9002, 5002),
+        (6004, 9003, 5001),
+        (6005, 9003, 5003),
+        (6006, 9004, 5002),
+        (6007, 9005, 5004),
+    ]
+    _write_pq(stat / "dfs/slate_games_dk/season=2026.parquet", sg_rows, "id slate_id game_id")
+
+    summary = build_silver_dfs_tables(lake)
+    assert summary.published and summary.check_report.passed
+
+    sl_p = lake.silver_dfs_dir / "dfs_slate.parquet"
+    sl_df = pl.read_parquet(sl_p)
+    by_sid = {row["slate_id"]: row for row in sl_df.iter_rows(named=True)}
+
+    assert by_sid["9001"]["is_in_game"] is False
+    assert by_sid["9001"]["max_game_week"] == 1
+    assert by_sid["9001"]["week_span"] == 1
+    assert by_sid["9001"]["is_preseason"] is False
+    assert by_sid["9001"]["all_games_matched_reg_post"] is True
+
+    assert by_sid["9003"]["week"] == 1
+    assert by_sid["9003"]["max_game_week"] == 2
+    assert by_sid["9003"]["week_span"] == 2
+    assert by_sid["9003"]["is_preseason"] is False
+    assert by_sid["9003"]["all_games_matched_reg_post"] is True
+
+    assert by_sid["9004"]["is_in_game"] is True
+    assert by_sid["9004"]["max_game_week"] == 1
+    assert by_sid["9004"]["week_span"] == 1
+    assert by_sid["9004"]["is_preseason"] is False
+    assert by_sid["9004"]["all_games_matched_reg_post"] is True
+
+    assert by_sid["9005"]["max_game_week"] is None
+    assert by_sid["9005"]["week_span"] == 0
+    assert by_sid["9005"]["is_preseason"] is True
+    assert by_sid["9005"]["all_games_matched_reg_post"] is False
+
+    assert by_sid["9006"]["max_game_week"] is None
+    assert by_sid["9006"]["week_span"] == 0
+    assert by_sid["9006"]["is_preseason"] is False
+    assert by_sid["9006"]["all_games_matched_reg_post"] is False
+
+    sl_orig = sl_p.read_bytes()
+    sl_df.with_columns(
+        pl.when(pl.col("slate_id") == "9001").then(-1).otherwise(pl.col("week_span")).alias("week_span")
+    ).write_parquet(sl_p)
+    assert "dfs_slate_quarantine_columns_valid" in _run_published_checks(lake)[0]
+    sl_p.write_bytes(sl_orig)
+
+    sl_df.with_columns(
+        pl.when(pl.col("slate_id") == "9005")
+        .then(True)
+        .otherwise(pl.col("all_games_matched_reg_post"))
+        .alias("all_games_matched_reg_post")
+    ).write_parquet(sl_p)
+    assert "dfs_slate_quarantine_columns_valid" in _run_published_checks(lake)[0]
+    sl_p.write_bytes(sl_orig)
