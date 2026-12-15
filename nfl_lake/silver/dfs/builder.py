@@ -39,13 +39,13 @@ _DT: dict[str, pl.DataType] = {"s": pl.String, "i": pl.Int32, "l": pl.Int64, "u"
     "ls": pl.List(pl.String),
 }
 _SCHEMA_LINES = f"""
-dfs_slate|slate_id:s draft_group_id:s format:s slate_name:s slate_date:s start_time_utc:t season:i week:i game_ids:ls game_count:i is_main:b
+dfs_slate|slate_id:s draft_group_id:s format:s slate_name:s slate_date:s start_time_utc:t season:i week:i game_ids:ls game_count:i is_main:b is_in_game:b max_game_week:i week_span:i is_preseason:b all_games_matched_reg_post:b
 dfs_salary|slate_id:s slate_player_id:s operator_player_export_id:s operator_player_id:s stat_api_player_id:l gsis_id:s player_name:s position:s eligible_positions:s team:s opponent:s game_id:s salary:i captain_salary:i avg_points:f injury_indicator:s injury_details:s
 dfs_realized_points|slate_id:s slate_player_id:s stat_api_player_id:l gsis_id:s realized_draftkings_points:f slate_date:s
-dfs_contest|contest_id:s operator_contest_id:s slate_id:s season:i contest_name:s format:s room_label:s entry_fee_usd:f prize_pool_usd:f entry_count:i max_entries:i max_entries_per_user:i paid_places:i first_prize_usd:f is_guaranteed:b is_qualifier:b filled_flag:b effective_rake:f posted_rake:f start_time_utc:t contest_state:s status:s has_lineups:b complete_file:b file_sampled:b lineup_file_relative_path:s lineup_entry_count:i
+dfs_contest|contest_id:s operator_contest_id:s slate_id:s season:i contest_name:s format:s room_label:s entry_fee_usd:f prize_pool_usd:f entry_count:i max_entries:i max_entries_per_user:i paid_places:i first_prize_usd:f is_guaranteed:b is_qualifier:b filled_flag:b effective_rake:f posted_rake:f start_time_utc:t contest_state:s status:s has_lineups:b complete_file:b file_sampled:b lineup_file_relative_path:s lineup_entry_count:i lineup_score_integrity_ok:b median_lineup_point_diff:f pct_lineups_off_gt_2p5:f
 dfs_contest_payout|contest_id:s slate_id:s season:i min_position:i max_position:i payout_usd:f payout_kind:s quantity:i description:s
 dfs_actual_ownership|contest_id:s slate_id:s season:i slate_player_id:s operator_player_id:s gsis_id:s player_name:s team:s position:s slot:s salary:i lineups:i lineups_used:i entry_count:i actual_ownership:f total_ownership:f
-dfs_vendor_projection|slate_id:s slate_player_id:s operator_player_export_id:s stat_api_player_id:l gsis_id:s player_name:s position:s team:s game_id:s slate_game_id:l salary:i slate_start_time_utc:t kickoff_utc:t final_pre_kickoff_projection:f final_pre_kickoff_floor:f final_pre_kickoff_ceiling:f final_pre_kickoff_projected_ownership:f at_slate_lock_projection:f at_slate_lock_floor:f at_slate_lock_ceiling:f at_slate_lock_projected_ownership:f at_slate_lock_source_timestamp_utc:t last_update_time_utc:t has_update_history:b at_slate_lock_fallback_used:b std_dev:f baseline_fantasy_pts:f {" ".join(f"quantile_{q}:f" for q in _QUANTILES)}
+dfs_vendor_projection|slate_id:s slate_player_id:s operator_player_export_id:s stat_api_player_id:l gsis_id:s player_name:s position:s team:s game_id:s slate_game_id:l salary:i slate_start_time_utc:t kickoff_utc:t final_pre_kickoff_projection:f final_pre_kickoff_floor:f final_pre_kickoff_ceiling:f final_pre_kickoff_projected_ownership:f at_slate_lock_projection:f at_slate_lock_floor:f at_slate_lock_ceiling:f at_slate_lock_projected_ownership:f at_slate_lock_source_timestamp_utc:t last_update_time_utc:t has_update_history:b at_slate_lock_fallback_used:b at_slate_lock_ring_overflow:b std_dev:f baseline_fantasy_pts:f {" ".join(f"quantile_{q}:f" for q in _QUANTILES)}
 dfs_pregame_roster|slate_id:s game_id:s season:i week:i stat_api_player_id:l gsis_id:s team:s active_status:s injury_status:s is_starter:b depth_position:s depth_order:i kickoff_utc:t slate_start_time_utc:t known_at_main_lock:b
 dfs_props_consensus|prop_id:l season:i game_id:s stat_api_game_id:l stat_api_player_id:l gsis_id:s operator_id:l category:s market_key:s outcome_type:s line_value:f over_odds:i under_odds:i yes_odds:i book_count:i is_opening:b line_kind:s captured_at_utc:t
 dfs_game_line|line_id:l season:i game_id:s source:s operator_id:l is_opening:b line_kind:s spread:f total_line:f moneyline_home:i moneyline_away:i implied_home_score:f implied_away_score:f captured_at_utc:t
@@ -293,22 +293,46 @@ def _build_player_resolver(stat_dir: Path, silver_nfl_dir: Path) -> tuple[pl.Dat
     return team_df, pid_df, resolve_gsis
 
 
+_REG_POST_GAME_TYPES = frozenset({"REG", "WC", "DIV", "CON", "SB", "POST"})
+
+
 def _build_game_lookup(stat_dir: Path, silver_nfl_dir: Path) -> pl.DataFrame:
     resolver = EntityResolver.from_silver_nfl_dir(silver_nfl_dir)
+    game_types_by_id: dict[str, str] = {}
+    if (silver_game_path := silver_nfl_dir / "game.parquet").is_file():
+        g_schema = set(pl.read_parquet_schema(silver_game_path))
+        if "game_id" in g_schema:
+            cols = ["game_id", "game_type"] if "game_type" in g_schema else ["game_id"]
+            for row in pl.read_parquet(silver_game_path, columns=cols).iter_rows(named=True):
+                if gid := row.get("game_id"):
+                    gt = str(row.get("game_type") or "REG").strip().upper() if "game_type" in g_schema else "REG"
+                    game_types_by_id[str(gid)] = gt
     g_paths = sorted((stat_dir / "nfl" / "games").glob("*.parquet"))
-    g_df = _read_pq(g_paths, "id season_id week away_team home_team game_time")
+    g_df = _read_pq(g_paths, "id season_id week away_team home_team game_time season_type")
     if not g_df.is_empty():
         g_df = g_df.with_columns(polars_parse_utc_expr(pl.col("game_time")).alias("game_time"))
     game_map: dict[int, tuple] = {}
-    for sg, sid, wk, ar, hr, ko in g_df.iter_rows():
+    for sg, sid, wk, ar, hr, ko, st_type in g_df.iter_rows():
         if sg is None or sid is None:
             continue
         s_i, w_i = int(sid), int(wk) if wk is not None else 0
         ca, ch = normalize_team_code(ar) or str(ar or ""), normalize_team_code(hr) or str(hr or "")
         m = resolver.resolve_game(ca, ch, ko, season=s_i, week=w_i)
-        fb = (f"{s_i}_{w_i:02d}_{ca}_{ch}", s_i, w_i, ca, ch, ko)
-        game_map[int(sg)] = (m.game_id, s_i, m.week, m.away_team, m.home_team, m.kickoff_utc or ko) if m else fb
-    sc = _sc("stat_gid:l canon_gid:s g_season:i g_week:i g_away:s g_home:s g_kickoff_utc:t")
+        st_norm = str(st_type or "").strip().lower()
+        is_matched = m is not None
+        matched_gt = game_types_by_id.get(m.game_id, "REG") if m is not None else ""
+        is_reg_post = is_matched and matched_gt in _REG_POST_GAME_TYPES
+        is_pre = st_norm in ("preseason", "pre") or (is_matched and matched_gt == "PRE")
+        fb = (f"{s_i}_{w_i:02d}_{ca}_{ch}", s_i, w_i, ca, ch, ko, False, False, is_pre)
+        game_map[int(sg)] = (
+            (m.game_id, s_i, m.week, m.away_team, m.home_team, m.kickoff_utc or ko, True, is_reg_post, is_pre)
+            if m
+            else fb
+        )
+    sc = _sc(
+        "stat_gid:l canon_gid:s g_season:i g_week:i g_away:s g_home:s g_kickoff_utc:t "
+        "_g_matched:b _g_matched_reg_post:b _g_is_preseason:b"
+    )
     return pl.DataFrame([(sg, *v) for sg, v in game_map.items()], schema=sc, orient="row")
 
 
@@ -405,7 +429,7 @@ def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
     h_in = vp.filter(c("update_history").list.len() > 0).select(*h_cols)
     hist = h_in.explode("update_history").filter(c("update_history").is_not_null()).unnest("update_history")
     hist = hist.with_columns(polars_parse_utc_expr(c("timestamp")).alias("_hts")).filter(c("_hts").is_not_null())
-    r_sc = _sc("_rid:u _rt:t _rfb:b " + " ".join(f"_r_{f}:f" for f in _LOCK_FIELDS))
+    r_sc = _sc("_rid:u _rt:t _rfb:b _hb:b " + " ".join(f"_r_{f}:f" for f in _LOCK_FIELDS))
     if hist.is_empty():
         has_h = pl.DataFrame(schema=_sc("_rid:u has_update_history:b"))
     else:
@@ -432,15 +456,130 @@ def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
         )
         r_e = [pl.when("_hb").then(f"_b_{f}").otherwise(f"_f_{f}").alias(f"_r_{f}") for f in _LOCK_FIELDS]
         rt_e = pl.when("_hb").then("_bt").otherwise("_ft").alias("_rt")
-        rebuilt = ag.select("_rid", *r_e, rt_e, (~c("_hb")).alias("_rfb"))
+        rebuilt = ag.select("_rid", *r_e, rt_e, (~c("_hb")).alias("_rfb"), "_hb")
     lk_e = [
-        pl.when(fast).then(f"final_pre_kickoff_{f}").otherwise(f"_r_{f}").alias(f"at_slate_lock_{f}")
+        pl.when(c("_ring_ov"))
+        .then(None)
+        .when(fast)
+        .then(f"final_pre_kickoff_{f}")
+        .otherwise(f"_r_{f}")
+        .alias(f"at_slate_lock_{f}")
         for f in _LOCK_FIELDS
     ]
     fb_u = pl.when(fast).then(False).otherwise(c("_rfb").fill_null(False)).alias("at_slate_lock_fallback_used")
-    ts_u = pl.when(fast).then("last_update_time_utc").otherwise("_rt").alias("at_slate_lock_source_timestamp_utc")
-    vp = _lj(_lj(vp, has_h, "_rid"), rebuilt, "_rid")
-    return _fin("dfs_vendor_projection", vp.with_columns(c("has_update_history").fill_null(False), fb_u, ts_u, *lk_e))
+    ts_u = (
+        pl.when(c("_ring_ov"))
+        .then(None)
+        .when(fast)
+        .then("last_update_time_utc")
+        .otherwise("_rt")
+        .alias("at_slate_lock_source_timestamp_utc")
+    )
+    post_lock = ~fast & c("last_update_time_utc").is_not_null() & st_c.is_not_null()
+    ring_ov = (post_lock & (c("update_history").list.len().fill_null(0) >= 5) & ~c("_hb").fill_null(False)).alias(
+        "_ring_ov"
+    )
+    vp = _lj(_lj(vp, has_h, "_rid"), rebuilt, "_rid").with_columns(ring_ov)
+    return _fin(
+        "dfs_vendor_projection",
+        vp.with_columns(
+            c("has_update_history").fill_null(False),
+            fb_u,
+            c("_ring_ov").alias("at_slate_lock_ring_overflow"),
+            ts_u,
+            *lk_e,
+        ),
+    )
+
+
+def _compute_contest_score_integrity(
+    stat_dir: Path,
+    contests: pl.DataFrame,
+    dfs_salary: pl.DataFrame,
+    dfs_realized_points: pl.DataFrame,
+) -> pl.DataFrame:
+    out_schema = _sc("contest_id:s lineup_score_integrity_ok:b median_lineup_point_diff:f pct_lineups_off_gt_2p5:f")
+    lu_dir = stat_dir / "dfs" / "contest_lineups_dk"
+    lu_paths = sorted(lu_dir.glob("*.parquet")) if lu_dir.is_dir() else []
+    if not lu_paths or contests.is_empty() or dfs_salary.is_empty() or dfs_realized_points.is_empty():
+        return pl.DataFrame(schema=out_schema)
+
+    c = pl.col
+    pts_valid = dfs_realized_points.filter(
+        c("realized_draftkings_points").is_not_null() & c("realized_draftkings_points").is_finite()
+    )
+    if pts_valid.is_empty():
+        return pl.DataFrame(schema=out_schema)
+
+    slates_with_pts = pts_valid.select("slate_id").unique()
+    gradable_contests = contests.join(slates_with_pts, on="slate_id", how="inner").select("contest_id", "slate_id")
+    if gradable_contests.is_empty():
+        return pl.DataFrame(schema=out_schema)
+
+    pts_sp = pts_valid.select("slate_id", "slate_player_id", c("realized_draftkings_points").alias("_pts_sp"))
+    pts_pid = (
+        pts_valid.filter(c("stat_api_player_id").is_not_null())
+        .sort(["slate_id", "slate_player_id"])
+        .group_by(["slate_id", "stat_api_player_id"])
+        .agg(c("realized_draftkings_points").first().alias("_pts_pid"))
+    )
+    sal_pts = (
+        dfs_salary.select(
+            "slate_id",
+            "slate_player_id",
+            "stat_api_player_id",
+            _snum(c("operator_player_export_id"), pl.Int64).alias("_exp_id"),
+        )
+        .filter(c("_exp_id").is_not_null())
+        .join(pts_sp, on=["slate_id", "slate_player_id"], how="left")
+        .join(pts_pid, on=["slate_id", "stat_api_player_id"], how="left")
+        .select("slate_id", "_exp_id", pl.coalesce("_pts_sp", "_pts_pid").fill_null(0.0).alias("_pts"))
+        .unique(subset=["slate_id", "_exp_id"], keep="first")
+    )
+
+    per_file: list[pl.DataFrame] = []
+    for lu_path in lu_paths:
+        _fmt, slots = validate_lineup_parquet_schema(pl.read_parquet_schema(lu_path))
+        lu_df = (
+            pl.scan_parquet(lu_path)
+            .select(["contest_id", "points", *slots])
+            .with_columns(
+                c("contest_id").cast(pl.String),
+                c("points").cast(pl.Float64),
+                *(c(s).cast(pl.Int64) for s in slots),
+            )
+            .filter(c("contest_id").is_not_null() & c("points").is_not_null() & c("points").is_finite())
+            .collect()
+            .join(gradable_contests, on="contest_id", how="inner")
+        )
+        if lu_df.is_empty():
+            continue
+        lu_sal = sal_pts.join(lu_df.select("slate_id").unique(), on="slate_id", how="inner")
+        slot_terms: list[pl.Expr] = []
+        for idx, slot in enumerate(slots):
+            p_col = f"_sp_{idx}"
+            lu_df = lu_df.join(lu_sal.rename({"_exp_id": slot, "_pts": p_col}), on=["slate_id", slot], how="left")
+            mult = 1.5 if slot == "CPT" else 1.0
+            slot_terms.append(c(p_col).fill_null(0.0) * mult)
+        agg = (
+            lu_df.with_columns((c("points") - pl.sum_horizontal(slot_terms)).abs().alias("_diff"))
+            .group_by("contest_id")
+            .agg(
+                c("_diff").median().cast(pl.Float64).alias("median_lineup_point_diff"),
+                (c("_diff") > 2.5).mean().cast(pl.Float64).alias("pct_lineups_off_gt_2p5"),
+                c("points").max().cast(pl.Float64).alias("_max_pts"),
+            )
+            .with_columns(
+                (
+                    (c("median_lineup_point_diff") <= 2.5)
+                    & (c("pct_lineups_off_gt_2p5") <= 0.05)
+                    & (c("_max_pts") > 0.0)
+                ).alias("lineup_score_integrity_ok")
+            )
+            .select("contest_id", "lineup_score_integrity_ok", "median_lineup_point_diff", "pct_lineups_off_gt_2p5")
+        )
+        per_file.append(agg)
+    return pl.concat(per_file) if per_file else pl.DataFrame(schema=out_schema)
 
 
 def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[str, int]]) -> dict[str, pl.DataFrame]:
@@ -478,12 +617,27 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
     )
     if not sl.is_empty():
         sg_agg = (
-            slates_by_gid.join(gsel("canon_gid", "g_season", "g_week"), on="stat_gid", how="inner")
+            slates_by_gid.join(
+                gsel("canon_gid", "g_season", "g_week", "_g_matched", "_g_matched_reg_post", "_g_is_preseason"),
+                on="stat_gid",
+                how="left",
+            )
             .group_by("slate_id")
             .agg(
-                c("canon_gid").unique().sort().alias("game_ids"),
-                c("g_season").min().alias("_gs"),
+                c("canon_gid").drop_nulls().unique().sort().alias("game_ids"),
+                c("g_season").drop_nulls().min().alias("_gs"),
                 c("g_week").filter(c("g_week") > 0).min().alias("week"),
+                c("g_week").filter(c("_g_matched").fill_null(False) & (c("g_week") > 0)).max().alias("max_game_week"),
+                c("g_week")
+                .filter(c("_g_matched").fill_null(False) & (c("g_week") > 0))
+                .n_unique()
+                .cast(pl.Int32)
+                .alias("week_span"),
+                c("_g_is_preseason").fill_null(False).any().alias("_any_pre_g"),
+                ((c("stat_gid").n_unique() > 0) & c("_g_matched_reg_post").fill_null(False).all()).alias(
+                    "_all_reg_post"
+                ),
+                c("_g_matched").fill_null(False).any().alias("_any_matched"),
             )
         )
         fmt = c("game_type").cast(pl.String).fill_null("classic").str.strip_chars().str.to_lowercase().alias("format")
@@ -494,8 +648,35 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
             pl.coalesce("_gs", _season_from_str(c("slate_date"))).alias("season"),
             c("game_ids").fill_null(pl.lit([], dtype=pl.List(pl.String))),
             c("is_main").fill_null(False),
+            c("week_span").fill_null(0),
         )
-        sl = sl.with_columns(c("game_ids").list.len().alias("game_count"))
+        fmt_l = c("format").fill_null("")
+        sname_l = c("slate_name").str.to_lowercase()
+        is_in_game = (
+            fmt_l.str.contains("in-game", literal=True)
+            | fmt_l.str.contains("in_game", literal=True)
+            | sname_l.str.contains("in-game", literal=True)
+            | sname_l.str.contains("in_game", literal=True)
+        ).alias("is_in_game")
+        is_pre = (
+            c("_any_pre_g").fill_null(False)
+            | fmt_l.str.contains("preseason", literal=True)
+            | fmt_l.str.contains("pre-season", literal=True)
+            | sname_l.str.contains("preseason", literal=True)
+            | sname_l.str.contains("pre-season", literal=True)
+            | sname_l.str.contains("hall of fame", literal=True)
+            | (
+                (c("game_ids").list.len() > 0)
+                & ~c("_any_matched").fill_null(False)
+                & c("start_time_utc").dt.month().is_in([7, 8]).fill_null(False)
+            )
+        ).alias("is_preseason")
+        sl = sl.with_columns(
+            c("game_ids").list.len().alias("game_count"),
+            is_in_game,
+            is_pre,
+            ((c("game_ids").list.len() > 0) & c("_all_reg_post").fill_null(False)).alias("all_games_matched_reg_post"),
+        )
     out["dfs_slate"] = _fin("dfs_slate", sl)
     sm_ren = {"format": "slate_format", "start_time_utc": "slate_start_time_utc", "season": "slate_season"}
     slate_meta = out["dfs_slate"].select("slate_id", "format", "start_time_utc", "season").rename(sm_ren)
@@ -570,6 +751,13 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
             *rakes,
             c("lineup_file_relative_path").is_not_null().alias("has_lineups"),
         )
+        integ = _compute_contest_score_integrity(
+            stat_dir,
+            cf.select("contest_id", "slate_id"),
+            out["dfs_salary"],
+            out["dfs_realized_points"],
+        )
+        cf = _lj(cf, integ, "contest_id")
     out["dfs_contest"] = _fin("dfs_contest", cf)
 
     if not (pay := rd("dfs_contest_payout")).is_empty():

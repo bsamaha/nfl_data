@@ -103,6 +103,44 @@ _SQL_CHECKS: tuple[DataCheck, ...] = (
         f"WHERE {_out_of_range_sql('at_slate_lock_projected_ownership')} "
         f"OR {_out_of_range_sql('final_pre_kickoff_projected_ownership')}",
     ),
+    _sql_check(
+        "dfs_vendor_projection_ring_overflow_nulled",
+        "at_slate_lock_ring_overflow is non-null and overflow rows have null lock timestamp and lock values.",
+        "SELECT slate_id, slate_player_id, at_slate_lock_ring_overflow, at_slate_lock_source_timestamp_utc, "
+        "at_slate_lock_projection, at_slate_lock_floor, at_slate_lock_ceiling, at_slate_lock_projected_ownership "
+        "FROM silver_dfs.dfs_vendor_projection "
+        "WHERE at_slate_lock_ring_overflow IS NULL OR (at_slate_lock_ring_overflow = true AND ("
+        "at_slate_lock_source_timestamp_utc IS NOT NULL OR at_slate_lock_projection IS NOT NULL "
+        "OR at_slate_lock_floor IS NOT NULL OR at_slate_lock_ceiling IS NOT NULL "
+        "OR at_slate_lock_projected_ownership IS NOT NULL))",
+    ),
+    _sql_check(
+        "dfs_contest_lineup_score_integrity_valid",
+        "Contest lineup score integrity fields are consistent, bounded, and null when ungradable.",
+        "SELECT contest_id, has_lineups, lineup_score_integrity_ok, median_lineup_point_diff, pct_lineups_off_gt_2p5 "
+        "FROM silver_dfs.dfs_contest "
+        "WHERE (lineup_score_integrity_ok IS NULL) != (median_lineup_point_diff IS NULL) "
+        "OR (lineup_score_integrity_ok IS NULL) != (pct_lineups_off_gt_2p5 IS NULL) "
+        "OR (NOT coalesce(has_lineups, false) AND lineup_score_integrity_ok IS NOT NULL) "
+        "OR (median_lineup_point_diff IS NOT NULL "
+        "AND (NOT isfinite(median_lineup_point_diff) OR median_lineup_point_diff < 0.0)) "
+        "OR (pct_lineups_off_gt_2p5 IS NOT NULL "
+        "AND (NOT isfinite(pct_lineups_off_gt_2p5) OR pct_lineups_off_gt_2p5 < 0.0 OR pct_lineups_off_gt_2p5 > 1.0)) "
+        "OR (lineup_score_integrity_ok = true "
+        "AND (median_lineup_point_diff > 2.5 OR pct_lineups_off_gt_2p5 > 0.05))",
+    ),
+    _sql_check(
+        "dfs_slate_quarantine_columns_valid",
+        "Slate quarantine columns are non-null where required and consistent with matched game weeks.",
+        "SELECT slate_id, game_count, week_span, max_game_week, is_in_game, is_preseason, all_games_matched_reg_post "
+        "FROM silver_dfs.dfs_slate "
+        "WHERE is_in_game IS NULL OR is_preseason IS NULL OR all_games_matched_reg_post IS NULL "
+        "OR week_span IS NULL OR week_span < 0 "
+        "OR (week_span = 0 AND max_game_week IS NOT NULL) "
+        "OR (week_span > 0 AND max_game_week IS NULL) "
+        "OR (all_games_matched_reg_post = true "
+        "AND (coalesce(game_count, 0) <= 0 OR week_span <= 0 OR max_game_week IS NULL))",
+    ),
 )
 
 _BRONZE_RECON_SPECS: tuple[tuple[str, str, str, str], ...] = (
