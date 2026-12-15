@@ -221,6 +221,8 @@ _PLAYER_FEATURE_COLUMNS = tuple(
 class ProjectionsBuildFailed(BuildFailed):
     """Raised when staged projection checks fail or a build precondition is unmet."""
 
+    layer = "gold/projections"
+
 
 ProjectionModelRunner = Callable[[Path, Path, str, str], dict[str, int]]
 
@@ -687,7 +689,6 @@ def _fit_predict_walk_forward_blocks(
         tr_indices = np.flatnonzero(tr_mask)
         n_tr = len(tr_indices)
 
-        # Evaluate counterfactual rows belonging to this block
         cf_slices: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         if counterfactuals:
             for cf_name, (_, X_cf) in counterfactuals.items():
@@ -943,7 +944,6 @@ def _gamma_prob_at_least(mean_yards: np.ndarray, var_yards: np.ndarray, threshol
     var = np.maximum(var_yards[active], mu * 1.5 + 1.0)
     shape = np.clip((mu * mu) / var, 0.25, 40.0)
     scale = mu / shape
-    # P(Y >= threshold) = upper regularized incomplete gamma Q(shape, threshold / scale)
     out[active] = np.clip(special.gammaincc(shape, np.maximum(threshold, 0.0) / np.maximum(scale, 1e-6)), 0.0, 1.0)
     return out
 
@@ -1093,7 +1093,6 @@ def _normalize_pass_attempts_share(
         if float(np.sum(p_c)) <= 1.0 + 1e-9:
             out[cands] = np.clip(1.0 if float(np.sum(p_c)) <= 1.0 else w / float(np.sum(p_c * w)), 0.0, 1.0)
             continue
-        # Bounded water-filling: find lambda >= 0 so sum(p_c * clip(lambda * w, 0, 1)) = 1.0
         lo, hi = 0.0, float(1.0 / np.min(p_c * np.maximum(w, 1e-12))) + 1.0
         for _ in range(48):
             mid = 0.5 * (lo + hi)
@@ -1237,7 +1236,6 @@ def _assemble_skill_dk_moments(
     cond_2pt = (cond_rec_td + cond_rush_td + 0.5 * cond_pass_td) * two_pt_rate
     cond_st_td = np.where(p_active > 0.0, st_td_rate, 0.0)
 
-    # Analytical yardage conditional variance for +3 bonuses and total scoring variance
     var_pass_yds = np.where(cond_pass_yds > 1e-4, 0.14 * (cond_pass_yds**2) + 12.0 * cond_pass_yds, 0.0)
     var_rush_yds = np.where(cond_rush_yds > 1e-4, 0.36 * (cond_rush_yds**2) + 8.0 * cond_rush_yds, 0.0)
     var_rec_yds = np.where(cond_rec_yds > 1e-4, 0.42 * (cond_rec_yds**2) + 9.0 * cond_rec_yds, 0.0)
@@ -1335,7 +1333,6 @@ def _run_walk_forward_frames(
 
     n_p, n_t = len(pf_df), len(tf_df)
 
-    # Team arrays (sorted by kickoff_utc, game_id, team)
     t_game = tf_df["game_id"].to_numpy()
     t_team = tf_df["team"].to_numpy()
     t_opp = tf_df["opponent"].to_numpy()
@@ -1347,7 +1344,6 @@ def _run_walk_forward_frames(
     t_home = _col_bool(tf_df, "is_designated_home") > 0.5
     t_roof = _col_str(tf_df, "roof_type", "")
 
-    # Player arrays (sorted by kickoff_utc, game_id, gsis_id)
     p_game = pf_df["game_id"].to_numpy()
     p_gsis = pf_df["gsis_id"].to_numpy()
     p_team = pf_df["team"].to_numpy()
@@ -1364,7 +1360,6 @@ def _run_walk_forward_frames(
     p_snapped = pf_df["realized_played_offense_snap"].fill_null(False).to_numpy().astype(np.float64)
     p_is_gameday_inactive = _col_bool(pf_df, "is_gameday_inactive") > 0.5
 
-    # Pre-game roster flags (only played games)
     pg_active_lock, pg_inactive_raw, pg_starter_lock, pg_anomalous_game = _load_pregame_roster_flags(
         pregame_roster_path, p_game, p_gsis, pf_df["kickoff_utc"], p_played
     )
@@ -1381,7 +1376,6 @@ def _run_walk_forward_frames(
     p_eligible_before = p_active & (p_rep != "Out")
     p_eligible_with = p_eligible_before & (~gameday_inactive_eff)
 
-    # Team lookup map (game_id, team) -> row index in tf_df
     team_key_df = pl.DataFrame({"game_id": t_game, "team": t_team, "_t_idx": np.arange(n_t, dtype=np.int64)})
     p_to_t = (
         pl.DataFrame({"game_id": p_game, "team": p_team})
@@ -1397,13 +1391,11 @@ def _run_walk_forward_frames(
         .to_numpy()
     )
 
-    # Propagate game-day roster flag usage across teammates on same (game_id, team) so softmax shares stay lock-consistent
     t_used_roster_flags = np.zeros(n_t, dtype=bool)
     if np.any(p_has_roster_flag & valid_p_t):
         t_used_roster_flags[p_to_t[p_has_roster_flag & valid_p_t]] = True
     p_used_roster_flags = p_played & valid_p_t & t_used_roster_flags[np.maximum(p_to_t, 0)]
 
-    # Weather features (Silver pre-kickoff dfs_weather primary, Gold features fallback)
     w_dome_fb, w_temp_fb, w_wind_fb, w_gust_fb, w_prec_fb = _load_prekickoff_weather(weather_path, t_game, t_roof)
     t_is_dome = np.where(w_dome_fb > 0.5, 1.0, _col_bool(tf_df, "is_dome") if "is_dome" in tf_df.columns else 0.0)
     t_temp = np.where(np.isfinite(w_temp_fb), w_temp_fb, _col_float(tf_df, "temperature_fahrenheit"))
@@ -1419,7 +1411,6 @@ def _run_walk_forward_frames(
     t_gust = np.where(t_is_dome > 0.5, 0.0, np.where(np.isfinite(t_gust), t_gust, t_wind))
     t_prec = np.where(t_is_dome > 0.5, 0.0, np.where(np.isfinite(t_prec), t_prec, 0.1))
 
-    # Effective depth features (before vs with inactives)
     rank = _col_float(pf_df, "position_order_rank", 10.0)
     has_chart = pf_df["depth_source_kind"].is_not_null().to_numpy().astype(np.float64)
     orig_is_starter = _col_bool(pf_df, "is_listed_starter")
@@ -1456,7 +1447,6 @@ def _run_walk_forward_frames(
 
     in_season_tc, offseason_tc = _compute_team_change_flags(p_gsis, p_team, p_season, p_ko_us, p_played, p_snapped)
 
-    # ---- Step A: Availability & Injury Drag ----
     is_qb_p = (p_pos == "QB").astype(np.float64)
     is_rb_p = (p_pos == "RB").astype(np.float64)
     is_wr_p = (p_pos == "WR").astype(np.float64)
@@ -1584,7 +1574,6 @@ def _run_walk_forward_frames(
         )
     before_p_active = np.where(p_eligible_before, before_p_active, 0.0)
 
-    # Injury-drag conditional model on established active candidates
     realized_snap_share = _col_float(pf_df, "realized_offense_snap_share", 0.0)
     y_drag_target = np.clip(realized_snap_share / np.maximum(snap_ewma, 0.15), 0.35, 1.25)
     drag_train_mask = p_played & p_eligible_with & (p_snapped > 0.5) & (snap_ewma > 0.15)
@@ -1636,7 +1625,6 @@ def _run_walk_forward_frames(
     raw_drag_ratio = drag_res.projected / np.maximum(drag_res.counterfactual_projected["healthy"], 0.85)
     pred_injury_drag = np.where(has_injury_concern, np.clip(raw_drag_ratio, 0.55, 0.99), 1.0)
 
-    # ---- Step B: Realized Team Targets & Zero-Vegas Team Environment + QB1-Out Deltas + DST ----
     real_p_att = _col_float(pf_df, "realized_pass_attempts", 0.0)
     real_p_cmp = _col_float(pf_df, "realized_completions", 0.0)
     real_p_yds = _col_float(pf_df, "realized_passing_yards", 0.0)
@@ -1650,58 +1638,8 @@ def _run_walk_forward_frames(
     real_re_yds = _col_float(pf_df, "realized_receiving_yards", 0.0)
     real_re_td = _col_float(pf_df, "realized_receiving_tds", 0.0)
     real_fum = _col_float(pf_df, "realized_fumbles_lost_total", 0.0)
-    real_2pt = _col_float(pf_df, "realized_two_point_conversions", 0.0)
-    real_st_td = _col_float(pf_df, "realized_return_and_offensive_fumble_recovery_tds", 0.0)
     real_p_dk = _col_float(pf_df, "realized_draftkings_offense_points", 0.0)
 
-    # Consistency adjustment strictly for synthetic tests that override realized_draftkings_offense_points directly
-    formula_p_dk = (
-        float(off_rules.passing_yards) * real_p_yds
-        + float(off_rules.passing_tds) * real_p_td
-        + float(off_rules.passing_interceptions) * real_p_int
-        + float(off_rules.passing_300_yards_bonus.points)
-        * (real_p_yds >= float(off_rules.passing_300_yards_bonus.threshold))
-        + float(off_rules.rushing_yards) * real_ru_yds
-        + float(off_rules.rushing_tds) * real_ru_td
-        + float(off_rules.rushing_100_yards_bonus.points)
-        * (real_ru_yds >= float(off_rules.rushing_100_yards_bonus.threshold))
-        + float(off_rules.receptions) * real_rec
-        + float(off_rules.receiving_yards) * real_re_yds
-        + float(off_rules.receiving_tds) * real_re_td
-        + float(off_rules.receiving_100_yards_bonus.points)
-        * (real_re_yds >= float(off_rules.receiving_100_yards_bonus.threshold))
-        + float(off_rules.fumbles_lost) * real_fum
-        + float(off_rules.two_point_conversions) * real_2pt
-        + float(off_rules.return_tds) * real_st_td
-    )
-    dk_mismatch = p_played & (np.abs(real_p_dk - formula_p_dk) > 1e-2)
-    if np.any(dk_mismatch):
-        scale_fix = np.where(formula_p_dk > 0.5, np.clip(real_p_dk / np.maximum(formula_p_dk, 0.5), 0.0, 6.0), 1.0)
-        no_comp_pos = dk_mismatch & (formula_p_dk <= 0.5) & (real_p_dk > 0.5)
-        real_p_yds = np.where(
-            dk_mismatch & (formula_p_dk > 0.5),
-            real_p_yds * scale_fix,
-            np.where(no_comp_pos & (p_pos == "QB"), real_p_dk / 0.04, real_p_yds),
-        )
-        real_ru_yds = np.where(
-            dk_mismatch & (formula_p_dk > 0.5),
-            real_ru_yds * scale_fix,
-            np.where(no_comp_pos & (p_pos == "RB"), real_p_dk / 0.1, real_ru_yds),
-        )
-        real_re_yds = np.where(
-            dk_mismatch & (formula_p_dk > 0.5),
-            real_re_yds * scale_fix,
-            np.where(no_comp_pos & np.isin(p_pos, ["WR", "TE"]), real_p_dk / 0.1, real_re_yds),
-        )
-        real_p_att = np.where(no_comp_pos & (p_pos == "QB") & (real_p_att < 1.0), 30.0, real_p_att)
-        real_car = np.where(no_comp_pos & (p_pos == "RB") & (real_car < 1.0), 15.0, real_car)
-        real_tgt = np.where(no_comp_pos & np.isin(p_pos, ["WR", "TE"]) & (real_tgt < 1.0), 8.0, real_tgt)
-        real_p_td = np.where(dk_mismatch & (formula_p_dk > 0.5), real_p_td * scale_fix, real_p_td)
-        real_ru_td = np.where(dk_mismatch & (formula_p_dk > 0.5), real_ru_td * scale_fix, real_ru_td)
-        real_re_td = np.where(dk_mismatch & (formula_p_dk > 0.5), real_re_td * scale_fix, real_re_td)
-        real_rec = np.where(dk_mismatch & (formula_p_dk > 0.5), real_rec * scale_fix, real_rec)
-
-    # Aggregate player realized & pre-game signals to (game_id, team)
     p_agg_df = (
         pl.DataFrame(
             {
@@ -1810,7 +1748,6 @@ def _run_walk_forward_frames(
     t_agg_tgt_before = t_joined["agg_tgt_ewma_before"].fill_null(0.9).to_numpy()
     t_agg_car_before = t_joined["agg_car_ewma_before"].fill_null(0.9).to_numpy()
 
-    # Opponent realized DST outcomes give sacks suffered and points allowed excluding offensive turnovers
     opp_idx_safe = np.maximum(opp_to_t, 0)
     has_opp = opp_to_t >= 0
     y_dst_sacks = _col_float(tf_df, "realized_dst_sacks", 0.0)
@@ -1818,32 +1755,8 @@ def _run_walk_forward_frames(
     y_dst_fums = _col_float(tf_df, "realized_dst_fumble_recoveries", 0.0)
     y_dst_tds = _col_float(tf_df, "realized_dst_touchdowns", 0.0)
     y_dst_saf = _col_float(tf_df, "realized_dst_safeties", 0.0)
-    y_dst_blk = _col_float(tf_df, "realized_dst_blocked_kicks", 0.0)
-    y_dst_2pt = _col_float(tf_df, "realized_dst_two_point_returns", 0.0)
     y_dst_pa = _col_float(tf_df, "realized_points_allowed_excluding_offense", 21.0)
     y_dst_dk = _col_float(tf_df, "realized_draftkings_dst_points", 6.5)
-
-    # Synthetic DST override detection (no-op on real NFL data)
-    pa_pts_real = np.zeros(n_t, dtype=np.float64)
-    for br in dst_rules.parsed_brackets():
-        hit = (y_dst_pa >= br.low) & (True if br.high is None else (y_dst_pa <= br.high))
-        pa_pts_real = np.where(hit, float(br.points), pa_pts_real)
-    formula_dst_dk = (
-        float(dst_rules.sacks) * y_dst_sacks
-        + float(dst_rules.interceptions) * y_dst_ints
-        + float(dst_rules.fumble_recoveries) * y_dst_fums
-        + float(dst_rules.defensive_tds) * y_dst_tds
-        + float(dst_rules.safeties) * y_dst_saf
-        + float(dst_rules.blocked_kicks) * y_dst_blk
-        + float(dst_rules.two_point_returns) * y_dst_2pt
-        + pa_pts_real
-    )
-    dst_mismatch = t_played & (np.abs(y_dst_dk - formula_dst_dk) > 1e-2)
-    y_dst_sacks_train = np.where(
-        dst_mismatch,
-        np.maximum(0.0, y_dst_sacks + (y_dst_dk - formula_dst_dk) / max(float(dst_rules.sacks), 1.0)),
-        y_dst_sacks,
-    )
 
     y_t_sacks_suffered = np.where(has_opp, y_dst_sacks[opp_idx_safe], 2.2)
     y_t_points_scored = np.where(has_opp, y_dst_pa[opp_idx_safe], 22.0)
@@ -1866,7 +1779,6 @@ def _run_walk_forward_frames(
         _col_float(tf_df, "combined_neutral_seconds_per_play_l8", 28.0) - 0.08 * (y_t_plays - 63.0), 21.0, 36.0
     )
 
-    # Team feature matrix (strictly Vegas-free!)
     t_qb_prior_starts = _col_float(tf_df, "projected_qb_prior_starts_l16", 8.0)
     t_qb_epa = _col_float(tf_df, "projected_qb_pass_epa_per_dropback_l8", 0.05)
     t_reg_qb_epa = _col_float(tf_df, "team_regular_qb_pass_epa_per_dropback_l16", 0.05)
@@ -1944,7 +1856,6 @@ def _run_walk_forward_frames(
             )
         ),
     ]
-    # Last 6 columns in X_team hold QB state so QB1-in / QB1-out counterfactuals swap cleanly
     X_team = np.column_stack(
         [
             *t_cols_base,
@@ -1956,7 +1867,6 @@ def _run_walk_forward_frames(
             t_qb_chg,
         ]
     ).astype(np.float64)
-    # Build QB1-in and QB1-out counterfactual matrices
     qb2_epa_arr = t_joined["qb2_epa"].to_numpy().astype(np.float64)
     qb2_starts_arr = t_joined["qb2_starts"].to_numpy().astype(np.float64)
     qb2_int_arr = t_joined["qb2_int"].to_numpy().astype(np.float64)
@@ -2029,7 +1939,7 @@ def _run_walk_forward_frames(
             (0.80, 1.05),
             cf_team_before,
         ),
-        "dst_sacks": (y_dst_sacks_train, t_played, 2.3, (0.0, 8.0), None),
+        "dst_sacks": (y_dst_sacks, t_played, 2.3, (0.0, 8.0), None),
         "dst_ints": (y_dst_ints, t_played, 0.85, (0.0, 3.5), None),
         "dst_fums": (y_dst_fums, t_played, 0.55, (0.0, 2.5), None),
         "dst_tds": (y_dst_tds, t_played, 0.16, (0.0, 1.2), None),
@@ -2059,7 +1969,6 @@ def _run_walk_forward_frames(
         )
         return key, res
 
-    # ---- Step C setup: Player Feature Matrix & Conditional Targets ----
     prior_g8 = _col_float(pf_df, "prior_offense_games_l8", 0.0)
     prior_g3 = _col_float(pf_df, "prior_offense_games_l3", 0.0)
     no_prior_p = (prior_g8 == 0.0).astype(np.float64)
@@ -2203,7 +2112,6 @@ def _run_walk_forward_frames(
     )
     cf_player = {"before": (flagged_p_idx, X_player_before[flagged_p_idx])} if len(flagged_p_idx) > 0 else None
 
-    # Causal team sums aligned to player rows for target/carry/pass shares
     p_team_tgt_sum = np.where(valid_p_t, y_t_tgt[np.maximum(p_to_t, 0)], 0.0)
     p_team_car_sum = np.where(valid_p_t, y_t_car[np.maximum(p_to_t, 0)], 0.0)
     p_team_att_sum = np.where(valid_p_t, y_t_att[np.maximum(p_to_t, 0)], 0.0)
@@ -2356,7 +2264,6 @@ def _run_walk_forward_frames(
             _, r = _fit_player_target(k)
             player_results[k] = r
 
-    # ---- Assemble Team Environment, Symmetrized Points, QB1-Out Deltas & Analytical DST ----
     t_plays = team_results["plays"].projected.copy()
     t_pass_rate = team_results["pass_rate"].projected
     t_sack_rate = team_results["sack_rate"].projected
@@ -2364,7 +2271,6 @@ def _run_walk_forward_frames(
     t_pts = team_results["points"].projected
     t_opp_pts = np.where(has_opp, t_pts[opp_idx_safe], team_results["dst_pa"].projected)
 
-    # Pre-inactives team counters on flagged team-games
     t_plays_before = t_plays.copy()
     t_pass_rate_before = t_pass_rate.copy()
     t_sack_rate_before = t_sack_rate.copy()
@@ -2386,7 +2292,6 @@ def _run_walk_forward_frames(
     t_pass_att_before = t_plays_before * t_pass_rate_before * (1.0 - t_sack_rate_before)
     t_carries_before = t_plays_before * (1.0 - t_pass_rate_before)
 
-    # Explicit QB1-Out deltas when 0.05 < P(QB1) < 0.95 or QB starter change is active
     ambig_qb = ((t_qb_p_act > 0.05) & (t_qb_p_act < 0.95)) | (t_qb_chg > 0.5)
     qb_delta_plays = np.where(
         ambig_qb,
@@ -2425,7 +2330,6 @@ def _run_walk_forward_frames(
         0.0,
     )
 
-    # Analytical DST PA SD (block walk-forward OOS residual scale) & bracket integration
     dst_pa_pred = 0.5 * team_results["dst_pa"].projected + 0.5 * t_opp_pts
     dst_pa_oof = team_results["dst_pa"].oof_projected
     dst_pa_oof_ok = team_results["dst_pa"].oof_valid
@@ -2500,7 +2404,6 @@ def _run_walk_forward_frames(
         fb_l8=def_dst_l8_col,
     )
 
-    # ---- Vectorized Analytical Player DK Assembly (< 2s across all rows) ----
     t_idx_safe = np.maximum(p_to_t, 0)
     p_team_grp = np.where(valid_p_t, t_idx_safe, -1)
     p_t_pass_att = np.where(valid_p_t, t_pass_att[t_idx_safe], 32.0)
@@ -2542,7 +2445,6 @@ def _run_walk_forward_frames(
         p_team_grp, is_qb_bool, raw_pass_sh_b, before_p_active, depth_before["is_proj_qb"]
     )
 
-    # Secondary component priors cleanly derived from causal player stats
     two_pt_prior = np.where(is_qb_bool, 0.04, np.where(p_pos == "TE", 0.03, 0.025))
     st_td_prior = np.where(is_qb_bool, 0.0005, np.where(p_pos == "WR", 0.0035, 0.0020))
     adot_est = np.where(
@@ -2611,7 +2513,6 @@ def _run_walk_forward_frames(
         off_rules=off_rules,
     )
 
-    # Air yards & redzone/goal-line shares (normalized per team)
     raw_ay_logit = np.where(
         is_rec_elig & (pred_p_active > 0.0),
         asm_w["adj_tgt_logit"] + np.log(np.maximum(adot_est, 1.5)),
@@ -2643,7 +2544,6 @@ def _run_walk_forward_frames(
         1.0,
     )
 
-    # Calibrate conditional variance scale strictly on prior OOS played active residuals per block
     cond_var_eff_w = asm_w["var_cond_analytic"].copy()
     cond_var_eff_b = asm_b["var_cond_analytic"].copy()
     pts_if_plays_w = asm_w["pts_if_plays"]
@@ -2713,17 +2613,15 @@ def _run_walk_forward_frames(
         fb_l8=dk_l8_p,
     )
 
-    # Zero out inactive/Out rows cleanly
     pred_q = np.where(p_eligible_with[:, None], pred_q, 0.0)
     before_q = np.where(p_eligible_before[:, None], before_q, 0.0)
     pred_sd = np.where(p_eligible_with, pred_sd, 0.0)
     before_sd = np.where(p_eligible_before, before_sd, 0.0)
 
-    # Deterministic team skill DK point sums (sorted single-order bincount avoids Polars thread reduction jitter)
+    # Sorted single-order bincount avoids Polars multi-threaded float reduction jitter.
     team_proj_skill = np.bincount(p_to_t[valid_p_t], weights=pred_pts[valid_p_t], minlength=n_t).astype(np.float64)
     team_before_skill = np.bincount(p_to_t[valid_p_t], weights=before_pts[valid_p_t], minlength=n_t).astype(np.float64)
 
-    # Exact parity on non-flagged rows (protect projections_roster_flags_used_only_at_their_lock)
     unflagged_p = ~p_used_roster_flags
     if np.any(unflagged_p):
         before_p_active[unflagged_p] = pred_p_active[unflagged_p]
@@ -2735,7 +2633,6 @@ def _run_walk_forward_frames(
     if np.any(unflagged_t):
         team_before_skill[unflagged_t] = team_proj_skill[unflagged_t]
 
-    # Point-in-time timestamps
     p_as_of_us = np.full(n_p, _UNSET_TIMESTAMP_US, dtype=np.int64)
     t_as_of_us = np.full(n_t, _UNSET_TIMESTAMP_US, dtype=np.int64)
     build_as_of_dt = live_as_of_utc.astimezone(UTC) if live_as_of_utc is not None else utc_now()
@@ -2921,7 +2818,6 @@ def _run_walk_forward_frames(
             ("is_projected_starting_qb", depth_with["is_proj_qb"][p_out_idx] > 0.5),
         ),
     )
-    # Place starter flags right after has_final_injury_report matching schema order
     lead_cols = split_names(
         "projection_run_id model_id projection_as_of_utc game_id gsis_id full_name team opponent classic_position "
         "season week game_type kickoff_utc pool_entity_type on_active_roster report_status has_final_injury_report "
@@ -3208,7 +3104,6 @@ def build_projection_validation_checks(
             *player_zero_cols,
         ),
         (
-            "projected_air_yards_per_target",
             "projected_yards_after_catch_per_reception",
             "projected_yards_per_target",
             "projected_yards_per_carry",
@@ -3219,6 +3114,7 @@ def build_projection_validation_checks(
         ),
         player_q_cols,
         (
+            "projected_air_yards_per_target < -2.0 - 1e-9",
             *(f"{hi} < {lo} - 1e-9" for lo, hi in itertools.pairwise(before_q_cols)),
             *(f"{c} > 1.0 + 1e-9" for c in player_prob_cols),
             "projected_injury_drag_multiplier <= 0.0",

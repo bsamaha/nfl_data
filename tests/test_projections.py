@@ -290,11 +290,23 @@ def _features_with_one_games_results_changed(
     in_game = pl.col("game_id") == game_id
     team = pl.read_parquet(features_dir / "team_game_features.parquet").with_columns(
         pl.when(in_game)
+        .then(pl.col("realized_dst_sacks").fill_null(0.0) + 9.0)
+        .otherwise(pl.col("realized_dst_sacks"))
+        .alias("realized_dst_sacks"),
+        pl.when(in_game)
         .then(pl.col("realized_draftkings_dst_points") + 9.0)
         .otherwise(pl.col("realized_draftkings_dst_points"))
-        .alias("realized_draftkings_dst_points")
+        .alias("realized_draftkings_dst_points"),
     )
     player = pl.read_parquet(features_dir / "player_game_features.parquet").with_columns(
+        pl.when(in_game)
+        .then(pl.col("realized_receiving_yards").fill_null(0.0) + 250.0)
+        .otherwise(pl.col("realized_receiving_yards"))
+        .alias("realized_receiving_yards"),
+        pl.when(in_game)
+        .then(pl.col("realized_passing_yards").fill_null(0.0) + 625.0)
+        .otherwise(pl.col("realized_passing_yards"))
+        .alias("realized_passing_yards"),
         pl.when(in_game)
         .then(pl.col("realized_draftkings_offense_points") + 25.0)
         .otherwise(pl.col("realized_draftkings_offense_points"))
@@ -585,6 +597,22 @@ def test_small_warmup_with_negative_mean_points_clamps_prior_nonnegative(league_
             .then(pl.lit(-2.0))
             .otherwise(pl.col("realized_draftkings_offense_points"))
             .alias("realized_draftkings_offense_points"),
+            pl.when(pl.col("game_id") == warmup_game)
+            .then(pl.lit(2.0))
+            .otherwise(pl.col("realized_fumbles_lost_total"))
+            .alias("realized_fumbles_lost_total"),
+            pl.when(pl.col("game_id") == warmup_game)
+            .then(pl.lit(0.0))
+            .otherwise(pl.col("realized_passing_yards"))
+            .alias("realized_passing_yards"),
+            pl.when(pl.col("game_id") == warmup_game)
+            .then(pl.lit(0.0))
+            .otherwise(pl.col("realized_rushing_yards"))
+            .alias("realized_rushing_yards"),
+            pl.when(pl.col("game_id") == warmup_game)
+            .then(pl.lit(0.0))
+            .otherwise(pl.col("realized_receiving_yards"))
+            .alias("realized_receiving_yards"),
             pl.when(pl.col("game_id") == target_game)
             .then(pl.lit(0))
             .otherwise(pl.col("prior_offense_games_l8"))
@@ -737,6 +765,18 @@ def test_snapshot_regime_adapts_backup_qb_projections_without_lookahead(league_b
         lake,
         edit_player=lambda df: df.with_columns(
             pl.when(is_snapshot_window).then(pl.lit("snapshot")).otherwise(pl.lit("weekly")).alias("depth_source_kind"),
+            pl.when(is_backup_qb & pl.col("is_played") & pl.col("realized_played_offense_snap").fill_null(False))
+            .then(pl.when(is_snapshot_window).then(pl.lit(2.0)).otherwise(pl.lit(25.0)))
+            .otherwise(pl.col("realized_pass_attempts"))
+            .alias("realized_pass_attempts"),
+            pl.when(is_backup_qb & pl.col("is_played") & pl.col("realized_played_offense_snap").fill_null(False))
+            .then(pl.when(is_snapshot_window).then(pl.lit(12.5)).otherwise(pl.lit(200.0)))
+            .otherwise(pl.col("realized_passing_yards"))
+            .alias("realized_passing_yards"),
+            pl.when(is_backup_qb & pl.col("is_played") & pl.col("realized_played_offense_snap").fill_null(False))
+            .then(pl.when(is_snapshot_window).then(pl.lit(0.0)).otherwise(pl.lit(1.0)))
+            .otherwise(pl.col("realized_passing_tds"))
+            .alias("realized_passing_tds"),
             pl.when(is_backup_qb & pl.col("is_played") & pl.col("realized_played_offense_snap").fill_null(False))
             .then(pl.when(is_snapshot_window).then(pl.lit(0.5)).otherwise(pl.lit(12.0)))
             .otherwise(pl.col("realized_draftkings_offense_points"))
@@ -1524,6 +1564,7 @@ def test_nonfinite_float_in_team_or_player_projections_fails_check(
 
         with pytest.raises(ProjectionsBuildFailed) as exc_info:
             build_projection_tables(case_lake, model_runner=runner)
+        assert exc_info.value.layer == "gold/projections"
         assert not case_lake.projections_dir.exists()
         assert exc_info.value.report is not None
         range_outcomes = [
@@ -2115,3 +2156,32 @@ def test_four_week_block_walk_forward_respects_block_boundaries_and_prior_oos_me
 
     next_block_rows = (pl.col("season") == 2025) & (pl.col("week") >= 5)
     assert _rows_that_differ(base_out, changed_out, next_block_rows) > 0
+
+
+def test_negative_checkdown_air_yards_per_target_builds_and_handles_cli_error(
+    league_build: LeagueBuild, tmp_path: Path, run_cli
+):
+    lake = league_build.copy_to(tmp_path / "neg_adot").lake
+    _edit_features(
+        lake,
+        edit_player=lambda df: df.with_columns(
+            pl.when(
+                (pl.col("classic_position") == "RB")
+                & pl.col("on_active_roster")
+                & (pl.col("report_status").fill_null("") != "Out")
+            )
+            .then(pl.lit(-1.5))
+            .otherwise(pl.col("average_depth_of_target_l8"))
+            .alias("average_depth_of_target_l8")
+        ),
+    )
+    summary = build_projection_tables(lake)
+    assert summary.published and summary.report.passed
+    pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
+    assert float(pp["projected_air_yards_per_target"].min()) == pytest.approx(-1.5)
+
+    empty_lake = tmp_path / "empty_lake"
+    empty_lake.mkdir()
+    cli_fail: CliResult = run_cli(empty_lake, "gold", "build", "projections")
+    assert cli_fail.exit_code == 1
+    assert "gold/projections" in cli_fail.output
