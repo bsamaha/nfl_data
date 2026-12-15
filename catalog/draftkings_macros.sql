@@ -98,7 +98,7 @@ CREATE OR REPLACE MACRO dk_offense_points_row(pg) AS dk_offense_points(
         + CAST(coalesce(pg.rushing_2pt_conversions, 0) AS DOUBLE)
         + CAST(coalesce(pg.receiving_2pt_conversions, 0) AS DOUBLE)
     ),
-    pg.special_teams_tds,
+    pg.return_tds,
     pg.offensive_fumble_recovery_tds
 );
 

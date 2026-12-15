@@ -505,7 +505,8 @@ def _ppr_expected_dk_sql(o: object) -> str:
         d(float(o.receptions) - 1.0, "coalesce(pg.receptions, 0)"),
         f"({d(float(o.fumbles_lost), 'coalesce(pg.fumbles_lost_total, 0)')} + {fumbles_2x})",
         d(float(o.two_point_conversions) - 2.0, two_pts),
-        d(float(o.return_tds) - 6.0, "coalesce(pg.special_teams_tds, 0)"),
+        d(-6.0, "coalesce(pg.special_teams_tds, 0)"),
+        d(float(o.return_tds), "coalesce(pg.return_tds, 0)"),
         d(float(o.offensive_fumble_recovery_tds), "coalesce(pg.offensive_fumble_recovery_tds, 0)"),
     ]
     return f"({' + '.join(terms)})"
@@ -803,14 +804,86 @@ def build_silver_nfl_view_checks(
         q,
     )
 
-    if "gameday_status" in view_column_types(connection, "silver_nfl.player_week_availability"):
+    q = """
+        WITH tgk AS (
+            SELECT season, week, team, max(kickoff_utc) AS kickoff_utc
+            FROM (
+                SELECT season, week, home_team AS team, kickoff_utc FROM silver_nfl.game
+                UNION ALL
+                SELECT season, week, away_team AS team, kickoff_utc FROM silver_nfl.game
+            )
+            GROUP BY season, week, team
+        )
+        SELECT pwa.season, pwa.week, pwa.team, pwa.gsis_id, pwa.report_status, pwa.practice_status,
+               pwa.injury_report_modified_utc, tgk.kickoff_utc
+        FROM silver_nfl.player_week_availability pwa
+        JOIN tgk USING (season, week, team)
+        WHERE pwa.injury_report_modified_utc IS NOT NULL
+          AND tgk.kickoff_utc IS NOT NULL
+          AND pwa.injury_report_modified_utc >= tgk.kickoff_utc
+          AND (pwa.report_status IS NOT NULL OR pwa.practice_status IS NOT NULL)
+    """
+    add(
+        "core_injury_report_statuses_before_kickoff",
+        "No non-null injury report or practice status when injury_report_modified_utc >= kickoff_utc",
+        q,
+    )
+
+    pwa_cols = view_column_types(connection, "silver_nfl.player_week_availability")
+    if "gameday_status" in pwa_cols:
+        if "gameday_status_captured_utc" in pwa_cols:
+            add(
+                "core_player_week_availability_gameday_status_valid",
+                "gameday_status in {'ACTIVE', 'INACTIVE'} with pre-kickoff capture and non-null published_utc",
+                """
+                WITH tgk AS (
+                    SELECT season, week, team, max(kickoff_utc) AS kickoff_utc
+                    FROM (
+                        SELECT season, week, home_team AS team, kickoff_utc FROM silver_nfl.game
+                        UNION ALL
+                        SELECT season, week, away_team AS team, kickoff_utc FROM silver_nfl.game
+                    )
+                    GROUP BY season, week, team
+                )
+                SELECT pwa.season, pwa.week, pwa.team, pwa.gsis_id, pwa.gameday_status,
+                       pwa.gameday_status_published_utc, pwa.gameday_status_captured_utc, tgk.kickoff_utc
+                FROM silver_nfl.player_week_availability pwa
+                LEFT JOIN tgk USING (season, week, team)
+                WHERE (pwa.gameday_status IS NOT NULL AND pwa.gameday_status NOT IN ('ACTIVE', 'INACTIVE'))
+                   OR (pwa.gameday_status IS NOT NULL AND pwa.gameday_status_published_utc IS NULL)
+                   OR (pwa.gameday_status IS NOT NULL AND (
+                       pwa.gameday_status_captured_utc IS NULL
+                       OR (tgk.kickoff_utc IS NOT NULL AND pwa.gameday_status_captured_utc >= tgk.kickoff_utc)
+                   ))
+                """,
+            )
+        else:
+            add(
+                "core_player_week_availability_gameday_status_valid",
+                "gameday_status in {'ACTIVE', 'INACTIVE'} with non-null gameday_status_published_utc",
+                "SELECT season, week, team, gsis_id, gameday_status, gameday_status_published_utc "
+                "FROM silver_nfl.player_week_availability "
+                "WHERE (gameday_status IS NOT NULL AND gameday_status NOT IN ('ACTIVE', 'INACTIVE')) "
+                "OR (gameday_status IS NOT NULL AND gameday_status_published_utc IS NULL)",
+            )
+
+    play_cols = view_column_types(connection, "silver_nfl.play")
+    ftn_predicates = [
+        f"({col} IS NOT NULL AND ({col} < 0 OR {col} > {max_val}))"
+        for col, max_val in (
+            ("ftn_n_offense_backfield", 5),
+            ("ftn_n_defense_box", 11),
+            ("ftn_n_blitzers", 7),
+            ("ftn_n_pass_rushers", 11),
+        )
+        if col in play_cols
+    ]
+    if ftn_predicates:
         add(
-            "core_player_week_availability_gameday_status_valid",
-            "gameday_status in {'ACTIVE', 'INACTIVE'} with non-null gameday_status_published_utc",
-            "SELECT season, week, team, gsis_id, gameday_status, gameday_status_published_utc "
-            "FROM silver_nfl.player_week_availability "
-            "WHERE (gameday_status IS NOT NULL AND gameday_status NOT IN ('ACTIVE', 'INACTIVE')) "
-            "OR (gameday_status IS NOT NULL AND gameday_status_published_utc IS NULL)",
+            "core_play_ftn_counts_valid",
+            "FTN player/blitzer/box counts within physical NFL bounds",
+            "SELECT game_id, play_id, ftn_n_offense_backfield, ftn_n_defense_box, ftn_n_blitzers, ftn_n_pass_rushers "
+            f"FROM silver_nfl.play WHERE {' OR '.join(ftn_predicates)}",
         )
 
     q = "SELECT game_id, team, sum(coalesce(passing_tds, 0)) AS pass_tds, sum(coalesce(receiving_tds, 0)) AS rec_tds FROM silver_nfl.player_game GROUP BY game_id, team HAVING sum(coalesce(passing_tds, 0)) != sum(coalesce(receiving_tds, 0))"

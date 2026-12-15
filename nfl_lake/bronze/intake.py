@@ -335,8 +335,26 @@ def capture_injury_trajectory(
             & (pl.col("gsis_id").cast(pl.String).str.strip_chars() != "")
             & pl.col("team").is_not_null()
         )
-        if "date_modified" in inj_cols:
-            raw_inj = raw_inj.sort("date_modified", nulls_last=False)
+        inj_sort_cols = ["date_modified"] if "date_modified" in inj_cols else []
+        inj_sort_cols.extend(
+            c
+            for c in (
+                "season",
+                "week",
+                "team",
+                "gsis_id",
+                "game_type",
+                "report_status",
+                "practice_status",
+                "report_primary_injury",
+                "report_secondary_injury",
+                "practice_primary_injury",
+                "practice_secondary_injury",
+            )
+            if c in inj_cols and c not in inj_sort_cols
+        )
+        if inj_sort_cols:
+            raw_inj = raw_inj.sort(inj_sort_cols, nulls_last=False, maintain_order=True)
         inj = (
             raw_inj.filter(inj_filter)
             .with_columns(
@@ -366,7 +384,7 @@ def capture_injury_trajectory(
                 "practice_primary_injury",
                 "practice_secondary_injury",
             )
-            .unique(subset=["season", "week", "team", "gsis_id"], keep="last")
+            .unique(subset=["season", "week", "team", "gsis_id"], keep="last", maintain_order=True)
         )
 
         roster_status_src = "status" if "status" in ros_cols else "roster_status"
@@ -398,7 +416,7 @@ def capture_injury_trajectory(
                 "roster_status",
                 "status_description_abbr",
             )
-            .unique(subset=["season", "week", "team", "gsis_id"], keep="last")
+            .unique(subset=["season", "week", "team", "gsis_id"], keep="last", maintain_order=True)
         )
 
         if inj.is_empty() and ros.is_empty():
@@ -448,17 +466,21 @@ def _load_player_resolution_maps(
         team_col = "latest_team" if "latest_team" in p_schema else None
         cols = [c for c in ("gsis_id", "espn_id", name_col, team_col) if c and c in p_schema]
         if "gsis_id" in cols:
+            espn_from_player: dict[str, set[str]] = {}
             for row in pl.read_parquet(player_path, columns=cols).iter_rows(named=True):
                 gsis = _clean_opt_str(row.get("gsis_id"))
                 if not gsis:
                     continue
                 if espn := _clean_opt_str(row.get("espn_id")):
-                    espn_to_gsis.setdefault(espn, gsis)
+                    espn_from_player.setdefault(espn, set()).add(gsis)
                 if name_col and team_col:
                     norm_name = normalize_player_name(row.get(name_col))
                     norm_team = _normalize_team(row.get(team_col))
                     if norm_name and norm_team:
                         name_team_candidates.setdefault((norm_name, norm_team), set()).add(gsis)
+            for espn, gsis_set in espn_from_player.items():
+                if len(gsis_set) == 1:
+                    espn_to_gsis[espn] = next(iter(gsis_set))
 
     roster_files = sorted((lake.clean_dir / "weekly_rosters").glob("*.parquet"))
     if roster_files:
@@ -487,8 +509,7 @@ def _load_player_resolution_maps(
             if len(gsis_set) == 1 and espn not in espn_to_gsis:
                 espn_to_gsis[espn] = next(iter(gsis_set))
         for nt_key, gsis_set in week_name_team.items():
-            if len(gsis_set) == 1:
-                name_team_candidates[nt_key] = gsis_set
+            name_team_candidates[nt_key] = gsis_set
 
     unique_name_team = {k: next(iter(v)) for k, v in name_team_candidates.items() if len(v) == 1}
     return espn_to_gsis, unique_name_team
@@ -641,6 +662,9 @@ def _discover_espn_scoreboard_events(
     seasontype: int,
     open_url: Callable[..., Any],
     timeout_seconds: float,
+    captured_at: datetime | None = None,
+    include_played: bool = False,
+    schedule_kickoff_by_game_id: Mapping[str, datetime | None] | None = None,
 ) -> list[tuple[str, str]]:
     url = ESPN_SCOREBOARD_URL_TEMPLATE.format(season=season, seasontype=seasontype, week=week)
     payload = _fetch_json(
@@ -658,17 +682,27 @@ def _discover_espn_scoreboard_events(
         if not event_id:
             continue
         competitions = event.get("competitions") or []
+        first_comp = competitions[0] if competitions and isinstance(competitions[0], Mapping) else {}
         home_team = away_team = ""
-        if competitions and isinstance(competitions[0], Mapping):
-            for comp in competitions[0].get("competitors") or []:
-                if not isinstance(comp, Mapping):
-                    continue
-                abbr = _normalize_team((comp.get("team") or {}).get("abbreviation"))
-                if comp.get("homeAway") == "home":
-                    home_team = abbr
-                elif comp.get("homeAway") == "away":
-                    away_team = abbr
+        for comp in first_comp.get("competitors") or []:
+            if not isinstance(comp, Mapping):
+                continue
+            abbr = _normalize_team((comp.get("team") or {}).get("abbreviation"))
+            if comp.get("homeAway") == "home":
+                home_team = abbr
+            elif comp.get("homeAway") == "away":
+                away_team = abbr
         game_id = f"{season}_{week:02d}_{away_team}_{home_team}" if away_team and home_team else event_id
+        if not include_played:
+            status_type = (first_comp.get("status") or {}).get("type") or {}
+            state = _clean_opt_str(status_type.get("state"))
+            if status_type.get("completed") is True or (state is not None and state.lower() in {"in", "post"}):
+                continue
+            kickoff_utc = parse_optional_utc(event.get("date") or first_comp.get("date"))
+            if kickoff_utc is None and schedule_kickoff_by_game_id is not None:
+                kickoff_utc = schedule_kickoff_by_game_id.get(game_id)
+            if captured_at is not None and kickoff_utc is not None and kickoff_utc <= captured_at:
+                continue
         events.append((game_id, event_id))
     return events
 
@@ -693,6 +727,7 @@ def capture_gameday_inactives(
         )
 
         week_games = [r for r in schedule_rows if int(r["season"]) == target_season and int(r["week"]) == target_week]
+        game_kickoff_by_id: dict[str, datetime | None] = {str(r["game_id"]): r.get("kickoff_utc") for r in week_games}
         target_events: list[tuple[str, str]] = []
         if event_ids:
             espn_to_game = {
@@ -700,26 +735,40 @@ def capture_gameday_inactives(
             }
             for eid in event_ids:
                 eid_str = str(eid).strip()
-                if eid_str:
-                    target_events.append((espn_to_game.get(eid_str, eid_str), eid_str))
+                if not eid_str:
+                    continue
+                game_id = espn_to_game.get(eid_str, eid_str)
+                kickoff_utc = game_kickoff_by_id.get(game_id)
+                if not include_played and kickoff_utc is not None and kickoff_utc <= captured_at:
+                    continue
+                target_events.append((game_id, eid_str))
         else:
-            selected_games = [r for r in week_games if include_played or r.get("home_score") is None]
+            selected_games = [
+                r
+                for r in week_games
+                if include_played
+                or (r.get("home_score") is None and (r.get("kickoff_utc") is None or r["kickoff_utc"] > captured_at))
+            ]
             for row in selected_games:
                 if espn_id := _clean_opt_str(row.get("espn")):
                     target_events.append((str(row["game_id"]), espn_id))
-            if not target_events and week_games:
-                is_post = any(str(r.get("game_type") or "REG") != "REG" for r in week_games)
+            if not target_events and selected_games:
+                is_post = any(str(r.get("game_type") or "REG") != "REG" for r in selected_games)
                 target_events = _discover_espn_scoreboard_events(
                     season=target_season,
                     week=target_week,
                     seasontype=3 if is_post else 2,
                     open_url=open_url,
                     timeout_seconds=timeout_seconds,
+                    captured_at=captured_at,
+                    include_played=include_played,
+                    schedule_kickoff_by_game_id=game_kickoff_by_id,
                 )
 
         espn_to_gsis, name_team_to_gsis = _load_player_resolution_maps(lake, season=target_season, week=target_week)
         headers = {"Accept": "application/json", "User-Agent": DEFAULT_USER_AGENT}
         rows: list[dict[str, Any]] = []
+        fetched_event_count = 0
         for game_id, event_id in target_events:
             summary_payload = _fetch_json(
                 ESPN_SUMMARY_URL_TEMPLATE.format(event_id=event_id),
@@ -729,6 +778,15 @@ def capture_gameday_inactives(
                 operation=f"fetching ESPN game summary event={event_id}",
             )
             if isinstance(summary_payload, Mapping):
+                summary_competitions = ((summary_payload.get("header") or {}).get("competitions")) or []
+                summary_kickoff = (
+                    parse_optional_utc(summary_competitions[0].get("date"))
+                    if summary_competitions and isinstance(summary_competitions[0], Mapping)
+                    else None
+                )
+                if not include_played and summary_kickoff is not None and summary_kickoff <= captured_at:
+                    continue
+                fetched_event_count += 1
                 rows.extend(
                     _parse_espn_summary_statuses(
                         summary_payload,
@@ -764,7 +822,7 @@ def capture_gameday_inactives(
             week=target_week,
             captured_at_utc=captured_at,
             output_path=out_path,
-            game_count=len(target_events),
+            game_count=fetched_event_count,
             row_count=frame.height,
             resolved_count=resolved_count,
             unresolved_count=unresolved_count,

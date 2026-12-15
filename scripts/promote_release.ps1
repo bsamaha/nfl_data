@@ -50,12 +50,11 @@ $BuiltInChecks = @(
     'uv run python -m nfl_lake gold build features',
     'uv run python -m nfl_lake gold build projections',
     'uv run python -m nfl_lake bronze capture --job snapshot --sources bovada',
-    'uv run python -m nfl_lake bronze compact --include-open-hour'
+    'uv run python -m nfl_lake bronze compact --include-open-hour',
+    'uv run python -m nfl_lake silver build markets',
+    'uv run python -m nfl_lake gold build market-signals'
 )
 $LakeFoldersTheChecksRead = @("silver", "gold", "manifest", "bronze\nflverse", "bronze\stat_api", "bronze\intake", "bronze\weather")
-if ($IncludeBronzeMarkets) {
-    $LakeFoldersTheChecksRead += "bronze\markets"
-}
 
 function Invoke-Git {
     param([Parameter(Mandatory = $true)][string]$WorkingDir, [Parameter(Mandatory = $true)][string[]]$GitArgs)
@@ -82,7 +81,7 @@ function Invoke-InFolder {
     param([Parameter(Mandatory = $true)][string]$WorkingDir, [Parameter(Mandatory = $true)][string]$CommandText)
     Push-Location -LiteralPath $WorkingDir
     try {
-        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $CommandText | Out-Host
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$CommandText; exit `$LASTEXITCODE" | Out-Host
         return $LASTEXITCODE
     } finally {
         Pop-Location
@@ -136,6 +135,12 @@ if ((Invoke-Git -WorkingDir $RepoRoot -GitArgs @("merge-base", "--is-ancestor", 
 if ((Invoke-Git -WorkingDir $ReleaseRoot -GitArgs @("status", "--porcelain")).Lines.Count -gt 0) {
     Write-Output "promote: the release checkout at '$ReleaseRoot' holds uncommitted changes"
     exit 1
+}
+
+$diffPaths = @(Invoke-Git -WorkingDir $RepoRoot -GitArgs @("diff", "--name-only", $releaseBefore, $candidate)).Lines
+$touchesMarketPaths = @($diffPaths | Where-Object { $_ -match '^(nfl_lake/(bronze/streams|silver/markets|gold/market_signals)/|catalog/(streams|watchlist)\.yml$)' }).Count -gt 0
+if ($IncludeBronzeMarkets -or $touchesMarketPaths) {
+    $LakeFoldersTheChecksRead += "bronze\markets"
 }
 
 $runDir = Join-Path $ScratchRoot ("{0}_{1}" -f (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ"), $candidate.Substring(0, 7))

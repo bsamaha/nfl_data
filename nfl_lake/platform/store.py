@@ -365,7 +365,7 @@ def _hash_relative_files(package_dir: Path, file_paths: Sequence[Path]) -> str:
     return digest.hexdigest()
 
 
-_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py", "clock.py", "entities.py")
+_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py", "clock.py", "entities.py", "layer.py")
 
 
 def _sorted_unique_paths(package_dir: Path, paths: Sequence[Path]) -> tuple[Path, ...]:
@@ -1196,15 +1196,20 @@ def _holds_recorded_tables(
     *,
     bypass_cache: bool = False,
 ) -> bool:
+    if not folder.is_dir():
+        return False
+    recorded_files: set[Path] = set()
     for table_record in tables.values():
         for rel_path, recorded_sha256 in table_record.files.items():
             try:
                 relative_file = Path(rel_path).relative_to(layer_rel_prefix)
+                recorded_files.add(relative_file)
                 if compute_file_sha256(folder / relative_file, bypass_cache=bypass_cache) != recorded_sha256:
                     return False
             except OSError, ValueError:
                 return False
-    return True
+    actual_files = {path.relative_to(folder) for path in folder.rglob("*.parquet") if path.is_file()}
+    return actual_files == recorded_files
 
 
 type _PublishedLayerState = (
@@ -1683,13 +1688,12 @@ def create_snapshot(
         raise ValueError(f"lake directory not found: {lake.root_dir}")
 
     created_at = utc_now()
-    with lake.acquire_lock("snapshot"), use_sha256_cache(lake.root_dir, bypass_cache=True):
-        lock_resources = ("nflverse", *(spec.lock_resource for spec in LAYER_DESCRIPTORS.values()))
-        if active_locks := [resource for resource in lock_resources if lake.is_lock_held(resource)]:
-            raise LakeLocked(
-                "cannot create snapshot while a build/ingest lock is active or an interrupted publish backup exists "
-                f"(active locks: {', '.join(active_locks)})"
-            )
+    lock_resources = sorted(
+        {"snapshot", "nflverse", "intake", *(spec.lock_resource for spec in LAYER_DESCRIPTORS.values())}
+    )
+    with contextlib.ExitStack() as lock_stack, use_sha256_cache(lake.root_dir, bypass_cache=True):
+        for resource in lock_resources:
+            lock_stack.enter_context(lake.acquire_lock(resource))
         if existing_backups := [
             spec.backup_name for spec in LAYER_DESCRIPTORS.values() if (lake.root_dir / spec.backup_name).exists()
         ]:
@@ -1799,7 +1803,14 @@ def create_snapshot(
         actual_set_aside_hashes, _ = _scan_and_verify_parquet_layer(
             lake, lake.set_aside_dir, expected_set_aside, "manifest/ingest_manifest.json", bypass_cache=True
         )
-        if stale_clean := list_changed_files(actual_clean_hashes, core_state.clean_inputs):
+        expected_core_inputs = dict(actual_clean_hashes)
+        inactives_dir = lake.bronze_dir / "intake" / "gameday_inactives"
+        if inactives_dir.is_dir():
+            for path in sorted(inactives_dir.rglob("*.parquet")):
+                expected_core_inputs[lake.relative_posix_path(path)] = compute_file_sha256(
+                    path, lake_root=lake.root_dir, bypass_cache=True
+                )
+        if stale_clean := list_changed_files(expected_core_inputs, core_state.clean_inputs):
             raise ValueError(
                 f"cannot create snapshot: silver/nfl/ is behind bronze/nflverse/clean/ ({', '.join(stale_clean)}); "
                 "run silver build nfl first"

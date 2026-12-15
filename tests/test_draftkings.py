@@ -26,7 +26,7 @@ STAT_KEYS_OFFENSE = tuple(
     words(
         "passing_yards passing_tds passing_interceptions rushing_yards rushing_tds receiving_yards receiving_tds "
         "receptions fumbles_lost_total passing_2pt_conversions rushing_2pt_conversions receiving_2pt_conversions "
-        "special_teams_tds offensive_fumble_recovery_tds"
+        "return_tds offensive_fumble_recovery_tds"
     )
 )
 STAT_KEYS_DST = tuple(
@@ -141,6 +141,12 @@ def test_edge_cases_return_fumbles_st_fumble_tds_and_brackets():
         "dk_dst_points_row", _dst_row(team_def_sacks=2, def_sacks=1.0, points_allowed_excluding_offense=14)
     ) == pytest.approx(3.0)
     assert _duckdb_eval_one("dk_dst_points_row", _dst_row(points_allowed_excluding_offense=None)) is None
+    assert _duckdb_eval_one(
+        "dk_offense_points_row", {**_off_row(return_tds=1), "special_teams_tds": 1}
+    ) == pytest.approx(6.0)
+    assert _duckdb_eval_one(
+        "dk_offense_points_row", {**_off_row(return_tds=0), "special_teams_tds": 1}
+    ) == pytest.approx(0.0)
 
 
 def test_section_5_anchor_scores():
@@ -276,7 +282,8 @@ def _write_draftkings_synthetic_lake(
         words(
             "passing_yards passing_tds passing_interceptions rushing_yards rushing_tds receiving_yards receiving_tds "
             "receptions fumbles_lost_total sack_fumbles_lost rushing_fumbles_lost receiving_fumbles_lost "
-            "passing_2pt_conversions rushing_2pt_conversions receiving_2pt_conversions special_teams_tds offensive_fumble_recovery_tds"
+            "passing_2pt_conversions rushing_2pt_conversions receiving_2pt_conversions "
+            "special_teams_tds return_tds offensive_fumble_recovery_tds"
         ),
         0,
     )
@@ -349,6 +356,8 @@ def _write_draftkings_synthetic_lake(
                 rushing_fumbles_lost=1,
             ),
             _pg_row("2025_03_NYJ_TB", "00-0038129", 2025, "TB", 0.0),
+            _pg_row("2024_09_JAX_PHI", "00-0099901", 2024, "PHI", 6.0, special_teams_tds=1, return_tds=0),
+            _pg_row("2024_09_JAX_PHI", "00-0099902", 2024, "PHI", 6.0, special_teams_tds=1, return_tds=1),
         ]
         if include_anchors
         else [_pg_row("2014_01_BUF_CHI", "00-0000001", season_override or 2014, "CHI", 10.0, passing_yards=250)]

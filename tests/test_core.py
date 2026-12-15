@@ -35,6 +35,7 @@ from conftest import (
     write_ftn_charting_of_every_play,
 )
 
+from nfl_lake.bronze.intake import GAMEDAY_INACTIVES_SCHEMA
 from nfl_lake.cli import EXIT_DEFERRED
 from nfl_lake.gold.features.builder import (
     FEATURES_LAYER_SPEC,
@@ -54,6 +55,7 @@ from nfl_lake.platform.store import (
     create_snapshot,
     hash_silver_nfl_code,
     recover_interrupted_layer_publish,
+    write_parquet_atomic,
 )
 from nfl_lake.silver.nfl.checks import build_core_validation_checks, run_checks
 from nfl_lake.silver.nfl.core import (
@@ -63,6 +65,7 @@ from nfl_lake.silver.nfl.core import (
     CoreBuildDeferred,
     CoreBuildFailed,
     build_silver_nfl_tables,
+    list_changed_clean_inputs,
     verify_silver_nfl_tables,
 )
 
@@ -2501,3 +2504,269 @@ def test_play_tables_parallel_rebuild_matches_sequential_bit_for_bit(league_buil
         assert build_silver_nfl_tables(lake_par).published
 
     assert _play_checksums(lake_par) == _play_checksums(lake_seq)
+
+
+@pytest.mark.slow
+def test_silver_availability_filters_post_kickoff_inactives_nulls_late_injuries_and_tracks_intake_hashes(
+    lake: LakeStore,
+) -> None:
+    populate_valid_clean_lake(lake, cast_int32=True, include_player_status=True)
+    injuries_path = lake.clean_file_path("injuries", "injuries_2025.parquet")
+    inj_df = pl.read_parquet(injuries_path).with_columns(
+        pl.when(pl.col("gsis_id") == "00-INJONLY")
+        .then(pl.lit("Out"))
+        .otherwise(pl.col("report_status"))
+        .alias("report_status"),
+        pl.when(pl.col("gsis_id") == "00-INJONLY")
+        .then(pl.lit("Did Not Participate In Practice"))
+        .otherwise(pl.col("practice_status"))
+        .alias("practice_status"),
+        pl.when(pl.col("gsis_id") == "00-INJONLY")
+        .then(pl.lit(datetime(2025, 9, 7, 17, 30, tzinfo=UTC)))
+        .otherwise(pl.col("date_modified"))
+        .alias("date_modified"),
+    )
+    inj_df.write_parquet(injuries_path)
+
+    inactives_dir = lake.bronze_dir / "intake" / "gameday_inactives" / "season=2025" / "week=01"
+    pre_df = pl.DataFrame(
+        [
+            {
+                "game_id": GAME_1,
+                "season": 2025,
+                "week": 1,
+                "team": "LV",
+                "player_name": "LV QB",
+                "gsis_id": "00-LVQB",
+                "espn_id": "1001",
+                "game_status": "ACTIVE",
+                "published_at_utc": datetime(2025, 9, 7, 15, 25, tzinfo=UTC),
+                "captured_at_utc": datetime(2025, 9, 7, 15, 30, tzinfo=UTC),
+            }
+        ],
+        schema=GAMEDAY_INACTIVES_SCHEMA,
+    )
+    post_df = pl.DataFrame(
+        [
+            {
+                "game_id": GAME_1,
+                "season": 2025,
+                "week": 1,
+                "team": "LV",
+                "player_name": "LV QB",
+                "gsis_id": "00-LVQB",
+                "espn_id": "1001",
+                "game_status": "INACTIVE",
+                "published_at_utc": datetime(2025, 9, 7, 15, 25, tzinfo=UTC),
+                "captured_at_utc": datetime(2025, 9, 7, 17, 5, tzinfo=UTC),
+            }
+        ],
+        schema=GAMEDAY_INACTIVES_SCHEMA,
+    )
+    write_parquet_atomic(pre_df, inactives_dir / "inactives_20250907T153000Z.parquet")
+    write_parquet_atomic(post_df, inactives_dir / "inactives_20250907T170500Z.parquet")
+
+    first = build_silver_nfl_tables(lake)
+    assert first.published and first.check_report.passed
+
+    pwa = pl.read_parquet(lake.silver_nfl_dir / "player_week_availability.parquet")
+    lv_qb = pwa.filter((pl.col("season") == 2025) & (pl.col("week") == 1) & (pl.col("gsis_id") == "00-LVQB"))
+    assert lv_qb["gameday_status"].item() == "ACTIVE"
+    assert lv_qb["gameday_status_captured_utc"].item() == datetime(2025, 9, 7, 15, 30, tzinfo=UTC)
+
+    inj_only = pwa.filter((pl.col("season") == 2025) & (pl.col("week") == 1) & (pl.col("gsis_id") == "00-INJONLY"))
+    assert inj_only["report_status"].item() is None
+    assert inj_only["practice_status"].item() is None
+    assert inj_only["injury_report_modified_utc"].item() == datetime(2025, 9, 7, 17, 30, tzinfo=UTC)
+
+    checked, problems = verify_silver_nfl_tables(lake)
+    assert checked == 9 and problems == []
+    core_state = lake.load_layer_state("core")
+    assert core_state is not None
+    assert lake.relative_posix_path(inactives_dir / "inactives_20250907T153000Z.parquet") in core_state.clean_inputs
+    assert list_changed_clean_inputs(lake, core_state) == []
+
+    later_pre = pre_df.with_columns(
+        pl.lit("INACTIVE").alias("game_status"),
+        pl.lit(datetime(2025, 9, 7, 16, 0, tzinfo=UTC)).alias("captured_at_utc"),
+    )
+    write_parquet_atomic(later_pre, inactives_dir / "inactives_20250907T160000Z.parquet")
+    assert list_changed_clean_inputs(lake, core_state)
+    _, stale_problems = verify_silver_nfl_tables(lake)
+    assert stale_problems
+    third = build_silver_nfl_tables(lake)
+    assert third.published and third.check_report.passed
+    assert verify_silver_nfl_tables(lake)[1] == []
+    pwa_after = pl.read_parquet(lake.silver_nfl_dir / "player_week_availability.parquet")
+    assert (
+        pwa_after.filter((pl.col("season") == 2025) & (pl.col("week") == 1) & (pl.col("gsis_id") == "00-LVQB"))[
+            "gameday_status"
+        ].item()
+        == "INACTIVE"
+    )
+
+
+@pytest.mark.slow
+def test_silver_clamps_ftn_outliers_disambiguates_depth_espn_and_separates_return_tds(lake: LakeStore) -> None:
+    populate_valid_clean_lake(lake, cast_int32=True, include_player_status=True)
+
+    players_path = lake.clean_file_path("players", "players.parquet")
+    base_players = pl.read_parquet(players_path)
+    extra_players = pl.DataFrame(
+        [
+            {
+                **base_players.row(0, named=True),
+                "gsis_id": "00-0031557",
+                "display_name": "Jordan Phillips",
+                "position": "DT",
+                "latest_team": "BUF",
+                "draft_team": "MIA",
+                "pfr_id": "PhilJo01",
+                "espn_id": "2577466",
+            },
+            {
+                **base_players.row(0, named=True),
+                "gsis_id": "00-0040175",
+                "display_name": "Jordan Phillips",
+                "position": "DT",
+                "latest_team": "MIA",
+                "draft_team": "MIA",
+                "pfr_id": "PhilJo02",
+                "espn_id": "4837188",
+            },
+        ],
+        schema=base_players.schema,
+    )
+    pl.concat([base_players, extra_players]).write_parquet(players_path)
+
+    dc_path = lake.clean_file_path("depth_charts_snapshot", "depth_charts_2025.parquet")
+    base_dc = pl.read_parquet(dc_path)
+    sample_dc = base_dc.head(1).row(0, named=True)
+    extra_dc = pl.DataFrame(
+        [
+            {
+                **sample_dc,
+                "team": "MIA",
+                "player_name": "Jordan Phillips",
+                "gsis_id": None,
+                "espn_id": "2577466",
+                "pos_rank": 9,
+            },
+            {
+                **sample_dc,
+                "team": "MIA",
+                "player_name": "Jordan Phillips",
+                "gsis_id": None,
+                "espn_id": "4837188",
+                "pos_rank": 10,
+            },
+        ],
+        schema=base_dc.schema,
+    )
+    pl.concat([base_dc, extra_dc]).write_parquet(dc_path)
+
+    pbp_path = lake.clean_file_path("pbp", "play_by_play_2025.parquet")
+    pbp_df = pl.read_parquet(pbp_path).with_columns(
+        pl.lit(0).alias("return_touchdown"),
+        pl.lit(None, dtype=pl.String).alias("return_team"),
+    )
+    return_play = pbp_df.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 3.0)).with_columns(
+        pl.lit("kickoff").alias("play_type"),
+        pl.lit(1).alias("return_touchdown"),
+        pl.lit("OAK").alias("td_team"),
+        pl.lit("OAK").alias("return_team"),
+        pl.lit("00-LVWR").alias("td_player_id"),
+        pl.lit(20.0).alias("total_home_score"),
+        pl.lit(0.0).alias("total_away_score"),
+    )
+    non_return_st = pbp_df.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 3.0)).with_columns(
+        pl.lit(5.0).alias("play_id"),
+        pl.lit(5.0).alias("order_sequence"),
+        pl.lit("punt").alias("play_type"),
+        pl.lit(0).alias("return_touchdown"),
+        pl.lit("KC").alias("td_team"),
+        pl.lit("OAK").alias("return_team"),
+        pl.lit("00-KCWR").alias("td_player_id"),
+        pl.lit(20.0).alias("total_home_score"),
+        pl.lit(27.0).alias("total_away_score"),
+    )
+    pl.concat(
+        [pbp_df.filter(~((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 3.0))), return_play, non_return_st]
+    ).write_parquet(pbp_path)
+
+    write_ftn_charting_of_every_play(lake)
+    ftn_path = lake.clean_file_path("ftn_charting", "ftn_charting_2025.parquet")
+    ftn_df = pl.read_parquet(ftn_path).with_columns(
+        pl.when(pl.col("nflverse_play_id") == 1.0)
+        .then(pl.lit(9))
+        .otherwise(pl.col("n_offense_backfield"))
+        .alias("n_offense_backfield"),
+        pl.when(pl.col("nflverse_play_id") == 1.0)
+        .then(pl.lit(12))
+        .otherwise(pl.col("n_defense_box"))
+        .alias("n_defense_box"),
+        pl.when(pl.col("nflverse_play_id") == 1.0).then(pl.lit(63)).otherwise(pl.col("n_blitzers")).alias("n_blitzers"),
+        pl.when(pl.col("nflverse_play_id") == 1.0)
+        .then(pl.lit(67))
+        .otherwise(pl.col("n_pass_rushers"))
+        .alias("n_pass_rushers"),
+    )
+    ftn_df.write_parquet(ftn_path)
+
+    spw_path = lake.clean_file_path("stats_player_week", "stats_player_week_2025.parquet")
+    spw_df = pl.read_parquet(spw_path).with_columns(
+        pl.when(pl.col("player_id").is_in(["00-LVWR", "00-KCWR"]))
+        .then(pl.lit(1))
+        .otherwise(pl.col("special_teams_tds"))
+        .alias("special_teams_tds"),
+        pl.when(pl.col("player_id").is_in(["00-LVWR", "00-KCWR"]))
+        .then(pl.col("fantasy_points_ppr") + 6.0)
+        .otherwise(pl.col("fantasy_points_ppr"))
+        .alias("fantasy_points_ppr"),
+    )
+    spw_df.write_parquet(spw_path)
+
+    stw_path = lake.clean_file_path("stats_team_week", "stats_team_week_2025.parquet")
+    stw_df = pl.read_parquet(stw_path).with_columns(
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.lit(1))
+        .otherwise(pl.col("special_teams_tds"))
+        .alias("special_teams_tds"),
+    )
+    stw_df.write_parquet(stw_path)
+
+    sched_path = lake.clean_file_path("schedules", "games.parquet")
+    sched_df = pl.read_parquet(sched_path).with_columns(
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.col("home_score") + 6)
+        .otherwise(pl.col("home_score"))
+        .alias("home_score"),
+        pl.when(pl.col("game_id") == GAME_1)
+        .then(pl.col("away_score") + 6)
+        .otherwise(pl.col("away_score"))
+        .alias("away_score"),
+    )
+    sched_df.write_parquet(sched_path)
+
+    built = build_silver_nfl_tables(lake)
+    assert built.published and built.check_report.passed
+
+    play_df = pl.read_parquet(lake.silver_nfl_dir / "play" / "play_2025.parquet")
+    clamped = play_df.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 1.0)).row(0, named=True)
+    assert clamped["ftn_n_offense_backfield"] is None
+    assert clamped["ftn_n_defense_box"] is None
+    assert clamped["ftn_n_blitzers"] is None
+    assert clamped["ftn_n_pass_rushers"] is None
+
+    dc_out = pl.read_parquet(lake.silver_nfl_dir / "depth_chart_snapshot.parquet")
+    jp = {
+        r["espn_id"]: r["gsis_id"]
+        for r in dc_out.filter(pl.col("espn_id").is_in(["2577466", "4837188"])).iter_rows(named=True)
+    }
+    assert jp == {"2577466": "00-0031557", "4837188": "00-0040175"}
+
+    pg_out = pl.read_parquet(lake.silver_nfl_dir / "player_game.parquet")
+    lv_wr = pg_out.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-LVWR")).row(0, named=True)
+    kc_wr = pg_out.filter((pl.col("game_id") == GAME_1) & (pl.col("gsis_id") == "00-KCWR")).row(0, named=True)
+    assert lv_wr["special_teams_tds"] == 1 and lv_wr["return_tds"] == 1
+    assert kc_wr["special_teams_tds"] == 1 and kc_wr["return_tds"] == 0

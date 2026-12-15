@@ -117,30 +117,33 @@ Register-NflTask -TaskName "NFLData_DailyBackfillAndSync" `
 
 $InjuryTrajectoryCmd = '& ".\.venv\Scripts\python.exe" -m nfl_lake bronze intake injuries; exit $LASTEXITCODE'
 Register-NflTask -TaskName "NFLData_InjuryTrajectory" `
-    -Trigger (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Wednesday,Thursday,Friday -At "17:00") `
+    -Trigger (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Wednesday,Thursday,Friday,Saturday -At "17:00") `
     -Argument (Format-WrapperArgs -JobName "NFLData_InjuryTrajectory" -ScriptText $InjuryTrajectoryCmd) `
     -TimeLimit (New-TimeSpan -Minutes 15) `
-    -Description "Archive Wed-Fri nflverse injury and weekly roster trajectory snapshots" `
+    -Description "Archive Wed-Sat nflverse injury and weekly roster trajectory snapshots" `
     -WakeToRun
 
 $GamedayInactivesCmd = '& ".\.venv\Scripts\python.exe" -m nfl_lake bronze intake inactives; exit $LASTEXITCODE'
 $InactivesTriggers = @(
-    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At "10:35"),
+    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday,Thursday,Saturday -At "10:35"),
     (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At "13:45"),
-    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At "17:55")
+    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Thursday,Saturday -At "14:05"),
+    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At "16:55"),
+    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday,Thursday,Saturday,Monday -At "17:55")
 )
 Register-NflTask -TaskName "NFLData_GamedayInactives" `
     -Trigger $InactivesTriggers `
     -Argument (Format-WrapperArgs -JobName "NFLData_GamedayInactives" -ScriptText $GamedayInactivesCmd) `
     -TimeLimit (New-TimeSpan -Minutes 15) `
-    -Description "Capture Sunday T-90m official NFL active/inactive snapshots" `
+    -Description "Capture Thu/Sat/Sun/Mon T-90m official NFL active/inactive snapshots" `
     -WakeToRun
 
 $NwsWeatherCmd = '& ".\.venv\Scripts\python.exe" -m nfl_lake bronze intake weather; exit $LASTEXITCODE'
 $WeatherTriggers = @(
     (New-ScheduledTaskTrigger -Daily -At "10:30"),
-    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At "11:15"),
-    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At "13:30")
+    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday,Saturday -At "11:15"),
+    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday,Saturday -At "13:30"),
+    (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Thursday,Saturday,Sunday,Monday -At "17:45")
 )
 Register-NflTask -TaskName "NFLData_NwsWeather" `
     -Trigger $WeatherTriggers `

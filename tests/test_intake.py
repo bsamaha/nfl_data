@@ -288,3 +288,248 @@ def test_capture_nws_weather_fetches_outdoor_stadiums_with_user_agent(lake: Lake
 
     with pytest.raises(IntakeError):
         capture_nws_weather(lake, season=2026, week=15, teams=["BAD"], open_url=opener, utc_clock=lambda: t_weather)
+
+
+def test_capture_gameday_inactives_skips_kickoff_reached_in_main_and_scoreboard_fallback(lake: LakeStore) -> None:
+    schedules_dir = lake.clean_dir / "schedules"
+    schedules_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "game_id": ["2026_12_BUF_MIA", "2026_12_KC_LV"],
+            "season": pl.Series([2026, 2026], dtype=pl.Int32),
+            "week": pl.Series([12, 12], dtype=pl.Int32),
+            "game_type": ["REG", "REG"],
+            "gameday": ["2026-11-29", "2026-11-29"],
+            "gametime": ["13:00", "16:25"],
+            "home_team": ["MIA", "LV"],
+            "away_team": ["BUF", "KC"],
+            "home_score": pl.Series([None, None], dtype=pl.Int64),
+            "espn": ["401773001", "401773002"],
+        }
+    ).write_parquet(schedules_dir / "games.parquet")
+    players_dir = lake.clean_dir / "players"
+    players_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "gsis_id": ["00-0031557", "00-0040175"],
+            "espn_id": ["2577466", "4837188"],
+            "full_name": ["Jordan Phillips", "Jordan Phillips"],
+            "latest_team": ["MIA", "MIA"],
+        }
+    ).write_parquet(players_dir / "players.parquet")
+
+    rosters_dir = lake.clean_dir / "weekly_rosters"
+    rosters_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "season": pl.Series([2026, 2026], dtype=pl.Int32),
+            "week": pl.Series([12, 12], dtype=pl.Int32),
+            "team": ["MIA", "MIA"],
+            "gsis_id": ["00-0031557", "00-0040175"],
+            "espn_id": ["2577466", "4837188"],
+            "full_name": ["Jordan Phillips", "Jordan Phillips"],
+        }
+    ).write_parquet(rosters_dir / "roster_2026.parquet")
+
+    requested_urls: list[str] = []
+    summary_late = {
+        "publishedAt": "2026-11-29T16:30:00Z",
+        "rosters": [
+            {
+                "homeAway": "home",
+                "team": {"abbreviation": "LV"},
+                "roster": [{"athlete": {"id": "9001", "displayName": "LV Player"}, "active": False}],
+            }
+        ],
+    }
+    summary_early_disambiguated = {
+        "publishedAt": "2026-11-29T16:30:00Z",
+        "rosters": [
+            {
+                "homeAway": "home",
+                "team": {"abbreviation": "MIA"},
+                "roster": [
+                    {"athlete": {"id": "2577466", "displayName": "Jordan Phillips"}, "active": True},
+                    {"athlete": {"id": "4837188", "displayName": "Jordan Phillips"}, "active": False},
+                    {"athlete": {"id": "0000000", "displayName": "Jordan Phillips"}, "active": False},
+                ],
+            }
+        ],
+    }
+    opener_main = _make_opener(
+        {
+            "https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=401773001": json.dumps(
+                summary_early_disambiguated
+            ).encode("utf-8"),
+            "https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=401773002": json.dumps(
+                summary_late
+            ).encode("utf-8"),
+        },
+        recorded_requests=[(u, h) for u, h in []] and None,
+    )
+
+    def _recording_opener(req, timeout=30.0):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        requested_urls.append(url)
+        return opener_main(req, timeout=timeout)
+
+    pre_kickoff_t = datetime(2026, 11, 29, 16, 45, tzinfo=UTC)
+    pre_summary = capture_gameday_inactives(
+        lake, season=2026, week=12, open_url=_recording_opener, utc_clock=lambda: pre_kickoff_t
+    )
+    assert pre_summary.game_count == 2
+
+    inactives_pre = pl.read_parquet(pre_summary.output_path)
+    mia_rows = inactives_pre.filter(pl.col("team") == "MIA")
+    assert mia_rows.height == 3
+    by_gsis = {r["gsis_id"]: r["game_status"] for r in mia_rows.iter_rows(named=True)}
+    assert by_gsis["00-0031557"] == "ACTIVE"
+    assert by_gsis["00-0040175"] == "INACTIVE"
+    assert by_gsis[None] == "INACTIVE"
+
+    requested_urls.clear()
+    after_early_kickoff_t = datetime(2026, 11, 29, 18, 0, tzinfo=UTC)
+    mid_summary = capture_gameday_inactives(
+        lake, season=2026, week=12, open_url=_recording_opener, utc_clock=lambda: after_early_kickoff_t
+    )
+    assert mid_summary.game_count == 1
+    assert requested_urls == ["https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=401773002"]
+    assert pre_summary.output_path.is_file()
+
+    pl.DataFrame(
+        {
+            "game_id": ["2026_12_BUF_MIA", "2026_12_KC_LV"],
+            "season": pl.Series([2026, 2026], dtype=pl.Int32),
+            "week": pl.Series([12, 12], dtype=pl.Int32),
+            "game_type": ["REG", "REG"],
+            "gameday": ["2026-11-29", "2026-11-29"],
+            "gametime": ["13:00", "16:25"],
+            "home_team": ["MIA", "LV"],
+            "away_team": ["BUF", "KC"],
+            "home_score": pl.Series([None, None], dtype=pl.Int64),
+        }
+    ).write_parquet(schedules_dir / "games.parquet")
+    scoreboard_payload = {
+        "events": [
+            {
+                "id": "401773001",
+                "date": "2026-11-29T18:00Z",
+                "competitions": [
+                    {
+                        "date": "2026-11-29T18:00Z",
+                        "status": {"type": {"completed": False, "state": "in"}},
+                        "competitors": [
+                            {"homeAway": "home", "team": {"abbreviation": "MIA"}},
+                            {"homeAway": "away", "team": {"abbreviation": "BUF"}},
+                        ],
+                    }
+                ],
+            },
+            {
+                "id": "401773002",
+                "date": "2026-11-29T21:25Z",
+                "competitions": [
+                    {
+                        "date": "2026-11-29T21:25Z",
+                        "status": {"type": {"completed": False, "state": "pre"}},
+                        "competitors": [
+                            {"homeAway": "home", "team": {"abbreviation": "LV"}},
+                            {"homeAway": "away", "team": {"abbreviation": "KC"}},
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+    fallback_requests: list[str] = []
+    fallback_opener = _make_opener(
+        {
+            "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates=2026&seasontype=2&week=12": json.dumps(
+                scoreboard_payload
+            ).encode("utf-8"),
+            "https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=401773002": json.dumps(
+                summary_late
+            ).encode("utf-8"),
+        }
+    )
+
+    def _recording_fallback(req, timeout=30.0):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        fallback_requests.append(url)
+        return fallback_opener(req, timeout=timeout)
+
+    fb_summary = capture_gameday_inactives(
+        lake, season=2026, week=12, open_url=_recording_fallback, utc_clock=lambda: after_early_kickoff_t
+    )
+    assert fb_summary.game_count == 1
+    assert "401773001" not in " ".join(fallback_requests)
+
+
+def test_capture_injury_trajectory_is_deterministic_without_date_modified(tmp_path: Path) -> None:
+    def _run_with_order(rows: list[dict[str, object]], sub: str) -> bytes:
+        lake = LakeStore(tmp_path / sub)
+        schedules_dir = lake.clean_dir / "schedules"
+        schedules_dir.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(
+            {
+                "game_id": ["2026_15_KC_LV"],
+                "season": pl.Series([2026], dtype=pl.Int32),
+                "week": pl.Series([15], dtype=pl.Int32),
+                "game_type": ["REG"],
+                "gameday": ["2026-12-20"],
+                "gametime": ["16:25"],
+                "home_team": ["LV"],
+                "away_team": ["KC"],
+                "home_score": pl.Series([None], dtype=pl.Int64),
+            }
+        ).write_parquet(schedules_dir / "games.parquet")
+        rosters_frame = pl.DataFrame(
+            {
+                "season": pl.Series([2026], dtype=pl.Int32),
+                "week": pl.Series([15], dtype=pl.Int32),
+                "game_type": ["REG"],
+                "team": ["LV"],
+                "gsis_id": ["00-0039001"],
+                "status": ["ACT"],
+                "status_description_abbr": ["A01"],
+            }
+        )
+        inj_bytes = _parquet_bytes(pl.DataFrame(rows))
+        ros_bytes = _parquet_bytes(rosters_frame)
+        opener = _make_opener(
+            {
+                "https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_2026.parquet": inj_bytes,
+                "https://github.com/nflverse/nflverse-data/releases/download/weekly_rosters/roster_weekly_2026.parquet": ros_bytes,
+            }
+        )
+        t_snap = datetime(2026, 12, 16, 21, 0, tzinfo=UTC)
+        summary = capture_injury_trajectory(lake, season=2026, week=15, open_url=opener, utc_clock=lambda: t_snap)
+        return summary.output_path.read_bytes()
+
+    row_a = {
+        "season": 2026,
+        "week": 15,
+        "game_type": "REG",
+        "team": "LV",
+        "gsis_id": "00-0039001",
+        "report_status": "Doubtful",
+        "practice_status": "Did Not Participate In Practice",
+        "report_primary_injury": "Ankle",
+        "report_secondary_injury": None,
+        "practice_primary_injury": "Ankle",
+        "practice_secondary_injury": None,
+    }
+    row_b = {
+        "season": 2026,
+        "week": 15,
+        "game_type": "REG",
+        "team": "LV",
+        "gsis_id": "00-0039001",
+        "report_status": "Questionable",
+        "practice_status": "Limited Participation in Practice",
+        "report_primary_injury": "Knee",
+        "report_secondary_injury": None,
+        "practice_primary_injury": "Knee",
+        "practice_secondary_injury": None,
+    }
+    assert _run_with_order([row_a, row_b], "order_ab") == _run_with_order([row_b, row_a], "order_ba")

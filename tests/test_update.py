@@ -202,6 +202,9 @@ def test_metadata_only_upstream_rebuild_skips_rewriting_clean_and_raw(upstream, 
     refreshed_manifest = lake.load_ingest_manifest()[STATS_FILE_ID]
     assert refreshed_manifest["upstream_built_at"] == "2026-11-22 10:00:00 UTC"
     assert refreshed_manifest["refreshed_at"]
+    stored_raw = lake.root_dir / refreshed_manifest["raw_path"]
+    assert compute_file_sha256(stored_raw) == refreshed_manifest["raw_sha256"]
+    assert stored_raw.stat().st_size == refreshed_manifest["raw_size"]
     assert lake.load_run_records()[-1]["refreshed_files"] == [STATS_FILE_ID]
     assert verify_lake(catalog, lake, deep=True) == (1, [])
 
@@ -209,6 +212,14 @@ def test_metadata_only_upstream_rebuild_skips_rewriting_clean_and_raw(upstream, 
     assert followup_summary.fetched_file_ids == followup_summary.published_file_ids == []
     assert followup_summary.skipped_file_count == 1
     assert followup_summary.refreshed_file_count == 0
+
+    clean_path.unlink()
+    rebuilt_summary = run_update(catalog, upstream.source, lake)
+    assert rebuilt_summary.fetched_file_ids == []
+    assert rebuilt_summary.published_file_ids == [STATS_FILE_ID]
+    after_rebuild_followup = run_update(catalog, upstream.source, lake)
+    assert after_rebuild_followup.skipped_file_count == 1
+    assert after_rebuild_followup.fetched_file_ids == []
 
 
 @pytest.mark.slow
@@ -973,3 +984,25 @@ def test_cli_verify_deep_bypasses_sha256_cache_on_silent_raw_corruption(upstream
     raw_path.write_bytes(orig_raw)
     os.utime(raw_path, ns=(st.st_atime_ns, st.st_mtime_ns))
     assert run_cli(lake.root_dir, "verify", "--catalog", str(catalog_path), "--deep").exit_code == 0
+
+
+def test_first_seen_new_season_file_checks_schema_against_latest_published_season(upstream, lake):
+    catalog = make_catalog(stats=STATS_DATASET_SPEC)
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame(20))
+    run_update(catalog, upstream.source, lake)
+
+    fewer_rows_next_season = make_stats_frame(2).with_columns(pl.lit("2026_01_A_B").alias("game_id"))
+    upstream.put("stats_player", "stats_player_week_2026.parquet", fewer_rows_next_season)
+    ok_summary = run_update(catalog, upstream.source, lake)
+    assert ok_summary.published_file_ids == ["stats/stats_player_week_2026.parquet"]
+
+    retyped_2027 = make_stats_frame(2).with_columns(
+        pl.lit("2027_01_A_B").alias("game_id"),
+        pl.col("targets").cast(pl.String),
+    )
+    upstream.put("stats_player", "stats_player_week_2027.parquet", retyped_2027)
+    with pytest.raises(UpdateFailed):
+        run_update(catalog, upstream.source, lake)
+
+    accepted = run_update(catalog, upstream.source, lake, accept_schema_change=True)
+    assert accepted.published_file_ids == ["stats/stats_player_week_2027.parquet"]

@@ -333,9 +333,9 @@ $monitoredJobs = @(
     (Get-StreamCollectorStatus -HeartbeatPath $CollectorHeartbeatPath -StatusMap $statusMap -NowUtc $NowUtc -MaxAgeMinutes $CollectorHeartbeatMaxAgeMinutes -RequireRunning $InGameWindow -Context "during active NFL game window"),
     (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_BronzeCompact" -MaxAge $CompactMaxAgeMinutes -Unit "m"),
     (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_DailyBackfillAndSync" -MaxAge $DailySyncMaxAgeHours -Unit "h"),
-    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_InjuryTrajectory" -MaxAge $InjuryTrajectoryMaxAgeHours -Unit "h" -RequirePresenceAndFreshness ($RequireIntakeJobs -or $statusMap.Contains("NFLData_InjuryTrajectory")) -Context "for injury trajectory intake"),
-    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_GamedayInactives" -MaxAge $GamedayInactivesMaxAgeHours -Unit "h" -RequirePresenceAndFreshness ($RequireIntakeJobs -or $statusMap.Contains("NFLData_GamedayInactives")) -Context "for gameday inactives intake"),
-    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_NwsWeather" -MaxAge $NwsWeatherMaxAgeHours -Unit "h" -RequirePresenceAndFreshness ($RequireIntakeJobs -or $statusMap.Contains("NFLData_NwsWeather")) -Context "for NOAA NWS weather intake")
+    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_InjuryTrajectory" -MaxAge $InjuryTrajectoryMaxAgeHours -Unit "h" -RequirePresenceAndFreshness $true -Context "for injury trajectory intake"),
+    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_GamedayInactives" -MaxAge $GamedayInactivesMaxAgeHours -Unit "h" -RequirePresenceAndFreshness $true -Context "for gameday inactives intake"),
+    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_NwsWeather" -MaxAge $NwsWeatherMaxAgeHours -Unit "h" -RequirePresenceAndFreshness $true -Context "for NOAA NWS weather intake")
 )
 foreach ($jobStatus in $monitoredJobs) {
     Write-Output $jobStatus.StatusLine

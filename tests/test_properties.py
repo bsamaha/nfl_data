@@ -24,6 +24,10 @@ import nfl_lake
 from nfl_lake.bronze.batch.contract import ContractError, apply_clean_contract, count_key_violations
 from nfl_lake.cli import parse_season_filter
 from nfl_lake.platform.store import (
+    GOLD_FEATURES_CODE_PATHS,
+    GOLD_PROJECTIONS_CODE_PATHS,
+    SILVER_MARKETS_CODE_PATHS,
+    SILVER_NFL_CODE_PATHS,
     hash_features_code,
     hash_gold_market_signals_code,
     hash_projections_code,
@@ -32,7 +36,7 @@ from nfl_lake.platform.store import (
     validate_snapshot_id,
 )
 from nfl_lake.platform.vocabulary import VocabularyContract, audit_schemas
-from nfl_lake.silver.dfs.state import hash_silver_dfs_code
+from nfl_lake.silver.dfs.state import SILVER_DFS_CODE_PATHS, hash_silver_dfs_code
 from nfl_lake.silver.nfl.checks import DataCheck, run_checks
 
 KEY_COLUMNS = ["player_id", "game_id"]
@@ -316,8 +320,15 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
         "nfl_lake/platform/changes.py",
         "nfl_lake/platform/clock.py",
         "nfl_lake/platform/entities.py",
+        "nfl_lake/platform/layer.py",
     }
     silver_platform_files = shared_platform_files | {"nfl_lake/platform/draftkings.py"}
+    dfs_platform_files = {
+        p.relative_to(package_copy.parent).as_posix()
+        for p in SILVER_DFS_CODE_PATHS(package_copy)
+        if p.is_relative_to(package_copy / "platform")
+    }
+    assert (shared_platform_files - {"nfl_lake/platform/layer.py"}) <= dfs_platform_files
     base_silver_nfl = hash_silver_nfl_code()
     base_features = hash_features_code()
     base_projections = hash_projections_code()
@@ -338,7 +349,7 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
         changes_silver = is_silver_py or is_macros_sql or rel == "catalog/draftkings.yml"
         is_silver_markets_py = rel.startswith("nfl_lake/silver/markets/") or rel in shared_platform_files
         is_gold_market_signals_py = is_silver_markets_py or rel.startswith("nfl_lake/gold/market_signals/")
-        is_silver_dfs_py = rel.startswith("nfl_lake/silver/dfs/") or rel in shared_platform_files
+        is_silver_dfs_py = rel.startswith("nfl_lake/silver/dfs/") or rel in dfs_platform_files
         assert (hash_silver_nfl_code(package_copy) != base_silver_nfl) == changes_silver, rel
         assert (hash_features_code(package_copy) != base_features) == is_features_py, rel
         assert (hash_projections_code(package_copy) != base_projections) == is_projections_py, rel
@@ -502,3 +513,85 @@ def test_lookback_suffix_property_on_model_prefixes(
 
     bare_core = audit_schemas({("core", "player_game"): {bare_col: "DOUBLE"}}, _PROPERTY_VOCAB)
     assert [item for item in bare_core.unexpected if item.category == "time_boundary_violations"] == []
+
+
+def test_derived_layer_import_closures_are_covered_by_code_hashes() -> None:
+    package_dir = Path(nfl_lake.__file__).parent
+    repo_root = package_dir.parent
+
+    def _module_to_path(module_name: str) -> Path | None:
+        if not module_name.startswith("nfl_lake"):
+            return None
+        parts = module_name.split(".")[1:]
+        if not parts:
+            return package_dir / "__init__.py"
+        mod_file = package_dir.joinpath(*parts).with_suffix(".py")
+        if mod_file.is_file():
+            return mod_file
+        init_file = package_dir.joinpath(*parts, "__init__.py")
+        return init_file if init_file.is_file() else None
+
+    def _direct_internal_imports(path: Path) -> set[Path]:
+        rel_parts = path.relative_to(package_dir).with_suffix("").parts
+        current_pkg = ("nfl_lake", *rel_parts[:-1])
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        deps: set[Path] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if target := _module_to_path(alias.name):
+                        deps.add(target)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    base = current_pkg[: len(current_pkg) - (node.level - 1)]
+                    module = ".".join((*base, node.module)) if node.module else ".".join(base)
+                else:
+                    module = node.module or ""
+                if target := _module_to_path(module):
+                    deps.add(target)
+                for alias in node.names:
+                    if target := _module_to_path(f"{module}.{alias.name}"):
+                        deps.add(target)
+        return deps
+
+    def _closure(seed_dir: Path) -> set[str]:
+        seen: set[Path] = set()
+        stack = sorted(seed_dir.glob("*.py"))
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            for dep in _direct_internal_imports(current):
+                if dep not in seen:
+                    stack.append(dep)
+        return {p.relative_to(repo_root).as_posix() for p in seen if p.name != "__init__.py"}
+
+    documented_cross_layer = {
+        "nfl_lake/silver/markets": {
+            "nfl_lake/bronze/streams/spool.py",
+            "nfl_lake/bronze/streams/config.py",
+            "nfl_lake/bronze/streams/drift.py",
+            "nfl_lake/bronze/streams/transport.py",
+            "nfl_lake/silver/nfl/checks.py",
+            "nfl_lake/platform/draftkings.py",
+        },
+        "nfl_lake/silver/dfs": {
+            "nfl_lake/silver/nfl/checks.py",
+            "nfl_lake/platform/draftkings.py",
+            "nfl_lake/platform/layer.py",
+        },
+    }
+    specs = (
+        ("silver/nfl", SILVER_NFL_CODE_PATHS),
+        ("gold/features", GOLD_FEATURES_CODE_PATHS),
+        ("gold/projections", GOLD_PROJECTIONS_CODE_PATHS),
+        ("silver/markets", SILVER_MARKETS_CODE_PATHS),
+        ("silver/dfs", SILVER_DFS_CODE_PATHS),
+    )
+    for rel_seed, code_paths_fn in specs:
+        covered = {p.relative_to(repo_root).as_posix() for p in code_paths_fn(package_dir)}
+        imported = _closure(package_dir / rel_seed)
+        allowed = documented_cross_layer.get(f"nfl_lake/{rel_seed}", set())
+        uncovered = sorted(imported - covered - allowed)
+        assert uncovered == [], f"{rel_seed} imports uncovered modules: {uncovered}"

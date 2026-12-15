@@ -184,6 +184,24 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
             "exit_code": 0,
             "succeeded": True,
         },
+        "NFLData_InjuryTrajectory": {
+            "finished_at_utc": "2026-10-16T22:00:00Z",
+            "last_success_at_utc": "2026-10-16T22:00:00Z",
+            "exit_code": 0,
+            "succeeded": True,
+        },
+        "NFLData_GamedayInactives": {
+            "finished_at_utc": "2026-10-18T16:30:00Z",
+            "last_success_at_utc": "2026-10-18T16:30:00Z",
+            "exit_code": 0,
+            "succeeded": True,
+        },
+        "NFLData_NwsWeather": {
+            "finished_at_utc": "2026-10-18T15:30:00Z",
+            "last_success_at_utc": "2026-10-18T15:30:00Z",
+            "exit_code": 0,
+            "succeeded": True,
+        },
     }
     healthy_heartbeat = {
         "pid": 4321,
@@ -208,48 +226,26 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
         "NFLData_GamedayInactives",
         "NFLData_NwsWeather",
     }
+    assert all("state=healthy" in line for line in healthy_statuses.values())
+
+    missing_intake_status = {
+        k: v
+        for k, v in healthy_status.items()
+        if k not in {"NFLData_InjuryTrajectory", "NFLData_GamedayInactives", "NFLData_NwsWeather"}
+    }
+    status_path.write_text(json.dumps(missing_intake_status), encoding="utf-8")
+    missing_intake_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow")
+    assert missing_intake_proc.returncode == 1
+    assert "NFLData_InjuryTrajectory" in missing_intake_proc.stderr
+    assert "NFLData_GamedayInactives" in missing_intake_proc.stderr
+    assert "NFLData_NwsWeather" in missing_intake_proc.stderr
+    missing_intake_lines = _parse_status_lines(missing_intake_proc.stdout)
     assert all(
-        "state=healthy" in healthy_statuses[k]
-        for k in ("NFLData_StreamCollector", "NFLData_BronzeCompact", "NFLData_DailyBackfillAndSync")
-    )
-    assert all(
-        "state=off_window_idle" in healthy_statuses[k]
+        "state=missing" in missing_intake_lines[k]
         for k in ("NFLData_InjuryTrajectory", "NFLData_GamedayInactives", "NFLData_NwsWeather")
     )
 
-    require_missing_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow", "-RequireIntakeJobs")
-    assert require_missing_proc.returncode == 1
-    assert "NFLData_InjuryTrajectory" in require_missing_proc.stderr
-    assert "NFLData_GamedayInactives" in require_missing_proc.stderr
-    assert "NFLData_NwsWeather" in require_missing_proc.stderr
-
-    all_healthy_status = {
-        **healthy_status,
-        "NFLData_InjuryTrajectory": {
-            "finished_at_utc": "2026-10-16T22:00:00Z",
-            "last_success_at_utc": "2026-10-16T22:00:00Z",
-            "exit_code": 0,
-            "succeeded": True,
-        },
-        "NFLData_GamedayInactives": {
-            "finished_at_utc": "2026-10-18T16:30:00Z",
-            "last_success_at_utc": "2026-10-18T16:30:00Z",
-            "exit_code": 0,
-            "succeeded": True,
-        },
-        "NFLData_NwsWeather": {
-            "finished_at_utc": "2026-10-18T15:30:00Z",
-            "last_success_at_utc": "2026-10-18T15:30:00Z",
-            "exit_code": 0,
-            "succeeded": True,
-        },
-    }
-    status_path.write_text(json.dumps(all_healthy_status), encoding="utf-8")
-    all_healthy_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow", "-RequireIntakeJobs")
-    assert all_healthy_proc.returncode == 0, all_healthy_proc.stderr
-    assert all("state=healthy" in line for line in _parse_status_lines(all_healthy_proc.stdout).values())
-
-    intake_fail_status = dict(all_healthy_status)
+    intake_fail_status = dict(healthy_status)
     intake_fail_status["NFLData_NwsWeather"] = {
         "finished_at_utc": "2026-10-18T17:45:00Z",
         "last_success_at_utc": "2026-10-18T15:30:00Z",
@@ -278,9 +274,7 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
     assert "NFLData_DailyBackfillAndSync" in recent_fail_proc.stderr
     assert "state=failed" in _parse_status_lines(recent_fail_proc.stdout)["NFLData_DailyBackfillAndSync"]
 
-    missing_compact_payload = {
-        "NFLData_DailyBackfillAndSync": healthy_status["NFLData_DailyBackfillAndSync"],
-    }
+    missing_compact_payload = {k: v for k, v in healthy_status.items() if k != "NFLData_BronzeCompact"}
     status_path.write_text(json.dumps(missing_compact_payload), encoding="utf-8")
     missing_compact_proc = _run_heartbeat(lake_dir, as_of, "-ActiveGameWindow")
     assert missing_compact_proc.returncode == 1
@@ -658,3 +652,101 @@ def test_promote_copies_bronze_markets_only_when_include_bronze_markets_is_set(t
     )
     assert res_with.returncode == 0, res_with.stdout + res_with.stderr
     assert _git(release, "rev-parse", "HEAD") == third_commit
+
+
+def test_install_tasks_and_promote_script_contracts():
+    install_text = (SCRIPTS_DIR / "install_tasks.ps1").read_text(encoding="utf-8")
+    assert re.search(
+        r"NFLData_InjuryTrajectory.*?Wednesday,Thursday,Friday,Saturday",
+        install_text,
+        re.DOTALL,
+    )
+    inactives_block = install_text[install_text.index("$InactivesTriggers") : install_text.index("NFLData_NwsWeather")]
+    for day in ("Sunday", "Thursday", "Saturday", "Monday"):
+        assert re.search(rf"\b{day}\b", inactives_block)
+    weather_block = install_text[install_text.index("$WeatherTriggers") : install_text.index("NFLData_JobHeartbeat")]
+    for day in ("Sunday", "Thursday", "Saturday", "Monday"):
+        assert re.search(rf"\b{day}\b", weather_block)
+
+    promote_text = (SCRIPTS_DIR / "promote_release.ps1").read_text(encoding="utf-8")
+    assert re.search(r"silver\s+build\s+markets", promote_text)
+    assert re.search(r"gold\s+build\s+market-signals", promote_text)
+
+
+@pytest.mark.slow
+def test_promote_propagates_invoke_in_folder_failure_and_copies_market_diffs(tmp_path):
+    repo, release, first_commit, _ = _repo_with_release_one_commit_behind_master(tmp_path)
+    market_marker = tmp_path / "lake" / "bronze" / "markets" / "bundles" / "sample.txt"
+    market_marker.parent.mkdir(parents=True)
+    market_marker.write_text("bundle\n", encoding="utf-8")
+
+    (repo / "catalog").mkdir(parents=True, exist_ok=True)
+    (repo / "catalog" / "streams.yml").write_text("sources: {}\n", encoding="utf-8")
+    _git(repo, "add", "catalog/streams.yml")
+    _git(repo, "commit", "--quiet", "-m", "touch streams catalog")
+    candidate_commit = _git(repo, "rev-parse", "HEAD")
+
+    market_check = "if (-not (Test-Path -LiteralPath (Join-Path $env:NFL_LAKE_ROOT 'bronze/markets/bundles/sample.txt'))) { exit 7 }"
+    promoted = _run_promote(tmp_path, repo, [market_check])
+    assert promoted.returncode == 0, promoted.stdout + promoted.stderr
+    assert _git(release, "rev-parse", "HEAD") == candidate_commit
+
+    (repo / "version.txt").write_text("fourth\n", encoding="utf-8")
+    _git(repo, "commit", "--quiet", "-am", "fourth")
+    refused = _run_promote(tmp_path, repo, ["exit 0"], after_promote="cmd /c exit 7; Write-Output 'masked'")
+    assert refused.returncode == 1
+    assert _git(release, "rev-parse", "HEAD") == candidate_commit
+    assert _git(release, "rev-parse", "HEAD") != first_commit
+
+
+@pytest.mark.slow
+def test_scheduled_job_streams_output_live_before_exit(tmp_path):
+    lake_dir = tmp_path / "lake"
+    lake_dir.mkdir()
+    sentinel = tmp_path / "release_child.txt"
+    wrapper = SCRIPTS_DIR / "run_scheduled_job.ps1"
+    inline_cmd = (
+        'Write-Output "STREAM_FIRST_LINE"; '
+        f"while (-not (Test-Path -LiteralPath '{sentinel}')) {{ Start-Sleep -Milliseconds 100 }}; "
+        'Write-Output "STREAM_SECOND_LINE"; '
+        "exit 0"
+    )
+    proc = subprocess.Popen(
+        [
+            *PS_BASE,
+            "-File",
+            str(wrapper),
+            "-JobName",
+            "NFLData_BronzeCompact",
+            "-RepoRoot",
+            str(REPO_ROOT),
+            "-LakeRoot",
+            str(lake_dir),
+            "-InlineScript",
+            inline_cmd,
+        ],
+        cwd=REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    try:
+        seen_first = False
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            if "STREAM_FIRST_LINE" in line:
+                seen_first = True
+                assert proc.poll() is None
+                sentinel.write_text("go\n", encoding="utf-8")
+                break
+        rest_stdout, rest_stderr = proc.communicate(timeout=30)
+        assert seen_first
+        assert "STREAM_SECOND_LINE" in rest_stdout
+        assert proc.returncode == 0, rest_stderr
+    finally:
+        sentinel.write_text("go\n", encoding="utf-8")
+        if proc.poll() is None:
+            proc.kill()

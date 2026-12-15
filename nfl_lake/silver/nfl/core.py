@@ -20,6 +20,7 @@ import duckdb
 
 from nfl_lake.platform import layer
 from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, TableChange, compare_table, format_table_change
+from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_predicate_sql, latest_as_of_sql
 from nfl_lake.platform.sql import (
     NGS_WEEK_AS_SCHEDULE_WEEK,
     STRICT_MIN_SEASON,
@@ -157,13 +158,20 @@ _PFR_SELECT_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ),
 )
 
+_FTN_COUNT_BOUNDS: dict[str, int] = {
+    "n_offense_backfield": 5,
+    "n_defense_box": 11,
+    "n_blitzers": 7,
+    "n_pass_rushers": 11,
+}
+
 _PLAY_FTN_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("ftn_starting_hash", "VARCHAR", "ftn.starting_hash"),
     ("ftn_qb_location", "VARCHAR", "ftn.qb_location"),
     ("ftn_read_thrown", "VARCHAR", "CASE WHEN p.play_type = 'pass' THEN ftn.read_thrown END"),
     *(
-        (f"ftn_{c}", "INTEGER", f"ftn.{c}")
-        for c in ("n_offense_backfield", "n_defense_box", "n_blitzers", "n_pass_rushers")
+        (f"ftn_{c}", "INTEGER", f"CASE WHEN ftn.{c} BETWEEN 0 AND {max_val} THEN ftn.{c} END")
+        for c, max_val in _FTN_COUNT_BOUNDS.items()
     ),
     *(
         (f"ftn_{c}", "BOOLEAN", f"ftn.{c}")
@@ -503,10 +511,48 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
     rosters = sql_path(clean_dir / "weekly_rosters" / "*.parquet")
     ngs_paths = {k: sql_path(clean_dir / f"ngs_{k}" / f"ngs_{k}.parquet") for k in ("passing", "rushing", "receiving")}
     pfr_paths = {k: sql_path(clean_dir / f"pfr_week_{k}" / "*.parquet") for k in ("pass", "rush", "rec", "def")}
+    pbp_path = sql_path(clean_dir / "pbp" / "*.parquet")
+    pbp_columns = {
+        row[0]
+        for row in connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{pbp_path}', union_by_name=true)").fetchall()
+    }
+    spw_columns = {
+        row[0] for row in connection.sql(f"DESCRIBE SELECT * FROM read_parquet('{player_stats}')").fetchall()
+    }
+    has_pbp_return_cols = {"play_type", "return_touchdown", "td_player_id", "td_team", "return_team"} <= pbp_columns
+    return_td_cte = (
+        f""",
+        play_return_tds AS (
+            SELECT game_id, NULLIF(td_player_id, '') AS player_id, {normalize_franchise_code_sql("td_team")} AS team,
+                   CAST(count(*) AS INTEGER) AS return_tds
+            FROM read_parquet('{pbp_path}', union_by_name=true)
+            WHERE play_type IN ('kickoff', 'punt')
+              AND return_touchdown = 1
+              AND NULLIF(td_player_id, '') IS NOT NULL
+              AND {normalize_franchise_code_sql("td_team")} = {normalize_franchise_code_sql("return_team")}
+            GROUP BY game_id, NULLIF(td_player_id, ''), {normalize_franchise_code_sql("td_team")}
+        )"""
+        if has_pbp_return_cols
+        else ""
+    )
+    return_td_select = (
+        "coalesce(prt.return_tds, 0) AS return_tds"
+        if has_pbp_return_cols
+        else (
+            "CAST(coalesce(s.special_teams_tds, 0) AS INTEGER) AS return_tds"
+            if "special_teams_tds" in spw_columns
+            else "CAST(0 AS INTEGER) AS return_tds"
+        )
+    )
     game_id, player_id = "coalesce(s.game_id, snap.game_id)", "coalesce(s.player_id, snap.player_id)"
     season, week = "coalesce(s.season, g.season)", "coalesce(s.week, g.week)"
     team = f"coalesce({normalize_franchise_code_sql('s.team')}, snap.team)"
     opponent = f"coalesce({normalize_franchise_code_sql('s.opponent_team')}, snap.opponent)"
+    return_td_join = (
+        f"\n        LEFT JOIN play_return_tds prt ON prt.game_id = g.game_id AND prt.player_id = {player_id} AND prt.team = {team}"
+        if has_pbp_return_cols
+        else ""
+    )
     # Prefer snap_counts's PFR id over players.pfr_id for PFR joins (docs/DATA_VERIFICATION.md 2.8).
     pfr_id = "coalesce(snap.pfr_id, NULLIF(p.pfr_id, ''))"
     pfr_selects = ", ".join(
@@ -551,7 +597,7 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
                    CAST(count(*) FILTER (WHERE by_offense) AS INTEGER) AS offensive_fumble_recovery_tds,
                    CAST(count(*) FILTER (WHERE NOT by_offense) AS INTEGER) AS defensive_fumble_recovery_tds
             FROM ({fumble_recovery_touchdowns_sql(clean_dir)}) GROUP BY game_id, gsis_id, team
-        )
+        ){return_td_cte}
         SELECT {game_id} AS game_id, {player_id} AS gsis_id, {season} AS season, {week} AS week, g.game_type,
                coalesce(s.season_type, CASE WHEN g.game_type = 'REG' THEN 'REG' ELSE 'POST' END) AS season_type,
                g.kickoff_utc, {team} AS team, {opponent} AS opponent, ({team} = g.home_team) AS is_designated_home,
@@ -566,13 +612,14 @@ def _build_player_game_table(connection: duckdb.DuckDBPyConnection, clean_dir: P
                ngs_p.* EXCLUDE (season, week, player_id), ngs_ru.* EXCLUDE (season, week, player_id), ngs_re.* EXCLUDE (season, week, player_id),
                {pfr_selects},
                coalesce(pft.offensive_fumble_recovery_tds, 0) AS offensive_fumble_recovery_tds,
-               coalesce(pft.defensive_fumble_recovery_tds, 0) AS defensive_fumble_recovery_tds
+               coalesce(pft.defensive_fumble_recovery_tds, 0) AS defensive_fumble_recovery_tds,
+               {return_td_select}
         FROM read_parquet('{player_stats}') s
         FULL OUTER JOIN snap ON s.game_id = snap.game_id AND s.player_id = snap.player_id
         JOIN read_parquet('{game_path}') g ON g.game_id = {game_id}
         LEFT JOIN read_parquet('{player_path}') p ON p.gsis_id = {player_id}
         LEFT JOIN roster_week rw ON rw.season = {season} AND rw.week = {week} AND rw.team = {team} AND rw.player_id = {player_id}
-        LEFT JOIN play_fumble_tds pft ON pft.game_id = g.game_id AND pft.player_id = {player_id} AND pft.team = {team}
+        LEFT JOIN play_fumble_tds pft ON pft.game_id = g.game_id AND pft.player_id = {player_id} AND pft.team = {team}{return_td_join}
         LEFT JOIN ngs_p ON ngs_p.season = {season} AND ngs_p.week = {week} AND ngs_p.player_id = {player_id}
         LEFT JOIN ngs_ru ON ngs_ru.season = {season} AND ngs_ru.week = {week} AND ngs_ru.player_id = {player_id}
         LEFT JOIN ngs_re ON ngs_re.season = {season} AND ngs_re.week = {week} AND ngs_re.player_id = {player_id}
@@ -815,6 +862,7 @@ def _build_player_week_availability_table(
         sql_path(clean_dir / "weekly_rosters" / "*.parquet"),
         sql_path(clean_dir / "injuries" / "*.parquet"),
     )
+    game_path = sql_path(staged_core_dir / "game.parquet")
     # Upstream dropped date_modified in 2025 and stored Pacific clock time as UTC through 2020 (docs/DATA_VERIFICATION.md 1, 2.7).
     injury_columns = connection.sql(f"SELECT * FROM read_parquet('{injuries}', union_by_name=true) LIMIT 0").columns
     report_modified = (
@@ -824,21 +872,41 @@ def _build_player_week_availability_table(
     )
     inactives_dir = clean_dir.parent.parent / "intake" / "gameday_inactives"
     inactive_files = sorted(inactives_dir.rglob("*.parquet")) if inactives_dir.is_dir() else []
+    clock = PerGameKickoffCutoff(strict=True)
+    inj_as_of_sql = as_of_predicate_sql(
+        clock,
+        timestamp_col="injury_report_modified_utc",
+        kickoff_col="kickoff_utc",
+        allow_null_timestamp=True,
+    )
     if inactive_files:
         inactive_paths_sql = ", ".join(f"'{sql_path(path)}'" for path in inactive_files)
+        gi_clause = latest_as_of_sql(
+            clock,
+            partition_by=("season", "week", "team", "gsis_id"),
+            order_by_extra=("published_at_utc DESC NULLS LAST", "(gameday_status = 'INACTIVE') DESC"),
+            timestamp_col="captured_at_utc",
+            kickoff_col="kickoff_utc",
+        )
         gameday_cte = f""",
+        gameday_inactives_candidates AS (
+            SELECT CAST(raw_gi.season AS INTEGER) AS season, CAST(raw_gi.week AS INTEGER) AS week, {normalize_franchise_code_sql("raw_gi.team")} AS team,
+                   NULLIF(trim(raw_gi.gsis_id), '') AS gsis_id, upper(trim(raw_gi.game_status)) AS gameday_status,
+                   CAST(raw_gi.published_at_utc AS TIMESTAMPTZ) AS published_at_utc,
+                   coalesce(CAST(raw_gi.published_at_utc AS TIMESTAMPTZ), CAST(raw_gi.captured_at_utc AS TIMESTAMPTZ)) AS gameday_status_published_utc,
+                   CAST(raw_gi.captured_at_utc AS TIMESTAMPTZ) AS captured_at_utc,
+                   CAST(raw_gi.captured_at_utc AS TIMESTAMPTZ) AS gameday_status_captured_utc,
+                   g.kickoff_utc
+            FROM read_parquet([{inactive_paths_sql}], union_by_name=true) raw_gi
+            JOIN read_parquet('{game_path}') g ON g.game_id = NULLIF(trim(raw_gi.game_id), '')
+            WHERE raw_gi.season IS NOT NULL AND raw_gi.week IS NOT NULL AND NULLIF(trim(raw_gi.team), '') IS NOT NULL AND NULLIF(trim(raw_gi.gsis_id), '') IS NOT NULL
+        ),
         gameday_inactives AS (
-            SELECT CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week, {normalize_franchise_code_sql("team")} AS team,
-                   NULLIF(trim(gsis_id), '') AS gsis_id, upper(trim(game_status)) AS gameday_status,
-                   coalesce(CAST(published_at_utc AS TIMESTAMPTZ), CAST(captured_at_utc AS TIMESTAMPTZ)) AS gameday_status_published_utc
-            FROM read_parquet([{inactive_paths_sql}], union_by_name=true)
-            WHERE season IS NOT NULL AND week IS NOT NULL AND NULLIF(trim(team), '') IS NOT NULL AND NULLIF(trim(gsis_id), '') IS NOT NULL
-            QUALIFY row_number() OVER (
-                PARTITION BY CAST(season AS INTEGER), CAST(week AS INTEGER), {normalize_franchise_code_sql("team")}, NULLIF(trim(gsis_id), '')
-                ORDER BY CAST(captured_at_utc AS TIMESTAMPTZ) DESC NULLS LAST, CAST(published_at_utc AS TIMESTAMPTZ) DESC NULLS LAST, (upper(trim(game_status)) = 'INACTIVE') DESC
-            ) = 1
+            SELECT season, week, team, gsis_id, gameday_status, gameday_status_published_utc, gameday_status_captured_utc
+            FROM gameday_inactives_candidates
+            {gi_clause}
         )"""
-        gameday_select = ", gi.gameday_status, gi.gameday_status_published_utc"
+        gameday_select = ", gi.gameday_status, gi.gameday_status_published_utc, gi.gameday_status_captured_utc"
         gameday_join = (
             "LEFT JOIN gameday_inactives gi ON gi.season = coalesce(wr.season, inj.season) "
             "AND gi.week = coalesce(wr.week, inj.week) AND gi.team = coalesce(wr.team, inj.team) "
@@ -847,16 +915,26 @@ def _build_player_week_availability_table(
     else:
         gameday_cte = ""
         gameday_select = (
-            ", CAST(NULL AS VARCHAR) AS gameday_status, CAST(NULL AS TIMESTAMPTZ) AS gameday_status_published_utc"
+            ", CAST(NULL AS VARCHAR) AS gameday_status, CAST(NULL AS TIMESTAMPTZ) AS gameday_status_published_utc, "
+            "CAST(NULL AS TIMESTAMPTZ) AS gameday_status_captured_utc"
         )
         gameday_join = ""
     query = f"""
-        WITH wr AS (
+        WITH team_game_kickoff AS (
+            SELECT season, week, team, max(kickoff_utc) AS kickoff_utc
+            FROM (
+                SELECT season, week, home_team AS team, kickoff_utc FROM read_parquet('{game_path}')
+                UNION ALL
+                SELECT season, week, away_team AS team, kickoff_utc FROM read_parquet('{game_path}')
+            )
+            GROUP BY season, week, team
+        ),
+        wr AS (
             SELECT CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week, game_type, {normalize_franchise_code_sql("team")} AS team,
                    gsis_id, position, depth_chart_position, status AS roster_status, status_description_abbr, jersey_number
             FROM read_parquet('{rosters}', union_by_name=true) WHERE CAST(season AS INTEGER) >= 2016
         ),
-        inj AS (
+        inj_raw AS (
             SELECT CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week, game_type, {normalize_franchise_code_sql("team")} AS team,
                    gsis_id, position, {_clean_injury_label_sql("report_primary_injury")} AS report_primary_injury,
                    {_clean_injury_label_sql("report_secondary_injury")} AS report_secondary_injury, report_status,
@@ -864,6 +942,20 @@ def _build_player_week_availability_table(
                    {_clean_injury_label_sql("practice_secondary_injury")} AS practice_secondary_injury,
                    practice_status, {report_modified} AS injury_report_modified_utc
             FROM read_parquet('{injuries}', union_by_name=true) WHERE CAST(season AS INTEGER) >= 2016
+        ),
+        inj_with_kickoff AS (
+            SELECT i.*, tgk.kickoff_utc
+            FROM inj_raw i
+            LEFT JOIN team_game_kickoff tgk ON tgk.season = i.season AND tgk.week = i.week AND tgk.team = i.team
+        ),
+        inj AS (
+            SELECT season, week, game_type, team, gsis_id, position,
+                   report_primary_injury, report_secondary_injury,
+                   CASE WHEN {inj_as_of_sql} THEN report_status ELSE CAST(NULL AS VARCHAR) END AS report_status,
+                   practice_primary_injury, practice_secondary_injury,
+                   CASE WHEN {inj_as_of_sql} THEN practice_status ELSE CAST(NULL AS VARCHAR) END AS practice_status,
+                   injury_report_modified_utc
+            FROM inj_with_kickoff
         ),
         -- Unify upstream casing variants by frequency, preferring capitalized (docs/DATA_VERIFICATION.md 2.10).
         injury_label AS (
@@ -897,7 +989,13 @@ def _build_depth_chart_snapshot_table(
     )
     player_path = sql_path(staged_core_dir / "player.parquet")
     query = f"""
-        WITH wr_espn AS (
+        WITH p_espn AS (
+            SELECT NULLIF(CAST(espn_id AS VARCHAR), '') AS espn_id, min(gsis_id) AS gsis_id, min(full_name) AS full_name
+            FROM read_parquet('{player_path}')
+            WHERE NULLIF(CAST(espn_id AS VARCHAR), '') IS NOT NULL
+            GROUP BY NULLIF(CAST(espn_id AS VARCHAR), '') HAVING count(DISTINCT gsis_id) = 1
+        ),
+        wr_espn AS (
             SELECT NULLIF(CAST(espn_id AS VARCHAR), '') AS espn_id, min(NULLIF(gsis_id, '')) AS gsis_id,
                    arg_max(NULLIF(trim(full_name), ''), CAST(season AS INTEGER) * 100 + CAST(week AS INTEGER)) FILTER (WHERE NULLIF(trim(full_name), '') IS NOT NULL) AS full_name
             FROM read_parquet('{rosters}', union_by_name=true)
@@ -910,7 +1008,7 @@ def _build_depth_chart_snapshot_table(
                dc.pos_grp_id, dc.pos_grp, dc.pos_id, dc.pos_name,
                CASE dc.pos_abb WHEN 'PK' THEN 'K' ELSE dc.pos_abb END AS depth_position, dc.pos_slot, dc.pos_rank
         FROM read_parquet('{dc_path}') dc
-        LEFT JOIN read_parquet('{player_path}') p ON NULLIF(dc.espn_id, '') = NULLIF(p.espn_id, '')
+        LEFT JOIN p_espn p ON NULLIF(dc.espn_id, '') = p.espn_id
         LEFT JOIN wr_espn w ON NULLIF(dc.espn_id, '') = w.espn_id
         ORDER BY snapshot_utc, team, dc.pos_id, dc.pos_rank
     """
@@ -1065,12 +1163,16 @@ CORE_TABLE_KEYS = {spec.name: spec.key_columns for spec in CORE_TABLE_SPECS}
 
 
 def _hash_clean_inputs(lake: LakeStore) -> dict[str, str]:
-    """Checksum of every clean file a core build reads, keyed by lake-relative POSIX path."""
-    return {
+    hashes = {
         lake.relative_posix_path(p): compute_file_sha256(p)
         for ds in REQUIRED_CLEAN_DATASETS + OPTIONAL_CLEAN_DATASETS
         for p in sorted((lake.clean_dir / ds).glob("*.parquet"))
     }
+    inactives_dir = lake.bronze_dir / "intake" / "gameday_inactives"
+    if inactives_dir.is_dir():
+        for p in sorted(inactives_dir.rglob("*.parquet")):
+            hashes[lake.relative_posix_path(p)] = compute_file_sha256(p)
+    return hashes
 
 
 def list_changed_clean_inputs(lake: LakeStore, core_state: CoreState) -> list[str]:

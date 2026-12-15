@@ -415,3 +415,40 @@ def test_collector_lock_paths_allow_snapshot(tmp_path: Path) -> None:
         snap_record = create_snapshot(snap_lake, name="during_collector")
         assert snap_record.snapshot_id == "during_collector"
         assert verify_snapshot(snap_lake, "during_collector").valid
+
+
+@pytest.mark.slow
+def test_snapshot_holds_all_resource_locks_and_layer_rejects_extra_parquet_files(tmp_path: Path) -> None:
+    lake, _, _ = _build_two_game_medallion_lake(tmp_path / "snap_locks")
+
+    with lake.acquire_lock("intake"), pytest.raises(LakeLocked):
+        create_snapshot(lake, name="blocked_by_intake")
+
+    observed_during_copy: list[set[str]] = []
+
+    def _recording_link(src: Path, dst: Path) -> None:
+        observed_during_copy.append(set(lake.list_active_lock_resources()))
+        os.link(src, dst)
+
+    record = create_snapshot(lake, name="holds_all", link_file=_recording_link)
+    assert record.snapshot_id == "holds_all"
+    assert observed_during_copy
+    expected_locks = {
+        "snapshot",
+        "nflverse",
+        "intake",
+        "silver_nfl",
+        "silver_markets",
+        "silver_dfs",
+        "gold_features",
+        "gold_projections",
+        "gold_market_signals",
+    }
+    assert expected_locks <= observed_during_copy[0]
+    assert lake.list_active_lock_resources() == []
+
+    extra_play = lake.core_dir / "play" / "play_extra.parquet"
+    shutil.copy2(lake.core_dir / "play" / "play_2025.parquet", extra_play)
+    rebuild = build_silver_nfl_tables(lake)
+    assert rebuild.published
+    assert not extra_play.exists()

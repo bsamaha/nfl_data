@@ -147,13 +147,16 @@ def _guard_against_previous(
     dataset: Dataset,
     previous_manifest_entry: dict,
     accept_schema_change: bool,
+    *,
+    check_row_drop: bool = True,
 ) -> list[str]:
-    previous_row_count = previous_manifest_entry["clean_rows"]
-    if row_count < previous_row_count * (1 - dataset.max_row_drop_share):
-        raise ContractError(
-            f"rows fell from {previous_row_count} to {row_count}, more than the "
-            f"{dataset.max_row_drop_share:.1%} allowed. Upstream may have published a truncated file."
-        )
+    if check_row_drop:
+        previous_row_count = previous_manifest_entry["clean_rows"]
+        if row_count < previous_row_count * (1 - dataset.max_row_drop_share):
+            raise ContractError(
+                f"rows fell from {previous_row_count} to {row_count}, more than the "
+                f"{dataset.max_row_drop_share:.1%} allowed. Upstream may have published a truncated file."
+            )
 
     previous_types = dict(previous_manifest_entry["columns"])
     current_types = dict(column_schema)
@@ -188,20 +191,36 @@ def apply_clean_contract(
     dataset: Dataset,
     previous_manifest_entry: dict | None,
     accept_schema_change: bool,
+    *,
+    schema_reference_entry: dict | None = None,
 ) -> CleanContractResult:
     """Apply a dataset's contract to one raw frame.
 
     `previous_manifest_entry` is the ingest_manifest.json record of the currently published version, if one exists.
+    `schema_reference_entry` supplies a baseline column schema when staging a first-seen seasonal file.
     """
     clean_frame, set_aside_frame, dropped_duplicates, resolved_conflicts = _enforce_key_rules(raw_frame, dataset)
     column_schema = [[col_name, str(dtype)] for col_name, dtype in clean_frame.schema.items()]
-    notes = (
-        _guard_against_previous(
-            clean_frame.height, column_schema, dataset, previous_manifest_entry, accept_schema_change
+    if previous_manifest_entry:
+        notes = _guard_against_previous(
+            clean_frame.height,
+            column_schema,
+            dataset,
+            previous_manifest_entry,
+            accept_schema_change,
+            check_row_drop=True,
         )
-        if previous_manifest_entry
-        else []
-    )
+    elif schema_reference_entry:
+        notes = _guard_against_previous(
+            clean_frame.height,
+            column_schema,
+            dataset,
+            schema_reference_entry,
+            accept_schema_change,
+            check_row_drop=False,
+        )
+    else:
+        notes = []
     return CleanContractResult(
         clean_frame=clean_frame,
         set_aside_frame=set_aside_frame,

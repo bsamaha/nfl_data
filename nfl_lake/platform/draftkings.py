@@ -144,7 +144,7 @@ _OFFENSE_COL_MAP = {
     "receptions": "receptions",
     "fumbles_lost": "fumbles_lost_total",
     "two_point_conversions": "",
-    "return_tds": "special_teams_tds",
+    "return_tds": "return_tds",
     "offensive_fumble_recovery_tds": "offensive_fumble_recovery_tds",
 }
 _DST_COL_MAP = {

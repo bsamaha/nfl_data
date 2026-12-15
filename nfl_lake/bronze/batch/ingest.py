@@ -25,9 +25,10 @@ import re
 import shutil
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, NamedTuple, TypedDict
+from typing import Any, Literal, NamedTuple, TypedDict
 
 import polars as pl
 
@@ -258,9 +259,13 @@ def plan_ingest_targets(
 
 
 def _upstream_changed(target: IngestTarget, published_entry: dict) -> bool:
+    recorded_sha256 = published_entry.get("upstream_sha256") or published_entry["raw_sha256"]
     if target.upstream_file.sha256:
-        return published_entry["raw_sha256"] != target.upstream_file.sha256
-    return (published_entry["raw_size"], published_entry["upstream_updated_at"]) != (
+        return recorded_sha256 != target.upstream_file.sha256
+    recorded_size = published_entry.get("upstream_size")
+    if recorded_size is None:
+        recorded_size = published_entry["raw_size"]
+    return (recorded_size, published_entry["upstream_updated_at"]) != (
         target.upstream_file.size_bytes,
         target.upstream_file.upstream_updated_at,
     )
@@ -465,6 +470,15 @@ def _fetch_with_rechecks(
     return [refreshed_by_file_id.get(target.file_id, target) for target in targets], fetched_by_file_id
 
 
+def _latest_dataset_schema_reference(ingest_manifest: Mapping[str, dict], dataset_name: str) -> dict | None:
+    candidates = [
+        entry for entry in ingest_manifest.values() if entry.get("dataset") == dataset_name and entry.get("columns")
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda entry: (int(entry.get("season") or -1), str(entry.get("filename") or "")))
+
+
 def _stage_one_target(
     lake: LakeStore,
     target: IngestTarget,
@@ -473,7 +487,10 @@ def _stage_one_target(
     disk_integrity: TargetDiskIntegrity,
     staging_dir: Path,
     accept_schema_change: bool,
+    *,
+    schema_reference_entry: dict | None = None,
 ) -> StagedCleanFile:
+    extra_upstream_meta: dict[str, Any] = {}
     if fetched is not None:
         source_raw_path = fetched.staged_path
         raw_metadata = fetched.raw_metadata
@@ -488,6 +505,9 @@ def _stage_one_target(
             upstream_updated_at=previous_manifest_entry["upstream_updated_at"],
             upstream_built_at=previous_manifest_entry.get("upstream_built_at"),
         )
+        for extra_k in ("upstream_sha256", "upstream_size"):
+            if extra_k in previous_manifest_entry:
+                extra_upstream_meta[extra_k] = previous_manifest_entry[extra_k]
         raw_snapshot_to_publish = None
 
     try:
@@ -503,7 +523,13 @@ def _stage_one_target(
     if fetched is not None and target.dataset.raw_history != "all":
         fetched.staged_path.unlink(missing_ok=True)
 
-    contract_result = apply_clean_contract(raw_frame, target.dataset, previous_manifest_entry, accept_schema_change)
+    contract_result = apply_clean_contract(
+        raw_frame,
+        target.dataset,
+        previous_manifest_entry,
+        accept_schema_change,
+        schema_reference_entry=schema_reference_entry,
+    )
     staged_clean_path = staging_dir / "clean" / target.dataset.name / target.upstream_file.filename
     clean_sha256 = _write_parquet_and_sha256(contract_result.clean_frame, staged_clean_path)
 
@@ -525,16 +551,23 @@ def _stage_one_target(
         for staged_path in (staged_clean_path, staged_set_aside_path, raw_snapshot_to_publish):
             if staged_path is not None:
                 staged_path.unlink()
-        refreshed_updates = {
-            k: raw_metadata[k] for k in ("raw_sha256", "raw_size", "upstream_updated_at", "upstream_built_at")
+        refreshed_updates: dict[str, Any] = {
+            "upstream_updated_at": raw_metadata["upstream_updated_at"],
+            "upstream_built_at": raw_metadata["upstream_built_at"],
         }
-        if target.dataset.raw_history != "all":
+        if target.dataset.raw_history == "all":
+            refreshed_updates["upstream_sha256"] = raw_metadata["raw_sha256"]
+            refreshed_updates["upstream_size"] = raw_metadata["raw_size"]
+        else:
+            refreshed_updates["raw_sha256"] = raw_metadata["raw_sha256"]
+            refreshed_updates["raw_size"] = raw_metadata["raw_size"]
             refreshed_updates["raw_path"] = None
         refreshed_entry = previous_manifest_entry | refreshed_updates
         return StagedCleanFile(target, None, None, None, refreshed_entry, [])
 
     manifest_entry = {
         **raw_metadata,
+        **extra_upstream_meta,
         "dataset": target.dataset.name,
         "filename": target.upstream_file.filename,
         "season": target.season,
@@ -567,14 +600,21 @@ def _stage_clean_targets(
     errors: list[str] = []
     for target in targets_to_stage:
         try:
+            previous_entry = ingest_manifest.get(target.file_id)
+            schema_ref = (
+                _latest_dataset_schema_reference(ingest_manifest, target.dataset.name)
+                if previous_entry is None
+                else None
+            )
             staged_file = _stage_one_target(
                 lake,
                 target,
                 fetched_by_file_id.get(target.file_id),
-                ingest_manifest.get(target.file_id),
+                previous_entry,
                 disk_integrity_by_file_id[target.file_id],
                 staging_dir,
                 accept_schema_change,
+                schema_reference_entry=schema_ref,
             )
             staged_files.append(staged_file)
             if staged_file.staged_clean_path is None:

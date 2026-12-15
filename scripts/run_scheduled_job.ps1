@@ -152,17 +152,82 @@ function Invoke-ProcessStreaming {
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
+    $queue = New-Object "System.Collections.Concurrent.ConcurrentQueue[psobject]"
+    $signal = New-Object System.Threading.AutoResetEvent($false)
+    $outEventName = "NFLDataOut_$([Guid]::NewGuid().ToString('N'))"
+    $errEventName = "NFLDataErr_$([Guid]::NewGuid().ToString('N'))"
+    $outSub = $null
+    $errSub = $null
+    $state = [pscustomobject]@{ Queue = $queue; Signal = $signal }
     try {
+        $outSub = Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -SourceIdentifier $outEventName -MessageData $state -Action {
+            $Event.MessageData.Queue.Enqueue([pscustomobject]@{ Stream = "out"; Data = $EventArgs.Data })
+            [void]$Event.MessageData.Signal.Set()
+        }
+        $errSub = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -SourceIdentifier $errEventName -MessageData $state -Action {
+            $Event.MessageData.Queue.Enqueue([pscustomobject]@{ Stream = "err"; Data = $EventArgs.Data })
+            [void]$Event.MessageData.Signal.Set()
+        }
         [void]$proc.Start()
-        $outTask = $proc.StandardOutput.ReadToEndAsync()
-        $errTask = $proc.StandardError.ReadToEndAsync()
+        $proc.BeginOutputReadLine()
+        $proc.BeginErrorReadLine()
+
+        $outDone = $false
+        $errDone = $false
+        $clixmlBuffer = $null
+        $emitErrText = {
+            param([string]$Text)
+            $cleaned = Remove-ClixmlNoise -Text $Text
+            Write-StreamToLogAndConsole -Text $cleaned -LogWriter $LogWriter -ConsoleWriter ([Console]::Error)
+        }
+
+        while (-not ($outDone -and $errDone)) {
+            $item = $null
+            if ($queue.TryDequeue([ref]$item)) {
+                if ($item.Stream -eq "out") {
+                    if ($null -eq $item.Data) {
+                        $outDone = $true
+                    } else {
+                        $LogWriter.WriteLine($item.Data)
+                        [Console]::Out.WriteLine($item.Data)
+                    }
+                } else {
+                    if ($null -eq $item.Data) {
+                        $errDone = $true
+                        if ($null -ne $clixmlBuffer) {
+                            & $emitErrText ($clixmlBuffer.ToString())
+                            $clixmlBuffer = $null
+                        }
+                    } else {
+                        $line = [string]$item.Data
+                        if ($null -ne $clixmlBuffer) {
+                            [void]$clixmlBuffer.AppendLine($line)
+                            if ($line -match '</Objs>\s*$') {
+                                & $emitErrText ($clixmlBuffer.ToString())
+                                $clixmlBuffer = $null
+                            }
+                        } elseif ($line -match '^\s*#<\s*CLIXML\s*$|^\s*<Objs\b') {
+                            $clixmlBuffer = New-Object System.Text.StringBuilder
+                            [void]$clixmlBuffer.AppendLine($line)
+                            if ($line -match '</Objs>\s*$') {
+                                & $emitErrText ($clixmlBuffer.ToString())
+                                $clixmlBuffer = $null
+                            }
+                        } else {
+                            & $emitErrText $line
+                        }
+                    }
+                }
+            } else {
+                [void]$signal.WaitOne(50)
+            }
+        }
         $proc.WaitForExit()
-        $outText = $outTask.GetAwaiter().GetResult()
-        $errText = Remove-ClixmlNoise -Text ($errTask.GetAwaiter().GetResult())
-        Write-StreamToLogAndConsole -Text $outText -LogWriter $LogWriter -ConsoleWriter ([Console]::Out)
-        Write-StreamToLogAndConsole -Text $errText -LogWriter $LogWriter -ConsoleWriter ([Console]::Error)
         return [int]$proc.ExitCode
     } finally {
+        if ($null -ne $outSub) { Unregister-Event -SourceIdentifier $outEventName -Force -ErrorAction SilentlyContinue }
+        if ($null -ne $errSub) { Unregister-Event -SourceIdentifier $errEventName -Force -ErrorAction SilentlyContinue }
+        $signal.Dispose()
         $proc.Dispose()
     }
 }
