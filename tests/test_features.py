@@ -3570,6 +3570,7 @@ def test_weather_intake_trajectory_anatomy_starter_outs_and_qb_gap(multiweek_lak
     assert layer.layer_needs_rebuild(multiweek_lake, FEATURES_LAYER_SPEC) is not None
 
 
+@pytest.mark.slow
 def test_retractable_roof_null_precip_friday_fallback_and_opponent_realized(multiweek_lake: LakeStore):
     sched_path = multiweek_lake.clean_file_path("schedules", "games.parquet")
     sched = pl.read_parquet(sched_path)

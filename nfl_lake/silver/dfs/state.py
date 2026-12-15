@@ -9,7 +9,7 @@ from pathlib import Path
 from nfl_lake.platform import layer, store
 
 _PACKAGE_DIR = Path(__file__).resolve().parent.parent.parent
-_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py", "clock.py", "entities.py")
+_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py", "clock.py", "entities.py", "layer.py")
 _SILVER_NFL_INPUT_TABLES = ("game.parquet", "player.parquet")
 SILVER_DFS_LOCK_RESOURCE = "silver_dfs"
 DFS_STATE_FILENAME = "dfs_silver_state.json"

@@ -25,6 +25,7 @@ from nfl_lake.bronze.batch.contract import ContractError, apply_clean_contract, 
 from nfl_lake.cli import parse_season_filter
 from nfl_lake.platform.store import (
     GOLD_FEATURES_CODE_PATHS,
+    GOLD_MARKET_SIGNALS_CODE_PATHS,
     GOLD_PROJECTIONS_CODE_PATHS,
     SILVER_MARKETS_CODE_PATHS,
     SILVER_NFL_CODE_PATHS,
@@ -328,7 +329,7 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
         for p in SILVER_DFS_CODE_PATHS(package_copy)
         if p.is_relative_to(package_copy / "platform")
     }
-    assert (shared_platform_files - {"nfl_lake/platform/layer.py"}) <= dfs_platform_files
+    assert shared_platform_files <= dfs_platform_files
     base_silver_nfl = hash_silver_nfl_code()
     base_features = hash_features_code()
     base_projections = hash_projections_code()
@@ -576,10 +577,17 @@ def test_derived_layer_import_closures_are_covered_by_code_hashes() -> None:
             "nfl_lake/silver/nfl/checks.py",
             "nfl_lake/platform/draftkings.py",
         },
+        "nfl_lake/gold/market_signals": {
+            "nfl_lake/bronze/streams/spool.py",
+            "nfl_lake/bronze/streams/config.py",
+            "nfl_lake/bronze/streams/drift.py",
+            "nfl_lake/bronze/streams/transport.py",
+            "nfl_lake/silver/nfl/checks.py",
+            "nfl_lake/platform/draftkings.py",
+        },
         "nfl_lake/silver/dfs": {
             "nfl_lake/silver/nfl/checks.py",
             "nfl_lake/platform/draftkings.py",
-            "nfl_lake/platform/layer.py",
         },
     }
     specs = (
@@ -587,6 +595,7 @@ def test_derived_layer_import_closures_are_covered_by_code_hashes() -> None:
         ("gold/features", GOLD_FEATURES_CODE_PATHS),
         ("gold/projections", GOLD_PROJECTIONS_CODE_PATHS),
         ("silver/markets", SILVER_MARKETS_CODE_PATHS),
+        ("gold/market_signals", GOLD_MARKET_SIGNALS_CODE_PATHS),
         ("silver/dfs", SILVER_DFS_CODE_PATHS),
     )
     for rel_seed, code_paths_fn in specs:
