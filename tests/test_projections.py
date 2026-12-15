@@ -22,7 +22,6 @@ from nfl_lake.gold.projections.builder import (
     MODEL_ID,
     PROJECTION_MIN_SEASON,
     PROJECTION_TABLE_NAMES,
-    ExpandingRidgeFitter,
     ProjectionsBuildFailed,
     build_projection_tables,
     find_projections_damage,
@@ -354,18 +353,23 @@ def test_a_games_results_and_roster_flags_change_no_projection_of_that_game_or_a
     assert _rows_that_differ(built, with_roster_flags, in_other_games) == 0
     assert _rows_that_differ(built, with_roster_flags, pl.col("game_id") == game["game_id"]) > 0
 
-    other_line_dir = tmp_path / "other_line_features"
-    other_line_dir.mkdir()
-    for table_name in ("team_game_features", "player_game_features"):
-        pl.read_parquet(features_dir / f"{table_name}.parquet").with_columns(
-            pl.when(pl.col("game_id") == game["game_id"])
-            .then(pl.col("team_implied_total") + 2.0)
-            .otherwise(pl.col("team_implied_total"))
-            .alias("team_implied_total")
-        ).write_parquet(other_line_dir / f"{table_name}.parquet")
-    with_other_line = _run_model(other_line_dir, tmp_path / "other_line")
-    assert _rows_that_differ(built, with_other_line, in_other_games) == 0
-    assert _rows_that_differ(built, with_other_line, pl.col("game_id") == game["game_id"]) > 0
+    other_pace_dir = tmp_path / "other_pace_features"
+    other_pace_dir.mkdir()
+    pl.read_parquet(features_dir / "team_game_features.parquet").with_columns(
+        pl.when(pl.col("game_id") == game["game_id"])
+        .then(pl.col("off_plays_per_game_l8") + 12.0)
+        .otherwise(pl.col("off_plays_per_game_l8"))
+        .alias("off_plays_per_game_l8")
+    ).write_parquet(other_pace_dir / "team_game_features.parquet")
+    pl.read_parquet(features_dir / "player_game_features.parquet").with_columns(
+        pl.when(pl.col("game_id") == game["game_id"])
+        .then(pl.col("team_off_plays_per_game_l8") + 12.0)
+        .otherwise(pl.col("team_off_plays_per_game_l8"))
+        .alias("team_off_plays_per_game_l8")
+    ).write_parquet(other_pace_dir / "player_game_features.parquet")
+    with_other_pace = _run_model(other_pace_dir, tmp_path / "other_pace")
+    assert _rows_that_differ(built, with_other_pace, in_other_games) == 0
+    assert _rows_that_differ(built, with_other_pace, pl.col("game_id") == game["game_id"]) > 0
 
 
 def test_a_feature_holding_the_games_own_points_is_caught_by_changing_that_games_results(
@@ -418,7 +422,6 @@ def test_worse_than_baseline_model_fails_walk_forward_gate_and_publishes_nothing
         is_elig = pl.col("on_active_roster") & (pl.col("report_status").fill_null("") != "Out")
         bad_pp = pl.read_parquet(pp_path).with_columns(
             pl.when(is_elig).then(pl.lit(1.0)).otherwise(pl.lit(0.0)).alias("projected_plays_offense_probability"),
-            pl.lit(1.0).alias("projected_team_reconciliation_factor"),
             *[
                 pl.when(is_elig).then(pl.lit(0.5)).otherwise(pl.lit(0.0)).alias(col)
                 for col in (
@@ -441,7 +444,6 @@ def test_worse_than_baseline_model_fails_walk_forward_gate_and_publishes_nothing
             .join(team_sums, on=["game_id", "team"], how="left")
             .with_columns(
                 pl.col("sum_pts").fill_null(0.0).alias("projected_team_skill_draftkings_points"),
-                pl.lit(1.0).alias("projected_team_reconciliation_factor"),
                 *[
                     pl.lit(-5.0).alias(col)
                     for col in (
@@ -478,6 +480,7 @@ def test_broken_team_conservation_and_duplicate_keys_fail_and_publish_nothing(
                 "projected_draftkings_offense_points_if_plays"
             ),
             (pl.col("projected_draftkings_offense_points") * 2.0).alias("projected_draftkings_offense_points"),
+            pl.lit(-20.0).alias("projected_target_share_logit"),
         )
         team_sums = pp.group_by(["game_id", "team"]).agg(
             pl.col("projected_draftkings_offense_points").sum().alias("sum_pts")
@@ -496,7 +499,7 @@ def test_broken_team_conservation_and_duplicate_keys_fail_and_publish_nothing(
     failed = _run_expecting_failure(
         lake, mutate, base_runner=_copy_baseline_projections_runner(baseline_projections_lake)
     )
-    assert {"projections_one_row_per_key", "projections_team_conservation_summary"} <= failed
+    assert {"projections_one_row_per_key", "projections_share_conservation"} <= failed
 
 
 def test_null_projections_fail_inactive_and_range_checks_and_publish_nothing(league_build: LeagueBuild, tmp_path: Path):
@@ -532,7 +535,8 @@ def test_projections_needs_rebuild_after_features_recovery_and_when_features_mis
 ):
     lake = _copy_lake(baseline_projections_lake, tmp_path)
     _edit_features(
-        lake, edit_team=lambda df: df.with_columns((pl.col("team_implied_total") + 0.0001).alias("team_implied_total"))
+        lake,
+        edit_team=lambda df: df.with_columns((pl.col("off_plays_per_game_l8") + 0.0001).alias("off_plays_per_game_l8")),
     )
     shutil.move(str(lake.features_dir), str(lake.features_backup_dir))
 
@@ -544,18 +548,18 @@ def test_projections_needs_rebuild_after_features_recovery_and_when_features_mis
     assert projections_needs_rebuild(lake) is not None
 
 
-def test_zero_draft_round_and_missing_vegas_lines_build_cleanly(league_build: LeagueBuild, tmp_path: Path):
+def test_zero_draft_round_and_missing_optional_features_build_cleanly(league_build: LeagueBuild, tmp_path: Path):
     lake = league_build.copy_to(tmp_path).lake
-    vegas_cols = ("team_implied_total", "opponent_implied_total", "favored_by", "total_line")
+    optional_cols = ("off_neutral_seconds_per_play_l8", "average_depth_of_target_l8")
     _edit_features(
         lake,
         edit_team=lambda df: df.with_columns(
-            [pl.lit(None, dtype=pl.Float64).alias(c) for c in vegas_cols if c in df.columns]
+            [pl.lit(None, dtype=pl.Float64).alias(c) for c in optional_cols if c in df.columns]
         ),
         edit_player=lambda df: (
             df.with_row_index("row_idx")
             .with_columns(
-                *[pl.lit(None, dtype=pl.Float64).alias(c) for c in vegas_cols if c in df.columns],
+                *[pl.lit(None, dtype=pl.Float64).alias(c) for c in optional_cols if c in df.columns],
                 pl.when(pl.col("row_idx") == 0)
                 .then(pl.lit(0, dtype=df["draft_round"].dtype))
                 .otherwise(pl.col("draft_round"))
@@ -857,41 +861,81 @@ def test_published_quantiles_include_p10_p25_p95_and_monotonic(baseline_projecti
         assert tp.select((pl.col(a) <= pl.col(b) + 1e-9).all()).item()
 
 
-def test_position_aware_vegas_reconciliation_damps_qb_and_keeps_product_identity(
+def test_exact_softmax_share_conservation_and_active_expectation_identity(
     baseline_projections_lake: LakeStore,
 ):
     lake = baseline_projections_lake
     pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
     tp = pl.read_parquet(lake.projections_dir / "team_game_projections.parquet")
-    joined = pp.join(
-        tp.select(["game_id", "team", "projected_team_reconciliation_factor"]).rename(
-            {"projected_team_reconciliation_factor": "team_factor"}
-        ),
-        on=["game_id", "team"],
-    )
-    qb_dev = (
-        joined.filter((pl.col("classic_position") == "QB") & ((pl.col("team_factor") - 1.0).abs() > 0.02))
-        .select(((pl.col("projected_team_reconciliation_factor") - 1.0).abs()).mean())
-        .item()
-    )
-    non_qb_dev = (
-        joined.filter((pl.col("classic_position") != "QB") & ((pl.col("team_factor") - 1.0).abs() > 0.02))
-        .select(((pl.col("projected_team_reconciliation_factor") - 1.0).abs()).mean())
-        .item()
-    )
-    assert qb_dev is not None and non_qb_dev is not None
-    assert qb_dev < non_qb_dev
+
+    assert pp.filter(pl.col("model_id") == MODEL_ID).height == pp.height
+    assert tp.filter(pl.col("model_id") == MODEL_ID).height == tp.height
+
+    forbidden = {
+        "favored_by",
+        "total_line",
+        "team_implied_total",
+        "opponent_implied_total",
+        "team_vig_free_win_probability",
+        "expected_total_fantasy_points_l8",
+    }
+    assert not (forbidden & set(pp.columns))
+    assert not (forbidden & set(tp.columns))
+
     max_identity_err = pp.select(
         (
             pl.col("projected_draftkings_offense_points")
-            - pl.col("projected_plays_offense_probability")
-            * pl.col("projected_draftkings_offense_points_if_plays")
-            * pl.col("projected_team_reconciliation_factor")
+            - pl.col("projected_plays_offense_probability") * pl.col("projected_draftkings_offense_points_if_plays")
         )
         .abs()
         .max()
     ).item()
     assert max_identity_err < 1e-6
+
+    team_shares = pp.group_by(["game_id", "team"]).agg(
+        (
+            pl.when(
+                pl.col("classic_position").is_in(["RB", "WR", "TE"])
+                & (pl.col("projected_plays_offense_probability") > 0.0)
+            )
+            .then(pl.col("projected_plays_offense_probability") * pl.col("projected_target_share_logit").exp())
+            .otherwise(0.0)
+            .sum()
+            / pl.when(pl.col("projected_plays_offense_probability") > 0.0)
+            .then(pl.col("projected_plays_offense_probability") * pl.col("projected_target_share_logit").exp())
+            .otherwise(0.0)
+            .sum()
+        ).alias("tgt_rec_ratio"),
+        (pl.col("projected_plays_offense_probability") * pl.col("projected_pass_attempts_share"))
+        .sum()
+        .alias("pass_sum"),
+        pl.when(pl.col("classic_position") == "QB")
+        .then(pl.col("projected_plays_offense_probability"))
+        .otherwise(0.0)
+        .sum()
+        .alias("qb_p"),
+        pl.col("projected_plays_offense_probability").sum().alias("all_p"),
+    )
+    assert (
+        team_shares.filter(pl.col("tgt_rec_ratio").is_not_null())
+        .select((pl.col("tgt_rec_ratio") - 1.0).abs().max())
+        .item()
+        < 1e-6
+    )
+    assert (
+        team_shares.filter((pl.col("qb_p") > 0.0) & (pl.col("all_p") >= 1.0 - 1e-6))
+        .select((pl.col("pass_sum") - 1.0).abs().max())
+        .item()
+        < 1e-6
+    )
+
+    opp_sym = tp.join(
+        tp.select(["game_id", "team", "projected_team_points"]).rename(
+            {"team": "opponent", "projected_team_points": "opp_pts"}
+        ),
+        on=["game_id", "opponent"],
+    )
+    assert opp_sym.select((pl.col("projected_opponent_points") - pl.col("opp_pts")).abs().max()).item() < 1e-6
 
 
 def test_game_day_roster_flags_inform_only_their_own_played_game_and_stamp_it_just_before_kickoff(
@@ -1200,7 +1244,6 @@ def test_upgraded_publish_gates_are_blocking_and_reject_degraded_quantiles_and_s
             build_projection_tables(scaled_lake, model_runner=scaled_runner)
         assert not scaled_lake.projections_dir.exists()
         assert {
-            "projections_team_conservation_summary",
             "projections_walk_forward_upgraded_gate",
         } <= _failed_check_names(scaled_exc.value)
 
@@ -1551,96 +1594,110 @@ def test_no_pytest_xdist_worker_references_in_nfl_lake():
     assert _find_xdist_worker_refs('worker = os.environ.get("PYTEST_XDIST_WORKER")\n') == [1]
 
 
-def _dense_naive_ridge(
-    x_raw: np.ndarray,
-    y: np.ndarray,
-    l2_per_row: float,
-    min_l2: float,
-    *,
-    weights: np.ndarray | None = None,
-    std_floor: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    counts = np.sum(~np.isnan(x_raw), axis=0)
-    sums = np.nansum(x_raw, axis=0)
-    col_means = np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
-    x_imp = np.where(np.isnan(x_raw), col_means, x_raw)
-    n, p = x_imp.shape
-    xd = np.empty((n, p + 1), dtype=np.float64)
-    xd[:, 0] = 1.0
-    if weights is None:
-        sw = float(n)
-        mean = x_imp.mean(axis=0)
-        std = x_imp.std(axis=0)
-        std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
-        xd[:, 1:] = (x_imp - mean) / std
-        xtx = xd.T @ xd
-        xty = xd.T @ y
-    else:
-        sw = float(weights.sum())
-        mean = (weights @ x_imp) / sw
-        diff = x_imp - mean
-        std = np.sqrt((weights @ (diff * diff)) / sw)
-        std = np.where(std > 1e-8, np.maximum(std, std_floor) if std_floor is not None else std, 1.0)
-        xd[:, 1:] = diff / std
-        xtx = (xd.T * weights) @ xd
-        xty = xd.T @ (weights * y)
-    reg = np.full(p + 1, max(min_l2, l2_per_row * sw), dtype=np.float64)
-    reg[0] = 1e-6
-    xtx[np.diag_indices(p + 1)] += reg
-    w = np.linalg.solve(xtx, xty)
-    return w, mean, std, w[0] + xd[:, 1:] @ w[1:], col_means
+def test_component_contract_columns_qb_deltas_injury_drag_and_bonus_probabilities(
+    baseline_projections_lake: LakeStore,
+):
+    lake = baseline_projections_lake
+    tp = pl.read_parquet(lake.projections_dir / "team_game_projections.parquet")
+    pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
 
+    expected_team_cols = {
+        "is_designated_home",
+        "projected_team_plays",
+        "projected_team_pass_rate",
+        "projected_team_pass_rate_over_expected",
+        "projected_team_seconds_per_play",
+        "projected_team_pass_attempts",
+        "projected_team_pass_yards_per_attempt",
+        "projected_team_pass_td_rate",
+        "projected_team_interception_rate",
+        "projected_team_sack_rate",
+        "projected_team_carries",
+        "projected_team_rush_yards_per_carry",
+        "projected_team_rush_td_rate",
+        "projected_team_pass_epa",
+        "projected_team_rushing_epa_per_carry",
+        "projected_team_fumble_lost_rate",
+        "projected_team_points",
+        "projected_opponent_points",
+        "projected_qb_out_team_plays_delta",
+        "projected_qb_out_team_pass_rate_delta",
+        "projected_qb_out_team_passing_epa_delta",
+        "projected_qb_out_team_sack_rate_delta",
+        "projected_qb_out_team_interception_rate_delta",
+        "projected_qb_out_team_offense_points_delta",
+        "projected_dst_sacks",
+        "projected_dst_interceptions",
+        "projected_dst_fumble_recoveries",
+        "projected_dst_touchdowns",
+        "projected_dst_safeties",
+        "projected_dst_points_allowed",
+        "projected_dst_points_allowed_standard_deviation",
+        "projected_draftkings_dst_points",
+        "projected_draftkings_dst_points_standard_deviation",
+    }
+    assert expected_team_cols <= set(tp.columns)
 
-def test_expanding_ridge_incremental_cholesky_matches_dense_naive_ridge():
-    rng = np.random.default_rng(42)
-    n_rows, n_features = 260, 24
-    x = rng.normal(loc=12.0, scale=4.5, size=(n_rows, n_features))
-    x[:, 0] = 7.5
-    x[:90, 1] = np.nan
-    for col in range(2, n_features - 2):
-        nan_mask = rng.random(n_rows) < 0.14
-        x[nan_mask, col] = np.nan
-    x_test = rng.normal(loc=12.0, scale=4.5, size=(32, n_features))
-    x_test[rng.random(x_test.shape) < 0.2] = np.nan
+    expected_player_cols = {
+        "projected_plays_offense_probability",
+        "projected_before_inactives_plays_offense_probability",
+        "projected_injury_drag_multiplier",
+        "projected_target_share_logit",
+        "projected_carry_share_logit",
+        "projected_air_yards_share",
+        "projected_air_yards_per_target",
+        "projected_yards_after_catch_per_reception",
+        "projected_redzone_target_share",
+        "projected_goalline_carry_share",
+        "projected_catch_rate",
+        "projected_yards_per_target",
+        "projected_receiving_td_per_target",
+        "projected_yards_per_carry",
+        "projected_rushing_td_per_carry",
+        "projected_qb_rushing_yards_if_plays",
+        "projected_qb_rushing_touchdown_rate_per_carry",
+        "projected_pass_attempts_share",
+        "projected_yards_per_attempt",
+        "projected_passing_td_per_attempt",
+        "projected_interception_per_attempt",
+        "projected_fumble_lost_rate",
+        "projected_two_point_rate",
+        "projected_special_teams_td_rate",
+        "projected_hit_300_passing_yards_probability",
+        "projected_hit_100_rushing_yards_probability",
+        "projected_hit_100_receiving_yards_probability",
+        "projected_draftkings_offense_points_if_plays",
+        "projected_draftkings_offense_points",
+        "projected_before_inactives_draftkings_offense_points",
+    }
+    assert expected_player_cols <= set(pp.columns)
 
-    true_beta = rng.normal(0.0, 0.4, size=n_features)
-    y_skill = np.maximum(0.0, 8.0 + np.where(np.isnan(x), 12.0, x) @ true_beta + rng.normal(0.0, 2.5, size=n_rows))
-    std_floor = np.concatenate([np.zeros(n_features - 3), np.full(3, 0.25)])
-
-    skill_fitter = ExpandingRidgeFitter(x, y_skill, std_floor=std_floor)
-    for cutoff in (25, 45, 80, 110, 155, 210, 260):
-        w_inc, m_inc, s_inc, raw_inc, cm_inc = skill_fitter.fit_prefix(cutoff, l2_per_row=0.025, min_l2=2.0)
-        w_ref, m_ref, s_ref, raw_ref, cm_ref = _dense_naive_ridge(
-            x[:cutoff], y_skill[:cutoff], 0.025, 2.0, std_floor=std_floor
-        )
-        np.testing.assert_allclose(cm_inc, cm_ref, atol=1e-10, rtol=0.0)
-        np.testing.assert_allclose(m_inc, m_ref, atol=1e-10, rtol=0.0)
-        np.testing.assert_allclose(s_inc, s_ref, atol=1e-10, rtol=0.0)
-        np.testing.assert_allclose(w_inc, w_ref, atol=1e-10, rtol=0.0)
-        np.testing.assert_allclose(raw_inc, raw_ref, atol=1e-10, rtol=0.0)
-        te_inc = w_inc[0] + ((np.where(np.isnan(x_test), cm_inc, x_test) - m_inc) / s_inc) @ w_inc[1:]
-        te_ref = w_ref[0] + ((np.where(np.isnan(x_test), cm_ref, x_test) - m_ref) / s_ref) @ w_ref[1:]
-        np.testing.assert_allclose(te_inc, te_ref, atol=1e-10, rtol=0.0)
-
-    row_seasons = np.repeat(np.arange(2016, 2026), 26).astype(np.float64)
-    y_dst = 6.5 + np.where(np.isnan(x), 12.0, x) @ (0.25 * true_beta) + rng.normal(0.0, 3.0, size=n_rows)
-    dst_fitter = ExpandingRidgeFitter(x, y_dst, row_seasons=row_seasons, half_life_seasons=4.0)
-    for cutoff, target_season in ((30, 2018), (78, 2019), (130, 2021), (182, 2023), (234, 2025), (260, 2026)):
-        weights = np.power(0.5, (target_season - row_seasons[:cutoff]) / 4.0)
-        w_inc, m_inc, s_inc, raw_inc, cm_inc = dst_fitter.fit_prefix(
-            cutoff, l2_per_row=0.12, min_l2=5.0, target_season=target_season
-        )
-        w_ref, m_ref, s_ref, raw_ref, cm_ref = _dense_naive_ridge(
-            x[:cutoff], y_dst[:cutoff], 0.12, 5.0, weights=weights
-        )
-        np.testing.assert_allclose(cm_inc, cm_ref, atol=1e-10, rtol=0.0)
-        np.testing.assert_allclose(m_inc, m_ref, atol=1e-10, rtol=0.0)
-        np.testing.assert_allclose(s_inc, s_ref, atol=1e-10, rtol=0.0)
-        np.testing.assert_allclose(w_inc, w_ref, atol=1e-10, rtol=0.0)
-        np.testing.assert_allclose(raw_inc, raw_ref, atol=1e-10, rtol=0.0)
-        te_inc = w_inc[0] + ((np.where(np.isnan(x_test), cm_inc, x_test) - m_inc) / s_inc) @ w_inc[1:]
-        te_ref = w_ref[0] + ((np.where(np.isnan(x_test), cm_ref, x_test) - m_ref) / s_ref) @ w_ref[1:]
-        np.testing.assert_allclose(te_inc, te_ref, atol=1e-10, rtol=0.0)
+    assert pp.select(pl.col("projected_injury_drag_multiplier").min()).item() > 0.0
+    assert pp.select(pl.col("projected_injury_drag_multiplier").max()).item() <= 1.0
+    assert (
+        pp.filter(pl.col("classic_position") != "QB")
+        .select(pl.col("projected_qb_rushing_yards_if_plays").abs().max())
+        .item()
+        == 0.0
+    )
+    assert (
+        pp.filter(pl.col("classic_position") == "QB")
+        .select(pl.col("projected_hit_300_passing_yards_probability").max())
+        .item()
+        > 0.0
+    )
+    assert (
+        pp.filter(pl.col("classic_position").is_in(["WR", "TE"]))
+        .select(pl.col("projected_hit_100_receiving_yards_probability").max())
+        .item()
+        > 0.0
+    )
+    assert (
+        pp.filter(pl.col("classic_position") == "RB")
+        .select(pl.col("projected_hit_100_rushing_yards_probability").max())
+        .item()
+        > 0.0
+    )
 
 
 def test_comparison_deduplicates_multi_slate_entities_and_computes_week_clustered_se(
@@ -2035,3 +2092,26 @@ def test_available_effective_ranking_promotes_backup_when_starter_inactive(leagu
         rb2_proj["projected_draftkings_offense_points"]
         > (rb2_proj["projected_before_inactives_draftkings_offense_points"])
     )
+
+
+def test_four_week_block_walk_forward_respects_block_boundaries_and_prior_oos_meta_weights(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    features_dir = league_build.lake.features_dir
+    tf = pl.read_parquet(features_dir / "team_game_features.parquet")
+    block_w1_game = (
+        tf.filter(pl.col("is_played") & (pl.col("season") == 2025) & (pl.col("week") == 1))
+        .sort(["kickoff_utc", "game_id"])
+        .row(0, named=True)
+    )
+    changed_dir = _features_with_one_games_results_changed(
+        features_dir, tmp_path / "changed_w1", block_w1_game["game_id"], leak_results_into_a_feature=False
+    )
+    base_out = _run_model(features_dir, tmp_path / "base_out")
+    changed_out = _run_model(changed_dir, tmp_path / "changed_out")
+
+    same_block_rows = (pl.col("season") == 2025) & (pl.col("week").is_in([1, 2, 3, 4]))
+    assert _rows_that_differ(base_out, changed_out, same_block_rows) == 0
+
+    next_block_rows = (pl.col("season") == 2025) & (pl.col("week") >= 5)
+    assert _rows_that_differ(base_out, changed_out, next_block_rows) > 0

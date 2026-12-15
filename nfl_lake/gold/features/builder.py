@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import contextvars
+import json
 import logging
 import os
+import re
 import shutil
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import duckdb
+import polars as pl
 
 from nfl_lake.platform import layer
 from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE, floats_differ_sql
+from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_predicate_sql, parse_strict_utc
 from nfl_lake.platform.draftkings import DEFAULT_DRAFTKINGS_PATH, load_draftkings_rules, register_draftkings_macros
 from nfl_lake.platform.sql import (
     STRICT_MIN_SEASON,
@@ -36,7 +40,9 @@ from nfl_lake.platform.store import (
     compute_file_sha256,
     format_utc_iso,
     hash_features_code,
+    hash_files_sha256,
     list_changed_core_inputs,
+    list_changed_extra_inputs,
     recover_interrupted_layer_publish,
     utc_now,
 )
@@ -81,7 +87,7 @@ def _listed_starters_at_position_sql(position: str) -> str:
 
 
 _TEAM_GAMES_SQL = " UNION ALL ".join(
-    f"""SELECT g.game_id, g.{own}_team AS team, g.{other}_team AS opponent,
+    f"""SELECT g.game_id, g.{own}_team AS team, g.{other}_team AS opponent, g.home_team,
                CAST(g.season AS INTEGER) AS season, CAST(g.week AS INTEGER) AS week, g.game_type, g.gameday, g.kickoff_utc,
                (g.home_score IS NOT NULL) AS is_played, {is_home} AS is_designated_home,
                (g.location = 'Neutral') AS is_neutral_site, (coalesce(g.div_game, 0) = 1) AS is_division_game,
@@ -91,12 +97,9 @@ _TEAM_GAMES_SQL = " UNION ALL ".join(
                CAST(g.{own}_rest - g.{other}_rest AS INTEGER) AS rest_days_advantage,
                CASE WHEN g.{own}_rest IS NOT NULL THEN g.{own}_rest <= 5 END AS is_short_week,
                CASE WHEN g.{own}_rest IS NOT NULL THEN g.{own}_rest >= 13 END AS is_post_bye,
-               CAST({sign}g.spread_line AS DOUBLE) AS favored_by, CAST(g.total_line AS DOUBLE) AS total_line,
-               CAST(g.{own}_implied_total AS DOUBLE) AS team_implied_total, CAST(g.{other}_implied_total AS DOUBLE) AS opponent_implied_total,
-               CAST(g.{own}_vig_free_win_probability AS DOUBLE) AS team_vig_free_win_probability,
                CASE WHEN g.home_score IS NOT NULL THEN g.{own}_qb_id END AS played_actual_qb_id
         FROM core.game g WHERE g.season >= {_LOOKBACK_MIN_SEASON}"""
-    for own, other, is_home, sign in (("home", "away", "true", ""), ("away", "home", "false", "-"))
+    for own, other, is_home in (("home", "away", "true"), ("away", "home", "false"))
 )
 _NOT_A_TWO_POINT_TRY_SQL = "coalesce(pl.two_point_attempt, 0) = 0"
 _QB_DROPBACK_SQL = "coalesce(pl.qb_dropback, 0) = 1"
@@ -285,11 +288,10 @@ _PLAYER_WINDOWED_STATS = (
     _W("ftn_screen_target_rate", "ftn_screen_targets", _L8, per="ftn_screen_charted_targets"),
     _W("ftn_qb_interception_worthy_rate", "ftn_interception_worthy_passes", _L8, per="ftn_charted_passes"),
     _W("ftn_qb_sneaks_per_game", "ftn_qb_sneaks", _L8),
-    _W("prior_games_with_expected_fantasy_points", "expected_total_fantasy_points", _L8, aggregate="count"),
-    _W("expected_total_fantasy_points", "expected_total_fantasy_points", ("l3", "l8")),
-    _W("expected_receptions", "expected_receptions", _L8),
-    _W("expected_total_touchdown", "expected_total_touchdown", _L8),
-    _W("fantasy_points_over_expected", "fantasy_points_over_expected", _L8),
+    _W("pbp_opportunity_points", "pbp_opportunity_points", ("l3", "l8", "ewma")),
+    _W("pbp_expected_tds", "pbp_expected_tds", _L8),
+    _W("pbp_expected_receptions", "pbp_expected_receptions", _L8),
+    _W("draftkings_points_over_pbp_opportunity", "draftkings_points_over_pbp_opportunity", _L8),
     _W("prior_games_with_ngs_passing", "ngs_passing_aggressiveness", _L8, aggregate="count"),
     _W("ngs_passing_aggressiveness", "ngs_passing_aggressiveness", _L8),
     _W("prior_games_with_ngs_rushing", "ngs_rushing_yards_over_expected_per_carry", _L8, aggregate="count"),
@@ -314,6 +316,386 @@ _PLAYER_WINDOWED_STATS = (
 _FEATURE_PARQUET_COMPRESSION: contextvars.ContextVar[str] = contextvars.ContextVar(
     "_FEATURE_PARQUET_COMPRESSION", default="ZSTD"
 )
+_LAKE_ROOT_CTX: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_LAKE_ROOT_CTX", default=None)
+
+_OL_DEPTH_POSITIONS = ("C", "G", "LG", "RG", "LT", "RT", "LOT", "ROT", "T", "OC", "OL", "OT", "OG")
+_DL_EDGE_DEPTH_POSITIONS = (
+    "DE",
+    "DT",
+    "DL",
+    "NT",
+    "EDGE",
+    "LDE",
+    "RDE",
+    "LE",
+    "RE",
+    "LDT",
+    "RDT",
+    "NDT",
+    "LEO",
+    "JACK",
+    "RUSH",
+    "UT",
+)
+_CB_DEPTH_POSITIONS = ("CB", "LCB", "RCB", "NCB", "MCB", "NB", "NICK", "NICKE", "NKL")
+_COLD_OUTDOOR_TEAMS = frozenset({"BUF", "CHI", "CLE", "DEN", "GB", "KC", "NE", "NYG", "NYJ", "PIT"})
+_MILD_OUTDOOR_TEAMS = frozenset({"BAL", "CIN", "PHI", "SEA", "TEN", "WAS"})
+_WIND_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+_MONTH_CLIMATE_BASE: dict[str, tuple[float, float, float, float]] = {
+    "cold": (44.0, 9.5, 14.0, 0.12),
+    "mild": (52.0, 7.5, 11.0, 0.14),
+    "warm": (70.0, 6.5, 10.0, 0.12),
+}
+_MONTH_TEMP_SHIFT: dict[int, float] = {
+    1: -14.0,
+    2: -10.0,
+    8: 18.0,
+    9: 14.0,
+    10: 5.0,
+    11: -5.0,
+    12: -12.0,
+}
+
+
+def _resolve_lake_root(core_dir: Path) -> Path | None:
+    if (ctx_root := _LAKE_ROOT_CTX.get()) is not None:
+        return ctx_root
+    if core_dir.name == "nfl" and core_dir.parent.name == "silver":
+        return core_dir.parent.parent
+    return None
+
+
+def _collect_bronze_intake_and_weather_inputs(lake: LakeStore) -> dict[str, str]:
+    paths: list[Path] = []
+    traj_dir = lake.bronze_dir / "intake" / "injury_trajectory"
+    if traj_dir.is_dir():
+        paths.extend(p for p in sorted(traj_dir.rglob("*.parquet")) if p.is_file())
+    weather_dir = lake.bronze_dir / "weather"
+    if weather_dir.is_dir():
+        paths.extend(p for p in sorted(weather_dir.rglob("*.json")) if p.is_file())
+    if not paths:
+        return {}
+    digests = hash_files_sha256(paths, lake_root=lake.root_dir, read_only=lake.read_only)
+    return {lake.relative_posix_path(p): digests[p] for p in paths}
+
+
+def _collect_dfs_weather_inputs(lake: LakeStore) -> dict[str, str]:
+    dfs_weather = lake.silver_dfs_dir / "dfs_weather.parquet"
+    if not dfs_weather.is_file():
+        return {}
+    return {
+        lake.relative_posix_path(dfs_weather): compute_file_sha256(
+            dfs_weather, lake_root=lake.root_dir, read_only=lake.read_only
+        )
+    }
+
+
+def _collect_features_extra_inputs(lake: LakeStore) -> dict[str, str]:
+    return _collect_bronze_intake_and_weather_inputs(lake) | _collect_dfs_weather_inputs(lake)
+
+
+def list_changed_features_bronze_inputs(lake: LakeStore, features_state: FeaturesState | None = None) -> list[str]:
+    """Optional `bronze/intake/injury_trajectory` and `bronze/weather` inputs whose digest differs from state."""
+    state = lake.load_features_state() if features_state is None else features_state
+    recorded = {} if state is None else {k: v for k, v in state.extra_inputs.items() if k.startswith("bronze/")}
+    return list_changed_extra_inputs(lake, recorded, _collect_bronze_intake_and_weather_inputs(lake))
+
+
+def list_changed_features_dfs_weather_inputs(lake: LakeStore, features_state: FeaturesState | None = None) -> list[str]:
+    """Optional `silver/dfs/dfs_weather.parquet` input whose digest differs from `features_state.extra_inputs`."""
+    state = lake.load_features_state() if features_state is None else features_state
+    recorded = {} if state is None else {k: v for k, v in state.extra_inputs.items() if k.startswith("silver/dfs/")}
+    return list_changed_extra_inputs(lake, recorded, _collect_dfs_weather_inputs(lake))
+
+
+def _parse_nws_wind_mph(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0.0, float(value))
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.lower() == "calm":
+        return 0.0
+    nums = [float(tok) for tok in _WIND_NUMBER_RE.findall(text)]
+    if not nums:
+        return None
+    return max(0.0, sum(nums) / len(nums))
+
+
+def _parse_nws_precip_prob(value: object) -> float:
+    raw = value.get("value") if isinstance(value, Mapping) else value
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    try:
+        num = float(raw)
+    except TypeError, ValueError:
+        return 0.0
+    return min(1.0, max(0.0, num / 100.0))
+
+
+def _parse_nws_temp_f(period: Mapping[str, Any]) -> float | None:
+    raw = period.get("temperature")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        temp = float(raw)
+    except TypeError, ValueError:
+        return None
+    if str(period.get("temperatureUnit") or "F").strip().upper() == "C":
+        return temp * 9.0 / 5.0 + 32.0
+    return temp
+
+
+def _stadium_climatology(home_team: str, month: int) -> tuple[float, float, float, float]:
+    zone = "cold" if home_team in _COLD_OUTDOOR_TEAMS else ("mild" if home_team in _MILD_OUTDOOR_TEAMS else "warm")
+    base_temp, wind_spd, wind_gust, precip = _MONTH_CLIMATE_BASE[zone]
+    shift = _MONTH_TEMP_SHIFT.get(month, 0.0)
+    return base_temp + (0.6 * shift if zone == "warm" else shift), wind_spd, wind_gust, precip
+
+
+def _load_bronze_nws_snapshots(
+    lake_root: Path | None,
+) -> dict[tuple[int, int, str], list[tuple[datetime, str, list[Mapping[str, Any]]]]]:
+    snapshots: dict[tuple[int, int, str], list[tuple[datetime, str, list[Mapping[str, Any]]]]] = {}
+    if lake_root is None:
+        return snapshots
+    weather_dir = lake_root / "bronze" / "weather"
+    if not weather_dir.is_dir():
+        return snapshots
+    for path in sorted(weather_dir.rglob("*.json")):
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except OSError, ValueError:
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        raw_cap = payload.get("captured_at_utc")
+        if raw_cap is None:
+            continue
+        try:
+            captured_at = parse_strict_utc(raw_cap)
+            season = int(payload["season"])
+            week = int(payload["week"])
+        except KeyError, TypeError, ValueError:
+            continue
+        team = str(payload.get("team") or path.name.split("_", 1)[0]).strip().upper()
+        periods = (payload.get("properties") or {}).get("periods")
+        if not team or not isinstance(periods, list) or not periods:
+            continue
+        valid_periods = [p for p in periods if isinstance(p, Mapping)]
+        if valid_periods:
+            snapshots.setdefault((season, week, team), []).append((captured_at, path.name, valid_periods))
+    return snapshots
+
+
+def _select_nws_period(periods: Sequence[Mapping[str, Any]], kickoff_utc: datetime) -> Mapping[str, Any]:
+    ko_utc = kickoff_utc.astimezone(UTC)
+    best_period = periods[0]
+    best_dist = float("inf")
+    for period in periods:
+        raw_start = period.get("startTime")
+        if raw_start is None:
+            continue
+        try:
+            start_dt = parse_strict_utc(raw_start)
+        except ValueError:
+            continue
+        raw_end = period.get("endTime")
+        if raw_end is not None:
+            try:
+                end_dt = parse_strict_utc(raw_end)
+                if start_dt <= ko_utc < end_dt:
+                    return period
+            except ValueError:
+                pass
+        dist = abs((start_dt - ko_utc).total_seconds())
+        if dist < best_dist:
+            best_dist = dist
+            best_period = period
+    return best_period
+
+
+def _load_dfs_prekickoff_weather_by_game(lake_root: Path | None) -> dict[str, dict[str, Any]]:
+    if lake_root is None:
+        return {}
+    weather_path = lake_root / "silver" / "dfs" / "dfs_weather.parquet"
+    if not weather_path.is_file():
+        return {}
+    schema = set(pl.read_parquet_schema(weather_path))
+    if not {"game_id", "minutes_from_start", "reading_kind"}.issubset(schema):
+        return {}
+    opt_cols = [
+        c
+        for c in ("temperature", "wind_speed", "wind_gust", "precipitation_probability", "is_dome", "weather_id")
+        if c in schema
+    ]
+    w_df = pl.read_parquet(weather_path, columns=["game_id", "minutes_from_start", "reading_kind", *opt_cols]).filter(
+        pl.col("game_id").is_not_null()
+        & (pl.col("minutes_from_start") <= 0)
+        & pl.col("reading_kind").is_in(["pre_kickoff", "at_kickoff"])
+    )
+    if w_df.is_empty():
+        return {}
+    sort_cols = ["game_id", "minutes_from_start"] + (["weather_id"] if "weather_id" in schema else [])
+    sort_desc = [False, True] + ([True] if "weather_id" in schema else [])
+    aggs: list[pl.Expr] = [
+        pl.col("is_dome").fill_null(False).any().alias("is_dome")
+        if "is_dome" in schema
+        else pl.lit(False).alias("is_dome")
+    ]
+    for col in ("temperature", "wind_speed", "wind_gust", "precipitation_probability"):
+        aggs.append(
+            pl.col(col).cast(pl.Float64).drop_nulls().first().alias(col)
+            if col in schema
+            else pl.lit(None, dtype=pl.Float64).alias(col)
+        )
+    collapsed = w_df.sort(sort_cols, descending=sort_desc).group_by("game_id").agg(aggs)
+    return {str(row["game_id"]): row for row in collapsed.iter_rows(named=True)}
+
+
+def _register_game_weather_table(connection: duckdb.DuckDBPyConnection, lake_root: Path | None) -> None:
+    games = connection.sql(
+        f"""
+        SELECT game_id, CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week,
+               home_team, kickoff_utc,
+               CASE WHEN roof IN ('dome', 'outdoors') THEN roof
+                    WHEN roof IN ('open', 'closed') OR roof IS NULL THEN 'retractable' END AS roof_type
+        FROM core.game
+        WHERE season >= {_LOOKBACK_MIN_SEASON}
+        ORDER BY game_id
+        """
+    ).fetchall()
+    nws_snapshots = _load_bronze_nws_snapshots(lake_root)
+    dfs_weather = _load_dfs_prekickoff_weather_by_game(lake_root)
+
+    rows: list[tuple[str, bool, float, float, float, float]] = []
+    for game_id, season, week, home_team, kickoff_utc, roof_type in games:
+        ko_utc = kickoff_utc.astimezone(UTC) if kickoff_utc.tzinfo else kickoff_utc.replace(tzinfo=UTC)
+        clim_temp, clim_wind, clim_gust, clim_precip = _stadium_climatology(str(home_team), ko_utc.month)
+        if roof_type == "dome":
+            rows.append((str(game_id), True, 70.0, 0.0, 0.0, 0.0))
+            continue
+
+        pre_nws = [item for item in nws_snapshots.get((int(season), int(week), str(home_team)), ()) if item[0] < ko_utc]
+        if pre_nws:
+            _, _, periods = max(pre_nws, key=lambda item: (item[0], item[1]))
+            period = _select_nws_period(periods, ko_utc)
+            temp_f = _parse_nws_temp_f(period)
+            wind_mph = _parse_nws_wind_mph(period.get("windSpeed"))
+            gust_mph = _parse_nws_wind_mph(period.get("windGust"))
+            precip = _parse_nws_precip_prob(period.get("probabilityOfPrecipitation"))
+            eff_temp = clim_temp if temp_f is None else temp_f
+            eff_wind = clim_wind if wind_mph is None else wind_mph
+            eff_gust = max(eff_wind, gust_mph) if gust_mph is not None else eff_wind
+            rows.append((str(game_id), False, eff_temp, eff_wind, eff_gust, precip))
+            continue
+
+        dfs_row = dfs_weather.get(str(game_id))
+        if dfs_row is not None:
+            is_dome = bool(dfs_row["is_dome"]) if roof_type != "outdoors" else False
+            if is_dome:
+                rows.append((str(game_id), True, 70.0, 0.0, 0.0, 0.0))
+            else:
+                eff_temp = float(dfs_row["temperature"]) if dfs_row["temperature"] is not None else clim_temp
+                eff_wind = max(0.0, float(dfs_row["wind_speed"])) if dfs_row["wind_speed"] is not None else clim_wind
+                eff_gust = max(eff_wind, float(dfs_row["wind_gust"])) if dfs_row["wind_gust"] is not None else eff_wind
+                eff_precip = (
+                    min(1.0, max(0.0, float(dfs_row["precipitation_probability"])))
+                    if dfs_row["precipitation_probability"] is not None
+                    else 0.0
+                )
+                rows.append((str(game_id), False, eff_temp, eff_wind, eff_gust, eff_precip))
+            continue
+
+        rows.append((str(game_id), False, clim_temp, clim_wind, clim_gust, clim_precip))
+
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE prekickoff_game_weather (
+            game_id VARCHAR,
+            is_dome BOOLEAN,
+            temperature_fahrenheit DOUBLE,
+            wind_speed_mph DOUBLE,
+            wind_gust_mph DOUBLE,
+            precipitation_probability DOUBLE
+        )
+        """
+    )
+    if rows:
+        connection.executemany("INSERT INTO prekickoff_game_weather VALUES (?, ?, ?, ?, ?, ?)", rows)
+
+
+def _injury_trajectory_cte_sql(connection: duckdb.DuckDBPyConnection, lake_root: Path | None) -> str:
+    traj_files = (
+        sorted(p for p in (lake_root / "bronze" / "intake" / "injury_trajectory").rglob("*.parquet") if p.is_file())
+        if lake_root is not None and (lake_root / "bronze" / "intake" / "injury_trajectory").is_dir()
+        else []
+    )
+    if not traj_files:
+        return """
+        SELECT CAST(NULL AS VARCHAR) AS game_id, CAST(NULL AS VARCHAR) AS team, CAST(NULL AS VARCHAR) AS gsis_id,
+               false AS has_trajectory_snapshots, CAST(NULL AS VARCHAR) AS wednesday_practice_status,
+               CAST(NULL AS VARCHAR) AS thursday_practice_status, CAST(NULL AS VARCHAR) AS friday_practice_status,
+               CAST(NULL AS VARCHAR) AS traj_status_description_abbr
+        WHERE false
+        """
+    paths_sql = ", ".join(f"'{sql_path(p)}'" for p in traj_files)
+    traj_cols = set(connection.sql(f"SELECT * FROM read_parquet([{paths_sql}], union_by_name=true) LIMIT 0").columns)
+    traj_status_abbr_expr = (
+        "arg_max(trj.status_description_abbr, (trj.captured_at_utc, trj.status_description_abbr)) "
+        "FILTER (WHERE trj.status_description_abbr IS NOT NULL)"
+        if "status_description_abbr" in traj_cols
+        else "CAST(NULL AS VARCHAR)"
+    )
+    causal_pred = as_of_predicate_sql(
+        PerGameKickoffCutoff(strict=True),
+        alias="trj",
+        timestamp_col="captured_at_utc",
+        kickoff_col="tg.kickoff_utc",
+    )
+    dow_expr = "date_part('dow', timezone('America/New_York', trj.captured_at_utc))"
+    return f"""
+        SELECT tg.game_id, tg.team, trj.gsis_id, true AS has_trajectory_snapshots,
+               arg_max(trj.practice_status, (trj.captured_at_utc, trj.practice_status))
+                   FILTER (WHERE {dow_expr} = 3 AND trj.practice_status IS NOT NULL) AS wednesday_practice_status,
+               arg_max(trj.practice_status, (trj.captured_at_utc, trj.practice_status))
+                   FILTER (WHERE {dow_expr} = 4 AND trj.practice_status IS NOT NULL) AS thursday_practice_status,
+               arg_max(trj.practice_status, (trj.captured_at_utc, trj.practice_status))
+                   FILTER (WHERE {dow_expr} = 5 AND trj.practice_status IS NOT NULL) AS friday_practice_status,
+               {traj_status_abbr_expr} AS traj_status_description_abbr
+        FROM read_parquet([{paths_sql}], union_by_name=true) trj
+        JOIN team_games tg ON tg.season = CAST(trj.season AS INTEGER) AND tg.week = CAST(trj.week AS INTEGER) AND tg.team = trj.team
+        WHERE trj.gsis_id IS NOT NULL AND {causal_pred}
+        GROUP BY tg.game_id, tg.team, trj.gsis_id
+    """
+
+
+def _injury_category_sql(report_inj_expr: str, practice_inj_expr: str) -> str:
+    txt = f"lower(coalesce({report_inj_expr}, {practice_inj_expr}, ''))"
+    return (
+        f"CASE WHEN {txt} = '' THEN 'none' "
+        f"WHEN {txt} LIKE '%resting%' OR {txt} LIKE '%illness%' OR {txt} LIKE '%personal%' OR {txt} LIKE '%not injury related%' OR {txt} LIKE '%covid%' OR {txt} LIKE '%veteran%' THEN 'illness_rest' "
+        f"WHEN {txt} LIKE '%concussion%' OR {txt} LIKE '%head%' THEN 'concussion' "
+        f"WHEN {txt} LIKE '%hamstring%' OR {txt} LIKE '%groin%' OR {txt} LIKE '%calf%' OR {txt} LIKE '%quad%' OR {txt} LIKE '%thigh%' OR {txt} LIKE '%hip%' OR {txt} LIKE '%glute%' OR {txt} LIKE '%adductor%' OR {txt} LIKE '%shin%' THEN 'soft_tissue_lower' "
+        f"WHEN {txt} LIKE '%knee%' OR {txt} LIKE '%ankle%' OR {txt} LIKE '%foot%' OR {txt} LIKE '%toe%' OR {txt} LIKE '%achilles%' OR {txt} LIKE '%heel%' OR {txt} LIKE '%fibula%' OR {txt} LIKE '%tibia%' THEN 'joint_lower' "
+        f"WHEN {txt} LIKE '%shoulder%' OR {txt} LIKE '%rib%' OR {txt} LIKE '%back%' OR {txt} LIKE '%hand%' OR {txt} LIKE '%wrist%' OR {txt} LIKE '%finger%' OR {txt} LIKE '%thumb%' OR {txt} LIKE '%elbow%' OR {txt} LIKE '%arm%' OR {txt} LIKE '%neck%' OR {txt} LIKE '%chest%' OR {txt} LIKE '%pectoral%' OR {txt} LIKE '%oblique%' OR {txt} LIKE '%abdomen%' OR {txt} LIKE '%clavicle%' OR {txt} LIKE '%collarbone%' OR {txt} LIKE '%bicep%' OR {txt} LIKE '%tricep%' THEN 'upper_body' "
+        f"ELSE 'other' END"
+    )
+
+
+def _practice_level_sql(status_expr: str) -> str:
+    txt = f"lower(coalesce({status_expr}, ''))"
+    return (
+        f"CASE WHEN {txt} = '' THEN CAST(NULL AS INTEGER) "
+        f"WHEN {txt} LIKE '%did not participate%' OR {txt} = 'dnp' THEN 0 "
+        f"WHEN {txt} LIKE '%limited%' OR {txt} = 'lp' THEN 1 "
+        f"WHEN {txt} LIKE '%full%' OR {txt} = 'fp' THEN 2 "
+        f"ELSE CAST(NULL AS INTEGER) END"
+    )
 
 
 def _write_feature_parquet(connection: duckdb.DuckDBPyConnection, query: str, dest_path: Path) -> int:
@@ -362,10 +744,22 @@ def _build_team_game_features_table(
     connection: duckdb.DuckDBPyConnection, core_dir: Path, staged_features_dir: Path
 ) -> int:
     _register_core_views(connection, core_dir)
+    _register_game_weather_table(connection, _resolve_lake_root(core_dir))
     register_draftkings_macros(connection)
     play_cols = set(connection.sql("SELECT * FROM core.play LIMIT 0").columns)
+    pwa_cols = set(connection.sql("SELECT * FROM core.player_week_availability LIMIT 0").columns)
     has_tempo = {"game_seconds_remaining", "fixed_drive"}.issubset(play_cols)
     has_qb_hit = "qb_hit" in play_cols
+    has_gameday = {"gameday_status", "gameday_status_published_utc"}.issubset(pwa_cols)
+    gameday_inactive_cond = (
+        "(coalesce(av.gameday_status, '') = 'INACTIVE' AND av.gameday_status_published_utc IS NOT NULL "
+        "AND av.gameday_status_published_utc < sched.kickoff_utc)"
+        if has_gameday
+        else "false"
+    )
+    ol_pos_sql = ", ".join(f"'{p}'" for p in _OL_DEPTH_POSITIONS)
+    dl_pos_sql = ", ".join(f"'{p}'" for p in _DL_EDGE_DEPTH_POSITIONS)
+    cb_pos_sql = ", ".join(f"'{p}'" for p in _CB_DEPTH_POSITIONS)
     tempo_expr = (
         "lag(CAST(pl.game_seconds_remaining AS DOUBLE)) OVER "
         "(PARTITION BY pl.game_id, pl.posteam, pl.fixed_drive, CAST(pl.qtr AS INTEGER) ORDER BY pl.play_id) "
@@ -419,6 +813,30 @@ def _build_team_game_features_table(
                 best_rank, gsis_id
             )) AS projected_starting_qb_id FROM depth_chart_quarterbacks GROUP BY game_id, team
         ),
+        starter_out_counts_by_team AS (
+            SELECT game_id, team,
+                   CAST(count(*) FILTER (WHERE unit_group = 'OL' AND is_out_or_doubtful) AS INTEGER) AS ol_starters_out_or_doubtful_count,
+                   CAST(count(*) FILTER (WHERE unit_group = 'DL' AND is_out_or_doubtful) AS INTEGER) AS edge_or_dl_starters_out_count,
+                   CAST(count(*) FILTER (WHERE unit_group = 'CB' AND is_out_or_doubtful) AS INTEGER) AS cb_starters_out_count
+            FROM (
+                SELECT sched.game_id, sched.team, listing.gsis_id,
+                       CASE WHEN listing.formation = 'Offense' AND listing.depth_position IN ({ol_pos_sql}) THEN 'OL'
+                            WHEN listing.formation = 'Defense' AND listing.depth_position IN ({dl_pos_sql}) THEN 'DL'
+                            WHEN listing.formation = 'Defense' AND listing.depth_position IN ({cb_pos_sql}) THEN 'CB' END AS unit_group,
+                       bool_or(coalesce(av.report_status, '') IN ('Out', 'Doubtful') OR {gameday_inactive_cond}) AS is_out_or_doubtful
+                FROM team_games sched
+                JOIN core.game_depth_chart listing ON listing.game_id = sched.game_id AND listing.team = sched.team
+                LEFT JOIN core.player_week_availability av
+                  ON av.season = sched.season AND av.week = sched.week AND av.team = sched.team AND av.gsis_id = listing.gsis_id
+                WHERE listing.gsis_id IS NOT NULL AND listing.depth_rank = 1
+                  AND (
+                      (listing.formation = 'Offense' AND listing.depth_position IN ({ol_pos_sql}))
+                      OR (listing.formation = 'Defense' AND listing.depth_position IN ({dl_pos_sql}, {cb_pos_sql}))
+                  )
+                GROUP BY sched.game_id, sched.team, listing.gsis_id, unit_group
+            )
+            GROUP BY game_id, team
+        ),
         team_week_injury_reports AS (
             SELECT season, week, team, bool_or(report_status IN ('Out', 'Doubtful', 'Questionable')) AS has_game_statuses
             FROM core.player_week_availability GROUP BY season, week, team
@@ -428,6 +846,7 @@ def _build_team_game_features_table(
             SELECT pg.gsis_id, sched.kickoff_utc, pg.game_id, coalesce(passer.dropbacks, 0.0) AS dropbacks,
                    CAST(coalesce(pg.attempts, 0) AS DOUBLE) AS attempts, CAST(coalesce(pg.sacks_suffered, 0) AS DOUBLE) AS sacks_suffered,
                    CAST(coalesce(pg.passing_interceptions, 0) AS DOUBLE) AS interceptions, passer.qb_epa AS passing_epa,
+                   CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE) AS rushing_yards,
                    (sched.played_actual_qb_id = pg.gsis_id) AS was_starter
             FROM core.player_game pg JOIN team_games sched ON sched.game_id = pg.game_id AND sched.team = pg.team
             LEFT JOIN dropbacks_by_passer passer ON passer.game_id = pg.game_id AND passer.gsis_id = pg.gsis_id
@@ -436,6 +855,7 @@ def _build_team_game_features_table(
         qb_rolling AS (
             SELECT gsis_id, kickoff_utc, CAST(sum(CASE WHEN was_starter THEN 1 ELSE 0 END) OVER w16 AS INTEGER) AS prior_starts_l16,
                    sum(passing_epa) OVER w8 / NULLIF(sum(CASE WHEN passing_epa IS NOT NULL THEN dropbacks ELSE 0 END) OVER w8, 0) AS pass_epa_per_dropback_l8,
+                   avg(rushing_yards) OVER w8 AS rush_yards_per_game_l8,
                    sum(sacks_suffered) OVER w8 / NULLIF(sum(attempts + sacks_suffered) OVER w8, 0) AS sack_rate_l8,
                    sum(interceptions) OVER w8 / NULLIF(sum(attempts) OVER w8, 0) AS interception_rate_l8
             FROM qb_played_history
@@ -559,6 +979,7 @@ def _build_team_game_features_table(
         team_rolling_cross AS (
             SELECT team, kickoff_utc, played_actual_qb_id AS last_played_qb_id,
                    CAST(count(*) OVER w3 AS INTEGER) AS off_prior_games_l3, CAST(count(*) OVER w8 AS INTEGER) AS off_prior_games_l8,
+                   sum(off_pass_epa_sum) OVER w16 / NULLIF(sum(CASE WHEN off_pass_epa_sum IS NOT NULL THEN off_dropbacks ELSE 0 END) OVER w16, 0) AS team_regular_qb_pass_epa_per_dropback_l16,
                    {_rolling_window_selects(_TEAM_WINDOWED_STATS)}
             FROM played_team_stats
             WINDOW w3 AS (PARTITION BY team ORDER BY kickoff_utc, game_id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),
@@ -575,19 +996,25 @@ def _build_team_game_features_table(
             SELECT sched.game_id, sched.team, sched.opponent, sched.season, sched.week, sched.game_type, sched.kickoff_utc,
                    sched.is_played, sched.is_designated_home, sched.is_neutral_site, sched.is_division_game, sched.roof_type, sched.surface,
                    sched.team_rest_days, sched.opponent_rest_days, sched.rest_days_advantage, sched.is_short_week, sched.is_post_bye,
-                   sched.favored_by, sched.total_line, sched.team_implied_total, sched.opponent_implied_total, sched.team_vig_free_win_probability,
-                   CAST(NULL AS TIMESTAMPTZ) AS line_as_of_utc,
+                   pw.is_dome, pw.temperature_fahrenheit, pw.wind_speed_mph, pw.wind_gust_mph, pw.precipitation_probability,
                    coalesce(tir.has_game_statuses, false) AS injury_report_has_game_statuses,
                    pqb.projected_starting_qb_id,
                    CASE WHEN pqb.projected_starting_qb_id IS NOT NULL AND rw.last_played_qb_id IS NOT NULL THEN pqb.projected_starting_qb_id != rw.last_played_qb_id END AS is_projected_qb_change,
                    coalesce(qh.prior_starts_l16, 0) AS projected_qb_prior_starts_l16,
-                   qh.pass_epa_per_dropback_l8 AS projected_qb_pass_epa_per_dropback_l8, qh.sack_rate_l8 AS projected_qb_sack_rate_l8,
+                   qh.pass_epa_per_dropback_l8 AS projected_qb_pass_epa_per_dropback_l8,
+                   qh.rush_yards_per_game_l8 AS projected_qb_rush_yards_per_game_l8,
+                   qh.sack_rate_l8 AS projected_qb_sack_rate_l8,
                    qh.interception_rate_l8 AS projected_qb_interception_rate_l8,
+                   rw.team_regular_qb_pass_epa_per_dropback_l16,
+                   (qh.pass_epa_per_dropback_l8 - rw.team_regular_qb_pass_epa_per_dropback_l16) AS team_projected_qb_epa_gap,
+                   coalesce(sout.ol_starters_out_or_doubtful_count, 0) AS ol_starters_out_or_doubtful_count,
                    coalesce(rw.off_prior_games_l3, 0) AS off_prior_games_l3, coalesce(rw.off_prior_games_l8, 0) AS off_prior_games_l8,
                    coalesce(sw.off_prior_games_season, 0) AS off_prior_games_season,
                    {_window_columns(_TEAM_WINDOWED_STATS, rolling="rw", season="sw")}
             FROM team_games sched
+            LEFT JOIN prekickoff_game_weather pw ON pw.game_id = sched.game_id
             LEFT JOIN projected_qb_by_game pqb ON pqb.game_id = sched.game_id AND pqb.team = sched.team
+            LEFT JOIN starter_out_counts_by_team sout ON sout.game_id = sched.game_id AND sout.team = sched.team
             LEFT JOIN team_week_injury_reports tir ON tir.season = sched.season AND tir.week = sched.week AND tir.team = sched.team
             ASOF LEFT JOIN team_rolling_cross rw ON rw.team = sched.team AND rw.kickoff_utc < sched.kickoff_utc
             ASOF LEFT JOIN team_rolling_season sw ON sw.team = sched.team AND sw.season = sched.season AND sw.kickoff_utc < sched.kickoff_utc
@@ -595,6 +1022,8 @@ def _build_team_game_features_table(
             WHERE sched.season >= {STRICT_MIN_SEASON} AND (sched.is_played OR sched.game_id IN (SELECT game_id FROM rostered_games))
         )
         SELECT tc.*, {oc_cols},
+               coalesce(opp_sout.edge_or_dl_starters_out_count, 0) AS opponent_edge_or_dl_starters_out_count,
+               coalesce(opp_sout.cb_starters_out_count, 0) AS opponent_cb_starters_out_count,
                0.5 * (tc.off_neutral_seconds_per_play_l8 + oc.off_neutral_seconds_per_play_l8) AS combined_neutral_seconds_per_play_l8,
                {dst_real},
                CASE WHEN tc.is_played THEN dk_dst_touchdowns_row(ts) END AS realized_dst_touchdowns,
@@ -604,6 +1033,7 @@ def _build_team_game_features_table(
                CASE WHEN tc.is_played THEN dk_dst_points_row(ts) END AS realized_draftkings_dst_points
         FROM own_context tc
         LEFT JOIN own_context oc ON oc.game_id = tc.game_id AND oc.team = tc.opponent
+        LEFT JOIN starter_out_counts_by_team opp_sout ON opp_sout.game_id = tc.game_id AND opp_sout.team = tc.opponent
         LEFT JOIN core.team_game ts ON tc.is_played AND ts.game_id = tc.game_id AND ts.team = tc.team
         ORDER BY tc.game_id, tc.team
     """
@@ -614,11 +1044,17 @@ def _build_player_game_features_table(
     connection: duckdb.DuckDBPyConnection, core_dir: Path, staged_features_dir: Path
 ) -> int:
     _register_core_views(connection, core_dir)
+    lake_root = _resolve_lake_root(core_dir)
     rules = load_draftkings_rules()
     register_draftkings_macros(connection)
     play_cols = set(connection.sql("SELECT * FROM core.play LIMIT 0").columns)
     player_cols = set(connection.sql("SELECT * FROM core.player LIMIT 0").columns)
+    pwa_cols = set(connection.sql("SELECT * FROM core.player_week_availability LIMIT 0").columns)
     has_air_yards = "air_yards" in play_cols
+    has_complete_pass = "complete_pass" in play_cols
+    has_receiving_yards = "receiving_yards" in play_cols
+    has_gameday = {"gameday_status", "gameday_status_published_utc"}.issubset(pwa_cols)
+    has_status_abbr = "status_description_abbr" in pwa_cols
     endzone_cond = (
         "pl.yardline_100 <= 10 OR (pl.air_yards IS NOT NULL AND pl.yardline_100 - pl.air_yards <= 0)"
         if has_air_yards
@@ -630,11 +1066,47 @@ def _build_player_game_features_table(
         else "CAST(NULL AS DOUBLE)"
     )
     ay_cnt_expr = "CAST(count(pl.air_yards) AS DOUBLE)" if has_air_yards else "0.0"
+    ay_bucket_expr = (
+        "CASE WHEN pl.air_yards IS NULL THEN 0 WHEN pl.air_yards < 0 THEN 1 "
+        "WHEN pl.air_yards < 10 THEN 2 WHEN pl.air_yards < 20 THEN 3 ELSE 4 END"
+        if has_air_yards
+        else "0"
+    )
+    rec_comp_expr = (
+        "CASE WHEN coalesce(CAST(pl.complete_pass AS INTEGER), 0) = 1 THEN 1.0 ELSE 0.0 END"
+        if has_complete_pass
+        else "CASE WHEN pl.passing_yards IS NOT NULL THEN 1.0 ELSE 0.0 END"
+    )
+    rec_yds_expr = (
+        f"CASE WHEN ({rec_comp_expr}) > 0 THEN coalesce(CAST(pl.receiving_yards AS DOUBLE), CAST(pl.passing_yards AS DOUBLE), 0.0) ELSE 0.0 END"
+        if has_receiving_yards
+        else f"CASE WHEN ({rec_comp_expr}) > 0 THEN coalesce(CAST(pl.passing_yards AS DOUBLE), 0.0) ELSE 0.0 END"
+    )
+    yl_bucket_expr = (
+        "CASE WHEN pl.yardline_100 <= 5 THEN 0 WHEN pl.yardline_100 <= 10 THEN 1 "
+        "WHEN pl.yardline_100 <= 20 THEN 2 WHEN pl.yardline_100 <= 40 THEN 3 ELSE 4 END"
+    )
     weight_expr = (
         "CASE WHEN p.weight > 0 THEN CAST(p.weight AS INTEGER) END"
         if "weight" in player_cols
         else "CAST(NULL AS INTEGER)"
     )
+    gameday_inactive_expr = (
+        "coalesce(av.gameday_status = 'INACTIVE' AND av.gameday_status_published_utc IS NOT NULL "
+        "AND av.gameday_status_published_utc < tg.kickoff_utc, false)"
+        if has_gameday
+        else "false"
+    )
+    avail_desc_expr = (
+        "coalesce(trj.traj_status_description_abbr, av.status_description_abbr)"
+        if has_status_abbr
+        else "trj.traj_status_description_abbr"
+    )
+    traj_cte_sql = _injury_trajectory_cte_sql(connection, lake_root)
+    injury_cat_sql = _injury_category_sql("av.report_primary_injury", "av.practice_primary_injury")
+    wed_lvl = _practice_level_sql("c.wednesday_practice_status")
+    thu_lvl = _practice_level_sql("c.thursday_practice_status")
+    fri_lvl = _practice_level_sql("CASE WHEN c.has_trajectory_snapshots THEN c.friday_practice_status END")
     team_features_path = sql_path(staged_features_dir / "team_game_features.parquet")
     listing_is_candidate = _depth_chart_listing_is_candidate_sql(
         listing="listing", season="team_game.season", week="team_game.week"
@@ -687,10 +1159,6 @@ def _build_player_game_features_table(
             ("target_share", "target_share"),
             ("air_yards_share", "air_yards_share"),
             ("wopr", "weighted_opportunity_rating"),
-            ("expected_total_fantasy_points", "expected_total_fantasy_points"),
-            ("expected_receptions", "expected_receptions"),
-            ("expected_total_touchdown", "expected_total_touchdown"),
-            ("total_fantasy_points_over_expected", "fantasy_points_over_expected"),
         )
     )
     rz_cols = ", ".join(
@@ -710,8 +1178,10 @@ def _build_player_game_features_table(
         f"tr.{c}"
         for c in split_names(
             "is_designated_home is_neutral_site is_division_game roof_type surface team_rest_days rest_days_advantage "
-            "favored_by total_line team_implied_total opponent_implied_total team_vig_free_win_probability "
-            "is_projected_qb_change projected_qb_pass_epa_per_dropback_l8 combined_neutral_seconds_per_play_l8"
+            "is_dome temperature_fahrenheit wind_speed_mph wind_gust_mph precipitation_probability "
+            "is_projected_qb_change projected_qb_pass_epa_per_dropback_l8 team_regular_qb_pass_epa_per_dropback_l16 "
+            "team_projected_qb_epa_gap ol_starters_out_or_doubtful_count opponent_edge_or_dl_starters_out_count "
+            "opponent_cb_starters_out_count combined_neutral_seconds_per_play_l8"
         )
     )
     tr_team = ", ".join(
@@ -742,6 +1212,7 @@ def _build_player_game_features_table(
             SELECT tg.game_id, tg.team, tg.season, tg.week, tg.kickoff_utc, ts.team_played_seq AS last_team_seq
             FROM rostered_team_games tg ASOF LEFT JOIN played_team_seq ts ON ts.team = tg.team AND ts.season = tg.season AND ts.kickoff_utc < tg.kickoff_utc
         ),
+        injury_trajectory_as_of AS ({traj_cte_sql}),
         depth_chart_skill_players AS (
             SELECT listing.game_id, listing.team, listing.gsis_id, listing.source_kind AS depth_source_kind,
                    listing.depth_rank AS slot_depth_rank, listing.depth_position = 'FB' AS is_listed_fullback,
@@ -770,11 +1241,85 @@ def _build_player_game_features_table(
                    coalesce(CASE WHEN av.roster_position IN ('QB', 'RB', 'WR', 'TE') THEN av.roster_position END, lst.depth_chart_classic_position) AS classic_position,
                    coalesce(av.roster_status IN ('ACT', 'INA'), false) AS on_active_roster, av.report_status, av.practice_status,
                    coalesce(av.practice_primary_injury = 'Not injury related - resting player', false) AS is_resting_veteran,
+                   {injury_cat_sql} AS injury_category,
+                   coalesce({avail_desc_expr}, '') = 'R48' AS is_injured_reserve_designated_return,
+                   coalesce({avail_desc_expr}, '') IN ('R01', 'R48') AS is_injured_reserve,
+                   {gameday_inactive_expr} AS is_gameday_inactive,
+                   coalesce(trj.has_trajectory_snapshots, false) AS has_trajectory_snapshots,
+                   trj.wednesday_practice_status, trj.thursday_practice_status,
+                   CASE WHEN coalesce(trj.has_trajectory_snapshots, false) THEN trj.friday_practice_status ELSE av.practice_status END AS friday_practice_status,
                    lst.depth_source_kind, lst.slot_depth_rank, coalesce(lst.is_listed_fullback, false) AS is_listed_fullback, lst.depth_chart_full_name
             FROM candidate_keys ck
             JOIN team_games tg ON tg.game_id = ck.game_id AND tg.team = ck.team
             LEFT JOIN core.player_week_availability av ON av.season = tg.season AND av.week = tg.week AND av.team = tg.team AND av.gsis_id = ck.gsis_id
+            LEFT JOIN injury_trajectory_as_of trj ON trj.game_id = tg.game_id AND trj.team = tg.team AND trj.gsis_id = ck.gsis_id
             LEFT JOIN depth_chart_skill_players lst ON lst.game_id = ck.game_id AND lst.team = ck.team AND lst.gsis_id = ck.gsis_id
+        ),
+        pbp_role_plays AS (
+            SELECT pl.game_id, pl.play_id, tg.kickoff_utc, 'pass' AS play_role, pl.passer_player_id AS gsis_id,
+                   {yl_bucket_expr} AS yardline_bucket, {ay_bucket_expr} AS air_yards_bucket,
+                   {rules.offense.passing_yards} * coalesce(CAST(pl.passing_yards AS DOUBLE), 0.0)
+                   + {rules.offense.passing_tds} * CASE WHEN coalesce(CAST(pl.pass_touchdown AS DOUBLE), 0.0) > 0 THEN 1.0 ELSE 0.0 END
+                   + {rules.offense.passing_interceptions} * coalesce(CAST(pl.interception AS DOUBLE), 0.0) AS play_dk_points,
+                   CASE WHEN coalesce(CAST(pl.pass_touchdown AS DOUBLE), 0.0) > 0 THEN 1.0 ELSE 0.0 END AS play_tds,
+                   0.0 AS play_receptions
+            FROM core.play pl
+            JOIN team_games tg ON tg.game_id = pl.game_id AND tg.team = pl.posteam AND tg.is_played
+            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND {_PASS_OPPORTUNITY_SQL} AND pl.passer_player_id IS NOT NULL
+            UNION ALL
+            SELECT pl.game_id, pl.play_id, tg.kickoff_utc, 'rec' AS play_role, pl.receiver_player_id AS gsis_id,
+                   {yl_bucket_expr} AS yardline_bucket, {ay_bucket_expr} AS air_yards_bucket,
+                   {rules.offense.receptions} * ({rec_comp_expr})
+                   + {rules.offense.receiving_yards} * ({rec_yds_expr})
+                   + {rules.offense.receiving_tds} * CASE WHEN coalesce(CAST(pl.pass_touchdown AS DOUBLE), 0.0) > 0 THEN 1.0 ELSE 0.0 END AS play_dk_points,
+                   CASE WHEN coalesce(CAST(pl.pass_touchdown AS DOUBLE), 0.0) > 0 THEN 1.0 ELSE 0.0 END AS play_tds,
+                   ({rec_comp_expr}) AS play_receptions
+            FROM core.play pl
+            JOIN team_games tg ON tg.game_id = pl.game_id AND tg.team = pl.posteam AND tg.is_played
+            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND {_PASS_OPPORTUNITY_SQL} AND pl.receiver_player_id IS NOT NULL
+            UNION ALL
+            SELECT pl.game_id, pl.play_id, tg.kickoff_utc, 'rush' AS play_role, pl.rusher_player_id AS gsis_id,
+                   {yl_bucket_expr} AS yardline_bucket, 0 AS air_yards_bucket,
+                   {rules.offense.rushing_yards} * coalesce(CAST(pl.rushing_yards AS DOUBLE), 0.0)
+                   + {rules.offense.rushing_tds} * CASE WHEN coalesce(CAST(pl.rush_touchdown AS DOUBLE), 0.0) > 0 THEN 1.0 ELSE 0.0 END AS play_dk_points,
+                   CASE WHEN coalesce(CAST(pl.rush_touchdown AS DOUBLE), 0.0) > 0 THEN 1.0 ELSE 0.0 END AS play_tds,
+                   0.0 AS play_receptions
+            FROM core.play pl
+            JOIN team_games tg ON tg.game_id = pl.game_id AND tg.team = pl.posteam AND tg.is_played
+            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND {_RUSH_OPPORTUNITY_SQL} AND pl.rusher_player_id IS NOT NULL
+        ),
+        pbp_bucket_by_kickoff AS (
+            SELECT kickoff_utc, play_role, yardline_bucket, air_yards_bucket,
+                   CAST(count(*) AS DOUBLE) AS bucket_cnt,
+                   sum(play_dk_points ORDER BY game_id, play_id) AS bucket_pts,
+                   sum(play_tds ORDER BY game_id, play_id) AS bucket_tds,
+                   sum(play_receptions ORDER BY game_id, play_id) AS bucket_recs
+            FROM pbp_role_plays
+            GROUP BY kickoff_utc, play_role, yardline_bucket, air_yards_bucket
+        ),
+        pbp_bucket_causal AS (
+            SELECT kickoff_utc, play_role, yardline_bucket, air_yards_bucket,
+                   (coalesce(list_sum(list(bucket_pts ORDER BY kickoff_utc) OVER w_prior), 0.0) + 20.0 * CASE play_role WHEN 'pass' THEN 0.45 WHEN 'rec' THEN 1.50 ELSE 0.65 END)
+                       / (coalesce(list_sum(list(bucket_cnt ORDER BY kickoff_utc) OVER w_prior), 0.0) + 20.0) AS exp_pts,
+                   (coalesce(list_sum(list(bucket_tds ORDER BY kickoff_utc) OVER w_prior), 0.0) + 20.0 * CASE play_role WHEN 'pass' THEN 0.045 WHEN 'rec' THEN 0.045 ELSE 0.035 END)
+                       / (coalesce(list_sum(list(bucket_cnt ORDER BY kickoff_utc) OVER w_prior), 0.0) + 20.0) AS exp_tds,
+                   (coalesce(list_sum(list(bucket_recs ORDER BY kickoff_utc) OVER w_prior), 0.0) + 20.0 * CASE play_role WHEN 'rec' THEN 0.63 ELSE 0.0 END)
+                       / (coalesce(list_sum(list(bucket_cnt ORDER BY kickoff_utc) OVER w_prior), 0.0) + 20.0) AS exp_recs
+            FROM pbp_bucket_by_kickoff
+            WINDOW w_prior AS (PARTITION BY play_role, yardline_bucket, air_yards_bucket ORDER BY kickoff_utc ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+        ),
+        pbp_opportunity_by_player_game AS (
+            SELECT rp.game_id, rp.gsis_id,
+                   sum(bc.exp_pts ORDER BY rp.play_role, rp.play_id) AS pbp_opportunity_points,
+                   sum(bc.exp_tds ORDER BY rp.play_role, rp.play_id) AS pbp_expected_tds,
+                   sum(bc.exp_recs ORDER BY rp.play_role, rp.play_id) AS pbp_expected_receptions
+            FROM pbp_role_plays rp
+            JOIN pbp_bucket_causal bc
+              ON bc.kickoff_utc = rp.kickoff_utc
+             AND bc.play_role = rp.play_role
+             AND bc.yardline_bucket = rp.yardline_bucket
+             AND bc.air_yards_bucket = rp.air_yards_bucket
+            GROUP BY rp.game_id, rp.gsis_id
         ),
         redzone_player_plays AS (
             SELECT game_id, gsis_id,
@@ -846,6 +1391,10 @@ def _build_player_game_features_table(
                    CASE WHEN coalesce(rzp.ftn_charted_passes, 0.0) > 0.0 THEN rzp.ftn_interception_worthy_passes END AS ftn_interception_worthy_passes,
                    coalesce(rzp.ftn_charted_passes, 0.0) AS ftn_charted_passes,
                    CASE WHEN coalesce(rzt.team_has_ftn, false) THEN coalesce(rzp.ftn_qb_sneaks, 0.0) END AS ftn_qb_sneaks,
+                   coalesce(pbpopp.pbp_opportunity_points, 0.0) AS pbp_opportunity_points,
+                   coalesce(pbpopp.pbp_expected_tds, 0.0) AS pbp_expected_tds,
+                   coalesce(pbpopp.pbp_expected_receptions, 0.0) AS pbp_expected_receptions,
+                   dk_offense_points_row(pg) - coalesce(pbpopp.pbp_opportunity_points, 0.0) AS draftkings_points_over_pbp_opportunity,
                    coalesce(passer.dropbacks, 0.0) AS dropbacks, coalesce(CAST(pg.passing_air_yards AS DOUBLE), 0.0) AS passing_air_yards,
                    passer.qb_epa AS passing_epa, pg.passing_cpoe, pg.rushing_epa, pg.receiving_epa,
                    CAST(coalesce(pg.carries, 0) AS DOUBLE) / NULLIF(CAST(team_s.carries AS DOUBLE), 0.0) AS team_carry_share,
@@ -863,6 +1412,7 @@ def _build_player_game_features_table(
             JOIN team_games tg ON tg.game_id = pg.game_id AND tg.team = pg.team
             JOIN played_team_seq ts ON ts.game_id = pg.game_id AND ts.team = pg.team
             LEFT JOIN core.team_game team_s ON team_s.game_id = pg.game_id AND team_s.team = pg.team
+            LEFT JOIN pbp_opportunity_by_player_game pbpopp ON pbpopp.game_id = pg.game_id AND pbpopp.gsis_id = pg.gsis_id
             LEFT JOIN redzone_player_plays rzp ON rzp.game_id = pg.game_id AND rzp.gsis_id = pg.gsis_id
             LEFT JOIN redzone_team_plays rzt ON rzt.game_id = pg.game_id AND rzt.team = pg.team
             LEFT JOIN dropbacks_by_passer passer ON passer.game_id = pg.game_id AND passer.gsis_id = pg.gsis_id
@@ -881,6 +1431,9 @@ def _build_player_game_features_table(
         candidates_one_per_game AS (
             SELECT c.*,
                    c.on_active_roster AND coalesce(c.report_status, '') NOT IN ('Out', 'Doubtful') AS is_available,
+                   CAST(count(*) FILTER (WHERE c.on_active_roster AND coalesce(c.report_status, '') NOT IN ('Out', 'Doubtful') AND NOT c.is_gameday_inactive) OVER (PARTITION BY c.game_id, c.team) AS INTEGER) AS team_active_offense_candidates,
+                   CAST(count(*) FILTER (WHERE c.on_active_roster AND coalesce(c.report_status, '') NOT IN ('Out', 'Doubtful') AND NOT c.is_gameday_inactive) OVER (PARTITION BY c.game_id, c.team, c.classic_position) AS INTEGER) AS position_active_candidates,
+                   CAST(coalesce(({fri_lvl}) - ({wed_lvl}), ({fri_lvl}) - ({thu_lvl}), ({thu_lvl}) - ({wed_lvl}), 0) AS INTEGER) AS practice_trajectory_score,
                    rw.offense_snap_share_l8 AS prior_offense_snap_share_l8,
                    rw.team_carry_share_l8 AS prior_team_carry_share_l8,
                    rw.receiving_target_share_l8 AS prior_receiving_target_share_l8,
@@ -920,13 +1473,23 @@ def _build_player_game_features_table(
             GROUP BY c.game_id, c.gsis_id
         ),
         candidate_played_outcomes AS (
-            SELECT c.gsis_id, c.kickoff_utc, c.game_id, ({_OFFENSIVE_GAME_SQL}) AS played_offense
+            SELECT c.gsis_id, c.kickoff_utc, c.game_id, ({_OFFENSIVE_GAME_SQL}) AS played_offense,
+                   (({_OFFENSIVE_GAME_SQL}) AND (c.report_status IN ('Out', 'Doubtful', 'Questionable') OR c.injury_category NOT IN ('none', 'illness_rest'))) AS played_on_injury_report,
+                   ((NOT ({_OFFENSIVE_GAME_SQL})) AND (c.report_status IN ('Out', 'Doubtful', 'Questionable') OR c.injury_category NOT IN ('none', 'illness_rest') OR c.is_gameday_inactive)) AS missed_with_injury
             FROM candidates c JOIN team_games tg ON tg.game_id = c.game_id AND tg.team = c.team
             LEFT JOIN core.player_game pg ON pg.game_id = c.game_id AND pg.gsis_id = c.gsis_id WHERE tg.is_played
         ),
         candidate_offense_rolling AS (
-            SELECT gsis_id, kickoff_utc, avg(CASE WHEN played_offense THEN 1.0 ELSE 0.0 END) OVER (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 7 PRECEDING AND CURRENT ROW) AS prior_candidate_played_offense_rate_l8
-            FROM candidate_played_outcomes
+            SELECT gsis_id, kickoff_utc,
+                   avg(CASE WHEN played_offense THEN 1.0 ELSE 0.0 END) OVER w_cand8 AS prior_candidate_played_offense_rate_l8,
+                   played_on_injury_report AS last_played_on_injury_report,
+                   missed_with_injury AS last_missed_with_injury,
+                   cand_seq - max(CASE WHEN missed_with_injury THEN cand_seq END) OVER (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) + 1 AS games_since_last_injury_absence
+            FROM (
+                SELECT *, row_number() OVER (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id) AS cand_seq
+                FROM candidate_played_outcomes
+            )
+            WINDOW w_cand8 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 7 PRECEDING AND CURRENT ROW)
         ),
         player_rolling_season AS (
             SELECT gsis_id, season, kickoff_utc, CAST(count(*) OVER ws AS INTEGER) AS prior_offense_games_season, {_season_window_selects(_PLAYER_WINDOWED_STATS)}
@@ -970,7 +1533,14 @@ def _build_player_game_features_table(
                CASE WHEN p.rookie_season IS NOT NULL THEN greatest(c.season - p.rookie_season, 0) END AS seasons_since_rookie,
                p.draft_round, p.draft_pick, {weight_expr} AS player_weight_pounds,
                c.on_active_roster, c.report_status, c.practice_status, c.is_resting_veteran,
-               tr.injury_report_has_game_statuses, c.depth_source_kind, c.position_order_rank,
+               tr.injury_report_has_game_statuses,
+               c.injury_category, c.is_injured_reserve_designated_return, c.is_injured_reserve, c.is_gameday_inactive,
+               c.wednesday_practice_status, c.thursday_practice_status, c.friday_practice_status, c.practice_trajectory_score,
+               coalesce(ofr.last_played_on_injury_report, false) AS played_on_injury_report_last_week,
+               coalesce(ofr.last_missed_with_injury, false) AS missed_previous_game_with_injury,
+               CAST(ofr.games_since_last_injury_absence AS INTEGER) AS games_since_last_injury_absence,
+               c.team_active_offense_candidates, c.position_active_candidates,
+               c.depth_source_kind, c.position_order_rank,
                c.slot_depth_rank IS NOT NULL AND c.position_order_rank <= {_listed_starters_at_position_sql("c.classic_position")} AS is_listed_starter,
                c.available_position_order_rank, c.is_available_listed_starter,
                c.is_available_listed_starter AND coalesce(prev_st.is_available_listed_starter, true) = false AS is_newly_promoted_starter,
@@ -1015,7 +1585,23 @@ def _build_player_game_features_table(
     return _write_feature_parquet(connection, query, staged_features_dir / "player_game_features.parquet")
 
 
-_FORBIDDEN_FEATURE_COLUMNS = frozenset({"career_position", "latest_team", "years_of_experience"})
+_FORBIDDEN_FEATURE_COLUMNS = frozenset(
+    {"career_position", "latest_team", "years_of_experience", "status_description_abbr", "temp", "wind"}
+)
+_VEGAS_FEATURE_COLUMNS = frozenset(
+    split_names(
+        "favored_by total_line team_implied_total opponent_implied_total team_vig_free_win_probability line_as_of_utc "
+        "spread_line home_implied_total away_implied_total home_moneyline away_moneyline "
+        "home_vig_free_win_probability away_vig_free_win_probability home_spread_odds away_spread_odds over_odds under_odds"
+    )
+)
+_FFOPPORTUNITY_FEATURE_PREFIXES = (
+    "expected_total_fantasy_points",
+    "expected_receptions",
+    "expected_total_touchdown",
+    "fantasy_points_over_expected",
+    "prior_games_with_expected_fantasy_points",
+)
 _UNPLAYED_TEAM_GAMES_SQL = " UNION ALL ".join(
     f"SELECT game_id, season, week, kickoff_utc, {side}_team AS team FROM core.game WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NULL"
     for side in ("home", "away")
@@ -1023,9 +1609,11 @@ _UNPLAYED_TEAM_GAMES_SQL = " UNION ALL ".join(
 _GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF = split_names(
     "home_score away_score result total overtime box_scores_add_up temp wind referee home_qb_id away_qb_id home_qb_name away_qb_name"
 )
-_GAME_BETTING_LINE_COLUMNS = split_names(
-    "spread_line total_line home_implied_total away_implied_total home_moneyline away_moneyline "
-    "home_vig_free_win_probability away_vig_free_win_probability home_spread_odds away_spread_odds over_odds under_odds"
+_GAME_BETTING_LINE_COLUMNS = frozenset(
+    split_names(
+        "spread_line total_line home_implied_total away_implied_total home_moneyline away_moneyline "
+        "home_vig_free_win_probability away_vig_free_win_probability home_spread_odds away_spread_odds over_odds under_odds"
+    )
 )
 # A week whose depth charts still list a player who had joined another team (docs/DATA_VERIFICATION.md 3.4).
 _WEEKS_REBUILT_BEFORE_KICKOFF = ((2016, 9),)
@@ -1038,13 +1626,16 @@ _PLAYER_COLUMNS_KEPT_FOR_A_CAREER = frozenset(
 )
 _PLAYER_GAME_LABELS_OF_TODAY = ("career_position", "position_group", "headshot_url")
 _OUTCOME_COLUMNS = frozenset({"is_played", "in_player_game"})
-_COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS = frozenset({"report_status", "practice_status"})
-_BETTING_LINE_COLUMNS = frozenset(
-    split_names(
-        "favored_by total_line team_implied_total opponent_implied_total team_vig_free_win_probability line_as_of_utc"
-    )
+_COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS = frozenset(
+    {
+        "report_status",
+        "practice_status",
+        "injury_category",
+        "wednesday_practice_status",
+        "thursday_practice_status",
+        "friday_practice_status",
+    }
 )
-_LINES_SOME_NEXT_GAME_LISTS = frozenset({"favored_by", "total_line"})
 _COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART = frozenset({"depth_source_kind"})
 _FEWEST_NEXT_GAMES_JUDGED = 18
 _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
@@ -1056,7 +1647,7 @@ _PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN = frozenset(
         "def_takeaways_per_game_season def_td_and_safety_events_per_game_l16 "
         "def_te_draftkings_points_allowed_per_game_season off_goalline_plays_per_game_l3 off_goalline_plays_per_game_l8 "
         "off_goalline_plays_per_game_season off_redzone_plays_per_game_season off_turnovers_per_game_l3 "
-        "off_turnovers_per_game_season"
+        "off_turnovers_per_game_season projected_qb_rush_yards_per_game_l8"
     )
 )
 _LEAGUE_MEAN_BAND_FLOOR = 0.75
@@ -1068,7 +1659,6 @@ _WORDS_OF_A_SHARE_OF_AIR_YARDS = "air_yards_share"
 _ROUNDING_ALLOWED_PAST_A_RANGE = 1e-9
 
 _SOURCE_COUNTS: tuple[tuple[str, str, int | None], ...] = (
-    ("prior_games_with_expected_fantasy_points_l8", "expected_total_fantasy_points_l8", None),
     ("prior_games_with_ngs_passing_l8", "ngs_passing_aggressiveness_l8", None),
     ("prior_games_with_ngs_rushing_l8", "ngs_rushing_yards_over_expected_per_carry_l8", 2018),
     ("prior_games_with_ngs_receiving_l8", "ngs_receiving_separation_yards_l8", None),
@@ -1114,9 +1704,8 @@ def _next_games_sql(team_features: str) -> str:
 
 def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection, features_dir: Path) -> str:
     chart_cols = ", ".join(f"'{c}'" for c in sorted(_COLUMNS_FILLED_ONLY_FOR_CANDIDATES_ON_THE_CHART))
-    line_cols = ", ".join(f"'{c}'" for c in sorted(_LINES_SOME_NEXT_GAME_LISTS))
     team_features = sql_path(features_dir / "team_game_features.parquet")
-    excluded = _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS | (_BETTING_LINE_COLUMNS - _LINES_SOME_NEXT_GAME_LISTS)
+    excluded = _COLUMNS_FILLED_BY_THE_WEEKS_INJURY_REPORTS
     filled_by_group = []
     for spec in FEATURE_TABLE_SPECS:
         tpath = sql_path(features_dir / f"{spec.name}.parquet")
@@ -1159,16 +1748,15 @@ def _columns_filled_less_on_next_games_sql(connection: duckdb.DuckDBPyConnection
                    sum(next_game_rows) AS next_game_rows, sum(next_game_filled_rows) / sum(next_game_rows) AS next_game_fill
             FROM groups_compared GROUP BY table_name, column_name, classic_position
         ),
-        no_lines AS (SELECT table_name FROM compared WHERE column_name IN ({line_cols}) GROUP BY table_name HAVING max(next_game_fill) = 0),
         judged AS (
-            SELECT *, CASE WHEN column_name IN ({line_cols}) THEN NULL WHEN reference_fill >= 0.5 AND column_name NOT IN ({chart_cols}) THEN reference_fill - 0.10 WHEN reference_fill >= 0.05 THEN 0.5 * reference_fill END
+            SELECT *, CASE WHEN reference_fill >= 0.5 AND column_name NOT IN ({chart_cols}) THEN reference_fill - 0.10 WHEN reference_fill >= 0.05 THEN 0.5 * reference_fill END
                       - CASE WHEN column_name IN ({chart_cols}) THEN 0 ELSE 2 * standard_error END AS lowest_passing_fill
             FROM compared
         )
         SELECT table_name, column_name, reference_rows, round(reference_fill, 3) AS reference_fill, next_game_rows,
                round(next_game_fill, 3) AS next_game_fill, round(lowest_passing_fill, 3) AS lowest_passing_fill, classic_position
         FROM judged
-        WHERE (next_game_fill < lowest_passing_fill OR (column_name IN ({line_cols}) AND table_name IN (SELECT table_name FROM no_lines)))
+        WHERE next_game_fill < lowest_passing_fill
           AND (SELECT count(*) FROM next_games) >= {_FEWEST_NEXT_GAMES_JUDGED}
         ORDER BY reference_fill - next_game_fill DESC, table_name DESC, column_name, classic_position"""
 
@@ -1405,12 +1993,9 @@ def _labels_rotated_sql(source_sql: str, columns: Sequence[str]) -> str:
 
 def _game_columns_emptied_before(rebuilt: FeaturesRebuiltBeforeKickoff) -> dict[str, str]:
     from_ko = f"kickoff_utc >= {rebuilt.first_kickoff_sql}"
-    after_wk = f"(season > {rebuilt.season} OR (season = {rebuilt.season} AND week > {rebuilt.week}))"
-    return (
-        dict.fromkeys(_GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF, from_ko)
-        | {"roof": f"{from_ko} AND roof IN ('open', 'closed')"}
-        | dict.fromkeys(_GAME_BETTING_LINE_COLUMNS, after_wk)
-    )
+    return dict.fromkeys(_GAME_COLUMNS_KNOWN_ONLY_AFTER_KICKOFF, from_ko) | {
+        "roof": f"{from_ko} AND roof IN ('open', 'closed')"
+    }
 
 
 def _hardlink_or_copyfile(
@@ -1570,15 +2155,7 @@ def _differences_from_rebuilds_sql(
             if col in keys:
                 continue
             q = quote_name(col)
-            expr = (
-                f"CASE WHEN {bef_p} THEN {q} END"
-                if _is_outcome_column(col)
-                else (
-                    f"CASE WHEN ({bef_p}) OR kickoff_utc <= {rebuilt.first_kickoff_sql} THEN {q} END"
-                    if col == "line_as_of_utc"
-                    else q
-                )
-            )
+            expr = f"CASE WHEN {bef_p} THEN {q} END" if _is_outcome_column(col) else q
             sels.append(f"{expr} AS {q}" if expr != q else q)
             if ctype in ("FLOAT", "DOUBLE"):
                 signs.append(f"signbit({expr})")
@@ -1626,8 +2203,6 @@ def _differences_from_rebuilds_sql(
                 diff = floats_differ_sql(bv, rv, 0.0) if ctype in ("FLOAT", "DOUBLE") else f"{bv} IS DISTINCT FROM {rv}"
                 if _is_outcome_column(col):
                     diff = f"__diff_games = 'before that week' AND ({diff})"
-                elif col == "line_as_of_utc":
-                    diff = f"(__diff_games = 'before that week' OR built.kickoff_utc <= {rebuilt.first_kickoff_sql}) AND ({diff})"
                 cells.append(
                     f"CASE WHEN {diff} THEN {{'column_name': '{col}', 'built_value': CAST({bv} AS VARCHAR), 'rebuilt_value': CAST({rv} AS VARCHAR)}} END"
                 )
@@ -1656,7 +2231,11 @@ def _differences_from_rebuilds_sql(
             )
     games_sql = f"read_parquet('{sql_path(core_dir / 'game.parquet')}')"
     emptied = {col for reb in rebuilds for col in _game_columns_emptied_before(reb)}
-    non_emptied = [c for c in parquet_column_types(connection, sql_path(core_dir / "game.parquet")) if c not in emptied]
+    non_emptied = [
+        c
+        for c in parquet_column_types(connection, sql_path(core_dir / "game.parquet"))
+        if c not in emptied and c not in _GAME_BETTING_LINE_COLUMNS
+    ]
     if non_emptied:
         parts.append(
             f"SELECT CAST(NULL AS VARCHAR) AS rebuilt_before, 'core.game' AS table_name, 'not yet played' AS games, unplayed_rows AS rows_compared, "
@@ -1702,7 +2281,7 @@ def build_feature_validation_checks(
             ("player_game_features", player_features, player_types),
         )
     )
-    team_pg_cols = [c for c in team_types if "_per_game_" in c]
+    team_pg_cols = [c for c in team_types if "_per_game_" in c and not c.startswith("projected_qb_")]
     unsteady_sql = ", ".join(f"'{c}'" for c in sorted(_PER_GAME_COLUMNS_WITHOUT_A_STEADY_LEAGUE_MEAN))
     league_mean_ctes = f"""
         WITH team_rows AS (
@@ -1736,6 +2315,17 @@ def build_feature_validation_checks(
         if forbidden_found
         else "SELECT CAST(NULL AS VARCHAR) AS forbidden_column WHERE false"
     )
+    vegas_or_ffopp_found = sorted(
+        f"{tn}.{c}"
+        for tn, cols in (("team_game_features", team_types), ("player_game_features", player_types))
+        for c in cols
+        if c in _VEGAS_FEATURE_COLUMNS or c.startswith(_FFOPPORTUNITY_FEATURE_PREFIXES)
+    )
+    vegas_or_ffopp_sql = (
+        " UNION ALL ".join(f"SELECT '{item}' AS forbidden_column" for item in vegas_or_ffopp_found)
+        if vegas_or_ffopp_found
+        else "SELECT CAST(NULL AS VARCHAR) AS forbidden_column WHERE false"
+    )
     lineup_sql = ", ".join(
         f"('{p}', {_LISTED_STARTERS_AT_POSITION[p]}, {_LEAST_SHARE_OF_LISTED_STARTERS_AMONG_THE_SNAP_LEADERS[p]})"
         for p in _LISTED_STARTERS_AT_POSITION
@@ -1757,6 +2347,11 @@ def build_feature_validation_checks(
         "features_no_post_kickoff_columns_exposed",
         f"No: {', '.join(sorted(_FORBIDDEN_FEATURE_COLUMNS))}",
         forbidden_sql,
+    )
+    add(
+        "features_no_vegas_or_ffopportunity_columns",
+        "No Vegas betting line or ffopportunity columns in gold/features",
+        vegas_or_ffopp_sql,
     )
     q = f"SELECT coalesce(g.stadium_id, g.stadium) AS venue, count(*) AS team_rows, list(DISTINCT coalesce(tr.roof_type, 'empty') ORDER BY coalesce(tr.roof_type, 'empty')) AS roof_types FROM read_parquet('{team_features}') tr JOIN core.game g USING (game_id) GROUP BY venue HAVING count(DISTINCT tr.roof_type) != 1 OR count(tr.roof_type) < count(*) ORDER BY venue"
     add("features_one_roof_type_per_venue", "One non-null roof_type per venue (DATA_VERIFICATION.md 2.13)", q)
@@ -1825,7 +2420,7 @@ FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
         ("game_id", "team"),
         _build_team_game_features_table,
         split_names(
-            "team_implied_total projected_starting_qb_id off_plays_per_game_l8 def_draftkings_dst_points_per_game_l8 realized_draftkings_dst_points"
+            "off_epa_per_play_l8 projected_starting_qb_id off_plays_per_game_l8 def_draftkings_dst_points_per_game_l8 realized_draftkings_dst_points"
         ),
     ),
     TableSpec(
@@ -1833,7 +2428,7 @@ FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
         ("game_id", "gsis_id"),
         _build_player_game_features_table,
         split_names(
-            "depth_source_kind offense_snap_share_l8 receiving_target_share_l8 expected_total_fantasy_points_l8 realized_draftkings_offense_points"
+            "depth_source_kind offense_snap_share_l8 receiving_target_share_l8 pbp_opportunity_points_l8 realized_draftkings_offense_points"
         ),
     ),
 )
@@ -1865,6 +2460,20 @@ FEATURES_LAYER_SPEC = layer.LayerSpec(
             list_changed_core_inputs,
             skip_in_rebuild_if_upstream_damaged=_silver_nfl_is_damaged,
             error_name="silver/nfl layer",
+        ),
+        layer.LayerInputSpec(
+            "intake/weather",
+            list_changed_features_bronze_inputs,
+            snapshot_optional_dir=lambda lake: lake.bronze_dir,
+            skip_in_rebuild_if_upstream_damaged=_silver_nfl_is_damaged,
+            error_name="bronze intake/weather",
+        ),
+        layer.LayerInputSpec(
+            "silver/dfs",
+            list_changed_features_dfs_weather_inputs,
+            snapshot_optional_dir=lambda lake: lake.silver_dfs_dir,
+            skip_in_rebuild_if_upstream_damaged=_silver_nfl_is_damaged,
+            error_name="silver/dfs weather",
         ),
     ),
     upstream_layer_name="silver/nfl",
@@ -1900,13 +2509,16 @@ def build_feature_tables(
         shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
             core_inputs = _hash_core_inputs(lake)
+            extra_inputs = _collect_features_extra_inputs(lake)
             dk_sha, code_sha = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH), hash_features_code()
             rebuilt_same = published_state is not None and (
                 published_state.core_inputs,
+                published_state.extra_inputs,
                 published_state.code_sha256,
                 published_state.draftkings_sha256,
                 published_state.duckdb_version,
-            ) == (core_inputs, code_sha, dk_sha, duckdb.__version__)
+            ) == (core_inputs, extra_inputs, code_sha, dk_sha, duckdb.__version__)
+            lake_tok = _LAKE_ROOT_CTX.set(lake.root_dir)
             connection = open_utc_duckdb()
             try:
                 row_counts = build_tables(
@@ -1921,6 +2533,8 @@ def build_feature_tables(
             except BaseException:
                 connection.close()
                 raise
+            finally:
+                _LAKE_ROOT_CTX.reset(lake_tok)
             return finalize_layer_build(
                 connection,
                 lake,
@@ -1939,6 +2553,7 @@ def build_feature_tables(
                     built_at=format_utc_iso(utc_now()),
                     core_run_id=core_run_id,
                     core_inputs=core_inputs,
+                    extra_inputs=extra_inputs,
                     draftkings_sha256=dk_sha,
                     tables=tables,
                     code_sha256=code_sha,

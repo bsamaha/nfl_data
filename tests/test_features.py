@@ -806,13 +806,13 @@ def _each_teams_next_game(core_dir: Path) -> pl.DataFrame:
         games.select(
             "game_id",
             "kickoff_utc",
-            "total_line",
+            (pl.col("div_game") == 1).alias("is_division_game"),
             pl.col(f"{side}_team").alias("team"),
             pl.col(f"{side}_score").alias("points"),
         )
         for side in ("home", "away")
     )
-    next_game = pl.col("points", "total_line").shift(-1).over("team").name.prefix("next_game_")
+    next_game = pl.col("points", "is_division_game").shift(-1).over("team").name.prefix("next_game_")
     return (
         team_games.sort("kickoff_utc", "game_id")
         .select("game_id", "team", next_game)
@@ -849,9 +849,9 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
         pl.read_parquet(team_path).with_columns(
             roof_type=pl.when(at_detroits_stadium).then(None).otherwise(pl.col("roof_type")),
             off_epa_per_play_l8=pl.when(this_season).then(None).otherwise(pl.col("off_epa_per_play_l8")),
-            team_vig_free_win_probability=pl.when(at_detroits_stadium)
+            precipitation_probability=pl.when(at_detroits_stadium)
             .then(1.5)
-            .otherwise(pl.col("team_vig_free_win_probability")),
+            .otherwise(pl.col("precipitation_probability")),
             def_epa_per_play_allowed_l3=2 * pl.col("def_epa_per_play_allowed_l3"),
         ).write_parquet(team_path)
         return row_count
@@ -863,7 +863,7 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
         values_this_season = {
             "ngs_passing_aggressiveness_l8": None,
             "prior_games_with_ngs_passing_l8": 0,
-            "prior_games_with_expected_fantasy_points_l8": 0,
+            "prior_games_with_ngs_rushing_l8": 0,
         }
         labels_of_today = pl.read_parquet(core_dir / "player.parquet").select(
             "gsis_id", "latest_team", pl.col("career_position").alias("position_of_today")
@@ -871,7 +871,7 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
         kcs_next_game_but_its_quarterbacks = kcs_next_game & (pl.col("classic_position") != "QB")
         broken_rows = (
             player_rows.join(
-                _each_teams_next_game(core_dir).drop("next_game_total_line"),
+                _each_teams_next_game(core_dir).drop("next_game_is_division_game"),
                 on=["game_id", "team"],
                 how="left",
                 maintain_order="left",
@@ -885,8 +885,8 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
                 for column, value in values_this_season.items()
             )
             .with_columns(
-                pl.when(games_to_come).then(None).otherwise(pl.col(line)).alias(line)
-                for line in ("favored_by", "total_line")
+                pl.when(games_to_come).then(None).otherwise(pl.col(col)).alias(col)
+                for col in ("team_off_plays_per_game_l8", "team_off_neutral_pass_rate_l8")
             )
             .remove(kcs_next_game_but_its_quarterbacks)
         )
@@ -920,8 +920,8 @@ def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(leagu
     assert _columns_named_by(errors["features_next_games_filled_like_past_games"]) == {
         ("team_game_features", "off_epa_per_play_l8"),
         ("player_game_features", "ngs_passing_aggressiveness_l8"),
-        ("player_game_features", "favored_by"),
-        ("player_game_features", "total_line"),
+        ("player_game_features", "team_off_plays_per_game_l8"),
+        ("player_game_features", "team_off_neutral_pass_rate_l8"),
     }
     assert _columns_named_by(errors["features_known_before_kickoff"]) >= {
         ("player_game_features", "next_game_points"),
@@ -950,20 +950,22 @@ def _rebuild_multiweek(multiweek_lake: LakeStore) -> tuple[pl.DataFrame, pl.Data
     return read_features(multiweek_lake, "team_game_features"), read_features(multiweek_lake, "player_game_features")
 
 
-def test_a_team_row_holding_the_total_line_of_a_later_weeks_game_publishes_nothing(
-    league_build: LeagueBuild, tmp_path: Path
-):
+def test_a_team_row_holding_the_future_score_in_rest_days_publishes_nothing(league_build: LeagueBuild, tmp_path: Path):
     errors = _run_broken_team_build(
         league_build,
         tmp_path,
         lambda df, core_dir: (
             df.join(_each_teams_next_game(core_dir), on=["game_id", "team"], how="left", maintain_order="left")
-            .with_columns(total_line=pl.col("next_game_total_line"))
-            .drop("next_game_points", "next_game_total_line")
+            .with_columns(
+                team_rest_days=pl.when(pl.col("next_game_points") > 0)
+                .then(pl.col("team_rest_days") + pl.col("next_game_points"))
+                .otherwise(pl.col("team_rest_days"))
+            )
+            .drop("next_game_points", "next_game_is_division_game")
         ),
     )
     assert set(errors) == {"features_known_before_kickoff"}
-    assert ("team_game_features", "total_line") in _columns_named_by(errors["features_known_before_kickoff"])
+    assert ("team_game_features", "team_rest_days") in _columns_named_by(errors["features_known_before_kickoff"])
 
 
 def test_a_team_row_counting_its_projected_quarterbacks_starts_twice_publishes_nothing(
@@ -1841,20 +1843,96 @@ def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_p
     assert (vacated["00-KCWR1"], vacated["00-KCRB2"]) == pytest.approx((0.5, 0.0))
 
 
-def test_fantasy_points_over_expected_takes_the_actual_points_from_ffverse_too(multiweek_lake: LakeStore):
-    expected_points_path = multiweek_lake.clean_file_path("expected_fantasy_points_week", "ep_weekly_2025.parquet")
-    pl.read_parquet(expected_points_path).with_columns(
-        pl.when(pl.col("player_id") == "00-KCQB1")
-        .then(pl.col("total_fantasy_points") + 0.04)
-        .otherwise(pl.col("total_fantasy_points"))
-        .alias("total_fantasy_points")
-    ).write_parquet(expected_points_path)
-    _, player_features = _rebuild_multiweek(multiweek_lake)
-    kc_qb1_wk3 = player_features.filter(
-        (pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCQB1")
+def test_pbp_opportunity_features_replace_ffopportunity_and_exclude_vegas(multiweek_lake: LakeStore):
+    pbp_path = multiweek_lake.clean_file_path("pbp", "play_by_play_2025.parquet")
+    pbp_existing = pl.read_parquet(pbp_path).with_columns(
+        (pl.col("play_type") == "pass").cast(pl.Float64).alias("complete_pass"),
+        pl.when(pl.col("play_type") == "pass").then(120.0).otherwise(0.0).alias("receiving_yards"),
+        pl.when(pl.col("play_type") == "pass").then(15.0).otherwise(pl.lit(None, dtype=pl.Float64)).alias("air_yards"),
+    )
+    pbp_extra_passes = pbp_existing.filter(pl.col("play_type") == "pass").with_columns(
+        (pl.col("play_id") + 10.0).alias("play_id"),
+        (pl.col("order_sequence") + 10.0).alias("order_sequence"),
+        pl.lit(0.0).cast(pbp_existing.schema["sack"]).alias("sack"),
+        pl.lit(0.0).cast(pbp_existing.schema["passing_yards"]).alias("passing_yards"),
+        pl.lit(0.0).cast(pbp_existing.schema["receiving_yards"]).alias("receiving_yards"),
+        pl.lit(0.0).cast(pbp_existing.schema["complete_pass"]).alias("complete_pass"),
+        pl.lit(0).cast(pbp_existing.schema["pass_touchdown"]).alias("pass_touchdown"),
+        pl.lit(0).cast(pbp_existing.schema["touchdown"]).alias("touchdown"),
+        pl.lit(0).cast(pbp_existing.schema["interception"]).alias("interception"),
+    )
+    pl.concat([pbp_existing, pbp_extra_passes]).write_parquet(pbp_path)
+
+    team_features, player_features = _rebuild_multiweek(multiweek_lake)
+    vegas_cols = {
+        "favored_by",
+        "total_line",
+        "team_implied_total",
+        "opponent_implied_total",
+        "team_vig_free_win_probability",
+        "line_as_of_utc",
+    }
+    ffopp_prefixes = (
+        "expected_total_fantasy_points",
+        "expected_receptions",
+        "expected_total_touchdown",
+        "fantasy_points_over_expected",
+        "prior_games_with_expected_fantasy_points",
+    )
+    for cols in (team_features.columns, player_features.columns):
+        assert vegas_cols.isdisjoint(cols)
+        assert not any(c.startswith(ffopp_prefixes) for c in cols)
+    archetype_cols = {
+        "offense_snap_share_l8",
+        "offense_snap_share_l3",
+        "offense_snap_share_ewma",
+        "receiving_target_share_l8",
+        "receiving_target_share_l3",
+        "team_carry_share_l8",
+        "team_carry_share_l3",
+        "redzone_targets_l8",
+        "redzone_carries_l8",
+        "goalline_carries_l8",
+        "draftkings_offense_points_l8",
+        "team_vacated_target_share_l4",
+        "team_vacated_carry_share_l4",
+        "is_listed_starter",
+    }
+    assert archetype_cols.issubset(player_features.columns)
+
+    kc_wr1_wk3 = player_features.filter(
+        (pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCWR1")
     ).row(0, named=True)
-    assert kc_qb1_wk3["prior_games_with_expected_fantasy_points_l8"] == 1
-    assert kc_qb1_wk3["fantasy_points_over_expected_l8"] == pytest.approx(19.0 + 0.04 - 18.5)
+    kc_rb1_wk3 = player_features.filter(
+        (pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCRB1")
+    ).row(0, named=True)
+    assert kc_wr1_wk3["pbp_opportunity_points_l8"] > 0.0
+    assert kc_wr1_wk3["pbp_expected_receptions_l8"] > 0.0
+    assert kc_wr1_wk3["pbp_expected_tds_l8"] > 0.0
+    assert kc_rb1_wk3["pbp_opportunity_points_l8"] > 0.0
+    assert kc_wr1_wk3["draftkings_points_over_pbp_opportunity_l8"] == pytest.approx(
+        kc_wr1_wk3["draftkings_offense_points_l8"] - kc_wr1_wk3["pbp_opportunity_points_l8"]
+    )
+
+    pl.read_parquet(pbp_path).with_columns(
+        pl.when(pl.col("game_id") == "2025_03_KC_BUF")
+        .then(pl.lit(1.0))
+        .otherwise(pl.col("yardline_100"))
+        .alias("yardline_100")
+    ).write_parquet(pbp_path)
+    _, player_after = _rebuild_multiweek(multiweek_lake)
+    kc_wr1_wk3_after = player_after.filter(
+        (pl.col("game_id") == "2025_03_KC_BUF") & (pl.col("gsis_id") == "00-KCWR1")
+    ).row(0, named=True)
+    for col in (
+        "pbp_opportunity_points_l3",
+        "pbp_opportunity_points_l8",
+        "pbp_opportunity_points_ewma",
+        "pbp_expected_tds_l8",
+        "pbp_expected_receptions_l8",
+        "draftkings_points_over_pbp_opportunity_l8",
+    ):
+        assert kc_wr1_wk3_after[col] == pytest.approx(kc_wr1_wk3[col])
 
 
 class IngestedBuilds(NamedTuple):
@@ -1909,13 +1987,10 @@ def published_features(lake: LakeStore) -> dict[Path, str]:
     return checksums_of_files_under(lake.features_dir) | {path: compute_file_sha256(path) for path in manifests}
 
 
-def _change_a_total_line_upstream(upstream_dir: Path) -> None:
+def _change_a_division_flag_upstream(upstream_dir: Path) -> None:
     games_path = upstream_dir / "schedules" / "games.parquet"
     pl.read_parquet(games_path).with_columns(
-        pl.when(pl.col("game_id") == "2025_04_KC_MIA")
-        .then(pl.col("total_line") + 1.0)
-        .otherwise(pl.col("total_line"))
-        .alias("total_line")
+        pl.when(pl.col("game_id") == "2025_04_KC_MIA").then(1).otherwise(pl.col("div_game")).alias("div_game")
     ).write_parquet(games_path)
 
 
@@ -2010,7 +2085,7 @@ def test_features_behind_core_fail_verify_and_snapshot_until_sync_rebuilds_them(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
     lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
-    _change_a_total_line_upstream(upstream_dir)
+    _change_a_division_flag_upstream(upstream_dir)
     assert run_cli(lake.root_dir, "bronze", "ingest", *catalog_option, source_dir=upstream_dir).exit_code == 0
     assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 0
     assert features_needs_rebuild(lake) is not None
@@ -2098,7 +2173,7 @@ def test_sync_keeps_the_features_current_while_the_core_build_waits_for_a_recent
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
     lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
-    _change_a_total_line_upstream(upstream_dir)
+    _change_a_division_flag_upstream(upstream_dir)
     assert run_cli(lake.root_dir, "bronze", "ingest", *catalog_option, source_dir=upstream_dir).exit_code == 0
     assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 0
     assert features_needs_rebuild(lake) is not None
@@ -2218,7 +2293,7 @@ def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_wai
 @pytest.mark.parametrize(
     "edited_column",
     [
-        pl.col("total_line") * (1 + 1e-15),
+        pl.col("off_plays_per_game_l8") * (1 + 1e-15),
         pl.when(pl.col("realized_dst_safeties") == 0)
         .then(-0.0)
         .otherwise(pl.col("realized_dst_safeties"))
@@ -2317,52 +2392,6 @@ def test_week_one_vacated_shares_reset_at_season_boundary_and_small_sample_ratio
     zero_carry_non_rb = player_features.filter((pl.col("prior_offense_games_l8") > 0) & (pl.col("carries_l8") == 0.0))
     if zero_carry_non_rb.height > 0:
         assert zero_carry_non_rb["yards_per_carry_l8"].null_count() == zero_carry_non_rb.height
-
-
-def test_line_as_of_utc_is_empty_for_the_schedules_untimed_line_whatever_dfs_game_line_captured(
-    league_build: LeagueBuild, tmp_path: Path
-):
-    lake = league_build.copy_to(tmp_path).lake
-    team_before = read_features(lake, "team_game_features")
-    with_line = team_before.filter(pl.col("favored_by").is_not_null())
-    assert with_line.height > 0
-    assert team_before["line_as_of_utc"].null_count() == team_before.height
-
-    sample_game = with_line.row(0, named=True)
-    pre_ko_ts = datetime(
-        sample_game["kickoff_utc"].year,
-        sample_game["kickoff_utc"].month,
-        sample_game["kickoff_utc"].day,
-        max(0, sample_game["kickoff_utc"].hour - 1),
-        0,
-        0,
-        tzinfo=UTC,
-    )
-    if pre_ko_ts >= sample_game["kickoff_utc"]:
-        pre_ko_ts = datetime(sample_game["kickoff_utc"].year - 1, 9, 1, 12, 0, 0, tzinfo=UTC)
-    dfs_dir = lake.root_dir / "silver" / "dfs"
-    dfs_dir.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame(
-        {
-            "game_id": [sample_game["game_id"]],
-            "captured_at_utc": [pre_ko_ts],
-            "line_kind": ["opening"],
-        }
-    ).write_parquet(dfs_dir / "dfs_game_line.parquet")
-
-    assert features_needs_rebuild(lake) is None
-    summary = build_feature_tables(lake)
-    assert summary.published
-    team_after = read_features(lake, "team_game_features")
-    assert team_after["line_as_of_utc"].null_count() == team_after.height
-    assert team_after.schema["line_as_of_utc"] == pl.Datetime("us", "UTC")
-    assert team_after.drop("line_as_of_utc").equals(team_before.drop("line_as_of_utc"))
-
-    report = audit_lake_vocabulary(lake.root_dir, schemas=("gold",))
-    assert report.passed
-    assert report.unexpected == ()
-    assert features_needs_rebuild(lake) is None
-    assert verify_feature_tables(lake) == (2, [])
 
 
 def test_cut_rebuilds_hardlink_historical_play_files_and_fall_back_on_oserror(
@@ -2511,8 +2540,6 @@ def _naive_two_pass_rebuild_diffs(
                     if col_type in ("FLOAT", "DOUBLE")
                     else f"{built_value} IS DISTINCT FROM {rebuilt_value}"
                 )
-                if col == "line_as_of_utc" and not outcomes_compared:
-                    differs = f"built.kickoff_utc <= {rebuilt.first_kickoff_sql} AND ({differs})"
                 cells.append(
                     f"CASE WHEN {differs} THEN {{'column_name': '{col}', "
                     f"'built_value': CAST({built_value} AS VARCHAR), "
@@ -2588,14 +2615,6 @@ def test_features_known_before_kickoff_single_pass_matches_naive_two_pass_diff(
                 .then(pl.col("realized_draftkings_dst_points") + 5.0)
                 .otherwise(pl.col("realized_draftkings_dst_points"))
                 .alias("realized_draftkings_dst_points"),
-                pl.when(
-                    (pl.col("season") == cut_season)
-                    & (pl.col("week") == cut_week)
-                    & (pl.col("kickoff_utc") > first_kickoff)
-                )
-                .then(pl.lit(later_kickoff))
-                .otherwise(pl.col("line_as_of_utc"))
-                .alias("line_as_of_utc"),
             ),
             player_base.with_columns(
                 pl.when((pl.col("season") == cut_season) & (pl.col("week") == cut_week))
@@ -2607,17 +2626,9 @@ def test_features_known_before_kickoff_single_pass_matches_naive_two_pass_diff(
         "week_diff_float_sign_line_and_missing": (
             team_base.with_columns(
                 pl.when((pl.col("season") == cut_season) & (pl.col("week") == cut_week))
-                .then(pl.col("total_line") + 1.5)
-                .otherwise(pl.col("total_line"))
-                .alias("total_line"),
-                pl.when(
-                    (pl.col("season") == cut_season)
-                    & (pl.col("week") == cut_week)
-                    & (pl.col("kickoff_utc") <= first_kickoff)
-                )
-                .then(pl.lit(later_kickoff))
-                .otherwise(pl.col("line_as_of_utc"))
-                .alias("line_as_of_utc"),
+                .then(pl.col("off_plays_per_game_l8") + 1.5)
+                .otherwise(pl.col("off_plays_per_game_l8"))
+                .alias("off_plays_per_game_l8"),
             ).filter(~((pl.col("season") == cut_season) & (pl.col("week") == cut_week) & (pl.col("team") == "KC"))),
             player_base.with_columns(
                 pl.when((pl.col("season") == cut_season) & (pl.col("week") == cut_week))
@@ -2645,9 +2656,9 @@ def test_features_known_before_kickoff_single_pass_matches_naive_two_pass_diff(
                 [
                     team_base.with_columns(
                         pl.when((pl.col("season") == cut_season) & (pl.col("week") == cut_week))
-                        .then(pl.col("total_line") + 2.0)
-                        .otherwise(pl.col("total_line"))
-                        .alias("total_line"),
+                        .then(pl.col("off_plays_per_game_l8") + 2.0)
+                        .otherwise(pl.col("off_plays_per_game_l8"))
+                        .alias("off_plays_per_game_l8"),
                         pl.when(pl.col("kickoff_utc") < first_kickoff)
                         .then(pl.col("realized_draftkings_dst_points") + 1.0)
                         .otherwise(pl.col("realized_draftkings_dst_points"))
@@ -3186,3 +3197,323 @@ def test_ftn_and_pfr_features_are_null_before_onset_and_never_read_pbp_participa
         )
     )
     assert builder_tokens.isdisjoint(forbidden_2026_cols)
+
+
+def test_vegas_or_ffopportunity_columns_fail_validation(league_build: LeagueBuild, tmp_path: Path):
+    lake = _lake_with_the_league_core(league_build, tmp_path)
+    team_spec, player_spec = FEATURE_TABLE_SPECS
+
+    def build_team_with_vegas(connection, core_dir: Path, staged_dir: Path) -> int:
+        row_count = team_spec.build(connection, core_dir, staged_dir)
+        team_path = staged_dir / "team_game_features.parquet"
+        pl.read_parquet(team_path).with_columns(pl.lit(47.5).alias("total_line")).write_parquet(team_path)
+        return row_count
+
+    def build_player_with_ffopp(connection, core_dir: Path, staged_dir: Path) -> int:
+        row_count = player_spec.build(connection, core_dir, staged_dir)
+        player_path = staged_dir / "player_game_features.parquet"
+        pl.read_parquet(player_path).with_columns(pl.lit(12.0).alias("expected_total_fantasy_points_l8")).write_parquet(
+            player_path
+        )
+        return row_count
+
+    with pytest.raises(FeaturesBuildFailed) as failure:
+        build_feature_tables(
+            lake,
+            table_specs=(
+                replace(team_spec, build=build_team_with_vegas),
+                replace(player_spec, build=build_player_with_ffopp),
+            ),
+        )
+    errors = {outcome.name: outcome for outcome in failure.value.report.errors}
+    assert "features_no_vegas_or_ffopportunity_columns" in errors
+    rows = [
+        dict(zip(errors["features_no_vegas_or_ffopportunity_columns"].columns, row, strict=True))
+        for row in errors["features_no_vegas_or_ffopportunity_columns"].sample_rows
+    ]
+    assert {r["forbidden_column"] for r in rows} == {
+        "team_game_features.total_line",
+        "player_game_features.expected_total_fantasy_points_l8",
+    }
+
+
+def test_weather_intake_trajectory_anatomy_starter_outs_and_qb_gap(multiweek_lake: LakeStore):
+    rosters_path = multiweek_lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
+    pl.read_parquet(rosters_path).with_columns(
+        pl.when((pl.col("week") == 4) & (pl.col("team") == "KC") & (pl.col("gsis_id") == "00-KCRB2"))
+        .then(pl.lit("R48"))
+        .when((pl.col("week") == 4) & (pl.col("team") == "MIA") & (pl.col("gsis_id") == "00-MIAWR2"))
+        .then(pl.lit("R01"))
+        .otherwise(pl.col("status_description_abbr"))
+        .alias("status_description_abbr")
+    ).write_parquet(rosters_path)
+
+    dc_path = multiweek_lake.clean_file_path("depth_charts_snapshot", "depth_charts_2025.parquet")
+    dc_existing = pl.read_parquet(dc_path)
+    dc_extra = pl.DataFrame(
+        [
+            (
+                "2025-09-26T14:00:00Z",
+                "KC",
+                "00-KCOL1",
+                "9KC1",
+                "KC OL1",
+                "O",
+                "Offense",
+                "70",
+                "Left Tackle",
+                "OL",
+                70,
+                1,
+            ),
+            (
+                "2025-09-26T14:00:00Z",
+                "MIA",
+                "00-MIAEDGE1",
+                "9MI1",
+                "MIA EDGE1",
+                "D",
+                "Defense",
+                "90",
+                "Edge",
+                "EDGE",
+                90,
+                1,
+            ),
+            (
+                "2025-09-26T14:00:00Z",
+                "MIA",
+                "00-MIACB1",
+                "9MI2",
+                "MIA CB1",
+                "D",
+                "Defense",
+                "21",
+                "Cornerback",
+                "CB",
+                21,
+                1,
+            ),
+        ],
+        schema=dc_existing.schema,
+        orient="row",
+    )
+    pl.concat([dc_existing, dc_extra]).write_parquet(dc_path)
+
+    inj_path = multiweek_lake.clean_file_path("injuries", "injuries_2025.parquet")
+    inj_existing = pl.read_parquet(inj_path)
+    inj_extra = pl.DataFrame(
+        {
+            "season": [2025, 2025, 2025],
+            "week": [4, 4, 4],
+            "game_type": ["REG", "REG", "REG"],
+            "team": ["KC", "MIA", "MIA"],
+            "gsis_id": ["00-KCOL1", "00-MIAEDGE1", "00-MIACB1"],
+            "position": ["OL", "DE", "CB"],
+            "report_primary_injury": ["Knee", "Hamstring", "Ankle"],
+            "report_secondary_injury": [None, None, None],
+            "report_status": ["Out", "Doubtful", "Out"],
+            "practice_primary_injury": ["Knee", "Hamstring", "Ankle"],
+            "practice_secondary_injury": [None, None, None],
+            "practice_status": ["Did Not Participate In Practice"] * 3,
+            "date_modified": [datetime(2025, 9, 26, 19, 30, tzinfo=UTC)] * 3,
+        },
+        schema=inj_existing.schema,
+    )
+    pl.concat([inj_existing, inj_extra]).write_parquet(inj_path)
+
+    assert build_silver_nfl_tables(multiweek_lake).published
+
+    pwa_path = multiweek_lake.core_dir / "player_week_availability.parquet"
+    pl.read_parquet(pwa_path).with_columns(
+        pl.when((pl.col("week") == 4) & (pl.col("gsis_id") == "00-KCWR2"))
+        .then(pl.lit("INACTIVE"))
+        .when((pl.col("week") == 4) & (pl.col("gsis_id") == "00-KCTE1"))
+        .then(pl.lit("INACTIVE"))
+        .otherwise(pl.lit(None, dtype=pl.String))
+        .alias("gameday_status"),
+        pl.when((pl.col("week") == 4) & (pl.col("gsis_id") == "00-KCWR2"))
+        .then(pl.lit(datetime(2025, 9, 28, 16, 0, tzinfo=UTC)))
+        .when((pl.col("week") == 4) & (pl.col("gsis_id") == "00-KCTE1"))
+        .then(pl.lit(datetime(2025, 9, 28, 18, 0, tzinfo=UTC)))
+        .otherwise(pl.lit(None, dtype=pl.Datetime("us", "UTC")))
+        .alias("gameday_status_published_utc"),
+    ).write_parquet(pwa_path)
+    core_state = multiweek_lake.load_core_state()
+    pwa_rec = core_state.tables["player_week_availability"]
+    multiweek_lake.save_core_state(
+        core_state.model_copy(
+            update={
+                "tables": {
+                    **core_state.tables,
+                    "player_week_availability": pwa_rec.model_copy(
+                        update={"files": {multiweek_lake.relative_posix_path(pwa_path): compute_file_sha256(pwa_path)}}
+                    ),
+                }
+            }
+        )
+    )
+
+    weather_dir = multiweek_lake.bronze_dir / "weather" / "season=2025" / "week=4"
+    weather_dir.mkdir(parents=True, exist_ok=True)
+    (weather_dir / "MIA_20250928T150000Z.json").write_text(
+        json.dumps(
+            {
+                "captured_at_utc": "2025-09-28T15:00:00Z",
+                "team": "MIA",
+                "season": 2025,
+                "week": 4,
+                "properties": {
+                    "periods": [
+                        {
+                            "startTime": "2025-09-28T16:00:00Z",
+                            "endTime": "2025-09-28T18:00:00Z",
+                            "temperature": 84,
+                            "temperatureUnit": "F",
+                            "windSpeed": "14 to 18 mph",
+                            "windGust": "25 mph",
+                            "probabilityOfPrecipitation": {"value": 60},
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (weather_dir / "MIA_20250928T180000Z.json").write_text(
+        json.dumps(
+            {
+                "captured_at_utc": "2025-09-28T18:00:00Z",
+                "team": "MIA",
+                "season": 2025,
+                "week": 4,
+                "properties": {
+                    "periods": [
+                        {
+                            "startTime": "2025-09-28T16:00:00Z",
+                            "endTime": "2025-09-28T18:00:00Z",
+                            "temperature": 30,
+                            "temperatureUnit": "F",
+                            "windSpeed": "5 mph",
+                            "probabilityOfPrecipitation": {"value": 0},
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    multiweek_lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "game_id": ["2025_02_BUF_KC", "2025_02_BUF_KC"],
+            "minutes_from_start": [-30, 15],
+            "reading_kind": ["pre_kickoff", "in_game"],
+            "temperature": [55.0, 99.0],
+            "wind_speed": [12.0, 1.0],
+            "wind_gust": [19.0, 2.0],
+            "precipitation_probability": [0.25, 0.0],
+            "is_dome": [False, False],
+        }
+    ).write_parquet(multiweek_lake.silver_dfs_dir / "dfs_weather.parquet")
+
+    traj_dir = multiweek_lake.bronze_dir / "intake" / "injury_trajectory" / "season=2025" / "week=4"
+    traj_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "season": [2025, 2025, 2025],
+            "week": [4, 4, 4],
+            "team": ["KC", "KC", "KC"],
+            "gsis_id": ["00-KCWR1", "00-KCWR1", "00-KCWR1"],
+            "day_of_week": ["wednesday", "thursday", "friday"],
+            "practice_status": [
+                "Did Not Participate In Practice",
+                "Limited Participation in Practice",
+                "Full Participation in Practice",
+            ],
+            "report_status": [None, None, "Questionable"],
+            "captured_at_utc": [
+                datetime(2025, 9, 24, 20, 0, tzinfo=UTC),
+                datetime(2025, 9, 25, 20, 0, tzinfo=UTC),
+                datetime(2025, 9, 26, 20, 0, tzinfo=UTC),
+            ],
+        }
+    ).write_parquet(traj_dir / "snapshot_20250926T200000Z.parquet")
+    pl.DataFrame(
+        {
+            "season": [2025],
+            "week": [4],
+            "team": ["KC"],
+            "gsis_id": ["00-KCWR1"],
+            "day_of_week": ["friday"],
+            "practice_status": ["Did Not Participate In Practice"],
+            "report_status": ["Out"],
+            "captured_at_utc": [datetime(2025, 9, 28, 18, 0, tzinfo=UTC)],
+        }
+    ).write_parquet(traj_dir / "snapshot_20250928T180000Z.parquet")
+
+    assert build_feature_tables(multiweek_lake).published
+    assert features_needs_rebuild(multiweek_lake) is None
+    assert verify_feature_tables(multiweek_lake) == (2, [])
+
+    team_features = read_features(multiweek_lake, "team_game_features")
+    player_features = read_features(multiweek_lake, "player_game_features")
+
+    kc_wk4 = team_features.filter((pl.col("game_id") == "2025_04_KC_MIA") & (pl.col("team") == "KC")).row(0, named=True)
+    kc_wk2 = team_features.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("team") == "KC")).row(0, named=True)
+    assert not kc_wk4["is_dome"]
+    assert kc_wk4["temperature_fahrenheit"] == pytest.approx(84.0)
+    assert kc_wk4["wind_speed_mph"] == pytest.approx(16.0)
+    assert kc_wk4["wind_gust_mph"] == pytest.approx(25.0)
+    assert kc_wk4["precipitation_probability"] == pytest.approx(0.6)
+    assert kc_wk2["temperature_fahrenheit"] == pytest.approx(55.0)
+    assert kc_wk2["wind_speed_mph"] == pytest.approx(12.0)
+    assert kc_wk2["wind_gust_mph"] == pytest.approx(19.0)
+    assert kc_wk2["precipitation_probability"] == pytest.approx(0.25)
+    assert kc_wk4["ol_starters_out_or_doubtful_count"] == 1
+    assert kc_wk4["opponent_edge_or_dl_starters_out_count"] == 1
+    assert kc_wk4["opponent_cb_starters_out_count"] == 1
+    assert kc_wk4["projected_qb_rush_yards_per_game_l8"] == pytest.approx(10.0)
+    assert kc_wk4["team_regular_qb_pass_epa_per_dropback_l16"] is not None
+    assert kc_wk4["team_projected_qb_epa_gap"] == pytest.approx(
+        kc_wk4["projected_qb_pass_epa_per_dropback_l8"] - kc_wk4["team_regular_qb_pass_epa_per_dropback_l16"]
+    )
+
+    p_wk4 = {
+        r["gsis_id"]: r for r in player_features.filter(pl.col("game_id") == "2025_04_KC_MIA").iter_rows(named=True)
+    }
+    p_wk3 = {
+        r["gsis_id"]: r for r in player_features.filter(pl.col("game_id") == "2025_03_KC_BUF").iter_rows(named=True)
+    }
+    assert p_wk4["00-KCWR1"]["wednesday_practice_status"] == "Did Not Participate In Practice"
+    assert p_wk4["00-KCWR1"]["thursday_practice_status"] == "Limited Participation in Practice"
+    assert p_wk4["00-KCWR1"]["friday_practice_status"] == "Full Participation in Practice"
+    assert p_wk4["00-KCWR1"]["practice_trajectory_score"] == 2
+    assert p_wk4["00-KCRB1"]["injury_category"] == "upper_body"
+    assert p_wk4["00-KCRB2"]["is_injured_reserve_designated_return"]
+    assert p_wk4["00-KCRB2"]["is_injured_reserve"]
+    assert p_wk4["00-MIAWR2"]["is_injured_reserve"]
+    assert not p_wk4["00-MIAWR2"]["is_injured_reserve_designated_return"]
+    assert not p_wk4["00-KCWR1"]["is_injured_reserve"]
+    assert p_wk4["00-KCWR2"]["is_gameday_inactive"]
+    assert not p_wk4["00-KCTE1"]["is_gameday_inactive"]
+    assert p_wk3["00-KCQB1"]["missed_previous_game_with_injury"]
+    assert p_wk3["00-KCQB1"]["games_since_last_injury_absence"] == 1
+    assert p_wk3["00-BUFWR1"]["played_on_injury_report_last_week"]
+    assert p_wk4["00-KCWR1"]["team_active_offense_candidates"] > 0
+    assert p_wk4["00-KCWR1"]["position_active_candidates"] > 0
+
+    (weather_dir / "MIA_20250928T150000Z.json").write_text(
+        json.dumps(
+            {
+                "captured_at_utc": "2025-09-28T15:00:00Z",
+                "team": "MIA",
+                "season": 2025,
+                "week": 4,
+                "properties": {"periods": [{"startTime": "2025-09-28T16:00:00Z", "temperature": 77}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert features_needs_rebuild(multiweek_lake) is not None

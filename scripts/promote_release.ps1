@@ -52,7 +52,7 @@ $BuiltInChecks = @(
     'uv run python -m nfl_lake bronze capture --job snapshot --sources bovada',
     'uv run python -m nfl_lake bronze compact --include-open-hour'
 )
-$LakeFoldersTheChecksRead = @("silver", "gold", "manifest", "bronze\nflverse", "bronze\stat_api", "bronze\intake")
+$LakeFoldersTheChecksRead = @("silver", "gold", "manifest", "bronze\nflverse", "bronze\stat_api", "bronze\intake", "bronze\weather")
 if ($IncludeBronzeMarkets) {
     $LakeFoldersTheChecksRead += "bronze\markets"
 }
