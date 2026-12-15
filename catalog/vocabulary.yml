@@ -626,6 +626,8 @@ python_audit:
     - gold.market_signals.builder
     - gold.projections.__init__
     - gold.projections.builder
+    - gold.projections.comparison
+    - gold.projections.config
   module_contexts:
     platform.draftkings: draftkings_contest
 

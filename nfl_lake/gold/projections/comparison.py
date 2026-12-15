@@ -56,6 +56,9 @@ def compare_lake_vs_vendor_projections(
     use_final_pre_kickoff: bool = False,
     before_inactives: bool = False,
     projections_dir: Path | None = None,
+    holdout_start_season: int = 2026,
+    holdout_start_week: int | None = 13,
+    max_eval_week: int | None = None,
 ) -> VendorComparisonReport:
     """Compare Gold projections against archived `silver/dfs` or optional vendor projections.
 
@@ -118,6 +121,19 @@ def compare_lake_vs_vendor_projections(
             slate_join, slate_where, slate_scope = "", "TRUE", "custom_vendor"
             dedup_order = f"{slate_expr} ASC, v.{vendor_col} DESC"
 
+        overflow_filter = (
+            " AND NOT coalesce(v.at_slate_lock_ring_overflow, false)"
+            if ("at_slate_lock_ring_overflow" in vendor_cols and not use_final_pre_kickoff)
+            else ""
+        )
+        holdout_filter = (
+            f" AND (f.season < {int(holdout_start_season)} OR f.week < {int(holdout_start_week)})"
+            if holdout_start_week is not None
+            else ""
+        )
+        max_week_filter = f" AND f.week <= {int(max_eval_week)}" if max_eval_week is not None else ""
+        eval_fence = f"{holdout_filter}{max_week_filter}"
+
         scored_cols = (
             "season, week, entity_position, "
             "lake_points - realized_points AS lake_err, vendor_points - realized_points AS vendor_err, "
@@ -130,7 +146,7 @@ def compare_lake_vs_vendor_projections(
                 SELECT v.game_id, v.gsis_id, v.team, v.position,
                        CAST(v.{vendor_col} AS DOUBLE) AS vendor_points
                 FROM {vendor_reader} v {slate_join}
-                WHERE {slate_where} AND v.{vendor_col} IS NOT NULL
+                WHERE {slate_where} AND v.{vendor_col} IS NOT NULL{overflow_filter}
                 QUALIFY row_number() OVER (
                     PARTITION BY v.game_id, coalesce(v.gsis_id, v.team), v.position
                     ORDER BY {dedup_order}
@@ -144,7 +160,7 @@ def compare_lake_vs_vendor_projections(
                     FROM vendor_rows v
                     JOIN read_parquet('{pp}') p USING (game_id, gsis_id)
                     JOIN read_parquet('{pf}') f USING (game_id, gsis_id)
-                    WHERE f.is_played AND v.position != 'DST' AND f.realized_draftkings_offense_points IS NOT NULL
+                    WHERE f.is_played AND v.position != 'DST' AND f.realized_draftkings_offense_points IS NOT NULL{eval_fence}
                 )
             ),
             scored_dst AS MATERIALIZED (
@@ -155,7 +171,7 @@ def compare_lake_vs_vendor_projections(
                     FROM vendor_rows v
                     JOIN read_parquet('{tp}') t USING (game_id, team)
                     JOIN read_parquet('{tf}') f USING (game_id, team)
-                    WHERE f.is_played AND v.position = 'DST' AND f.realized_draftkings_dst_points IS NOT NULL
+                    WHERE f.is_played AND v.position = 'DST' AND f.realized_draftkings_dst_points IS NOT NULL{eval_fence}
                 )
             ),
             scored AS NOT MATERIALIZED (

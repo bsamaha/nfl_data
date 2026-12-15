@@ -11,11 +11,14 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import lightgbm as lgb
 import numpy as np
 import polars as pl
 import polars.testing as pl_testing
 import pytest
+import xgboost as xgb
 from conftest import CliResult, LeagueBuild, relative_checksums_under, shared_fixture_dir
+from pydantic import ValidationError
 
 import nfl_lake
 from nfl_lake.gold.projections.builder import (
@@ -32,6 +35,7 @@ from nfl_lake.gold.projections.comparison import (
     compare_lake_vs_vendor_projections,
     format_vendor_comparison_report,
 )
+from nfl_lake.gold.projections.config import ProjectionResearchConfig
 from nfl_lake.platform import layer
 from nfl_lake.platform.query import connect_lake, run_read_only_query
 from nfl_lake.platform.sql import ExecutionBudget
@@ -353,7 +357,6 @@ def test_a_games_results_and_roster_flags_change_no_projection_of_that_game_or_a
     assert _rows_that_differ(built, with_other_results, at_or_before) == 0
     assert _rows_that_differ(built, with_other_results, after) > 0
 
-    lake = LakeStore(tmp_path / "roster_lake")
     target = (
         pl.read_parquet(features_dir / "player_game_features.parquet")
         .filter(
@@ -364,7 +367,18 @@ def test_a_games_results_and_roster_flags_change_no_projection_of_that_game_or_a
         .sort(["team", "gsis_id"])
         .row(0, named=True)
     )
-    with_roster_flags = _run_model(features_dir, tmp_path / "roster_flags", _write_roster(lake, [_roster_row(target)]))
+    inactive_feat_dir = tmp_path / "inactive_features"
+    inactive_feat_dir.mkdir()
+    pl.read_parquet(features_dir / "team_game_features.parquet").write_parquet(
+        inactive_feat_dir / "team_game_features.parquet"
+    )
+    pl.read_parquet(features_dir / "player_game_features.parquet").with_columns(
+        pl.when((pl.col("game_id") == target["game_id"]) & (pl.col("gsis_id") == target["gsis_id"]))
+        .then(pl.lit(True))
+        .otherwise(pl.col("is_gameday_inactive"))
+        .alias("is_gameday_inactive")
+    ).write_parquet(inactive_feat_dir / "player_game_features.parquet")
+    with_roster_flags = _run_model(inactive_feat_dir, tmp_path / "roster_flags")
     in_other_games = at_or_before & (pl.col("game_id") != game["game_id"])
     assert _rows_that_differ(built, with_roster_flags, in_other_games) == 0
     assert _rows_that_differ(built, with_roster_flags, pl.col("game_id") == game["game_id"]) > 0
@@ -1013,34 +1027,25 @@ def test_game_day_roster_flags_inform_only_their_own_played_game_and_stamp_it_ju
         .row(0, named=True)
     )
 
-    earlier_games = pf.filter(
-        pl.col("is_played")
-        & (pl.col("season") >= PROJECTION_MIN_SEASON)
-        & (pl.col("kickoff_utc") < starters["kickoff_utc"].min())
-    ).select(
-        pl.col("game_id"),
-        pl.col("gsis_id"),
-        pl.when(pl.col("realized_played_offense_snap").fill_null(False))
-        .then(pl.lit("Active"))
-        .otherwise(pl.lit("Inactive"))
-        .alias("active_status"),
-        pl.col("is_listed_starter").fill_null(False).alias("is_starter"),
-        pl.col("kickoff_utc"),
-        pl.col("kickoff_utc").alias("slate_start_time_utc"),
-        pl.lit(True).alias("known_at_main_lock"),
-    )
-    day_before = moved_game_target["kickoff_utc"] - timedelta(days=1)
-    _write_roster(
+    _edit_features(
         lake,
-        [
-            *earlier_games.to_dicts(),
-            _roster_row(inactive_target),
-            _roster_row(late_game_target, known_at_main_lock=False),
-            {**_roster_row(moved_game_target), "kickoff_utc": day_before, "slate_start_time_utc": day_before},
-            _roster_row(unplayed_target),
-        ],
+        edit_player=lambda df: df.with_columns(
+            pl.when(
+                ((pl.col("game_id") == inactive_target["game_id"]) & (pl.col("gsis_id") == inactive_target["gsis_id"]))
+                | (
+                    (pl.col("game_id") == unplayed_target["game_id"])
+                    & (pl.col("gsis_id") == unplayed_target["gsis_id"])
+                )
+            )
+            .then(pl.lit(True))
+            .otherwise(pl.col("is_gameday_inactive"))
+            .alias("is_gameday_inactive")
+        ),
     )
     inactive_team_game = (pl.col("game_id") == inactive_target["game_id"]) & (pl.col("team") == inactive_target["team"])
+    unplayed_inactive_team = (pl.col("game_id") == unplayed_target["game_id"]) & (
+        pl.col("team") == unplayed_target["team"]
+    )
 
     def stamp_week_ahead(_features_dir: Path, staged_dir: Path, counts: dict[str, int]) -> dict[str, int]:
         path = staged_dir / "player_game_projections.parquet"
@@ -1071,18 +1076,22 @@ def test_game_day_roster_flags_inform_only_their_own_played_game_and_stamp_it_ju
     team_row = tp.filter(inactive_team_game).row(0, named=True)
     assert team_row["projection_as_of_utc"] == just_before_kickoff
 
-    for ignored_target in (late_game_target, moved_game_target):
-        ignored = projected(ignored_target)
-        assert ignored["projected_plays_offense_probability"] > 0.0
-        assert ignored["projection_as_of_utc"] == week_ahead
+    unplayed_inj = projected(unplayed_target)
+    assert unplayed_inj["projected_plays_offense_probability"] == 0.0
+    assert unplayed_inj["projected_draftkings_offense_points"] == 0.0
+    assert unplayed_inj["projected_before_inactives_draftkings_offense_points"] > 0.0
 
-    assert projected(unplayed_target)["projected_plays_offense_probability"] > 0.0
-    unplayed = pp.join(pf.filter(~pl.col("is_played")).select(["game_id", "gsis_id"]), on=["game_id", "gsis_id"])
-    other_rows_of_the_week = pp.filter(~inactive_team_game & (pl.col("kickoff_utc") > week_ahead))
-    assert 0 < unplayed.height < other_rows_of_the_week.height
+    for untouched_target in (late_game_target, moved_game_target):
+        untouched = projected(untouched_target)
+        assert untouched["projected_plays_offense_probability"] > 0.0
+        assert untouched["projection_as_of_utc"] == untouched_target["kickoff_utc"] - timedelta(seconds=1)
+
+    other_played_rows = pp.join(
+        pf.filter(pl.col("is_played")).select(["game_id", "gsis_id"]), on=["game_id", "gsis_id"]
+    ).filter(~inactive_team_game & ~unplayed_inactive_team)
     with_flags = "projected_draftkings_offense_points"
     before = "projected_before_inactives_draftkings_offense_points"
-    assert other_rows_of_the_week[with_flags].to_list() == other_rows_of_the_week[before].to_list()
+    assert other_played_rows[with_flags].to_list() == other_played_rows[before].to_list()
 
 
 @pytest.mark.slow
@@ -1380,7 +1389,18 @@ def test_each_build_records_how_both_projections_did_against_the_vendor_and_stat
     pf = pl.read_parquet(lake.gold_features_dir / "player_game_features.parquet")
     played = pf.filter(pl.col("is_played") & (pl.col("season") >= PROJECTION_MIN_SEASON))
     inactive_target = _eligible_rows_of_last_played_week(pf).filter(pl.col("is_listed_starter")).row(0, named=True)
-    _write_roster(lake, [_roster_row(inactive_target)])
+    _edit_features(
+        lake,
+        edit_player=lambda df: df.with_columns(
+            pl.when(
+                (pl.col("game_id") == inactive_target["game_id"]) & (pl.col("gsis_id") == inactive_target["gsis_id"])
+            )
+            .then(pl.lit(True))
+            .otherwise(pl.col("is_gameday_inactive"))
+            .alias("is_gameday_inactive")
+        ),
+    )
+    lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
     pl.DataFrame({"slate_id": ["main"], "format": ["classic"], "is_main": [True]}).write_parquet(
         lake.silver_dfs_dir / "dfs_slate.parquet"
     )
@@ -1473,7 +1493,7 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
     row_first = pp2.filter(
         (pl.col("game_id") == first_target["game_id"]) & (pl.col("gsis_id") == first_target["gsis_id"])
     ).row(0, named=True)
-    assert row_first["projected_draftkings_offense_points"] == 0.0
+    assert row_first["projected_draftkings_offense_points"] > 0.0
 
     _write_roster(lake, [_roster_row(first_target), _roster_row(second_target)])
 
@@ -1486,13 +1506,21 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
     state3 = lake.load_layer_state("projections")
     assert state3 is not None
     assert state3.extra_inputs == {"silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(roster_path)}
-    pp3 = pl.read_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
-    row_second = pp3.filter(
-        (pl.col("game_id") == second_target["game_id"]) & (pl.col("gsis_id") == second_target["gsis_id"])
-    ).row(0, named=True)
-    assert row_second["projected_draftkings_offense_points"] == 0.0
+
+    slate_path = lake.silver_dfs_dir / "dfs_slate.parquet"
+    pl.DataFrame({"slate_id": ["main"], "format": ["classic"], "is_main": [True]}).write_parquet(slate_path)
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is not None
+    assert verify_projection_tables(lake)[1]
+    assert build_projection_tables(lake).published
+    state4 = lake.load_layer_state("projections")
+    assert state4 is not None
+    assert state4.extra_inputs == {
+        "silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(roster_path),
+        "silver/dfs/dfs_slate.parquet": compute_file_sha256(slate_path),
+    }
 
     roster_path.unlink()
+    slate_path.unlink()
     assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is not None
     assert verify_projection_tables(lake)[1]
 
@@ -1861,29 +1889,7 @@ def test_roster_anomalous_count_guard_and_qb_only_starter_lock_override(league_b
     assert wrs.height >= 2
     anomalous_wr, normal_wr = wrs.row(0, named=True), wrs.row(1, named=True)
 
-    _edit_features(
-        lake,
-        edit_player=lambda df: df.with_columns(
-            pl.when(
-                ((pl.col("game_id") == anomalous_wr["game_id"]) & (pl.col("gsis_id") == anomalous_wr["gsis_id"]))
-                | ((pl.col("game_id") == normal_wr["game_id"]) & (pl.col("gsis_id") == normal_wr["gsis_id"]))
-            )
-            .then(pl.lit("Questionable"))
-            .otherwise(pl.col("report_status"))
-            .alias("report_status"),
-            pl.when((pl.col("game_id") == normal_wr["game_id"]) & (pl.col("gsis_id") == normal_wr["gsis_id"]))
-            .then(pl.lit(0.0))
-            .otherwise(pl.col("realized_draftkings_offense_points"))
-            .alias("realized_draftkings_offense_points"),
-            pl.when((pl.col("game_id") == normal_wr["game_id"]) & (pl.col("gsis_id") == normal_wr["gsis_id"]))
-            .then(pl.lit(False))
-            .otherwise(pl.col("realized_played_offense_snap"))
-            .alias("realized_played_offense_snap"),
-        ),
-    )
-
-    pf_updated = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
-    last_week_updated = _eligible_rows_of_last_played_week(pf_updated)
+    last_week_updated = last_week
     qb_game_rows = last_week_updated.filter(
         (pl.col("classic_position") == "QB")
         & (~pl.col("game_id").is_in([anomalous_wr["game_id"], normal_wr["game_id"]]))
@@ -1916,7 +1922,7 @@ def test_roster_anomalous_count_guard_and_qb_only_starter_lock_override(league_b
     rb_starter = team_rbs.filter(pl.col("is_listed_starter")).row(0, named=True)
     rb_backup = team_rbs.filter(~pl.col("is_listed_starter")).row(0, named=True)
 
-    earlier_qbs = pf_updated.filter(
+    earlier_qbs = pf.filter(
         pl.col("is_played")
         & (pl.col("season") >= PROJECTION_MIN_SEASON)
         & (pl.col("kickoff_utc") < last_week_updated["kickoff_utc"].min())
@@ -1947,15 +1953,39 @@ def test_roster_anomalous_count_guard_and_qb_only_starter_lock_override(league_b
         for i in range(100)
     ]
 
+    _edit_features(
+        lake,
+        edit_player=lambda df: df.with_columns(
+            pl.when(
+                ((pl.col("game_id") == anomalous_wr["game_id"]) & (pl.col("gsis_id") == anomalous_wr["gsis_id"]))
+                | ((pl.col("game_id") == normal_wr["game_id"]) & (pl.col("gsis_id") == normal_wr["gsis_id"]))
+            )
+            .then(pl.lit("Questionable"))
+            .otherwise(pl.col("report_status"))
+            .alias("report_status"),
+            pl.when((pl.col("game_id") == normal_wr["game_id"]) & (pl.col("gsis_id") == normal_wr["gsis_id"]))
+            .then(pl.lit(True))
+            .when((pl.col("game_id") == qb_starter["game_id"]) & (pl.col("gsis_id") == qb_starter["gsis_id"]))
+            .then(pl.lit(True))
+            .otherwise(pl.col("is_gameday_inactive"))
+            .alias("is_gameday_inactive"),
+            pl.when((pl.col("game_id") == normal_wr["game_id"]) & (pl.col("gsis_id") == normal_wr["gsis_id"]))
+            .then(pl.lit(0.0))
+            .otherwise(pl.col("realized_draftkings_offense_points"))
+            .alias("realized_draftkings_offense_points"),
+            pl.when((pl.col("game_id") == normal_wr["game_id"]) & (pl.col("gsis_id") == normal_wr["gsis_id"]))
+            .then(pl.lit(False))
+            .otherwise(pl.col("realized_played_offense_snap"))
+            .alias("realized_played_offense_snap"),
+        ),
+    )
+
     _write_roster(
         lake,
         [
             *earlier_qbs.to_dicts(),
             *anomalous_filler,
             _roster_row(anomalous_wr),
-            _roster_row(normal_wr),
-            {**_roster_row(qb_starter), "active_status": "Active", "is_starter": False},
-            {**_roster_row(qb_backup), "active_status": "Active", "is_starter": True},
             {**_roster_row(rb_starter), "active_status": "Active", "is_starter": False},
             {**_roster_row(rb_backup), "active_status": "Active", "is_starter": True},
         ],
@@ -1978,13 +2008,22 @@ def test_roster_anomalous_count_guard_and_qb_only_starter_lock_override(league_b
 
     qb_starter_proj = row_of(qb_starter)
     qb_backup_proj = row_of(qb_backup)
+    assert qb_starter_proj["projected_draftkings_offense_points"] == 0.0
+    assert qb_starter_proj["projected_before_inactives_draftkings_offense_points"] > 0.0
+    qb_team_qbs = pp.filter(
+        (pl.col("game_id") == qb_team["game_id"])
+        & (pl.col("team") == qb_team["team"])
+        & (pl.col("classic_position") == "QB")
+    )
+    assert float(qb_team_qbs["projected_plays_offense_probability"].sum()) >= 1.0 - 1e-6
+    assert float(
+        (qb_team_qbs["projected_plays_offense_probability"] * qb_team_qbs["projected_pass_attempts_share"]).sum()
+    ) == pytest.approx(1.0, abs=1e-6)
+    assert qb_backup_proj["projected_plays_offense_probability"] >= 0.98
+    assert qb_backup_proj["projected_pass_attempts_share"] >= 0.98
     assert (
         qb_backup_proj["projected_draftkings_offense_points"]
         > (qb_backup_proj["projected_before_inactives_draftkings_offense_points"])
-    )
-    assert (
-        qb_starter_proj["projected_draftkings_offense_points"]
-        < (qb_starter_proj["projected_before_inactives_draftkings_offense_points"])
     )
 
     rb_starter_proj = row_of(rb_starter)
@@ -2016,7 +2055,15 @@ def test_available_effective_ranking_promotes_backup_when_starter_inactive(leagu
     rb1 = team_rbs.filter(pl.col("is_listed_starter")).row(0, named=True)
     rb2 = team_rbs.filter(~pl.col("is_listed_starter")).row(0, named=True)
 
-    _write_roster(lake, [_roster_row(rb1)])
+    _edit_features(
+        lake,
+        edit_player=lambda df: df.with_columns(
+            pl.when((pl.col("game_id") == rb1["game_id"]) & (pl.col("gsis_id") == rb1["gsis_id"]))
+            .then(pl.lit(True))
+            .otherwise(pl.col("is_gameday_inactive"))
+            .alias("is_gameday_inactive")
+        ),
+    )
     summary = build_projection_tables(lake)
     assert summary.published and summary.check_report.passed
     pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
@@ -2086,3 +2133,318 @@ def test_negative_checkdown_air_yards_per_target_builds_and_handles_cli_error(
     cli_fail: CliResult = run_cli(empty_lake, "gold", "build", "projections")
     assert cli_fail.exit_code == 1
     assert "gold/projections" in cli_fail.output
+
+
+def test_projection_research_config_validation_bounds_and_sha256():
+    cfg = ProjectionResearchConfig()
+    assert cfg.recency_half_life_seasons == 2.0
+    assert cfg.offseason_ewma_decay == 0.65
+    assert cfg.tree_complexity_scale == 1.0
+    assert cfg.glm_l2_scale == 1.0
+    assert cfg.share_softmax_temp == 1.0
+    assert cfg.bench_tail_share_floor == 0.005
+    assert cfg.qb_out_epa_scale == 1.0
+
+    base_sha = cfg.sha256()
+    assert len(base_sha) == 64
+    assert base_sha == ProjectionResearchConfig().sha256()
+
+    with pytest.raises(ValidationError):
+        cfg.glm_l2_scale = 2.0
+    with pytest.raises(ValidationError):
+        ProjectionResearchConfig(unknown_knob=1.0)
+    with pytest.raises(ValidationError):
+        ProjectionResearchConfig(recency_half_life_seasons="2.0")
+
+    knobs = {
+        "recency_half_life_seasons": (1.5, 0.5, 6.0),
+        "offseason_ewma_decay": (0.75, 0.2, 0.95),
+        "tree_complexity_scale": (0.8, 0.4, 1.6),
+        "glm_l2_scale": (2.5, 0.1, 6.0),
+        "share_softmax_temp": (1.2, 0.5, 1.8),
+        "bench_tail_share_floor": (0.01, 0.0005, 0.03),
+        "qb_out_epa_scale": (1.25, 0.4, 1.6),
+    }
+    for field, (valid, too_low, too_high) in knobs.items():
+        assert ProjectionResearchConfig(**{field: valid}).sha256() != base_sha
+        with pytest.raises(ValidationError):
+            ProjectionResearchConfig(**{field: too_low})
+        with pytest.raises(ValidationError):
+            ProjectionResearchConfig(**{field: too_high})
+
+
+def test_vendor_comparison_holdout_fence_and_ring_overflow_exclusion(tmp_path: Path):
+    lake = LakeStore(tmp_path / "lake")
+    lake.gold_features_dir.mkdir(parents=True, exist_ok=True)
+    lake.gold_projections_dir.mkdir(parents=True, exist_ok=True)
+    lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
+
+    ko_w12 = datetime(2026, 11, 29, 18, 0, tzinfo=UTC)
+    ko_w13 = datetime(2026, 12, 6, 18, 0, tzinfo=UTC)
+    pl.DataFrame(
+        {
+            "game_id": ["2026_12_A_B", "2026_13_C_D"],
+            "team": ["A", "C"],
+            "opponent": ["B", "D"],
+            "season": [2026, 2026],
+            "week": [12, 13],
+            "game_type": ["REG", "REG"],
+            "kickoff_utc": [ko_w12, ko_w13],
+            "is_played": [True, True],
+            "realized_draftkings_dst_points": [8.0, 6.0],
+        }
+    ).write_parquet(lake.gold_features_dir / "team_game_features.parquet")
+    pl.DataFrame(
+        {
+            "game_id": ["2026_12_A_B", "2026_13_C_D"],
+            "team": ["A", "C"],
+            "season": [2026, 2026],
+            "week": [12, 13],
+            "projected_draftkings_dst_points": [7.5, 6.5],
+        }
+    ).write_parquet(lake.gold_projections_dir / "team_game_projections.parquet")
+
+    pl.DataFrame(
+        {
+            "game_id": ["2026_12_A_B", "2026_12_A_B", "2026_13_C_D"],
+            "gsis_id": ["00-P1", "00-P2", "00-P3"],
+            "team": ["A", "A", "C"],
+            "classic_position": ["WR", "WR", "WR"],
+            "season": [2026, 2026, 2026],
+            "week": [12, 12, 13],
+            "is_played": [True, True, True],
+            "on_active_roster": [True, True, True],
+            "report_status": [None, None, None],
+            "is_gameday_inactive": [False, False, False],
+            "realized_draftkings_offense_points": [10.0, 10.0, 10.0],
+        }
+    ).write_parquet(lake.gold_features_dir / "player_game_features.parquet")
+    pl.DataFrame(
+        {
+            "game_id": ["2026_12_A_B", "2026_12_A_B", "2026_13_C_D"],
+            "gsis_id": ["00-P1", "00-P2", "00-P3"],
+            "classic_position": ["WR", "WR", "WR"],
+            "season": [2026, 2026, 2026],
+            "week": [12, 12, 13],
+            "projected_draftkings_offense_points": [10.0, 10.0, 20.0],
+            "projected_before_inactives_draftkings_offense_points": [10.0, 10.0, 20.0],
+        }
+    ).write_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
+
+    pl.DataFrame({"slate_id": ["w12", "w13"], "format": ["classic", "classic"], "is_main": [True, True]}).write_parquet(
+        lake.silver_dfs_dir / "dfs_slate.parquet"
+    )
+    pl.DataFrame(
+        {
+            "slate_id": ["w12", "w12", "w13"],
+            "game_id": ["2026_12_A_B", "2026_12_A_B", "2026_13_C_D"],
+            "gsis_id": ["00-P1", "00-P2", "00-P3"],
+            "team": ["A", "A", "C"],
+            "position": ["WR", "WR", "WR"],
+            "at_slate_lock_projection": [12.0, 100.0, 10.0],
+            "at_slate_lock_ring_overflow": [False, True, False],
+        }
+    ).write_parquet(lake.silver_dfs_dir / "dfs_vendor_projection.parquet")
+
+    sealed = compare_lake_vs_vendor_projections(lake)
+    assert sealed.overall.matched_rows == 1
+    assert sealed.overall.lake_mean_absolute_error == pytest.approx(0.0)
+    assert sealed.overall.vendor_mean_absolute_error == pytest.approx(2.0)
+    assert [row.segment for row in sealed.by_week] == ["2026_W12"]
+
+    with pytest.raises(ValueError):
+        compare_lake_vs_vendor_projections(lake, max_eval_week=11)
+
+    unsealed = compare_lake_vs_vendor_projections(lake, holdout_start_week=None)
+    assert unsealed.overall.matched_rows == 2
+    assert [row.segment for row in unsealed.by_week] == ["2026_W12", "2026_W13"]
+
+
+@pytest.mark.slow
+def test_config_two_phase_determinism_bernoulli_shares_joint_qb_and_holdout_fence(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake = league_build.copy_to(tmp_path / "base").lake
+    pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+    unplayed_rows = pf.filter(
+        ~pl.col("is_played") & pl.col("on_active_roster") & (pl.col("report_status").fill_null("") != "Out")
+    )
+    target_unplayed = (
+        unplayed_rows.filter(pl.col("classic_position") == "WR").sort(["game_id", "gsis_id"]).row(0, named=True)
+    )
+    big_team = (
+        unplayed_rows.filter(pl.col("game_id") != target_unplayed["game_id"])
+        .sort(["game_id", "team"])
+        .row(0, named=True)
+    )
+
+    extra_wrs = [
+        pf.filter(
+            (pl.col("game_id") == big_team["game_id"])
+            & (pl.col("team") == big_team["team"])
+            & (pl.col("classic_position") == "WR")
+        )
+        .head(1)
+        .with_columns(
+            pl.lit(f"00-SYNQMC{idx:02d}").alias("gsis_id"),
+            pl.lit(f"Syn QMC {idx:02d}").alias("full_name"),
+            pl.lit(False).alias("is_listed_starter"),
+            pl.lit(10 + idx).cast(pf.schema["position_order_rank"]).alias("position_order_rank"),
+        )
+        for idx in range(10)
+    ]
+    _edit_features(
+        lake,
+        edit_player=lambda df: pl.concat(
+            [
+                df.with_columns(
+                    pl.when(
+                        (pl.col("game_id") == target_unplayed["game_id"])
+                        & (pl.col("gsis_id") == target_unplayed["gsis_id"])
+                    )
+                    .then(pl.lit(True))
+                    .otherwise(pl.col("is_gameday_inactive"))
+                    .alias("is_gameday_inactive")
+                ),
+                *extra_wrs,
+            ]
+        ),
+    )
+
+    lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"slate_id": ["main"], "format": ["classic"], "is_main": [True]}).write_parquet(
+        lake.silver_dfs_dir / "dfs_slate.parquet"
+    )
+
+    unplayed_min_ko = unplayed_rows["kickoff_utc"].min()
+    live_as_of = unplayed_min_ko - timedelta(hours=2)
+    default_cfg = ProjectionResearchConfig()
+    summary_4 = build_projection_tables(
+        lake,
+        budget=ExecutionBudget(max_threads=4),
+        config=default_cfg,
+        holdout_start_season=2025,
+        holdout_start_week=6,
+    )
+    assert summary_4.published and summary_4.check_report.passed
+
+    state_4 = lake.load_layer_state("projections")
+    assert state_4 is not None
+    assert state_4.config_sha256 == default_cfg.sha256()
+    assert state_4.lightgbm_version == lgb.__version__
+    assert state_4.xgboost_version == xgb.__version__
+    assert "silver/dfs/dfs_slate.parquet" in state_4.extra_inputs
+
+    acc_outcome = next(
+        o for o in summary_4.check_report.outcomes if o.name == "projections_before_inactives_accuracy_summary"
+    )
+    assert all(row[1] > 0 for row in acc_outcome.sample_rows)
+    acc_unsealed = build_projection_tables(
+        lake,
+        dry_run=True,
+        budget=ExecutionBudget(max_threads=4),
+        config=default_cfg,
+        holdout_start_week=None,
+    )
+    acc_all = next(
+        o for o in acc_unsealed.check_report.outcomes if o.name == "projections_before_inactives_accuracy_summary"
+    )
+    all_rows = {r[0]: r[1] for r in acc_all.sample_rows}
+    sealed_rows = {r[0]: r[1] for r in acc_outcome.sample_rows}
+    assert all_rows["LATEST_SEASON_ALL"] > sealed_rows["LATEST_SEASON_ALL"]
+
+    pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
+    tp = pl.read_parquet(lake.projections_dir / "team_game_projections.parquet")
+    assert (tp["projected_dst_blocked_kicks"] >= 0.0).all()
+    assert (tp["projected_dst_two_point_returns"] >= 0.0).all()
+
+    unplayed_inactive_row = pp.filter(
+        (pl.col("game_id") == target_unplayed["game_id"]) & (pl.col("gsis_id") == target_unplayed["gsis_id"])
+    ).row(0, named=True)
+    assert unplayed_inactive_row["projected_draftkings_offense_points"] == 0.0
+    assert unplayed_inactive_row["projected_before_inactives_draftkings_offense_points"] > 0.0
+
+    rec_sums = (
+        pp.filter(pl.col("classic_position").is_in(["RB", "WR", "TE"]))
+        .group_by(["game_id", "team"])
+        .agg(
+            (pl.col("projected_plays_offense_probability") * pl.col("projected_target_share_if_active"))
+            .sum()
+            .alias("s")
+        )
+    )
+    assert float((rec_sums["s"] - 1.0).abs().max()) < 1e-6
+
+    car_sums = pp.group_by(["game_id", "team"]).agg(
+        (pl.col("projected_plays_offense_probability") * pl.col("projected_carry_share_if_active")).sum().alias("s")
+    )
+    assert float((car_sums["s"] - 1.0).abs().max()) < 1e-6
+
+    qb_sums = (
+        pp.filter(pl.col("classic_position") == "QB")
+        .group_by(["game_id", "team"])
+        .agg(
+            pl.col("projected_plays_offense_probability").sum().alias("p_sum"),
+            (pl.col("projected_plays_offense_probability") * pl.col("projected_pass_attempts_share"))
+            .sum()
+            .alias("sh_sum"),
+        )
+    )
+    assert float(qb_sums["p_sum"].min()) >= 1.0 - 1e-6
+    assert float((qb_sums["sh_sum"] - 1.0).abs().max()) < 1e-6
+
+    out_1 = tmp_path / "run_t1"
+    out_4 = tmp_path / "run_t4"
+    run_walk_forward_projection_model(
+        lake.gold_features_dir,
+        out_1,
+        "det_run_1",
+        MODEL_ID,
+        live_as_of_utc=live_as_of,
+        budget=ExecutionBudget(max_threads=1),
+        config=default_cfg,
+    )
+    run_walk_forward_projection_model(
+        lake.gold_features_dir,
+        out_4,
+        "det_run_1",
+        MODEL_ID,
+        live_as_of_utc=live_as_of,
+        budget=ExecutionBudget(max_threads=4),
+        config=default_cfg,
+    )
+    pl_testing.assert_frame_equal(
+        pl.read_parquet(out_1 / "team_game_projections.parquet"),
+        pl.read_parquet(out_4 / "team_game_projections.parquet"),
+    )
+    pl_testing.assert_frame_equal(
+        pl.read_parquet(out_1 / "player_game_projections.parquet"),
+        pl.read_parquet(out_4 / "player_game_projections.parquet"),
+    )
+
+    pf_check = pl.read_parquet(out_1 / "player_game_projections.parquet").join(
+        pl.read_parquet(lake.gold_features_dir / "player_game_features.parquet").select(
+            ["game_id", "gsis_id", "is_played"]
+        ),
+        on=["game_id", "gsis_id"],
+    )
+    unplayed_as_of = pf_check.filter(~pl.col("is_played"))["projection_as_of_utc"].unique().to_list()
+    assert unplayed_as_of == [live_as_of]
+    played_diff = pf_check.filter(pl.col("is_played")).select(
+        (pl.col("kickoff_utc") - pl.col("projection_as_of_utc")).dt.total_seconds().alias("dt_s")
+    )
+    assert (played_diff["dt_s"] == 1).all()
+
+    tuned_cfg = ProjectionResearchConfig(share_softmax_temp=1.35, bench_tail_share_floor=0.015)
+    out_tuned = tmp_path / "run_tuned"
+    run_walk_forward_projection_model(
+        lake.gold_features_dir,
+        out_tuned,
+        "det_run_tuned",
+        MODEL_ID,
+        live_as_of_utc=live_as_of,
+        budget=ExecutionBudget(max_threads=4),
+        config=tuned_cfg,
+    )
+    pp_tuned = pl.read_parquet(out_tuned / "player_game_projections.parquet")
+    assert not pp_tuned["projected_target_share_if_active"].equals(pp["projected_target_share_if_active"])

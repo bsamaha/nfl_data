@@ -252,11 +252,11 @@ Terms the meanings use:
 | `rest_days_advantage` | - | `team_rest_days` minus `opponent_rest_days` |
 | `is_short_week` | - | `team_rest_days` is 5 or fewer |
 | `is_post_bye` | - | `team_rest_days` is 13 or more |
-| `is_dome` | - | True when `roof_type` is `dome` or pre-kickoff `silver.dfs_weather` reports an indoor reading |
-| `temperature_fahrenheit` | - | Pre-kickoff ambient temperature in Fahrenheit (`70.0` in a dome, else `bronze/weather/` NWS forecast `< kickoff_utc`, pre-kickoff `silver.dfs_weather`, or stadium monthly climatology) |
-| `wind_speed_mph` | - | Pre-kickoff sustained wind speed in miles per hour (`0.0` in a dome, else NWS forecast, pre-kickoff `silver.dfs_weather`, or climatology) |
+| `is_dome` | - | True when static `roof_type` is `dome` |
+| `temperature_fahrenheit` | - | Pre-kickoff ambient temperature in Fahrenheit (`70.0` in a dome, else `bronze/weather/` NWS forecast `< kickoff_utc`, non-dome `silver.dfs_weather` with `recorded_at_utc <= kickoff_utc`, or stadium monthly climatology) |
+| `wind_speed_mph` | - | Pre-kickoff sustained wind speed in miles per hour (`0.0` in a dome, else NWS forecast, non-dome `silver.dfs_weather`, or climatology) |
 | `wind_gust_mph` | - | Pre-kickoff peak wind gust in miles per hour (`0.0` in a dome, else at least `wind_speed_mph`) |
-| `precipitation_probability` | - | Pre-kickoff precipitation chance in `[0, 1]` (`0.0` in a dome, else NWS forecast, pre-kickoff `silver.dfs_weather`, or climatology) |
+| `precipitation_probability` | - | Pre-kickoff precipitation chance in `[0, 1]` (`0.0` in a dome, else NWS forecast, non-dome `silver.dfs_weather`, or climatology) |
 | `injury_report_has_game_statuses` | - | The team's injury report of that week gives a player a game status (`Out`, `Doubtful` or `Questionable`). For a game not yet played it is false until such a report is out, and also when the report lists nobody, which the table cannot tell apart |
 | `projected_starting_qb_id` | - | The quarterback projected to start, chosen before kickoff: the highest-ranked quarterback on the game's offensive depth chart who is a candidate in `player_game_features`, with those ruled `Out` or `Doubtful`, and in 2016 those with another roster status, put last; empty when the chart lists no such quarterback |
 | `is_projected_qb_change` | - | `projected_starting_qb_id` is not the quarterback who started the team's previous game, which for its first game of a season is its last game of the season before: a playoff game for a playoff team, else a last regular-season game in which a team out of the playoffs may rest its starter. So it is true far more often on first games than on later games, as the starter does change more often then (`docs/DATA_VERIFICATION.md` Section 3.4); empty when either is unknown |
@@ -317,9 +317,31 @@ Terms the meanings use:
 | `opponent_off_qb_hit_rate` | l8 | The opponent's `off_qb_hit_rate_l8` |
 | `opponent_off_interception_rate_thrown` | l8 | The opponent's `off_interception_rate_thrown_l8` |
 | `opponent_off_turnovers_per_game` | l8 | The opponent's `off_turnovers_per_game_l8` |
+| `opponent_off_points_per_game` | l8 | The opponent's `off_points_per_game_l8` |
+| `opponent_off_epa_per_play` | l8 | The opponent's `off_epa_per_play_l8` |
+| `opponent_off_pass_epa_per_dropback` | l8 | The opponent's `off_pass_epa_per_dropback_l8` |
+| `opponent_off_rush_epa_per_carry` | l8 | The opponent's `off_rush_epa_per_carry_l8` |
 | `opponent_is_projected_qb_change` | - | The opponent's `is_projected_qb_change` |
+| `opponent_projected_qb_pass_epa_per_dropback` | l8 | The opponent's `projected_qb_pass_epa_per_dropback_l8` |
 | `opponent_projected_qb_sack_rate` | l8 | The opponent's `projected_qb_sack_rate_l8` |
 | `opponent_projected_qb_interception_rate` | l8 | The opponent's `projected_qb_interception_rate_l8` |
+| `opponent_ol_starters_out_or_doubtful_count` | - | The opponent's `ol_starters_out_or_doubtful_count` |
+| `opponent_def_draftkings_dst_points_per_game` | l8 | The opponent's `def_draftkings_dst_points_per_game_l8` |
+| `opponent_def_points_allowed_excluding_offense_per_game` | l8 | The opponent's `def_points_allowed_excluding_offense_per_game_l8` |
+| `opponent_def_sacks_per_game` | l8 | The opponent's `def_sacks_per_game_l8` |
+| `opponent_def_sack_rate_forced` | l8 | The opponent's `def_sack_rate_forced_l8` |
+| `opponent_def_interceptions_per_game` | l8 | The opponent's `def_interceptions_per_game_l8` |
+| `opponent_def_fumble_recoveries_per_game` | l8 | The opponent's `def_fumble_recoveries_per_game_l8` |
+| `opponent_def_takeaways_per_game` | l8 | The opponent's `def_takeaways_per_game_l8` |
+| `opponent_def_epa_per_play_allowed` | l8 | The opponent's `def_epa_per_play_allowed_l8` |
+| `opponent_def_pass_epa_allowed_per_dropback` | l8 | The opponent's `def_pass_epa_allowed_per_dropback_l8` |
+| `opponent_def_rush_epa_allowed_per_carry` | l8 | The opponent's `def_rush_epa_allowed_per_carry_l8` |
+| `opponent_def_redzone_td_rate_allowed` | l8 | The opponent's `def_redzone_td_rate_allowed_l8` |
+| `opponent_def_pass_rate_over_expected_faced` | l8 | The opponent's `def_pass_rate_over_expected_faced_l8` |
+| `opponent_def_pfr_linebacker_safety_yards_allowed` | l8 | The opponent's `def_pfr_linebacker_safety_yards_allowed_l8` |
+| `opponent_def_ftn_blitz_rate` | l8 | The opponent's `def_ftn_blitz_rate_l8` |
+| `opponent_def_ftn_box_defenders` | l8 | The opponent's `def_ftn_box_defenders_l8` |
+| `opponent_def_pfr_pressure_rate` | l8 | The opponent's `def_pfr_pressure_rate_l8` |
 | `opponent_edge_or_dl_starters_out_count` | - | Count of the opponent's listed `depth_rank = 1` edge and defensive line starters ruled `Out`, `Doubtful`, or pre-kickoff `INACTIVE` |
 | `opponent_cb_starters_out_count` | - | Count of the opponent's listed `depth_rank = 1` cornerback starters ruled `Out`, `Doubtful`, or pre-kickoff `INACTIVE` |
 | `combined_neutral_seconds_per_play` | l8 | Mean of `off_neutral_seconds_per_play_l8` and `opponent_off_neutral_seconds_per_play_l8` |
@@ -332,6 +354,10 @@ Terms the meanings use:
 | `realized_dst_two_point_returns` | - | Two-point tries the defense returned for two points (`team_game.def_2pt_made`) |
 | `realized_points_allowed_excluding_offense` | - | Points allowed, as DraftKings counts them against a defense |
 | `realized_draftkings_dst_points` | - | DraftKings DST points |
+| `realized_team_proe` | - | Realized pass rate over expected (`pass - xpass`) across non-two-point scrimmage plays |
+| `realized_team_seconds_per_play` | - | Realized average neutral-script seconds elapsed per play |
+| `realized_team_pass_epa` | - | Realized passing EPA per dropback |
+| `realized_team_rush_epa` | - | Realized rushing EPA per carry (`team_game.rushing_epa / carries`) |
 
 ### Columns of `player_game_features`
 
@@ -359,12 +385,11 @@ Terms the meanings use:
 | `is_resting_veteran` | - | The report gives `Not injury related - resting player` as his practice injury |
 | `injury_report_has_game_statuses` | - | His team's, as in `team_game_features` |
 | `injury_category` | - | Anatomical injury category derived from `report_primary_injury` and `practice_primary_injury` (`none`, `illness_rest`, `concussion`, `soft_tissue_lower`, `joint_lower`, `upper_body`, or `other`) |
-| `is_injured_reserve_designated_return` | - | True when `player_week_availability.status_description_abbr = 'R48'` (designated to return from injured reserve) |
-| `is_injured_reserve` | - | True when `player_week_availability.status_description_abbr` is `'R01'` or `'R48'` (on or designated to return from injured reserve) |
-| `is_gameday_inactive` | - | True when `gameday_status = 'INACTIVE'` and `gameday_status_published_utc < kickoff_utc` |
+| `is_injured_reserve_designated_return` | - | True when `bronze/intake/injury_trajectory` reports `status_description_abbr = 'R48'` before kickoff |
+| `is_gameday_inactive` | - | True when `gameday_status = 'INACTIVE'` and `gameday_status_captured_utc < kickoff_utc` |
 | `wednesday_practice_status` | - | Latest causal Wednesday practice status from `bronze/intake/injury_trajectory` (`captured_at_utc < kickoff_utc`) |
 | `thursday_practice_status` | - | Latest causal Thursday practice status from `bronze/intake/injury_trajectory` (`captured_at_utc < kickoff_utc`) |
-| `friday_practice_status` | - | Latest causal Friday practice status from `bronze/intake/injury_trajectory` (`captured_at_utc < kickoff_utc`) |
+| `friday_practice_status` | - | Latest causal Friday practice status from `bronze/intake/injury_trajectory` (`captured_at_utc < kickoff_utc`), falling back to `player_week_availability.practice_status` when null |
 | `practice_trajectory_score` | - | Numeric practice progression from earliest to latest captured day (`-2` to `+2`; `0` when fewer than two days or only full/no change) |
 | `played_on_injury_report_last_week` | - | True when he played in his previous candidate game while carrying an injury report entry or non-full practice status |
 | `missed_previous_game_with_injury` | - | True when he missed his previous candidate game while carrying an injury status or injured-reserve designation |
@@ -379,7 +404,8 @@ Terms the meanings use:
 | `is_newly_promoted_starter` | - | `is_available_listed_starter` is true in this game and was false in his team's previous game |
 | `is_projected_starting_qb` | - | He is the team's `projected_starting_qb_id` |
 | `higher_ranked_teammate_out_or_doubtful` | - | A candidate ahead of him in `position_order_rank` is ruled `Out` or `Doubtful` |
-| `consecutive_team_games_missed` | - | The team's played games since his last offensive game for it; 0 when his last offensive game was for another team, or he has none |
+| `consecutive_team_games_missed` | - | The team's played games across seasons since his last offensive game for it; 0 when his last offensive game was for another team, or he has none |
+| `is_same_team_as_prior_season` | - | True when his most recent prior-season offensive game was played for the same team |
 | `team_vacated_target_share` | l4 | The absent teammates' shares of the team's targets: each one's average over the team's last 4 played games, a game he did not play counting 0, added up |
 | `team_vacated_air_yards_share` | l4 | The same with their shares of the team's air yards |
 | `team_vacated_carry_share` | l4 | The same with their shares of the team's carries |
@@ -519,15 +545,15 @@ Terms the meanings use:
 
 ## Gold projection tables (`data/gold/projections/`)
 
-`gold build projections` reads `data/gold/features/`, `catalog/draftkings.yml`, and, when present, the game-day roster flags of `data/silver/dfs/dfs_pregame_roster.parquet`, staying strictly pure-fundamental and Vegas-free (no betting lines, no vendor projections, no player prop lines, and no DFS salaries). It writes two strictly pre-kickoff 4-week block walk-forward stacked DraftKings Classic projection tables covering `2018+` played games and all unplayed next-game rows (`2016–2017` serve strictly as initial training warm-up), exposed under the `gold` schema in `connect_lake` and `query`. Every column passes `catalog/vocabulary.yml` strict `projections` schema audit with zero baseline exceptions.
+`gold build projections` reads `data/gold/features/` and `catalog/draftkings.yml`, staying strictly pure-fundamental and Vegas-free (no betting lines, no vendor projections, no player prop lines, and no DFS salaries). It writes two strictly pre-kickoff 4-week block walk-forward stacked DraftKings Classic projection tables covering `2018+` played games and all unplayed next-game rows (`2016–2017` serve strictly as initial training warm-up), exposed under the `gold` schema in `connect_lake` and `query`. Every column passes `catalog/vocabulary.yml` strict `projections` schema audit with zero baseline exceptions.
 
 ### Columns of `team_game_projections` (`key: game_id, team`)
 
 | Column | Type | Meaning |
 |---|---|---|
-| `projection_run_id` | `VARCHAR` | Content-addressed identifier of the projection inputs, code, and DraftKings rules |
+| `projection_run_id` | `VARCHAR` | Content-addressed identifier of the projection inputs, configuration, library versions, code, and DraftKings rules |
 | `model_id` | `VARCHAR` | Projection model identifier (`classic_walk_forward_component_stack_v2`) |
-| `projection_as_of_utc` | `TIMESTAMPTZ` | UTC time by which the row's roster information was known: one second before its own kickoff when its team-game used effective game-day roster flags, else the week's earliest kickoff less one second (played) or the build time (still to kick off) |
+| `projection_as_of_utc` | `TIMESTAMPTZ` | UTC cutoff of the latest information consumed (`kickoff_utc - 1s` for played games, `min(build_time, kickoff_utc - 1s)` for unplayed games) |
 | `game_id` | `VARCHAR` | Schedule game identifier |
 | `team` | `VARCHAR` | Current 32-team franchise code |
 | `opponent` | `VARCHAR` | Opposing franchise code |
@@ -540,26 +566,14 @@ Terms the meanings use:
 | `has_final_injury_report` | `BOOLEAN` | Whether the team's injury report for the week lists game statuses |
 | `projected_team_plays` | `DOUBLE` | Stacked walk-forward expected team offensive plays (`dropbacks + carries`) |
 | `projected_team_pass_rate` | `DOUBLE` | Expected offensive pass rate (`dropbacks / plays`) |
-| `projected_team_pass_rate_over_expected` | `DOUBLE` | Expected pass rate over expected |
-| `projected_team_seconds_per_play` | `DOUBLE` | Expected seconds per play |
 | `projected_team_pass_attempts` | `DOUBLE` | Derived team pass attempts (`plays * pass_rate * (1 - sack_rate)`) |
-| `projected_team_pass_yards_per_attempt` | `DOUBLE` | Expected passing yards per attempt |
-| `projected_team_pass_td_rate` | `DOUBLE` | Expected passing touchdown rate per attempt |
-| `projected_team_interception_rate` | `DOUBLE` | Expected interception rate per attempt |
 | `projected_team_sack_rate` | `DOUBLE` | Expected sack rate per dropback |
 | `projected_team_carries` | `DOUBLE` | Derived team carries (`plays * (1 - pass_rate)`) |
-| `projected_team_rush_yards_per_carry` | `DOUBLE` | Expected rushing yards per carry |
-| `projected_team_rush_td_rate` | `DOUBLE` | Expected rushing touchdown rate per carry |
-| `projected_team_pass_epa` | `DOUBLE` | Expected passing EPA per dropback |
-| `projected_team_rushing_epa_per_carry` | `DOUBLE` | Expected rushing EPA per carry |
-| `projected_team_fumble_lost_rate` | `DOUBLE` | Expected fumbles lost per play |
 | `projected_team_points` | `DOUBLE` | Vegas-free expected team points scored |
 | `projected_opponent_points` | `DOUBLE` | Symmetrized opponent expected team points (`== opp.projected_team_points`) |
 | `projected_qb_out_team_plays_delta` | `DOUBLE` | Counterfactual team plays shift if `QB1` sits (`0.0` when `QB1` availability is unambiguous) |
 | `projected_qb_out_team_pass_rate_delta` | `DOUBLE` | Counterfactual team pass rate shift if `QB1` sits |
-| `projected_qb_out_team_passing_epa_delta` | `DOUBLE` | Counterfactual team passing EPA shift if `QB1` sits |
 | `projected_qb_out_team_sack_rate_delta` | `DOUBLE` | Counterfactual team sack rate shift if `QB1` sits |
-| `projected_qb_out_team_interception_rate_delta` | `DOUBLE` | Counterfactual team interception rate shift if `QB1` sits |
 | `projected_qb_out_team_offense_points_delta` | `DOUBLE` | Counterfactual team offense points shift if `QB1` sits |
 | `projected_team_skill_draftkings_points` | `DOUBLE` | Sum of `projected_draftkings_offense_points` across the team's candidates |
 | `projected_dst_sacks` | `DOUBLE` | Expected DraftKings DST sacks |
@@ -567,6 +581,8 @@ Terms the meanings use:
 | `projected_dst_fumble_recoveries` | `DOUBLE` | Expected DraftKings DST fumble recoveries |
 | `projected_dst_touchdowns` | `DOUBLE` | Expected DraftKings DST defensive and return touchdowns |
 | `projected_dst_safeties` | `DOUBLE` | Expected DraftKings DST safeties |
+| `projected_dst_blocked_kicks` | `DOUBLE` | Expected DraftKings DST blocked punts, extra points, and field goals |
+| `projected_dst_two_point_returns` | `DOUBLE` | Expected DraftKings DST two-point conversion returns |
 | `projected_dst_points_allowed` | `DOUBLE` | Expected points allowed excluding defensive TDs and safeties |
 | `projected_dst_points_allowed_standard_deviation` | `DOUBLE` | Walk-forward OOS residual standard deviation of points allowed |
 | `projected_draftkings_dst_points` | `DOUBLE` | Analytical expected DraftKings Classic DST points via points-allowed bracket integration over `catalog/draftkings.yml` |
@@ -582,9 +598,9 @@ Terms the meanings use:
 
 | Column | Type | Meaning |
 |---|---|---|
-| `projection_run_id` | `VARCHAR` | Content-addressed identifier of the projection inputs, code, and DraftKings rules |
+| `projection_run_id` | `VARCHAR` | Content-addressed identifier of the projection inputs, configuration, library versions, code, and DraftKings rules |
 | `model_id` | `VARCHAR` | Projection model identifier (`classic_walk_forward_component_stack_v2`) |
-| `projection_as_of_utc` | `TIMESTAMPTZ` | UTC time by which the row's roster information was known: one second before its own kickoff when its team-game used effective game-day roster flags, else the week's earliest kickoff less one second (played) or the build time (still to kick off) |
+| `projection_as_of_utc` | `TIMESTAMPTZ` | UTC cutoff of the latest information consumed (`kickoff_utc - 1s` for played games, `min(build_time, kickoff_utc - 1s)` for unplayed games) |
 | `game_id` | `VARCHAR` | Schedule game identifier |
 | `gsis_id` | `VARCHAR` | Canonical NFL player identifier |
 | `full_name` | `VARCHAR` | Player display name from `player_game_features` |
@@ -604,8 +620,10 @@ Terms the meanings use:
 | `projected_plays_offense_probability` | `DOUBLE` | Calibrated monotone-constrained probability of taking an offensive snap (`[0, 1]`; exact `0.0` when `NOT on_active_roster`, `report_status = 'Out'`, or the played game's roster lists the player inactive) |
 | `projected_before_inactives_plays_offense_probability` | `DOUBLE` | Counterfactual active probability without the row's own game-day roster flags |
 | `projected_injury_drag_multiplier` | `DOUBLE` | Conditional injury performance/snap multiplier in `(0, 1]` |
-| `projected_target_share_logit` | `DOUBLE` | Softmax-centered conditional target share logit (`sum(p_active * exp(logit) / denom) == 1.0`) |
+| `projected_target_share_logit` | `DOUBLE` | Softmax-centered conditional target share logit |
+| `projected_target_share_if_active` | `DOUBLE` | Exact Bernoulli conditional target share given active (`[0, 1]`; `sum(p_active * share_if_active) == 1.0`) |
 | `projected_carry_share_logit` | `DOUBLE` | Softmax-centered conditional carry share logit |
+| `projected_carry_share_if_active` | `DOUBLE` | Exact Bernoulli conditional carry share given active (`[0, 1]`; `sum(p_active * share_if_active) == 1.0`) |
 | `projected_air_yards_share` | `DOUBLE` | Normalized team air yards share |
 | `projected_air_yards_per_target` | `DOUBLE` | Average depth of target when eligible |
 | `projected_yards_after_catch_per_reception` | `DOUBLE` | Expected yards after catch per reception |

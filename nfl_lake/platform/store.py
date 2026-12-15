@@ -523,7 +523,8 @@ class FeaturesState(_CoreRecord):
 
 class ProjectionsState(_CoreRecord):
     """What `manifest/projections_state.json` holds: one Gold projection build, the checksums of the feature files it
-    read, the DraftKings rules and projection code fingerprints, model identity, NumPy version, and what it published.
+    read, the DraftKings rules and projection code fingerprints, model identity, library/config versions, and what it
+    published.
     """
 
     run_id: str
@@ -536,7 +537,10 @@ class ProjectionsState(_CoreRecord):
     tables: dict[str, CoreTableRecord]
     extra_inputs: dict[LakeRelativePath, Sha256Hex] = Field(default_factory=dict)
     code_sha256: Sha256Hex = ""
+    config_sha256: Sha256Hex = ""
     numpy_version: str = ""
+    lightgbm_version: str = ""
+    xgboost_version: str = ""
 
 
 class MarketPartitionRecord(_CoreRecord):
@@ -1767,7 +1771,7 @@ def create_snapshot(
             _check_extra_stale(
                 projections_state,
                 list_changed_features_inputs(lake, projections_state),
-                ("silver/dfs/dfs_pregame_roster.parquet",),
+                ("silver/dfs/dfs_pregame_roster.parquet", "silver/dfs/dfs_slate.parquet"),
                 "gold/projections/",
                 "gold/features/",
                 "gold build projections",
