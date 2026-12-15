@@ -70,6 +70,8 @@ from nfl_lake.platform.sql import resolve_max_threads, split_names
 
 logger = logging.getLogger("nfl_lake")
 
+RETIRED_NFLVERSE_DATASETS: frozenset[str] = frozenset({"expected_fantasy_points_week", "pbp_participation"})
+
 _INGEST_MANIFEST_FIELDS = frozenset(
     split_names(
         "dataset filename season clean_rows raw_rows set_aside_rows deduped_rows columns contract "
@@ -1724,16 +1726,11 @@ def create_snapshot(
         def _check_extra_stale(
             state_obj: FeaturesState | ProjectionsState,
             upstream_stale: list[str],
-            extra_rels: Sequence[str],
+            extra_cur: Mapping[str, str],
             layer_lbl: str,
             up_lbl: str,
             cmd: str,
         ) -> None:
-            extra_cur = {
-                rel: compute_file_sha256(p, lake_root=lake.root_dir, bypass_cache=True)
-                for rel in extra_rels
-                if (p := lake.root_dir / rel).is_file()
-            }
             if stale := [
                 *upstream_stale,
                 *list_changed_extra_inputs(lake, state_obj.extra_inputs, extra_cur, bypass_cache=True),
@@ -1742,14 +1739,41 @@ def create_snapshot(
                     f"cannot create snapshot: {layer_lbl} is behind {up_lbl} ({', '.join(stale)}); run {cmd} first"
                 )
 
+        def _collect_rel_extra_cur(extra_rels: Sequence[str]) -> dict[str, str]:
+            return {
+                rel: compute_file_sha256(p, lake_root=lake.root_dir, bypass_cache=True)
+                for rel in extra_rels
+                if (p := lake.root_dir / rel).is_file()
+            }
+
+        def _collect_features_extra_cur() -> dict[str, str]:
+            paths: list[Path] = []
+            traj_dir = lake.bronze_dir / "intake" / "injury_trajectory"
+            if traj_dir.is_dir():
+                paths.extend(p for p in sorted(traj_dir.rglob("*.parquet")) if p.is_file())
+            weather_dir = lake.bronze_dir / "weather"
+            if weather_dir.is_dir():
+                paths.extend(p for p in sorted(weather_dir.rglob("*.json")) if p.is_file())
+            dfs_weather = lake.silver_dfs_dir / "dfs_weather.parquet"
+            if dfs_weather.is_file():
+                paths.append(dfs_weather)
+            if not paths:
+                return {}
+            digests = hash_files_sha256(paths, lake_root=lake.root_dir, bypass_cache=True)
+            return {lake.relative_posix_path(p): digests[p] for p in paths}
+
         features_state, features_files, features_manifests, include_features_report = _collect_optional_snapshot_layer(
             lake, "features", reject_untracked_without_state=True, bypass_cache=True
         )
         assert features_state is None or isinstance(features_state, FeaturesState)
-        if features_state is not None and (stale := list_changed_core_inputs(lake, features_state)):
-            raise ValueError(
-                f"cannot create snapshot: gold/features/ is behind silver/nfl/ ({', '.join(stale)}); "
-                "run gold build features first"
+        if features_state is not None:
+            _check_extra_stale(
+                features_state,
+                list_changed_core_inputs(lake, features_state),
+                _collect_features_extra_cur(),
+                "gold/features/",
+                "silver/nfl/",
+                "gold build features",
             )
 
         miss_feat_err = (
@@ -1771,7 +1795,7 @@ def create_snapshot(
             _check_extra_stale(
                 projections_state,
                 list_changed_features_inputs(lake, projections_state),
-                ("silver/dfs/dfs_pregame_roster.parquet", "silver/dfs/dfs_slate.parquet"),
+                _collect_rel_extra_cur(("silver/dfs/dfs_pregame_roster.parquet", "silver/dfs/dfs_slate.parquet")),
                 "gold/projections/",
                 "gold/features/",
                 "gold build projections",
@@ -1807,7 +1831,16 @@ def create_snapshot(
         actual_set_aside_hashes, _ = _scan_and_verify_parquet_layer(
             lake, lake.set_aside_dir, expected_set_aside, "manifest/ingest_manifest.json", bypass_cache=True
         )
-        expected_core_inputs = dict(actual_clean_hashes)
+        retired_clean_rels = {
+            lake.relative_posix_path(lake.clean_file_path(entry["dataset"], entry["filename"]))
+            for entry in ingest_manifest.values()
+            if entry["dataset"] in RETIRED_NFLVERSE_DATASETS
+        }
+        expected_core_inputs = {
+            rel: sha
+            for rel, sha in actual_clean_hashes.items()
+            if rel not in retired_clean_rels or rel in core_state.clean_inputs
+        }
         inactives_dir = lake.bronze_dir / "intake" / "gameday_inactives"
         if inactives_dir.is_dir():
             for path in sorted(inactives_dir.rglob("*.parquet")):

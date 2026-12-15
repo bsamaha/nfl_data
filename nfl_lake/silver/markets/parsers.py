@@ -813,11 +813,64 @@ def _book_bbo_mid(raw_bids: object, raw_asks: object) -> tuple[float | None, flo
     return bid, ask, None, bid if bid is not None else ask
 
 
+_MAX_WS_BBO_AGE_SECONDS = 3600.0
+
+
+def _valid_unit_bbo(bid: float | None, ask: float | None) -> bool:
+    if bid is not None and (not math.isfinite(bid) or not 0.0 <= bid <= 1.0):
+        return False
+    if ask is not None and (not math.isfinite(ask) or not 0.0 <= ask <= 1.0):
+        return False
+    return bid is None or ask is None or bid <= ask
+
+
+def _update_bbo(
+    bbo_state: dict[str, tuple[datetime, float | None, float | None, float | None]],
+    asset_id: str,
+    event_ts: datetime,
+    bid: float | None,
+    ask: float | None,
+    spread: float | None,
+    *,
+    clear_on_invalid: bool,
+) -> None:
+    prev = bbo_state.get(asset_id)
+    if bid is not None or ask is not None:
+        if _valid_unit_bbo(bid, ask) and (prev is None or event_ts >= prev[0]):
+            bbo_state[asset_id] = (event_ts, bid, ask, spread)
+    elif clear_on_invalid and prev is not None and event_ts >= prev[0]:
+        bbo_state.pop(asset_id, None)
+
+
+def _lookup_bbo(
+    bbo_state: dict[str, tuple[datetime, float | None, float | None, float | None]],
+    asset_id: str,
+    event_ts: datetime,
+    max_bbo_age_seconds: float | None,
+) -> tuple[float | None, float | None, float | None]:
+    cached = bbo_state.get(asset_id)
+    if cached is None:
+        return None, None, None
+    bbo_ts, bid, ask, spread = cached
+    if not _valid_unit_bbo(bid, ask) or (bid is None and ask is None):
+        bbo_state.pop(asset_id, None)
+        return None, None, None
+    age_seconds = (event_ts - bbo_ts).total_seconds()
+    if age_seconds < -(_MAX_WS_TIMESTAMP_LAG_SECONDS + 60.0):
+        return None, None, None
+    if max_bbo_age_seconds is not None and age_seconds > max_bbo_age_seconds:
+        bbo_state.pop(asset_id, None)
+        return None, None, None
+    return bid, ask, spread
+
+
 def parse_polymarket_ws_batch(
     payload: Any,
     *,
     fallback_captured_at_utc: datetime,
     token_index: Mapping[str, Mapping[str, Any]],
+    latest_bbo: dict[str, tuple[datetime, float | None, float | None, float | None]] | None = None,
+    max_bbo_age_seconds: float | None = _MAX_WS_BBO_AGE_SECONDS,
 ) -> list[dict[str, Any]]:
     """Parse a Polymarket CLOB WebSocket `ws_market` envelope or event list into `silver.market_quote` rows."""
     if isinstance(payload, Mapping) and isinstance(raw_events := payload.get("events"), list):
@@ -831,7 +884,7 @@ def parse_polymarket_ws_batch(
 
     fallback_utc = ensure_utc(fallback_captured_at_utc) or fallback_captured_at_utc
     quotes: list[dict[str, Any]] = []
-    latest_bbo: dict[str, tuple[float | None, float | None, float | None]] = {}
+    bbo_state = {} if latest_bbo is None else latest_bbo
     meta_cache: dict[tuple[str, str], tuple[str, dict[str, Any], datetime | None]] = {}
 
     def _get_resolved(
@@ -863,8 +916,15 @@ def parse_polymarket_ws_batch(
             raw_bids = event.get("bids") if event.get("bids") is not None else event.get("buys")
             raw_asks = event.get("asks") if event.get("asks") is not None else event.get("sells")
             bid, ask, spread, prob = _book_bbo_mid(raw_bids, raw_asks)
-            if bid is not None or ask is not None:
-                latest_bbo[asset_id] = (bid, ask, spread)
+            _update_bbo(
+                bbo_state,
+                asset_id,
+                event_ts,
+                bid,
+                ask,
+                spread,
+                clear_on_invalid=(raw_bids is not None or raw_asks is not None),
+            )
             if prob is not None:
                 quotes.append(_ws_quote_from_template(template, kickoff, event_ts, prob, bid, ask, spread))
         elif event_type in {"price_change", "best_bid_ask"}:
@@ -892,8 +952,15 @@ def parse_polymarket_ws_batch(
                 raw_bid = item.get("best_bid") if item.get("best_bid") is not None else item.get("bid")
                 raw_ask = item.get("best_ask") if item.get("best_ask") is not None else item.get("ask")
                 bid, ask, spread = _clean_bid_ask(raw_bid, raw_ask)
-                if bid is not None or ask is not None:
-                    latest_bbo[asset_id] = (bid, ask, spread)
+                _update_bbo(
+                    bbo_state,
+                    asset_id,
+                    item_ts,
+                    bid,
+                    ask,
+                    spread,
+                    clear_on_invalid=(raw_bid is not None or raw_ask is not None),
+                )
                 prob = (
                     0.5 * (bid + ask)
                     if (bid is not None and ask is not None)
@@ -914,9 +981,9 @@ def parse_polymarket_ws_batch(
                 raw_ask = event.get("best_ask") if event.get("best_ask") is not None else event.get("ask")
                 bid, ask, spread = _clean_bid_ask(raw_bid, raw_ask)
                 if bid is None and ask is None:
-                    bid, ask, spread = latest_bbo.get(asset_id, (None, None, None))
+                    bid, ask, spread = _lookup_bbo(bbo_state, asset_id, event_ts, max_bbo_age_seconds)
                 else:
-                    latest_bbo[asset_id] = (bid, ask, spread)
+                    _update_bbo(bbo_state, asset_id, event_ts, bid, ask, spread, clear_on_invalid=False)
                 quotes.append(_ws_quote_from_template(template, kickoff, event_ts, prob, bid, ask, spread))
 
     return quotes

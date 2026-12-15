@@ -906,7 +906,7 @@ def build_silver_nfl_view_checks(
         "core_full_time_offense_one_snap_count", "offense_pct=1 snaps agree per team-game (DATA_VERIFICATION.md 2.6)", q
     )
 
-    q = f"WITH starters AS ({_played_teams_sql('SIDE_qb_id AS qb_id', f'season >= {STRICT_MIN_SEASON}')}) SELECT s.game_id, s.team, s.qb_id, pg.offense_snaps FROM starters s LEFT JOIN silver_nfl.player_game pg ON pg.game_id = s.game_id AND pg.team = s.team AND pg.gsis_id = s.qb_id WHERE s.qb_id IS NULL OR coalesce(pg.offense_snaps, 0) = 0"
+    q = f"WITH starters AS ({_played_teams_sql('SIDE_qb_id AS qb_id', f'season >= {STRICT_MIN_SEASON}')}) SELECT s.game_id, s.team, s.qb_id, pg.offense_snaps FROM starters s LEFT JOIN silver_nfl.player_game pg ON pg.game_id = s.game_id AND pg.team = s.team AND pg.gsis_id = s.qb_id WHERE s.qb_id IS NULL OR (coalesce(pg.offense_snaps, 0) = 0 AND EXISTS (SELECT 1 FROM silver_nfl.player_game gs WHERE gs.game_id = s.game_id AND gs.offense_snaps IS NOT NULL))"
     add("core_starting_qb_played", f"Starting QBs took >=1 offensive snap ({STRICT_MIN_SEASON}+)", q)
 
     q = "WITH hg AS (SELECT game_id, season, stadium_id, surface FROM silver_nfl.game WHERE location = 'Home' AND home_score IS NOT NULL AND season = (SELECT max(season) FROM silver_nfl.game WHERE home_score IS NOT NULL)) SELECT game_id, season, stadium_id, surface FROM hg WHERE surface IS NULL UNION ALL SELECT NULL, season, stadium_id, string_agg(DISTINCT surface, ', ' ORDER BY surface) FROM hg WHERE surface IS NOT NULL GROUP BY season, stadium_id HAVING count(DISTINCT surface) > 1"

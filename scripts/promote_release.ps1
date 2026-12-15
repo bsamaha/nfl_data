@@ -38,14 +38,13 @@ foreach ($name in @("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DI
     Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
 }
 
-$DeferredBuildIsSuccess = 'if ($LASTEXITCODE -eq 3) { exit 0 }; exit $LASTEXITCODE'
 $BuiltInChecks = @(
     'uv sync',
     'uv run ruff format --check',
     'uv run ruff check',
     'uv run pytest',
     'uv run python -m nfl_lake.platform.vocabulary --code',
-    "uv run python -m nfl_lake silver build nfl; $DeferredBuildIsSuccess",
+    'uv run python -m nfl_lake silver build nfl; if ($LASTEXITCODE -eq 3) { uv run python -m nfl_lake silver build nfl --allow-recent-lag }; exit $LASTEXITCODE',
     'uv run python -m nfl_lake silver build dfs',
     'uv run python -m nfl_lake gold build features',
     'uv run python -m nfl_lake gold build projections',

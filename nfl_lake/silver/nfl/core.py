@@ -1349,7 +1349,11 @@ def compare_with_published(
 
 
 def check_clean_readiness(
-    lake: LakeStore, *, as_of_date: date | None = None, connection: duckdb.DuckDBPyConnection | None = None
+    lake: LakeStore,
+    *,
+    as_of_date: date | None = None,
+    connection: duckdb.DuckDBPyConnection | None = None,
+    allow_recent_lag: bool = False,
 ) -> CheckReport:
     """Run clean-layer readiness checks; raise `CoreBuildFailed` on errors or `CoreBuildDeferred` on recent lag."""
     owns_conn = connection is None
@@ -1373,7 +1377,7 @@ def check_clean_readiness(
         logger.warning("%s", format_check_outcome(warning))
     if not clean_report.passed:
         raise CoreBuildFailed([format_check_outcome(err) for err in clean_report.errors], clean_report)
-    if lag_warnings:
+    if lag_warnings and not allow_recent_lag:
         raise CoreBuildDeferred([format_check_outcome(o) for o in lag_warnings])
     return clean_report
 
@@ -1479,7 +1483,11 @@ def finalize_layer_build(
 
 
 def build_silver_nfl_tables(
-    lake: LakeStore, *, dry_run: bool = False, as_of_date: date | None = None
+    lake: LakeStore,
+    *,
+    dry_run: bool = False,
+    as_of_date: date | None = None,
+    allow_recent_lag: bool = False,
 ) -> layer.LayerBuildSummary:
     """Build every Silver NFL table into staging, run checks, and publish atomically unless `dry_run`."""
     build_started, started_at = time.monotonic(), utc_now()
@@ -1518,7 +1526,9 @@ def build_silver_nfl_tables(
             )
             connection = open_utc_duckdb()
             try:
-                clean_report = check_clean_readiness(lake, as_of_date=checks_as_of, connection=connection)
+                clean_report = check_clean_readiness(
+                    lake, as_of_date=checks_as_of, connection=connection, allow_recent_lag=allow_recent_lag
+                )
                 row_counts = build_tables(connection, table_specs, lake.clean_dir, staged_core_dir, CoreBuildFailed)
                 core_checks = build_core_validation_checks(
                     staged_core_dir,

@@ -863,7 +863,9 @@ def _cmd_silver_build_nfl(args: argparse.Namespace) -> None:
     lake = _open_lake()
     try:
         with store.use_sha256_cache(lake.root_dir, read_only=args.dry_run or lake.read_only):
-            summary = silver_nfl.build_silver_nfl_tables(lake, dry_run=args.dry_run)
+            summary = silver_nfl.build_silver_nfl_tables(
+                lake, dry_run=args.dry_run, allow_recent_lag=args.allow_recent_lag
+            )
     except silver_nfl.CoreBuildDeferred as deferred:
         _report_deferral_or_exit_on_core_damage(lake, deferred, [])
         raise SystemExit(EXIT_DEFERRED) from None
@@ -1354,13 +1356,19 @@ def _build_parser() -> argparse.ArgumentParser:
             if entry.spec.layer_key == "core"
             else _make_build_cmd(entry.build_fn, entry.spec.layer_name, entry.spec.table_heading)
         )
-        add_command(
+        build_parser = add_command(
             target_subs,
             entry.cli_target,
             handler,
             entry.cli_help,
             dry_run_help=f"Build and check {entry.spec.layer_name}, publishing nothing.",
         )
+        if entry.spec.layer_key == "core":
+            build_parser.add_argument(
+                "--allow-recent-lag",
+                action="store_true",
+                help="Build even when latest-season games <=2 days old still lag upstream core feeds.",
+            )
 
     compare_vendor = add_command(
         gold_subs,

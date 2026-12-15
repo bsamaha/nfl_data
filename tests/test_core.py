@@ -1430,6 +1430,24 @@ def test_recent_missing_game_defers_core_build_and_leaves_published_core_untouch
 
 @pytest.mark.slow
 @pytest.mark.usefixtures("built_lake")
+def test_build_core_allow_recent_lag_publishes_when_only_snap_counts_lags(lake: LakeStore):
+    snaps_path = lake.clean_file_path("snap_counts", "snap_counts_2025.parquet")
+    pl.read_parquet(snaps_path).filter(pl.col("game_id") != GAME_2).write_parquet(snaps_path)
+
+    with pytest.raises(CoreBuildDeferred):
+        build_silver_nfl_tables(lake, as_of_date=date(2026, 2, 9))
+
+    lag_allowed = build_silver_nfl_tables(lake, as_of_date=date(2026, 2, 9), allow_recent_lag=True)
+    assert lag_allowed.published and lag_allowed.check_report.passed
+    assert "clean_played_games_in_core_feeds_recent_lag" in {o.name for o in lag_allowed.check_report.warnings}
+    core_state = lake.load_layer_state("core")
+    assert core_state is not None
+    lake.save_layer_state("core", core_state.model_copy(update={"run_id": "core_20260209T120000Z_0000"}))
+    assert verify_silver_nfl_tables(lake) == (9, [])
+
+
+@pytest.mark.slow
+@pytest.mark.usefixtures("built_lake")
 def test_build_core_fails_on_a_game_ftn_lacks_after_60_days_and_verify_judges_as_of_the_day_the_build_started(
     lake: LakeStore,
 ):

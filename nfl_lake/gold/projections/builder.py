@@ -997,11 +997,11 @@ def _zero_inflated_gamma_quantiles(
                 sorted_pool = np.sort(pool)
                 n_pool = len(sorted_pool)
                 for j, q in enumerate(quantile_levels):
-                    pos = sub_ev[q > zero_mass[sub_ev] + 1e-9]
+                    pos = sub_ev[q > (1.0 - p[sub_ev]) + 1e-9]
                     if len(pos) == 0:
                         continue
-                    u = np.clip((q - zero_mass[pos]) / pos_mass[pos], 1e-4, 1.0 - 1e-4)
-                    emp_z = np.interp(u * (n_pool - 1), np.arange(n_pool, dtype=np.float64), sorted_pool)
+                    u_emp = np.clip((q - (1.0 - p[pos])) / np.maximum(p[pos], 1e-6), 1e-4, 1.0 - 1e-4)
+                    emp_z = np.interp(u_emp * (n_pool - 1), np.arange(n_pool, dtype=np.float64), sorted_pool)
                     emp_val = np.maximum(0.0, mu[pos] + sd[pos] * emp_z)
                     out[pos, j] = (1.0 - w_emp) * out[pos, j] + w_emp * emp_val
     return np.maximum.accumulate(np.maximum(out, 0.0), axis=1)
@@ -3484,6 +3484,10 @@ def build_projection_validation_checks(
     projections_dir: Path,
     features_dir: Path,
     connection: duckdb.DuckDBPyConnection,
+    *,
+    holdout_start_season: int = DEFAULT_HOLDOUT_START_SEASON,
+    holdout_start_week: int | None = DEFAULT_HOLDOUT_START_WEEK,
+    max_eval_week: int | None = None,
 ) -> list[DataCheck]:
     """Return every publish-time and `verify` check for `data/gold/projections/`."""
     team_proj, player_proj = (
@@ -3649,7 +3653,15 @@ def build_projection_validation_checks(
         sev: CheckSeverity = "error",
     ) -> None:
         q = _walk_forward_gate_sql(
-            player_proj, player_feat, team_proj, team_feat, availability_weighted=av_w, segments=segs
+            player_proj,
+            player_feat,
+            team_proj,
+            team_feat,
+            availability_weighted=av_w,
+            segments=segs,
+            holdout_start_season=holdout_start_season,
+            holdout_start_week=holdout_start_week,
+            max_eval_week=max_eval_week,
         )
         add(name, desc, q, sev)
 
@@ -3817,7 +3829,12 @@ def build_projection_validation_checks(
         "warn",
     )
 
-    cov_fence = _holdout_fence_sql("p")
+    cov_fence = _holdout_fence_sql(
+        "p",
+        holdout_start_season=holdout_start_season,
+        holdout_start_week=holdout_start_week,
+        max_eval_week=max_eval_week,
+    )
 
     def _coverage_sql(cells: str, min_rows: int) -> str:
         return (
@@ -4160,7 +4177,12 @@ def build_projection_tables(
                 for outcome in prior_outcomes:
                     logger.info("%s: %s", outcome.name, outcome.description)
                 projection_checks = build_projection_validation_checks(
-                    staged_projections_dir, lake.gold_features_dir, connection
+                    staged_projections_dir,
+                    lake.gold_features_dir,
+                    connection,
+                    holdout_start_season=holdout_start_season,
+                    holdout_start_week=holdout_start_week,
+                    max_eval_week=max_eval_week,
                 )
             except BaseException:
                 connection.close()

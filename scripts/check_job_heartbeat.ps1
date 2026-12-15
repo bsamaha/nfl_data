@@ -11,6 +11,7 @@ param(
     [switch]$ActiveGameWindow,
     [switch]$InactiveGameWindow,
     [switch]$RequireIntakeJobs,
+    [switch]$AllowMissingIntakeJobs,
     [string]$AsOfUtc = ""
 )
 
@@ -329,13 +330,20 @@ if (-not (Test-Path -LiteralPath $StatusFilePath)) {
     }
 }
 
+$requireIntakePresence = if ($AllowMissingIntakeJobs) {
+    $false
+} elseif ($PSBoundParameters.ContainsKey("RequireIntakeJobs")) {
+    [bool]$RequireIntakeJobs
+} else {
+    $true
+}
 $monitoredJobs = @(
     (Get-StreamCollectorStatus -HeartbeatPath $CollectorHeartbeatPath -StatusMap $statusMap -NowUtc $NowUtc -MaxAgeMinutes $CollectorHeartbeatMaxAgeMinutes -RequireRunning $InGameWindow -Context "during active NFL game window"),
     (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_BronzeCompact" -MaxAge $CompactMaxAgeMinutes -Unit "m"),
     (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_DailyBackfillAndSync" -MaxAge $DailySyncMaxAgeHours -Unit "h"),
-    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_InjuryTrajectory" -MaxAge $InjuryTrajectoryMaxAgeHours -Unit "h" -RequirePresenceAndFreshness $true -Context "for injury trajectory intake"),
-    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_GamedayInactives" -MaxAge $GamedayInactivesMaxAgeHours -Unit "h" -RequirePresenceAndFreshness $true -Context "for gameday inactives intake"),
-    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_NwsWeather" -MaxAge $NwsWeatherMaxAgeHours -Unit "h" -RequirePresenceAndFreshness $true -Context "for NOAA NWS weather intake")
+    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_InjuryTrajectory" -MaxAge $InjuryTrajectoryMaxAgeHours -Unit "h" -RequirePresenceAndFreshness $requireIntakePresence -Context "for injury trajectory intake"),
+    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_GamedayInactives" -MaxAge $GamedayInactivesMaxAgeHours -Unit "h" -RequirePresenceAndFreshness $requireIntakePresence -Context "for gameday inactives intake"),
+    (Get-MonitoredJobStatus -StatusMap $statusMap -NowUtc $NowUtc -JobName "NFLData_NwsWeather" -MaxAge $NwsWeatherMaxAgeHours -Unit "h" -RequirePresenceAndFreshness $requireIntakePresence -Context "for NOAA NWS weather intake")
 )
 foreach ($jobStatus in $monitoredJobs) {
     Write-Output $jobStatus.StatusLine

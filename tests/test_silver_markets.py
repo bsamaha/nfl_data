@@ -2244,3 +2244,172 @@ def test_market_entity_suffixes_hyphen_traded_priority_and_poly_placeholders(tmp
     assert {r["source_market_id"] for r in p_quotes} == {"c_real"}
     assert p_quotes[0]["gsis_id"] == "00-0038543"
     assert set(p_idx) == {"t_real_y", "t_real_n"}
+
+
+def test_build_silver_markets_carries_forward_ws_bbo_across_batches(tmp_path: Path) -> None:
+    inc_lake = store.LakeStore(tmp_path / "inc")
+    full_lake = store.LakeStore(tmp_path / "full")
+    seed_silver_nfl(inc_lake, include_kc_la=False)
+    seed_silver_nfl(full_lake, include_kc_la=False)
+
+    t_gamma = datetime(2026, 12, 6, 16, 59, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 6, 17, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 6, 17, 0, 5, tzinfo=UTC)
+    t3 = datetime(2026, 12, 6, 17, 1, 0, tzinfo=UTC)
+    t4 = datetime(2026, 12, 6, 17, 1, 5, tzinfo=UTC)
+    t5 = datetime(2026, 12, 6, 17, 2, 0, tzinfo=UTC)
+    t6 = datetime(2026, 12, 6, 18, 5, 0, tzinfo=UTC)
+
+    poly_ev = polymarket_event(
+        "0xsp1",
+        "Spread: Bills (-8.5)",
+        "spreads",
+        '["0.52", "0.48"]',
+        '["tok_yes", "tok_no"]',
+        0.51,
+        0.53,
+        5000.0,
+        line=-8.5,
+    )
+    batch_t1 = {
+        "schema_version": 1,
+        "source": "polymarket",
+        "flushed_at_utc": t1.isoformat(),
+        "events": [
+            {
+                "event_type": "book",
+                "asset_id": "tok_yes",
+                "market": "0xsp1",
+                "bids": [{"price": "0.50", "size": "100"}],
+                "asks": [{"price": "0.52", "size": "80"}],
+                "timestamp": int(t1.timestamp() * 1000),
+            }
+        ],
+    }
+    batch_t2 = {
+        "schema_version": 1,
+        "source": "polymarket",
+        "flushed_at_utc": t2.isoformat(),
+        "events": [
+            {
+                "event_type": "last_trade_price",
+                "asset_id": "tok_yes",
+                "price": "0.52",
+                "timestamp": int(t2.timestamp() * 1000),
+            },
+            {
+                "event_type": "last_trade_price",
+                "asset_id": "tok_no",
+                "price": "0.49",
+                "timestamp": int(t2.timestamp() * 1000),
+            },
+        ],
+    }
+    batch_t3 = {
+        "schema_version": 1,
+        "source": "polymarket",
+        "flushed_at_utc": t3.isoformat(),
+        "events": [
+            {
+                "event_type": "best_bid_ask",
+                "asset_id": "tok_yes",
+                "best_bid": "0.60",
+                "best_ask": "0.55",
+                "timestamp": int(t3.timestamp() * 1000),
+            }
+        ],
+    }
+    batch_t4 = {
+        "schema_version": 1,
+        "source": "polymarket",
+        "flushed_at_utc": t4.isoformat(),
+        "events": [
+            {
+                "event_type": "last_trade_price",
+                "asset_id": "tok_yes",
+                "price": "0.55",
+                "timestamp": int(t4.timestamp() * 1000),
+            }
+        ],
+    }
+    batch_t5 = {
+        "schema_version": 1,
+        "source": "polymarket",
+        "flushed_at_utc": t5.isoformat(),
+        "events": [
+            {
+                "event_type": "book",
+                "asset_id": "tok_yes",
+                "market": "0xsp1",
+                "bids": [{"price": "0.54", "size": "50"}],
+                "asks": [{"price": "0.56", "size": "50"}],
+                "timestamp": int(t5.timestamp() * 1000),
+            }
+        ],
+    }
+    batch_t6 = {
+        "schema_version": 1,
+        "source": "polymarket",
+        "flushed_at_utc": t6.isoformat(),
+        "events": [
+            {
+                "event_type": "last_trade_price",
+                "asset_id": "tok_yes",
+                "price": "0.57",
+                "timestamp": int(t6.timestamp() * 1000),
+            }
+        ],
+    }
+
+    sp_inc = StreamSpool(inc_lake)
+    spool_observation(sp_inc, "c_gamma", "polymarket", "events", poly_ev, t_gamma)
+    spool_observation(sp_inc, "c_t1", "polymarket", "ws_market", batch_t1, t1, job="stream")
+    compact_market_spool(inc_lake, include_open_hour=True, now_utc=t1 + timedelta(minutes=20))
+    assert markets.build_silver_markets_tables(inc_lake).published
+
+    for cid, ts, payload in [
+        ("c_t2", t2, batch_t2),
+        ("c_t3", t3, batch_t3),
+        ("c_t4", t4, batch_t4),
+        ("c_t5", t5, batch_t5),
+        ("c_t6", t6, batch_t6),
+    ]:
+        spool_observation(sp_inc, cid, "polymarket", "ws_market", payload, ts, job="stream")
+    compact_market_spool(inc_lake, include_open_hour=True, now_utc=t6 + timedelta(minutes=20))
+    assert markets.build_silver_markets_tables(inc_lake).published
+
+    sp_full = StreamSpool(full_lake)
+    spool_observation(sp_full, "c_gamma", "polymarket", "events", poly_ev, t_gamma)
+    for cid, ts, payload in [
+        ("c_t1", t1, batch_t1),
+        ("c_t2", t2, batch_t2),
+        ("c_t3", t3, batch_t3),
+        ("c_t4", t4, batch_t4),
+        ("c_t5", t5, batch_t5),
+        ("c_t6", t6, batch_t6),
+    ]:
+        spool_observation(sp_full, cid, "polymarket", "ws_market", payload, ts, job="stream")
+    compact_market_spool(full_lake, include_open_hour=True, now_utc=t6 + timedelta(minutes=20))
+    assert markets.build_silver_markets_tables(full_lake).published
+
+    inc_df = read_silver_market_table(inc_lake, "market_quote")
+    full_df = read_silver_market_table(full_lake, "market_quote")
+    assert inc_df.equals(full_df)
+
+    by_sel_ts = {(r["selection_key"], r["captured_at_utc"]): r for r in full_df.to_dicts()}
+    t2_yes = by_sel_ts[("0:away", t2)]
+    assert t2_yes["implied_probability"] == 0.52
+    assert t2_yes["bid_price"] == 0.50 and t2_yes["ask_price"] == 0.52
+    assert t2_yes["bid_ask_spread"] == pytest.approx(0.02)
+
+    t2_no = by_sel_ts[("1:home", t2)]
+    assert t2_no["implied_probability"] == 0.49
+    assert t2_no["bid_price"] is None and t2_no["ask_price"] is None and t2_no["bid_ask_spread"] is None
+
+    t4_yes = by_sel_ts[("0:away", t4)]
+    assert t4_yes["implied_probability"] == 0.55
+    assert t4_yes["bid_price"] is None and t4_yes["ask_price"] is None and t4_yes["bid_ask_spread"] is None
+
+    t6_yes = by_sel_ts[("0:away", t6)]
+    assert t6_yes["implied_probability"] == 0.57
+    assert t6_yes["bid_price"] is None and t6_yes["ask_price"] is None and t6_yes["bid_ask_spread"] is None

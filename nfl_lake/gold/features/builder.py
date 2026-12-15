@@ -545,13 +545,13 @@ def _load_dfs_prekickoff_weather_by_game(
         .filter(
             pl.col("game_id").is_not_null()
             & pl.col("recorded_at_utc").is_not_null()
-            & (pl.col("minutes_from_start") <= 0)
-            & pl.col("reading_kind").is_in(["pre_kickoff", "at_kickoff"])
+            & (pl.col("minutes_from_start") < 0)
+            & (pl.col("reading_kind") == "pre_kickoff")
         )
         .join(ko_df, on="game_id", how="inner")
         .filter(
             as_of_polars_expr(
-                PerGameKickoffCutoff(strict=False), timestamp_col="recorded_at_utc", kickoff_col="_kickoff_utc"
+                PerGameKickoffCutoff(strict=True), timestamp_col="recorded_at_utc", kickoff_col="_kickoff_utc"
             )
         )
     )

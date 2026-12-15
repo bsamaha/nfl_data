@@ -42,6 +42,7 @@ from nfl_lake.bronze.batch.contract import (
 from nfl_lake.bronze.batch.source import SourceError, UpstreamFile, UpstreamListing, UpstreamSource
 from nfl_lake.platform.sql import resolve_max_threads
 from nfl_lake.platform.store import (
+    RETIRED_NFLVERSE_DATASETS,
     LakeStore,
     compute_file_sha256,
     format_utc_iso,
@@ -894,7 +895,28 @@ def verify_lake(
             expected_set_aside_by_dataset.setdefault(published_entry["dataset"], set()).add(published_entry["filename"])
         dataset = selected_datasets_by_name.get(published_entry["dataset"])
         if dataset is None:
-            if dataset_names is None:
+            if dataset_names is None and published_entry["dataset"] in RETIRED_NFLVERSE_DATASETS:
+                checked_file_count += 1
+                clean_path = lake.clean_file_path(published_entry["dataset"], published_entry["filename"])
+                if not clean_path.exists():
+                    errors.append(f"{file_id}: clean file is missing")
+                elif deep:
+                    _verify_file_checksum(clean_path, published_entry["clean_sha256"], f"{file_id}: clean file", errors)
+                set_aside_path = lake.set_aside_file_path(published_entry["dataset"], published_entry["filename"])
+                recorded_set_aside_sha256 = published_entry.get("set_aside_sha256")
+                if (published_entry["set_aside_rows"] or recorded_set_aside_sha256) and not set_aside_path.exists():
+                    errors.append(f"{file_id}: set-aside file is missing; run bronze ingest to rebuild it")
+                elif deep and recorded_set_aside_sha256:
+                    _verify_file_checksum(
+                        set_aside_path, recorded_set_aside_sha256, f"{file_id}: set-aside file", errors
+                    )
+                if (
+                    deep
+                    and published_entry.get("raw_path")
+                    and not _is_valid_raw_snapshot(lake.root_dir / published_entry["raw_path"])
+                ):
+                    errors.append(f"{file_id}: raw file {published_entry['raw_path']} is missing or damaged")
+            elif dataset_names is None:
                 errors.append(
                     f"{file_id}: published, but dataset {published_entry['dataset']} is not in the catalog; restore "
                     "the entry, or delete the dataset's folders under bronze/nflverse/clean/, "

@@ -3454,18 +3454,20 @@ def test_weather_intake_trajectory_anatomy_starter_outs_and_qb_gap(multiweek_lak
     multiweek_lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
     pl.DataFrame(
         {
-            "game_id": ["2025_02_BUF_KC", "2025_02_BUF_KC"],
-            "minutes_from_start": [-30, 15],
-            "reading_kind": ["pre_kickoff", "in_game"],
+            "game_id": ["2025_02_BUF_KC", "2025_02_BUF_KC", "2025_02_BUF_KC", "2025_02_MIA_NYJ"],
+            "minutes_from_start": [-30, 0, 15, 0],
+            "reading_kind": ["pre_kickoff", "at_kickoff", "in_game", "at_kickoff"],
             "recorded_at_utc": [
                 datetime(2025, 9, 14, 16, 30, tzinfo=UTC),
+                datetime(2025, 9, 14, 17, 0, tzinfo=UTC),
                 datetime(2025, 9, 14, 17, 15, tzinfo=UTC),
+                datetime(2025, 9, 14, 17, 0, tzinfo=UTC),
             ],
-            "temperature": [55.0, 99.0],
-            "wind_speed": [12.0, 1.0],
-            "wind_gust": [19.0, 2.0],
-            "precipitation_probability": [0.25, 0.0],
-            "is_dome": [False, False],
+            "temperature": [55.0, 91.0, 99.0, 91.0],
+            "wind_speed": [12.0, 2.0, 1.0, 2.0],
+            "wind_gust": [19.0, 3.0, 2.0, 3.0],
+            "precipitation_probability": [0.25, 0.0, 0.0, 0.0],
+            "is_dome": [False, False, False, False],
         }
     ).write_parquet(multiweek_lake.silver_dfs_dir / "dfs_weather.parquet")
 
@@ -3521,10 +3523,15 @@ def test_weather_intake_trajectory_anatomy_starter_outs_and_qb_gap(multiweek_lak
     assert kc_wk4["wind_speed_mph"] == pytest.approx(16.0)
     assert kc_wk4["wind_gust_mph"] == pytest.approx(25.0)
     assert kc_wk4["precipitation_probability"] == pytest.approx(0.6)
+    nyj_wk2 = team_features.filter((pl.col("game_id") == "2025_02_MIA_NYJ") & (pl.col("team") == "NYJ")).row(
+        0, named=True
+    )
     assert kc_wk2["temperature_fahrenheit"] == pytest.approx(55.0)
     assert kc_wk2["wind_speed_mph"] == pytest.approx(12.0)
     assert kc_wk2["wind_gust_mph"] == pytest.approx(19.0)
     assert kc_wk2["precipitation_probability"] == pytest.approx(0.25)
+    assert nyj_wk2["temperature_fahrenheit"] != pytest.approx(91.0)
+    assert nyj_wk2["wind_speed_mph"] != pytest.approx(2.0)
     assert kc_wk4["ol_starters_out_or_doubtful_count"] == 1
     assert kc_wk4["opponent_edge_or_dl_starters_out_count"] == 1
     assert kc_wk4["opponent_cb_starters_out_count"] == 1

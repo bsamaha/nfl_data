@@ -150,8 +150,64 @@ SILVER_MARKETS_LAYER_SPEC = layer.LayerSpec(
 )
 
 
+_WS_BBO_SCHEMA: dict[str, pl.DataType] = {
+    "token_id": pl.String,
+    "bbo_ts": pl.Datetime("us", "UTC"),
+    "bid_price": pl.Float64,
+    "ask_price": pl.Float64,
+    "bid_ask_spread": pl.Float64,
+}
+
+
 def _poly_token_index_path(lake: store.LakeStore) -> Path:
     return lake.root_dir / "_cache" / "silver_markets" / "poly_token_index.parquet"
+
+
+def _poly_ws_bbo_path(lake: store.LakeStore) -> Path:
+    return lake.root_dir / "_cache" / "silver_markets" / "poly_ws_bbo.parquet"
+
+
+def _write_ws_bbo_parquet(
+    path: Path,
+    ws_latest_bbo: Mapping[str, tuple[datetime, float | None, float | None, float | None]],
+    *,
+    run_id: str,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            "token_id": str(token_id),
+            "bbo_ts": ensure_utc(bbo_ts),
+            "bid_price": bid,
+            "ask_price": ask,
+            "bid_ask_spread": spread,
+        }
+        for token_id, (bbo_ts, bid, ask, spread) in sorted(ws_latest_bbo.items())
+    ]
+    df = pl.DataFrame(rows, schema=_WS_BBO_SCHEMA) if rows else pl.DataFrame(schema=_WS_BBO_SCHEMA)
+    tmp_path = path.parent / f"{path.name}.tmp"
+    df.write_parquet(tmp_path, compression="zstd", metadata={"run_id": run_id})
+    store.replace_with_retry(tmp_path, path)
+
+
+def _read_ws_bbo_parquet(
+    path: Path, expected_run_id: str
+) -> dict[str, tuple[datetime, float | None, float | None, float | None]] | None:
+    if not path.is_file():
+        return None
+    meta = pl.read_parquet_metadata(path)
+    if meta.get("run_id") != expected_run_id:
+        return None
+    df = pl.read_parquet(path)
+    if df.schema != _WS_BBO_SCHEMA:
+        return None
+    out: dict[str, tuple[datetime, float | None, float | None, float | None]] = {}
+    for row in df.iter_rows(named=True):
+        tok = row.get("token_id")
+        bbo_ts = row.get("bbo_ts")
+        if tok is not None and bbo_ts is not None:
+            out[str(tok)] = (ensure_utc(bbo_ts), row.get("bid_price"), row.get("ask_price"), row.get("bid_ask_spread"))
+    return out
 
 
 def _write_token_index_parquet(
@@ -465,6 +521,7 @@ def _parse_bronze_markets(
     spool_obs: Sequence[tuple[Any, ...]] = (),
     spool_blobs: Mapping[tuple[str, str], bytes] | None = None,
     collapse_quotes: bool = True,
+    ws_latest_bbo: dict[str, tuple[datetime, float | None, float | None, float | None]] | None = None,
 ) -> dict[str, pl.DataFrame]:
     observations, ref_counts, blob_locations = _load_observations_and_blob_index(
         lake,
@@ -585,7 +642,7 @@ def _parse_bronze_markets(
             pass1_obs.append((bsort, ts, str(src), str(ep), str(rkey or ""), key))
 
     pass1_obs.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
-    deferred_poly_ws.sort(key=lambda item: (item[0], item[1]))
+    deferred_poly_ws.sort(key=lambda item: (item[1], item[0]))
 
     def _flush_quotes() -> None:
         if not quote_buf:
@@ -620,11 +677,12 @@ def _parse_bronze_markets(
         if quotes:
             _append_quotes(ts, quotes)
 
+    bbo_state = {} if ws_latest_bbo is None else ws_latest_bbo
     for _, ts, key in deferred_poly_ws:
         if (payload := _consume(key)) is miss:
             continue
         if ws_quotes := parsers.parse_polymarket_ws_batch(
-            payload, fallback_captured_at_utc=ts, token_index=poly_token_index
+            payload, fallback_captured_at_utc=ts, token_index=poly_token_index, latest_bbo=bbo_state
         ):
             _append_quotes(ts, ws_quotes)
 
@@ -645,6 +703,7 @@ class _PartitionedTableBaseline:
 class _IncrementalBaseline:
     partitioned: _PartitionedTableBaseline
     poly_token_index: dict[str, dict[str, Any]]
+    poly_ws_bbo: dict[str, tuple[datetime, float | None, float | None, float | None]]
     new_obs: list[str]
 
 
@@ -820,7 +879,8 @@ def _try_load_incremental_baseline(
             return None
         new_obs = sorted(k for k in bronze_inputs if k.startswith(obs_pfx) and k not in prior_ob)
         poly_token_index = _read_token_index_parquet(_poly_token_index_path(lake), prior.run_id)
-        if poly_token_index is None:
+        poly_ws_bbo = _read_ws_bbo_parquet(_poly_ws_bbo_path(lake), prior.run_id)
+        if poly_token_index is None or poly_ws_bbo is None:
             return None
         rec = prior.tables.get("market_quote")
         if not rec or not rec.files:
@@ -860,6 +920,7 @@ def _try_load_incremental_baseline(
     return _IncrementalBaseline(
         partitioned=partitioned,
         poly_token_index=poly_token_index,
+        poly_ws_bbo=poly_ws_bbo,
         new_obs=new_obs,
     )
 
@@ -880,6 +941,7 @@ def build_silver_markets_tables(
 
         if baseline is not None:
             poly_token_index = baseline.poly_token_index
+            ws_latest_bbo = dict(baseline.poly_ws_bbo)
             new_obs = baseline.new_obs
             delta_days = (
                 _parse_bronze_markets(
@@ -889,6 +951,7 @@ def build_silver_markets_tables(
                     spool_obs=spool_obs,
                     spool_blobs=spool_blobs,
                     collapse_quotes=False,
+                    ws_latest_bbo=ws_latest_bbo,
                 )
                 if (new_obs or spool_obs)
                 else {}
@@ -933,11 +996,13 @@ def build_silver_markets_tables(
             build_mode, parsed_obs_count = "incremental", len(new_obs)
         else:
             poly_token_index = {}
+            ws_latest_bbo = {}
             day_maps = _parse_bronze_markets(
                 lake,
                 poly_token_index,
                 spool_obs=spool_obs,
                 spool_blobs=spool_blobs,
+                ws_latest_bbo=ws_latest_bbo,
             )
             rec, part_meta, _ = _stage_partitioned_parts(lake, staged_dir, "market_quote", day_maps, known_file_rows)
             dirty_view_paths = None
@@ -963,6 +1028,7 @@ def build_silver_markets_tables(
                 build_mode=build_mode,
                 parsed_obs_count=parsed_obs_count,
             )
+            _write_ws_bbo_parquet(_poly_ws_bbo_path(lake), ws_latest_bbo, run_id=run_id)
 
         return layer.StagedLayerTables(
             table_rows={"market_quote": rec.rows},

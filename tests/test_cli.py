@@ -26,7 +26,7 @@ from conftest import (
 
 from nfl_lake.bronze.batch.ingest import run_update
 from nfl_lake.cli import main
-from nfl_lake.platform.store import LakeLocked, LakeStore
+from nfl_lake.platform.store import LakeLocked, LakeStore, compute_file_sha256
 
 SINGLE_WORD_CATALOG_COMMANDS = {"sync", "status", "verify"}
 
@@ -959,19 +959,71 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     stale_collector = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     stale_daily = (now - timedelta(hours=28)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    status_path.write_text(
-        json.dumps(
-            {
-                "NFLData_BronzeCompact": {"finished_at_utc": fresh_compact, "exit_code": 0},
-                "NFLData_DailyBackfillAndSync": {"finished_at_utc": fresh_daily, "exit_code": 0},
-            }
-        ),
-        encoding="utf-8",
-    )
+    missing_intake_status = {
+        "NFLData_BronzeCompact": {"finished_at_utc": fresh_compact, "exit_code": 0},
+        "NFLData_DailyBackfillAndSync": {"finished_at_utc": fresh_daily, "exit_code": 0},
+    }
+    status_path.write_text(json.dumps(missing_intake_status), encoding="utf-8")
     heartbeat_path.write_text(
         json.dumps({"state": "running", "updated_at_utc": fresh_collector, "last_error": None}),
         encoding="utf-8",
     )
+    hb_missing_intake = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(heartbeat),
+            "-RepoRoot",
+            str(REPO_ROOT),
+            "-LakeRoot",
+            str(temp_lake),
+            "-ActiveGameWindow",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert hb_missing_intake.returncode == 1
+    assert "ALERT:" in hb_missing_intake.stderr
+    assert "NFLData_InjuryTrajectory" in hb_missing_intake.stderr
+
+    hb_opt_out = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(heartbeat),
+            "-RepoRoot",
+            str(REPO_ROOT),
+            "-LakeRoot",
+            str(temp_lake),
+            "-ActiveGameWindow",
+            "-AllowMissingIntakeJobs",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert hb_opt_out.returncode == 0, hb_opt_out.stderr
+
+    all_five_status = {
+        **missing_intake_status,
+        "NFLData_InjuryTrajectory": {"finished_at_utc": fresh_daily, "exit_code": 0},
+        "NFLData_GamedayInactives": {"finished_at_utc": fresh_daily, "exit_code": 0},
+        "NFLData_NwsWeather": {"finished_at_utc": fresh_daily, "exit_code": 0},
+    }
+    status_path.write_text(json.dumps(all_five_status), encoding="utf-8")
     hb_ok = subprocess.run(
         [
             "powershell.exe",
@@ -1054,7 +1106,7 @@ def test_scheduled_job_wrapper_and_heartbeat_scripts(tmp_path):
     status_path.write_text(
         json.dumps(
             {
-                "NFLData_BronzeCompact": {"finished_at_utc": fresh_compact, "exit_code": 0},
+                **all_five_status,
                 "NFLData_DailyBackfillAndSync": {"finished_at_utc": stale_daily, "exit_code": 0},
             }
         ),
@@ -1098,3 +1150,55 @@ def test_bronze_intake_cli_validation_and_error_exits(cli, lake):
         exit_code=1,
     )
     assert not lake.is_lock_held("intake")
+
+
+def test_verify_deep_allows_retired_nflverse_datasets_and_rejects_corrupt_or_unknown(cli, upstream, lake):
+    upstream.put("stats_player", STATS_FILENAME, make_stats_frame())
+    assert command_succeeded(cli("bronze", "ingest"))
+
+    retired_clean = lake.clean_file_path("pbp_participation", "pbp_participation_2025.parquet")
+    retired_clean.parent.mkdir(parents=True, exist_ok=True)
+    retired_df = pl.DataFrame({"nflverse_game_id": ["2025_01_KC_LV"], "play_id": [1]})
+    retired_df.write_parquet(retired_clean)
+    retired_sha = compute_file_sha256(retired_clean)
+
+    manifest = lake.load_ingest_manifest()
+    sample_entry = next(iter(manifest.values()))
+    manifest["pbp_participation/pbp_participation_2025.parquet"] = {
+        **sample_entry,
+        "dataset": "pbp_participation",
+        "filename": "pbp_participation_2025.parquet",
+        "clean_sha256": retired_sha,
+        "set_aside_sha256": None,
+        "clean_rows": 1,
+        "raw_rows": 1,
+        "set_aside_rows": 0,
+        "deduped_rows": 0,
+        "raw_path": None,
+    }
+    lake.save_ingest_manifest(manifest)
+
+    assert command_succeeded(cli("verify", "--deep"))
+
+    pl.DataFrame({"nflverse_game_id": ["2025_01_KC_LV"], "play_id": [99]}).write_parquet(retired_clean)
+    assert command_refused(cli("verify", "--deep"))
+
+    retired_df.write_parquet(retired_clean)
+    assert command_succeeded(cli("verify", "--deep"))
+
+    unknown_clean = lake.clean_file_path("unknown_dataset", "unknown_2025.parquet")
+    unknown_clean.parent.mkdir(parents=True, exist_ok=True)
+    retired_df.write_parquet(unknown_clean)
+    manifest["unknown_dataset/unknown_2025.parquet"] = {
+        **manifest["pbp_participation/pbp_participation_2025.parquet"],
+        "dataset": "unknown_dataset",
+        "filename": "unknown_2025.parquet",
+        "clean_sha256": compute_file_sha256(unknown_clean),
+    }
+    lake.save_ingest_manifest(manifest)
+    assert command_refused(cli("verify", "--deep"))
+
+
+def test_silver_build_nfl_allow_recent_lag_flag(cli):
+    assert command_refused(cli("silver", "build", "nfl", "--allow-recent-lag", "--dry-run"), exit_code=1)
+    assert command_refused(cli("silver", "build", "nfl", "--unknown-lag-flag"), exit_code=2)

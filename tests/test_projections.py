@@ -2269,42 +2269,116 @@ def test_config_two_phase_determinism_bernoulli_shares_joint_qb_and_holdout_fenc
     unplayed_rows = pf.filter(
         ~pl.col("is_played") & pl.col("on_active_roster") & (pl.col("report_status").fill_null("") != "Out")
     )
-    target_unplayed = (
-        unplayed_rows.filter(pl.col("classic_position") == "WR").sort(["game_id", "gsis_id"]).row(0, named=True)
+    unplayed_teams = (
+        unplayed_rows.select(["game_id", "team"]).unique(maintain_order=True).sort(["game_id", "team"]).to_dicts()
     )
-    big_team = (
-        unplayed_rows.filter(pl.col("game_id") != target_unplayed["game_id"])
-        .sort(["game_id", "team"])
+    assert len(unplayed_teams) >= 4
+    team_u12, team_u13, zero_team, qb_uncertain_team = unplayed_teams[:4]
+    target_unplayed = (
+        unplayed_rows.filter(
+            (pl.col("game_id") == team_u12["game_id"])
+            & (pl.col("team") == team_u12["team"])
+            & (pl.col("classic_position") == "WR")
+        )
+        .sort("gsis_id")
         .row(0, named=True)
     )
 
-    extra_wrs = [
-        pf.filter(
-            (pl.col("game_id") == big_team["game_id"])
-            & (pl.col("team") == big_team["team"])
+    def _expand_receivers_to(team_key: dict, target_count: int, prefix: str) -> list[pl.DataFrame]:
+        cur = unplayed_rows.filter(
+            (pl.col("game_id") == team_key["game_id"])
+            & (pl.col("team") == team_key["team"])
+            & pl.col("classic_position").is_in(["RB", "WR", "TE"])
+        ).height
+        template = pf.filter(
+            (pl.col("game_id") == team_key["game_id"])
+            & (pl.col("team") == team_key["team"])
             & (pl.col("classic_position") == "WR")
-        )
-        .head(1)
-        .with_columns(
-            pl.lit(f"00-SYNQMC{idx:02d}").alias("gsis_id"),
-            pl.lit(f"Syn QMC {idx:02d}").alias("full_name"),
-            pl.lit(False).alias("is_listed_starter"),
-            pl.lit(10 + idx).cast(pf.schema["position_order_rank"]).alias("position_order_rank"),
-        )
-        for idx in range(10)
+        ).head(1)
+        return [
+            template.with_columns(
+                pl.lit(f"00-{prefix}{idx:02d}").alias("gsis_id"),
+                pl.lit(f"Syn {prefix} {idx:02d}").alias("full_name"),
+                pl.lit(False).alias("is_listed_starter"),
+                pl.lit(10 + idx).cast(pf.schema["position_order_rank"]).alias("position_order_rank"),
+            )
+            for idx in range(max(0, target_count - cur))
+        ]
+
+    extra_wrs = [
+        *_expand_receivers_to(team_u12, 12, "U12"),
+        *_expand_receivers_to(team_u13, 13, "U13"),
     ]
+    qb_uncertain_row = (
+        unplayed_rows.filter(
+            (pl.col("game_id") == qb_uncertain_team["game_id"])
+            & (pl.col("team") == qb_uncertain_team["team"])
+            & (pl.col("classic_position") == "QB")
+            & pl.col("is_projected_starting_qb")
+        )
+        .sort("gsis_id")
+        .row(0, named=True)
+    )
     _edit_features(
         lake,
         edit_player=lambda df: pl.concat(
             [
                 df.with_columns(
                     pl.when(
-                        (pl.col("game_id") == target_unplayed["game_id"])
-                        & (pl.col("gsis_id") == target_unplayed["gsis_id"])
+                        (
+                            (pl.col("game_id") == target_unplayed["game_id"])
+                            & (pl.col("gsis_id") == target_unplayed["gsis_id"])
+                        )
+                        | ((pl.col("game_id") == zero_team["game_id"]) & (pl.col("team") == zero_team["team"]))
                     )
                     .then(pl.lit(True))
                     .otherwise(pl.col("is_gameday_inactive"))
-                    .alias("is_gameday_inactive")
+                    .alias("is_gameday_inactive"),
+                    pl.when(
+                        (pl.col("game_id") == qb_uncertain_row["game_id"])
+                        & (pl.col("gsis_id") == qb_uncertain_row["gsis_id"])
+                    )
+                    .then(pl.lit("Doubtful"))
+                    .otherwise(pl.col("report_status"))
+                    .alias("report_status"),
+                    pl.when(
+                        (pl.col("game_id") == qb_uncertain_row["game_id"])
+                        & (pl.col("team") == qb_uncertain_row["team"])
+                    )
+                    .then(pl.lit(True))
+                    .otherwise(pl.col("injury_report_has_game_statuses"))
+                    .alias("injury_report_has_game_statuses"),
+                    pl.when(
+                        (pl.col("game_id") == qb_uncertain_row["game_id"])
+                        & (pl.col("gsis_id") == qb_uncertain_row["gsis_id"])
+                    )
+                    .then(pl.lit("Did Not Participate In Practice"))
+                    .otherwise(pl.col("practice_status"))
+                    .alias("practice_status"),
+                    pl.when(
+                        (pl.col("game_id") == qb_uncertain_row["game_id"])
+                        & (pl.col("team") == qb_uncertain_row["team"])
+                        & (pl.col("classic_position") == "QB")
+                    )
+                    .then(pl.lit(False))
+                    .otherwise(pl.col("is_listed_starter"))
+                    .alias("is_listed_starter"),
+                    pl.when(
+                        (pl.col("game_id") == qb_uncertain_row["game_id"])
+                        & (pl.col("team") == qb_uncertain_row["team"])
+                        & (pl.col("classic_position") == "QB")
+                    )
+                    .then(pl.lit(0))
+                    .otherwise(pl.col("prior_offense_games_l8"))
+                    .alias("prior_offense_games_l8"),
+                    pl.when(
+                        (pl.col("game_id") == qb_uncertain_row["game_id"])
+                        & (pl.col("team") == qb_uncertain_row["team"])
+                        & (pl.col("classic_position") == "QB")
+                    )
+                    .then(pl.lit(0.0))
+                    .otherwise(pl.col("offense_snap_share_l8"))
+                    .alias("offense_snap_share_l8"),
                 ),
                 *extra_wrs,
             ]
@@ -2323,8 +2397,6 @@ def test_config_two_phase_determinism_bernoulli_shares_joint_qb_and_holdout_fenc
         lake,
         budget=ExecutionBudget(max_threads=4),
         config=default_cfg,
-        holdout_start_season=2025,
-        holdout_start_week=6,
     )
     assert summary_4.published and summary_4.check_report.passed
 
@@ -2339,19 +2411,6 @@ def test_config_two_phase_determinism_bernoulli_shares_joint_qb_and_holdout_fenc
         o for o in summary_4.check_report.outcomes if o.name == "projections_before_inactives_accuracy_summary"
     )
     assert all(row[1] > 0 for row in acc_outcome.sample_rows)
-    acc_unsealed = build_projection_tables(
-        lake,
-        dry_run=True,
-        budget=ExecutionBudget(max_threads=4),
-        config=default_cfg,
-        holdout_start_week=None,
-    )
-    acc_all = next(
-        o for o in acc_unsealed.check_report.outcomes if o.name == "projections_before_inactives_accuracy_summary"
-    )
-    all_rows = {r[0]: r[1] for r in acc_all.sample_rows}
-    sealed_rows = {r[0]: r[1] for r in acc_outcome.sample_rows}
-    assert all_rows["LATEST_SEASON_ALL"] > sealed_rows["LATEST_SEASON_ALL"]
 
     pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
     tp = pl.read_parquet(lake.projections_dir / "team_game_projections.parquet")
@@ -2364,8 +2423,21 @@ def test_config_two_phase_determinism_bernoulli_shares_joint_qb_and_holdout_fenc
     assert unplayed_inactive_row["projected_draftkings_offense_points"] == 0.0
     assert unplayed_inactive_row["projected_before_inactives_draftkings_offense_points"] > 0.0
 
+    zero_team_rows = pp.filter((pl.col("game_id") == zero_team["game_id"]) & (pl.col("team") == zero_team["team"]))
+    assert (zero_team_rows["projected_target_share_if_active"] == 0.0).all()
+    assert (zero_team_rows["projected_carry_share_if_active"] == 0.0).all()
+    assert (zero_team_rows["projected_draftkings_offense_points"] == 0.0).all()
+
+    qb_unc_proj = pp.filter(
+        (pl.col("game_id") == qb_uncertain_row["game_id"]) & (pl.col("gsis_id") == qb_uncertain_row["gsis_id"])
+    ).row(0, named=True)
+    assert qb_unc_proj["projected_plays_offense_probability"] < 0.99
+
     rec_sums = (
-        pp.filter(pl.col("classic_position").is_in(["RB", "WR", "TE"]))
+        pp.filter(
+            pl.col("classic_position").is_in(["RB", "WR", "TE"])
+            & ~((pl.col("game_id") == zero_team["game_id"]) & (pl.col("team") == zero_team["team"]))
+        )
         .group_by(["game_id", "team"])
         .agg(
             (pl.col("projected_plays_offense_probability") * pl.col("projected_target_share_if_active"))
@@ -2375,13 +2447,20 @@ def test_config_two_phase_determinism_bernoulli_shares_joint_qb_and_holdout_fenc
     )
     assert float((rec_sums["s"] - 1.0).abs().max()) < 1e-6
 
-    car_sums = pp.group_by(["game_id", "team"]).agg(
-        (pl.col("projected_plays_offense_probability") * pl.col("projected_carry_share_if_active")).sum().alias("s")
+    car_sums = (
+        pp.filter(~((pl.col("game_id") == zero_team["game_id"]) & (pl.col("team") == zero_team["team"])))
+        .group_by(["game_id", "team"])
+        .agg(
+            (pl.col("projected_plays_offense_probability") * pl.col("projected_carry_share_if_active")).sum().alias("s")
+        )
     )
     assert float((car_sums["s"] - 1.0).abs().max()) < 1e-6
 
     qb_sums = (
-        pp.filter(pl.col("classic_position") == "QB")
+        pp.filter(
+            (pl.col("classic_position") == "QB")
+            & ~((pl.col("game_id") == zero_team["game_id"]) & (pl.col("team") == zero_team["team"]))
+        )
         .group_by(["game_id", "team"])
         .agg(
             pl.col("projected_plays_offense_probability").sum().alias("p_sum"),
@@ -2435,16 +2514,191 @@ def test_config_two_phase_determinism_bernoulli_shares_joint_qb_and_holdout_fenc
     )
     assert (played_diff["dt_s"] == 1).all()
 
-    tuned_cfg = ProjectionResearchConfig(share_softmax_temp=1.35, bench_tail_share_floor=0.015)
-    out_tuned = tmp_path / "run_tuned"
+    tuned_cfg = ProjectionResearchConfig(
+        recency_half_life_seasons=1.5,
+        offseason_ewma_decay=0.5,
+        tree_complexity_scale=0.8,
+        glm_l2_scale=2.0,
+        share_softmax_temp=1.35,
+        bench_tail_share_floor=0.015,
+        qb_out_epa_scale=0.8,
+    )
+    out_tuned_1 = tmp_path / "run_tuned_t1"
+    out_tuned_4 = tmp_path / "run_tuned_t4"
     run_walk_forward_projection_model(
         lake.gold_features_dir,
-        out_tuned,
+        out_tuned_1,
+        "det_run_tuned",
+        MODEL_ID,
+        live_as_of_utc=live_as_of,
+        budget=ExecutionBudget(max_threads=1),
+        config=tuned_cfg,
+    )
+    run_walk_forward_projection_model(
+        lake.gold_features_dir,
+        out_tuned_4,
         "det_run_tuned",
         MODEL_ID,
         live_as_of_utc=live_as_of,
         budget=ExecutionBudget(max_threads=4),
         config=tuned_cfg,
     )
-    pp_tuned = pl.read_parquet(out_tuned / "player_game_projections.parquet")
+    pl_testing.assert_frame_equal(
+        pl.read_parquet(out_tuned_1 / "team_game_projections.parquet"),
+        pl.read_parquet(out_tuned_4 / "team_game_projections.parquet"),
+    )
+    pl_testing.assert_frame_equal(
+        pl.read_parquet(out_tuned_1 / "player_game_projections.parquet"),
+        pl.read_parquet(out_tuned_4 / "player_game_projections.parquet"),
+    )
+    pp_tuned = pl.read_parquet(out_tuned_4 / "player_game_projections.parquet")
     assert not pp_tuned["projected_target_share_if_active"].equals(pp["projected_target_share_if_active"])
+
+
+def test_w13_outcome_mutation_invariance_on_vendor_comparison(tmp_path: Path):
+    def _build_and_score(w13_realized: float, tag: str):
+        lake = LakeStore(tmp_path / tag)
+        lake.gold_features_dir.mkdir(parents=True, exist_ok=True)
+        lake.gold_projections_dir.mkdir(parents=True, exist_ok=True)
+        lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
+        ko_w12 = datetime(2026, 11, 29, 18, 0, tzinfo=UTC)
+        ko_w13 = datetime(2026, 12, 6, 18, 0, tzinfo=UTC)
+        pl.DataFrame(
+            {
+                "game_id": ["2026_12_A_B", "2026_13_C_D"],
+                "team": ["A", "C"],
+                "opponent": ["B", "D"],
+                "season": [2026, 2026],
+                "week": [12, 13],
+                "game_type": ["REG", "REG"],
+                "kickoff_utc": [ko_w12, ko_w13],
+                "is_played": [True, True],
+                "realized_draftkings_dst_points": [8.0, w13_realized],
+            }
+        ).write_parquet(lake.gold_features_dir / "team_game_features.parquet")
+        pl.DataFrame(
+            {
+                "game_id": ["2026_12_A_B", "2026_13_C_D"],
+                "team": ["A", "C"],
+                "season": [2026, 2026],
+                "week": [12, 13],
+                "projected_draftkings_dst_points": [7.5, 6.5],
+            }
+        ).write_parquet(lake.gold_projections_dir / "team_game_projections.parquet")
+        pl.DataFrame(
+            {
+                "game_id": ["2026_12_A_B", "2026_13_C_D"],
+                "gsis_id": ["00-P1", "00-P3"],
+                "team": ["A", "C"],
+                "classic_position": ["WR", "WR"],
+                "season": [2026, 2026],
+                "week": [12, 13],
+                "is_played": [True, True],
+                "on_active_roster": [True, True],
+                "report_status": [None, None],
+                "is_gameday_inactive": [False, False],
+                "realized_draftkings_offense_points": [10.0, w13_realized],
+            }
+        ).write_parquet(lake.gold_features_dir / "player_game_features.parquet")
+        pl.DataFrame(
+            {
+                "game_id": ["2026_12_A_B", "2026_13_C_D"],
+                "gsis_id": ["00-P1", "00-P3"],
+                "classic_position": ["WR", "WR"],
+                "season": [2026, 2026],
+                "week": [12, 13],
+                "projected_draftkings_offense_points": [11.0, 20.0],
+                "projected_before_inactives_draftkings_offense_points": [11.0, 20.0],
+            }
+        ).write_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
+        pl.DataFrame(
+            {"slate_id": ["w12", "w13"], "format": ["classic", "classic"], "is_main": [True, True]}
+        ).write_parquet(lake.silver_dfs_dir / "dfs_slate.parquet")
+        pl.DataFrame(
+            {
+                "slate_id": ["w12", "w13"],
+                "game_id": ["2026_12_A_B", "2026_13_C_D"],
+                "gsis_id": ["00-P1", "00-P3"],
+                "team": ["A", "C"],
+                "position": ["WR", "WR"],
+                "at_slate_lock_projection": [12.0, 10.0],
+            }
+        ).write_parquet(lake.silver_dfs_dir / "dfs_vendor_projection.parquet")
+        return compare_lake_vs_vendor_projections(lake)
+
+    rep_a = _build_and_score(0.0, "a")
+    rep_b = _build_and_score(99.0, "b")
+    assert rep_a == rep_b
+
+
+@pytest.mark.slow
+def test_w13_outcome_mutation_leaves_pre_holdout_projections_and_checks_identical(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    def _build_with_w13_realized(w13_realized: float, tag: str):
+        lake = league_build.copy_to(tmp_path / tag).lake
+        tf = pl.read_parquet(lake.features_dir / "team_game_features.parquet")
+        pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+        tf_w13 = tf.filter((pl.col("season") == 2025) & (pl.col("week") == 6))
+        pf_w13 = pf.filter((pl.col("season") == 2025) & (pl.col("week") == 6))
+
+        def _shift_2026(frame: pl.DataFrame, is_team: bool) -> pl.DataFrame:
+            shifted = frame.with_columns(
+                pl.lit(2026).cast(frame.schema["season"]).alias("season"),
+                pl.lit(13).cast(frame.schema["week"]).alias("week"),
+                pl.col("game_id").str.replace("^2025_06_", "2026_13_").alias("game_id"),
+                (pl.col("kickoff_utc") + timedelta(days=364)).alias("kickoff_utc"),
+            )
+            if is_team:
+                return shifted.with_columns(pl.lit(w13_realized).alias("realized_draftkings_dst_points"))
+            return shifted.with_columns(pl.lit(w13_realized).alias("realized_draftkings_offense_points"))
+
+        _edit_features(
+            lake,
+            edit_team=lambda df: pl.concat([df, _shift_2026(tf_w13, True)]),
+            edit_player=lambda df: pl.concat([df, _shift_2026(pf_w13, False)]),
+        )
+        lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"slate_id": ["main"], "format": ["classic"], "is_main": [True]}).write_parquet(
+            lake.silver_dfs_dir / "dfs_slate.parquet"
+        )
+        pf_after = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
+        pf_after.filter(pl.col("is_played") & (pl.col("season") >= PROJECTION_MIN_SEASON)).select(
+            pl.lit("main").alias("slate_id"),
+            pl.col("game_id"),
+            pl.col("gsis_id"),
+            pl.col("team"),
+            pl.col("classic_position").alias("position"),
+            pl.when((pl.col("season") == 2026) & (pl.col("week") == 13))
+            .then(pl.lit(10.0))
+            .otherwise(pl.col("realized_draftkings_offense_points") * 0.5 + 2.0)
+            .alias("at_slate_lock_projection"),
+        ).write_parquet(lake.silver_dfs_dir / "dfs_vendor_projection.parquet")
+        summary = build_projection_tables(lake)
+        assert summary.published and summary.check_report.passed
+        tp_pre = (
+            pl.read_parquet(lake.projections_dir / "team_game_projections.parquet")
+            .filter((pl.col("season") < 2026) | (pl.col("week") < 13))
+            .drop(["projection_run_id", "projection_as_of_utc"])
+        )
+        pp_pre = (
+            pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
+            .filter((pl.col("season") < 2026) | (pl.col("week") < 13))
+            .drop(["projection_run_id", "projection_as_of_utc"])
+        )
+        outcomes = {
+            o.name: o.sample_rows
+            for o in summary.check_report.outcomes
+            if o.name in ("projections_before_inactives_accuracy_summary", "projections_vendor_comparison")
+        }
+        return tp_pre, pp_pre, outcomes
+
+    tp_a, pp_a, out_a = _build_with_w13_realized(0.0, "mut_a")
+    tp_b, pp_b, out_b = _build_with_w13_realized(99.0, "mut_b")
+    pl_testing.assert_frame_equal(tp_a, tp_b)
+    pl_testing.assert_frame_equal(pp_a, pp_b)
+    assert out_a == out_b
+    lake_a = LakeStore(tmp_path / "mut_a" / "lake")
+    rep_sealed = compare_lake_vs_vendor_projections(lake_a)
+    rep_unsealed = compare_lake_vs_vendor_projections(lake_a, holdout_start_week=None)
+    assert rep_unsealed.overall.matched_rows > rep_sealed.overall.matched_rows
