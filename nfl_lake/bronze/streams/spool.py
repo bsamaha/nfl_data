@@ -1077,17 +1077,27 @@ class StreamSpool:
             )
 
     def load_uncompacted_batch(self, cutoff_utc_hour: str, *, include_open_hour: bool) -> UncompactedSpoolBatch:
-        """Read all eligible uncompacted rows from the 6 spooled tables without holding a write lock."""
+        """Read all eligible uncompacted rows from the 6 spooled tables inside one `BEGIN DEFERRED` snapshot."""
         operator = "<=" if include_open_hour else "<"
         with self._read_connection() as connection:
             if connection is None:
                 return UncompactedSpoolBatch()
-            return UncompactedSpoolBatch(
-                **{
-                    key: _load_uncompacted_rows(connection, spec, cutoff_utc_hour, operator)
-                    for key, spec in MARKET_TABLE_SPECS.items()
-                }
-            )
+            connection.execute("BEGIN DEFERRED")
+            committed = False
+            try:
+                batch = UncompactedSpoolBatch(
+                    **{
+                        key: _load_uncompacted_rows(connection, spec, cutoff_utc_hour, operator)
+                        for key, spec in MARKET_TABLE_SPECS.items()
+                    }
+                )
+                connection.execute("COMMIT")
+                committed = True
+                return batch
+            finally:
+                if not committed:
+                    with contextlib.suppress(sqlite3.Error):
+                        connection.execute("ROLLBACK")
 
     def mark_compacted(self, *, compacted_at_utc: datetime, ids_by_table: Mapping[str, Sequence[str]]) -> None:
         """Delete compacted `ws_market` blobs, null non-WS blob payloads, and clear compacted spool rows."""
@@ -1131,7 +1141,7 @@ class StreamSpool:
     def reclaim_space(self) -> None:
         """Truncate the SQLite WAL and `VACUUM` the spool database to reclaim freed pages."""
         self._require_writable()
-        if not self.db_path.is_file():
+        if not self.db_path.is_file() or self.lake.is_lock_held("collector"):
             return
         with self._write_lock:
             self.close()

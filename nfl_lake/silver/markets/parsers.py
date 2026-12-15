@@ -12,10 +12,11 @@ from functools import lru_cache
 from typing import Any
 
 from nfl_lake.platform.clock import ensure_utc, parse_optional_utc
-from nfl_lake.platform.entities import (
+from nfl_lake.silver.markets.entities import (
     EntityResolver,
     GameMatch,
     extract_player_and_team,
+    is_placeholder_player_name,
     normalize_team_code,
     split_concatenated_teams,
 )
@@ -40,7 +41,7 @@ passing_completions:completions|passing completions:passing completions;
 passing_interceptions:interceptions thrown|interceptions|passing interceptions:;
 passing_rushing_yards:passing & rushing yards o/u:;
 rushing_receiving_yards:rushing & receiving yards:rushing & receiving yards;
-rushing_yards:rushing yards:rushing yards; rushing_attempts:rushing attempts|carries:;
+rushing_yards:rushing yards:rushing yards; rushing_attempts:rushing attempts|rush attempts|carries:rushing attempts|rush attempts|carries;
 receiving_yards:receiving yards:receiving yards; receptions:receptions:receptions
 """
 _BOVADA_PROP_HEADS: dict[str, tuple[str, bool]] = {
@@ -350,33 +351,21 @@ def _classify_bovada_market(
     return None
 
 
+def _home_perspective_line(side: str, line_value: float | None) -> float | None:
+    if line_value is None:
+        return None
+    val = line_value if side == "home" else -line_value
+    return 0.0 if val == 0.0 else val
+
+
 def _apply_two_way_shin_devig(rows: list[dict[str, Any]]) -> None:
-    if len(rows) == 2:
-        r0, r1 = rows[0], rows[1]
-        s0, s1 = r0["selection_side"], r1["selection_side"]
-        if s0 != s1 and (
-            (s0 in {"over", "under"} and s1 in {"over", "under"} and r0["line_value"] == r1["line_value"])
-            or (
-                s0 in {"home", "away"}
-                and s1 in {"home", "away"}
-                and (
-                    (l0 := r0["line_value"]) is None
-                    and r1["line_value"] is None
-                    or (l0 is not None and (l1 := r1["line_value"]) is not None and abs(l0) == abs(l1))
-                )
-            )
-        ):
-            p0, p1 = r0["implied_probability"], r1["implied_probability"]
-            if p0 is not None and p1 is not None:
-                r0["vig_free_probability"], r1["vig_free_probability"] = shin_devig_two_way(p0, p1)
-        return
     by_line: dict[tuple[str, float | None], list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         side = row["selection_side"]
         if side in {"over", "under"}:
             by_line[("ou", row["line_value"])].append(row)
         elif side in {"home", "away"}:
-            by_line[("ah", abs(row["line_value"]) if row["line_value"] is not None else None)].append(row)
+            by_line[("ah", _home_perspective_line(side, row["line_value"]))].append(row)
     for pair in by_line.values():
         if len(pair) == 2 and pair[0]["selection_side"] != pair[1]["selection_side"]:
             p0, p1 = pair[0]["implied_probability"], pair[1]["implied_probability"]
@@ -393,6 +382,8 @@ def _parse_bovada_market(
     if (parsed := _classify_bovada_market(dg_lower, market_desc)) is None:
         return []
     market_type, prop_stat, is_alt, header_player, header_team = parsed
+    if prop_stat == "team_total":
+        is_alt = is_alt or len(outcomes) > 2
     period_obj = market.get("period")
     base_period = _bovada_game_period(period_obj, market_desc)
 
@@ -680,6 +671,8 @@ def parse_polymarket_events(
                     player_name = ou_match.group(1).strip()
                     line_value = _safe_float(ou_match.group(3)) if line_value is None else line_value
             if market_type == "player_prop" and player_name:
+                if is_placeholder_player_name(player_name):
+                    continue
                 gsis_id, team_code, match_state = resolver.resolve_player(player_name, team=team_code, game=game)
 
             best_bid, best_ask, spread = _clean_bid_ask(market.get("bestBid"), market.get("bestAsk"))
@@ -744,8 +737,17 @@ def parse_polymarket_events(
     return quote_rows, token_index
 
 
+_MAX_WS_TIMESTAMP_LAG_SECONDS = 300.0
+
+
 def _resolve_ws_timestamp(raw_ts: object, raw_received: object, fallback_utc: datetime) -> datetime:
-    return _parse_utc(raw_ts) or _parse_utc(raw_received) or fallback_utc
+    ev_ts = _parse_utc(raw_ts)
+    rec_ts = _parse_utc(raw_received)
+    if ev_ts is not None and rec_ts is not None:
+        if (rec_ts - ev_ts).total_seconds() > _MAX_WS_TIMESTAMP_LAG_SECONDS:
+            return rec_ts
+        return ev_ts
+    return ev_ts or rec_ts or fallback_utc
 
 
 def _normalize_ws_meta(
@@ -829,6 +831,7 @@ def parse_polymarket_ws_batch(
 
     fallback_utc = ensure_utc(fallback_captured_at_utc) or fallback_captured_at_utc
     quotes: list[dict[str, Any]] = []
+    latest_bbo: dict[str, tuple[float | None, float | None, float | None]] = {}
     meta_cache: dict[tuple[str, str], tuple[str, dict[str, Any], datetime | None]] = {}
 
     def _get_resolved(
@@ -860,6 +863,8 @@ def parse_polymarket_ws_batch(
             raw_bids = event.get("bids") if event.get("bids") is not None else event.get("buys")
             raw_asks = event.get("asks") if event.get("asks") is not None else event.get("sells")
             bid, ask, spread, prob = _book_bbo_mid(raw_bids, raw_asks)
+            if bid is not None or ask is not None:
+                latest_bbo[asset_id] = (bid, ask, spread)
             if prob is not None:
                 quotes.append(_ws_quote_from_template(template, kickoff, event_ts, prob, bid, ask, spread))
         elif event_type in {"price_change", "best_bid_ask"}:
@@ -876,14 +881,19 @@ def parse_polymarket_ws_batch(
                 if not market_id:
                     continue
                 raw_item_ts = item.get("timestamp")
+                raw_item_rec = item.get("received_at_utc") if item.get("received_at_utc") is not None else raw_ev_rec
                 item_ts = (
                     event_ts
-                    if raw_item_ts is None or raw_item_ts == raw_ev_ts
-                    else _resolve_ws_timestamp(raw_item_ts, raw_ev_rec, fallback_utc)
+                    if (raw_item_ts is None or raw_item_ts == raw_ev_ts) and raw_item_rec == raw_ev_rec
+                    else _resolve_ws_timestamp(
+                        raw_item_ts if raw_item_ts is not None else raw_ev_ts, raw_item_rec, fallback_utc
+                    )
                 )
                 raw_bid = item.get("best_bid") if item.get("best_bid") is not None else item.get("bid")
                 raw_ask = item.get("best_ask") if item.get("best_ask") is not None else item.get("ask")
                 bid, ask, spread = _clean_bid_ask(raw_bid, raw_ask)
+                if bid is not None or ask is not None:
+                    latest_bbo[asset_id] = (bid, ask, spread)
                 prob = (
                     0.5 * (bid + ask)
                     if (bid is not None and ask is not None)
@@ -900,6 +910,13 @@ def parse_polymarket_ws_batch(
                 continue
             market_id, template, kickoff = _get_resolved(meta, asset_id, _text(event, "market"))
             if market_id:
-                quotes.append(_ws_quote_from_template(template, kickoff, event_ts, prob, None, None, None))
+                raw_bid = event.get("best_bid") if event.get("best_bid") is not None else event.get("bid")
+                raw_ask = event.get("best_ask") if event.get("best_ask") is not None else event.get("ask")
+                bid, ask, spread = _clean_bid_ask(raw_bid, raw_ask)
+                if bid is None and ask is None:
+                    bid, ask, spread = latest_bbo.get(asset_id, (None, None, None))
+                else:
+                    latest_bbo[asset_id] = (bid, ask, spread)
+                quotes.append(_ws_quote_from_template(template, kickoff, event_ts, prob, bid, ask, spread))
 
     return quotes

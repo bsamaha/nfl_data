@@ -166,7 +166,9 @@ def _filter_gamma_events(
     ws_token_ids: set[str] = set(watchlist.pinned_token_ids) if collect_ws else set()
     condition_ids: set[str] = set()
 
-    window_start = now_utc - timedelta(hours=6) if collect_ws and now_utc is not None else None
+    window_start = (
+        now_utc - timedelta(minutes=watchlist.ws_post_kickoff_minutes) if collect_ws and now_utc is not None else None
+    )
     ws_window_end = (
         now_utc + timedelta(days=watchlist.ws_lookahead_days)
         if window_start is not None and now_utc is not None
@@ -242,11 +244,14 @@ def load_polymarket_ws_token_ids(
     spool: StreamSpool,
     *,
     lookahead_days: int = 7,
+    post_kickoff_minutes: int = 15,
     now_utc: datetime | None = None,
 ) -> tuple[str, ...]:
     """Load active game-week Polymarket CLOB token IDs from the cached Gamma `events` cursor."""
     if lookahead_days < 0:
         raise ValueError(f"lookahead_days must be >= 0, got {lookahead_days}")
+    if post_kickoff_minutes < 0 or post_kickoff_minutes > 15:
+        raise ValueError(f"post_kickoff_minutes must be in [0, 15], got {post_kickoff_minutes}")
     cached: dict[str, object] | None = None
     for cache_key in (_EVENTS_SNAPSHOT_CACHE_KEY, _EVENTS_CATALOG_KEY):
         cached = load_cached_json_cursor(spool, "polymarket", "events", cache_key)
@@ -271,7 +276,7 @@ def load_polymarket_ws_token_ids(
     raw_times = cached.get("ws_token_times")
     if now_utc is not None and isinstance(raw_times, Mapping):
         current_utc = ensure_utc(now_utc)
-        window_start = current_utc - timedelta(hours=6)
+        window_start = current_utc - timedelta(minutes=post_kickoff_minutes)
         window_end = current_utc + timedelta(days=lookahead_days)
         filtered: set[str] = set()
         for token in tokens:

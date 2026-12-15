@@ -258,7 +258,7 @@ def _compact_market_spool_locked(
             },
         )
         spool.prune_ephemeral_endpoint_state(current_utc - _EPHEMERAL_STATE_RETENTION)
-        if has_ws_blobs or len(batch.blobs) >= 500:
+        if not include_open_hour and (has_ws_blobs or len(batch.blobs) >= 500) and not lake.is_lock_held("collector"):
             spool.reclaim_space()
 
         return CompactionSummary(

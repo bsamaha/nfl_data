@@ -1428,6 +1428,7 @@ class StreamCollectorDaemon:
                     token_ids_provider=lambda: load_polymarket_ws_token_ids(
                         spool,
                         lookahead_days=watchlist.polymarket.ws_lookahead_days,
+                        post_kickoff_minutes=watchlist.polymarket.ws_post_kickoff_minutes,
                         now_utc=ensure_utc(self._utc_clock()),
                     ),
                     acquire_source_lock=lambda: self._acquire_source_lock("polymarket"),

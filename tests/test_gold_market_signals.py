@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import os
 import sqlite3
@@ -18,7 +19,11 @@ from nfl_lake.bronze.streams.config import load_streams_catalog
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.cli import main as cli_main
 from nfl_lake.gold import market_signals
-from nfl_lake.gold.market_signals.builder import MARKET_SIGNALS_LAYER_SPEC
+from nfl_lake.gold.market_signals.builder import (
+    MARKET_SIGNALS_LAYER_SPEC,
+    ConsensusSourcePolicy,
+    hash_source_policy,
+)
 from nfl_lake.platform import layer, store
 from nfl_lake.platform.query import connect_lake
 from nfl_lake.silver.markets import build_silver_markets_tables
@@ -156,7 +161,7 @@ def test_gold_market_signals_strict_pre_kickoff_steam_and_consensus(tmp_path: Pa
     ).to_dicts()
     assert len(buf_ml) == 1
     ml = buf_ml[0]
-    assert ml["contributing_source_count"] == 2 and 0.75 < ml["consensus_vig_free_probability"] < 0.85
+    assert ml["contributing_source_count"] == 3 and 0.75 < ml["consensus_vig_free_probability"] < 0.85
     assert ml["kalshi_latest_probability"] == pytest.approx(0.80, abs=1e-6)
     assert ml["polymarket_latest_probability"] == pytest.approx(0.80, abs=1e-6)
 
@@ -283,23 +288,18 @@ def test_gold_spread_underdog_matches_kalshi_opponent_complement(tmp_path: Path)
     assert spreads["NE"]["bovada_latest_line_value"] == 8.5
     assert spreads["NE"]["kalshi_latest_probability"] == pytest.approx(0.48, abs=1e-6)
     assert spreads["NE"]["kalshi_latest_bid_ask_spread"] == pytest.approx(0.02, abs=1e-6)
-    assert spreads["NE"]["contributing_source_count"] == 1
+    assert spreads["NE"]["contributing_source_count"] == 2
 
-    enabled_data = load_streams_catalog().model_dump(mode="json")
-    enabled_data["sources"]["kalshi"] = {
-        "enabled": True,
-        "base_url": "https://api.elections.kalshi.com",
-        "rate_limit_rps": 5.0,
-        "endpoints": {},
-    }
-    enabled_catalog = tmp_path / "streams_kalshi_enabled.yml"
-    enabled_catalog.write_text(yaml.safe_dump(enabled_data), encoding="utf-8")
-    assert market_signals.build_market_signals_tables(lake, streams_catalog_path=enabled_catalog).published
-    enabled_signals = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
-    ne_enabled = enabled_signals.filter(
+    post_cutoff_policies = (
+        ConsensusSourcePolicy("bovada"),
+        ConsensusSourcePolicy("kalshi", enabled_until_utc=datetime(2026, 12, 5, 0, 0, tzinfo=UTC)),
+    )
+    assert market_signals.build_market_signals_tables(lake, source_policies=post_cutoff_policies).published
+    cutoff_signals = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    ne_after_cutoff = cutoff_signals.filter(
         (pl.col("entity_scope") == "team") & (pl.col("entity_key") == "NE") & (pl.col("prop_stat") == "spread")
     ).to_dicts()[0]
-    assert ne_enabled["contributing_source_count"] == 2
+    assert ne_after_cutoff["contributing_source_count"] == 1
 
 
 def test_cli_markets_refresh_exits_nonzero_when_source_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -801,30 +801,189 @@ def test_gold_yes_only_td_props_and_paused_kalshi_consensus(tmp_path: Path) -> N
     assert td["consensus_vig_free_probability"] is None
     assert td["contributing_source_count"] == 0
 
-    ml_paused = signals.filter(
+    ml_active = signals.filter(
         (pl.col("entity_scope") == "team") & (pl.col("entity_key") == "BUF") & (pl.col("prop_stat") == "moneyline")
     ).to_dicts()[0]
-    assert ml_paused["kalshi_latest_probability"] == pytest.approx(0.80, abs=1e-6)
+    assert ml_active["kalshi_latest_probability"] == pytest.approx(0.80, abs=1e-6)
+    assert ml_active["contributing_source_count"] == 2
+    assert ml_active["consensus_vig_free_probability"] == pytest.approx(
+        0.5 * (ml_active["bovada_latest_vig_free_probability"] + 0.80), abs=1e-9
+    )
+
+    paused_policies = (
+        ConsensusSourcePolicy("bovada"),
+        ConsensusSourcePolicy("kalshi", enabled_until_utc=datetime(2026, 12, 6, 16, 0, tzinfo=UTC)),
+        ConsensusSourcePolicy("polymarket"),
+    )
+    assert market_signals.build_market_signals_tables(lake, source_policies=paused_policies).published
+    signals_paused = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    ml_paused = signals_paused.filter(
+        (pl.col("entity_scope") == "team") & (pl.col("entity_key") == "BUF") & (pl.col("prop_stat") == "moneyline")
+    ).to_dicts()[0]
     assert ml_paused["contributing_source_count"] == 1
     assert ml_paused["consensus_vig_free_probability"] == pytest.approx(
         ml_paused["bovada_latest_vig_free_probability"], abs=1e-9
     )
 
-    enabled_data = load_streams_catalog().model_dump(mode="json")
-    enabled_data["sources"]["kalshi"] = {
-        "enabled": True,
-        "base_url": "https://api.elections.kalshi.com",
-        "rate_limit_rps": 5.0,
-        "endpoints": {},
+
+def test_gold_polymarket_multiline_keeps_bovada_matching_line_despite_newer_alt_line(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake, include_kc_la=False)
+    spool = StreamSpool(lake)
+
+    t_bov = datetime(2026, 12, 6, 17, 30, tzinfo=UTC)
+    t_poly_match = datetime(2026, 12, 6, 17, 20, tzinfo=UTC)
+    t_poly_newer_other = datetime(2026, 12, 6, 17, 45, tzinfo=UTC)
+
+    bov_payload = [
+        {
+            "events": [
+                bovada_event(
+                    "bov_buf_ne",
+                    "Buffalo Bills @ New England Patriots",
+                    BUF_NE_KICKOFF,
+                    "Buffalo Bills",
+                    "New England Patriots",
+                    [
+                        (
+                            "Game Lines",
+                            bovada_market(
+                                "m_sp",
+                                "Point Spread",
+                                [
+                                    ("o_sa", "Buffalo Bills", "-110", "A", "-8.5"),
+                                    ("o_sh", "New England Patriots", "-110", "H", "8.5"),
+                                ],
+                            ),
+                        )
+                    ],
+                )
+            ]
+        }
+    ]
+    poly_match = polymarket_event(
+        "0xsp_85",
+        "Spread: Bills (-8.5)",
+        "spreads",
+        '["0.54", "0.46"]',
+        '["tok_85_a", "tok_85_h"]',
+        0.53,
+        0.55,
+        8000.0,
+        line=-8.5,
+    )
+    poly_other = polymarket_event(
+        "0xsp_35",
+        "Spread: Bills (-3.5)",
+        "spreads",
+        '["0.72", "0.28"]',
+        '["tok_35_a", "tok_35_h"]',
+        0.71,
+        0.73,
+        9000.0,
+        line=-3.5,
+    )
+    spool_observation(spool, "c_bov", "bovada", "coupon", bov_payload, t_bov)
+    spool_observation(spool, "c_poly_1", "polymarket", "events", poly_match, t_poly_match)
+    spool_observation(spool, "c_poly_2", "polymarket", "events", poly_other, t_poly_newer_other)
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_poly_newer_other + timedelta(minutes=5))
+
+    assert build_silver_markets_tables(lake).published
+    assert market_signals.build_market_signals_tables(lake).published
+
+    signals = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    buf_sp = signals.filter(
+        (pl.col("entity_scope") == "team") & (pl.col("entity_key") == "BUF") & (pl.col("prop_stat") == "spread")
+    ).to_dicts()[0]
+    assert buf_sp["bovada_latest_line_value"] == -8.5
+    assert buf_sp["polymarket_latest_probability"] == pytest.approx(0.54, abs=1e-6)
+    assert buf_sp["polymarket_latest_bid_ask_spread"] == pytest.approx(0.02, abs=1e-6)
+    assert buf_sp["contributing_source_count"] == 2
+    assert buf_sp["consensus_vig_free_probability"] == pytest.approx(0.52, abs=1e-6)
+
+
+def test_gold_date_scoped_lag_policy_state_digest_and_import_closure(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake, include_kc_la=False)
+    spool = StreamSpool(lake)
+
+    t_stale_kal = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
+    t_fresh_bov = datetime(2026, 12, 6, 17, 30, tzinfo=UTC)
+    bov_payload = _bovada_snapshot("245.5", "-110", "-110", "-400", "+320")
+    kal_payload = {
+        "markets": [
+            kalshi_market(
+                "KXNFLGAME-26DEC06BUFNE-BUF", "Buffalo at New England Winner", "0.79", "0.81", volume_fp="50000.0"
+            )
+        ]
     }
-    enabled_catalog = tmp_path / "streams_enabled.yml"
-    enabled_catalog.write_text(yaml.safe_dump(enabled_data), encoding="utf-8")
-    assert market_signals.build_market_signals_tables(lake, streams_catalog_path=enabled_catalog).published
-    signals_enabled = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
-    ml_enabled = signals_enabled.filter(
+    spool_observation(spool, "c_kal_old", "kalshi", "markets", kal_payload, t_stale_kal)
+    spool_observation(spool, "c_bov_new", "bovada", "coupon", bov_payload, t_fresh_bov)
+    compact_market_spool(lake, include_open_hour=True, now_utc=t_fresh_bov + timedelta(minutes=10))
+
+    assert build_silver_markets_tables(lake).published
+    assert market_signals.build_market_signals_tables(lake).published
+
+    signals = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
+    ml = signals.filter(
         (pl.col("entity_scope") == "team") & (pl.col("entity_key") == "BUF") & (pl.col("prop_stat") == "moneyline")
     ).to_dicts()[0]
-    assert ml_enabled["contributing_source_count"] == 2
-    assert ml_enabled["consensus_vig_free_probability"] == pytest.approx(
-        0.5 * (ml_enabled["bovada_latest_vig_free_probability"] + 0.80), abs=1e-9
-    )
+    assert ml["kalshi_latest_probability"] == pytest.approx(0.80, abs=1e-6)
+    assert ml["contributing_source_count"] == 1
+
+    state = lake.load_layer_state("market_signals")
+    assert state is not None
+    assert state.source_policy_sha256 == hash_source_policy()
+    assert len(state.source_policy_sha256) == 64
+
+    lake.save_layer_state("market_signals", state.model_copy(update={"source_policy_sha256": "0" * 64}))
+    assert layer.layer_needs_rebuild(lake, MARKET_SIGNALS_LAYER_SPEC) is not None
+    assert len(market_signals.verify_market_signals_tables(lake, deep=False)[1]) == 1
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "nfl_lake"
+
+    def _nfl_imports(path: Path) -> set[str]:
+        found: set[str] = set()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("nfl_lake"):
+                        found.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("nfl_lake"):
+                found.add(node.module)
+                for alias in node.names:
+                    cand = f"{node.module}.{alias.name}"
+                    if (pkg_dir / (cand.removeprefix("nfl_lake.").replace(".", "/") + ".py")).is_file():
+                        found.add(cand)
+        return found
+
+    seen: set[str] = set()
+    stack = ["nfl_lake.gold.market_signals.builder"]
+    while stack:
+        mod = stack.pop()
+        if mod in seen:
+            continue
+        seen.add(mod)
+        rel = mod.removeprefix("nfl_lake.").replace(".", "/")
+        mod_path = pkg_dir / f"{rel}.py"
+        if not mod_path.is_file():
+            mod_path = pkg_dir / rel / "__init__.py"
+        if mod_path.is_file():
+            for dep in _nfl_imports(mod_path):
+                if dep not in seen:
+                    stack.append(dep)
+
+    assert not any(m.startswith("nfl_lake.bronze") for m in seen)
+    covered = {
+        ("nfl_lake." + p.relative_to(pkg_dir).with_suffix("").as_posix().replace("/", ".")).removesuffix(".__init__")
+        for p in store.GOLD_MARKET_SIGNALS_CODE_PATHS()
+    }
+    direct = _nfl_imports(pkg_dir / "gold" / "market_signals" / "builder.py")
+    shared_infra = {
+        "nfl_lake.platform",
+        "nfl_lake.platform.layer",
+        "nfl_lake.platform.draftkings",
+        "nfl_lake.silver.nfl.checks",
+    }
+    assert (direct - shared_infra) <= covered
+    assert (seen - shared_infra) <= covered
