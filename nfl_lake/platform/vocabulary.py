@@ -7,9 +7,9 @@ import ast
 import json
 import re
 import sys
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -83,7 +83,6 @@ _DATACLASS_NAMES = frozenset({"dataclass", "dataclasses.dataclass"})
 _TYPED_DICT_NAMES = frozenset({"TypedDict", "typing.TypedDict", "typing_extensions.TypedDict"})
 _NAMED_TUPLE_NAMES = frozenset({"NamedTuple", "typing.NamedTuple"})
 _BASE_MODEL_NAMES = frozenset({"BaseModel", "pydantic.BaseModel"})
-_WINDOW_TOKEN_PATTERN = re.compile(r"^l\d+$")
 ModelKind = Literal["pydantic", "dataclass", "typed_dict", "named_tuple"]
 
 
@@ -300,37 +299,6 @@ class PythonModelField:
     field_name: str
     model_kind: ModelKind
     line_number: int
-
-
-@dataclass(frozen=True)
-class TokenStat:
-    token: str
-    count: int
-    examples: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class TokenPair:
-    first: str
-    second: str
-    first_count: int
-    second_count: int
-    kind: str
-
-
-@dataclass(frozen=True)
-class TokenAnalysisReport:
-    tables_analyzed: int
-    columns_analyzed: int
-    distinct_tokens: int
-    short_tokens: tuple[TokenStat, ...]
-    rare_tokens: tuple[TokenStat, ...]
-    prefix_pairs: tuple[TokenPair, ...]
-    singular_plural_pairs: tuple[TokenPair, ...]
-    near_synonyms: tuple[TokenPair, ...]
-    leading_tokens: tuple[TokenStat, ...]
-    trailing_tokens: tuple[TokenStat, ...]
-    cross_layer_only_tokens: tuple[TokenStat, ...]
 
 
 @lru_cache(maxsize=1)
@@ -912,160 +880,6 @@ def merge_audit_reports(
     )
 
 
-def _is_edit_distance_one(first: str, second: str) -> bool:
-    if first == second or abs(len(first) - len(second)) > 1:
-        return False
-    if len(first) == len(second):
-        return sum(a != b for a, b in zip(first, second, strict=True)) == 1
-    shorter, longer = (first, second) if len(first) < len(second) else (second, first)
-    index = 0
-    for char in longer:
-        if index < len(shorter) and shorter[index] == char:
-            index += 1
-    return index == len(shorter)
-
-
-def _token_stats(
-    tokens: Sequence[str],
-    token_counts: Mapping[str, int],
-    token_examples: Mapping[str, Sequence[str]],
-) -> tuple[TokenStat, ...]:
-    return tuple(
-        TokenStat(token=tok, count=token_counts[tok], examples=tuple(token_examples[tok][:3])) for tok in tokens
-    )
-
-
-def analyze_schema_tokens(
-    table_columns: Mapping[tuple[str, str], Mapping[str, str]],
-    vocabulary: VocabularyContract | None = None,
-    *,
-    max_rare_count: int = 2,
-    include_pass_through: bool = False,
-) -> TokenAnalysisReport:
-    """Analyze `_`-delimited column tokens to surface rare terms, abbreviations, and near-synonyms."""
-    vocab = _load_default_vocabulary() if vocabulary is None else vocabulary
-    token_counts: Counter[str] = Counter()
-    token_examples: dict[str, list[str]] = defaultdict(list)
-    leading_counts: Counter[str] = Counter()
-    trailing_counts: Counter[str] = Counter()
-    silver_tokens: set[str] = set()
-    strict_tokens: set[str] = set()
-    tables_analyzed = columns_analyzed = 0
-
-    for (schema, table), cols in sorted(table_columns.items()):
-        context = vocab.contexts.get(vocab.table_contexts.get(f"{schema}.{table}", schema))
-        is_pass_through = context is not None and table in context.pass_through_tables
-        if not include_pass_through and is_pass_through:
-            continue
-        is_strict = context is not None and context.strict_column_audit
-        tables_analyzed += 1
-        for col in sorted(cols):
-            columns_analyzed += 1
-            parts = [part for part in col.lower().split("_") if part]
-            if not parts:
-                continue
-            fq_name = f"{schema}.{table}.{col}"
-            leading_counts[parts[0]] += 1
-            trailing_counts[parts[-1]] += 1
-            for tok in parts:
-                token_counts[tok] += 1
-                if len(token_examples[tok]) < 3 and fq_name not in token_examples[tok]:
-                    token_examples[tok].append(fq_name)
-                if schema == "silver" and not is_pass_through:
-                    silver_tokens.add(tok)
-                if is_strict:
-                    strict_tokens.add(tok)
-
-    all_tokens = sorted(token_counts)
-    short_names = sorted(
-        (tok for tok in all_tokens if len(tok) <= 3 and not tok.isdigit() and not _WINDOW_TOKEN_PATTERN.fullmatch(tok)),
-        key=lambda tok: (token_counts[tok], tok),
-    )
-    rare_names = sorted(
-        (tok for tok in all_tokens if token_counts[tok] <= max_rare_count), key=lambda tok: (token_counts[tok], tok)
-    )
-
-    singular_plural: list[TokenPair] = []
-    plural_edges: set[tuple[str, str]] = set()
-    for tok in all_tokens:
-        candidates = [f"{tok}s", f"{tok}es", *([f"{tok[:-1]}ies"] if len(tok) >= 3 and tok.endswith("y") else [])]
-        for candidate in candidates:
-            if candidate in token_counts:
-                singular_plural.append(
-                    TokenPair(tok, candidate, token_counts[tok], token_counts[candidate], "singular_plural")
-                )
-                plural_edges.add((tok, candidate))
-
-    prefix_pairs: list[TokenPair] = []
-    prefix_edges: set[tuple[str, str]] = set()
-    inflection_suffixes = frozenset({"ed", "ing", "er"})
-    for first in all_tokens:
-        if len(first) < 3:
-            continue
-        for second in all_tokens:
-            if (
-                first != second
-                and second.startswith(first)
-                and (first, second) not in plural_edges
-                and second[len(first) :] not in inflection_suffixes
-            ):
-                prefix_pairs.append(TokenPair(first, second, token_counts[first], token_counts[second], "prefix"))
-                prefix_edges.add((first, second))
-
-    near_synonyms = tuple(
-        TokenPair(first, second, token_counts[first], token_counts[second], "edit_distance_1")
-        for index, first in enumerate(all_tokens)
-        if len(first) >= 4
-        for second in all_tokens[index + 1 :]
-        if len(second) >= 4
-        and (first, second) not in plural_edges
-        and (first, second) not in prefix_edges
-        and _is_edit_distance_one(first, second)
-    )
-
-    leading_sorted = sorted(leading_counts, key=lambda tok: (-leading_counts[tok], tok))
-    trailing_sorted = sorted(trailing_counts, key=lambda tok: (-trailing_counts[tok], tok))
-    cross_only_sorted = sorted(strict_tokens - silver_tokens, key=lambda tok: (-token_counts[tok], tok))
-
-    return TokenAnalysisReport(
-        tables_analyzed=tables_analyzed,
-        columns_analyzed=columns_analyzed,
-        distinct_tokens=len(all_tokens),
-        short_tokens=_token_stats(short_names, token_counts, token_examples),
-        rare_tokens=_token_stats(rare_names, token_counts, token_examples),
-        prefix_pairs=tuple(prefix_pairs),
-        singular_plural_pairs=tuple(singular_plural),
-        near_synonyms=near_synonyms,
-        leading_tokens=_token_stats(leading_sorted, leading_counts, token_examples),
-        trailing_tokens=_token_stats(trailing_sorted, trailing_counts, token_examples),
-        cross_layer_only_tokens=_token_stats(cross_only_sorted, token_counts, token_examples),
-    )
-
-
-def format_token_report(report: TokenAnalysisReport, *, as_json: bool = False) -> str:
-    """Format a TokenAnalysisReport as human-readable text or JSON."""
-    if as_json:
-        return json.dumps(asdict(report), indent=2)
-    return "\n".join(
-        [
-            (
-                f"Token discovery: {report.tables_analyzed} table(s), {report.columns_analyzed} column(s), "
-                f"{report.distinct_tokens} distinct token(s)"
-            ),
-            f"Short tokens (<=3 chars): {', '.join(f'{item.token}({item.count})' for item in report.short_tokens[:25])}",
-            f"Rare tokens: {', '.join(f'{item.token}({item.count})' for item in report.rare_tokens[:25])}",
-            "Singular/plural pairs: "
-            + ", ".join(
-                f"{p.first}({p.first_count})/{p.second}({p.second_count})" for p in report.singular_plural_pairs
-            ),
-            "Prefix pairs: "
-            + ", ".join(f"{p.first}({p.first_count})->{p.second}({p.second_count})" for p in report.prefix_pairs[:25]),
-            "Near-synonyms (edit distance 1): "
-            + ", ".join(f"{p.first}({p.first_count})~{p.second}({p.second_count})" for p in report.near_synonyms[:25]),
-        ]
-    )
-
-
 def _collect_connection_schemas(
     connection: duckdb.DuckDBPyConnection,
     schemas: Sequence[str],
@@ -1162,9 +976,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--vocabulary", default=None, help="Path to vocabulary.yml")
     parser.add_argument("--schemas", default=None, help="Comma-separated schemas to inspect")
     parser.add_argument("--code", action="store_true", help="Audit Python AST model classes in nfl_lake/")
-    parser.add_argument("--tokens", action="store_true", help="Print column token frequency discovery report")
-    parser.add_argument("--include-pass-through", action="store_true", help="Include pass_through_tables in --tokens")
-    parser.add_argument("--max-rare", type=int, default=2, help="Maximum count treated as rare in --tokens")
     parser.add_argument("--json", action="store_true", help="Print JSON output")
     args = parser.parse_args(argv)
 
@@ -1176,17 +987,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         vocab = load_vocabulary(args.vocabulary)
-        if args.tokens:
-            table_columns = collect_lake_schemas(args.root, schemas=selected_schemas, snapshot=args.snapshot)
-            token_report = analyze_schema_tokens(
-                table_columns,
-                vocab,
-                max_rare_count=args.max_rare,
-                include_pass_through=args.include_pass_through,
-            )
-            print(format_token_report(token_report, as_json=args.json))
-            return 0
-
         if args.code and args.root is None and args.snapshot is None and args.schemas is None:
             report = audit_python_models(vocabulary=vocab)
         else:

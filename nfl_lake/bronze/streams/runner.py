@@ -30,8 +30,9 @@ from nfl_lake.bronze.streams.cadence import (
     VolatilityBurstTracker,
     classify_market_tier,
     compute_snapshot_interval_seconds,
-    evaluate_due_jobs,
+    find_nearest_upcoming_kickoff,
     is_backfill_due,
+    is_job_due,
     load_upcoming_kickoffs,
 )
 from nfl_lake.bronze.streams.compact import CompactionSummary, compact_market_spool
@@ -39,7 +40,6 @@ from nfl_lake.bronze.streams.config import (
     StreamsCatalog,
     TieredCadenceConfig,
     WatchlistCatalog,
-    ensure_utc,
     load_streams_catalog,
     load_watchlist_catalog,
 )
@@ -49,11 +49,11 @@ from nfl_lake.bronze.streams.sources.base import (
     is_cooldown_error,
 )
 from nfl_lake.bronze.streams.sources.bovada import BovadaSource
-from nfl_lake.bronze.streams.sources.kalshi import KalshiSource
 from nfl_lake.bronze.streams.sources.polymarket import PolymarketSource, load_polymarket_ws_token_ids
 from nfl_lake.bronze.streams.spool import CompletenessStatus, JobWatermarkRecord, StreamSpool
 from nfl_lake.bronze.streams.transport import CircuitBreakerState, HttpTransport, TransportError
 from nfl_lake.bronze.streams.websocket import PolymarketClobWebSocketFeed, wait_interruptible
+from nfl_lake.platform.clock import ensure_utc
 from nfl_lake.platform.sql import resolve_max_threads
 from nfl_lake.platform.store import LakeLocked, LakeStore, format_utc_iso, utc_now, write_json_atomic
 
@@ -64,7 +64,6 @@ _HR_DIR_PATTERN = re.compile(r"^hr=(\d{2})$")
 
 DEFAULT_SOURCE_PLUGINS: dict[str, StreamSource] = {
     "bovada": BovadaSource(),
-    "kalshi": KalshiSource(),
     "polymarket": PolymarketSource(),
 }
 
@@ -104,7 +103,7 @@ class CaptureRunSummary:
     """Aggregate summary across all targeted sources for one `bronze capture` invocation."""
 
     run_id: str
-    capture_mode: Literal["auto", "job"]
+    capture_mode: Literal["job"]
     started_at_utc: datetime
     finished_at_utc: datetime
     nearest_kickoff_utc: datetime | None
@@ -459,8 +458,7 @@ def _run_locked_source[T](
 def run_capture(
     lake: LakeStore,
     *,
-    auto: bool = False,
-    job: str | None = None,
+    job: str,
     sources: Sequence[str] | None = None,
     streams_catalog_path: Path | str | None = None,
     watchlist_path: Path | str | None = None,
@@ -472,12 +470,8 @@ def run_capture(
     plugins: Mapping[str, StreamSource] | None = None,
     parallel: bool | None = None,
 ) -> CaptureRunSummary:
-    """Run Bronze market stream capture in `--auto` cadence mode or for one explicit `--job`."""
-    if auto and job is not None:
-        raise ValueError("specify either auto=True or job=..., not both")
-    if not auto and job is None:
-        raise ValueError("specify either auto=True or job=...")
-    if job is not None and job not in CAPTURE_JOB_NAMES:
+    """Run Bronze market stream capture for one explicit `--job`."""
+    if job not in CAPTURE_JOB_NAMES:
         raise ValueError(f"unsupported capture job {job!r}; expected one of {CAPTURE_JOB_NAMES}")
 
     with _open_stream_env(
@@ -493,17 +487,12 @@ def run_capture(
         now_utc=now_utc,
         plugins=plugins,
     ) as (env, target_sources, started_at_utc):
-        cadence_eval = evaluate_due_jobs(
-            lake, env.spool, env.streams_catalog.defaults.cadence, now_utc=started_at_utc, sources=target_sources
-        )
+        cadence_cfg = env.streams_catalog.defaults.cadence
+        nearest_kickoff_utc, kickoff_source = find_nearest_upcoming_kickoff(lake, now_utc=started_at_utc)
+        snapshot_interval = compute_snapshot_interval_seconds(nearest_kickoff_utc, cadence_cfg, now_utc=started_at_utc)
+        due_jobs = (job,)
 
         def _capture_one(source_name: str) -> SourceCaptureOutcome:
-            due_jobs = cadence_eval.due_jobs_by_source.get(source_name, ()) if auto else (str(job),)
-            if auto and env.streams_catalog.get_source(source_name).enabled and not due_jobs:
-                return SourceCaptureOutcome(
-                    source_name, "not_due", (), completeness_status="complete", detail="no_jobs_due"
-                )
-
             return _run_locked_source(
                 env,
                 source_name,
@@ -524,12 +513,12 @@ def run_capture(
 
     return CaptureRunSummary(
         run_id=env.run_id,
-        capture_mode="auto" if auto else "job",
+        capture_mode="job",
         started_at_utc=started_at_utc,
         finished_at_utc=finished_at_utc,
-        nearest_kickoff_utc=cadence_eval.nearest_kickoff_utc,
-        kickoff_source=cadence_eval.kickoff_source,
-        snapshot_interval_seconds=cadence_eval.snapshot_interval_seconds,
+        nearest_kickoff_utc=nearest_kickoff_utc,
+        kickoff_source=kickoff_source,
+        snapshot_interval_seconds=snapshot_interval,
         outcomes=outcomes,
     )
 
@@ -632,15 +621,30 @@ def get_market_streams_status(
     with StreamSpool(lake) as spool:
         spool_summary = spool.get_status_summary()
         all_source_names = tuple(sorted(set(streams_catalog.sources) | set(spool_summary.sources)))
-        cadence_eval = evaluate_due_jobs(
-            lake, spool, streams_catalog.defaults.cadence, now_utc=checked_at_utc, sources=all_source_names
-        )
+        cadence_cfg = streams_catalog.defaults.cadence
+        nearest_kickoff_utc, kickoff_source = find_nearest_upcoming_kickoff(lake, now_utc=checked_at_utc)
+        snapshot_interval = compute_snapshot_interval_seconds(nearest_kickoff_utc, cadence_cfg, now_utc=checked_at_utc)
         sources_status: dict[str, MarketSourceStatus] = {}
         for source_name in all_source_names:
             src_cfg = streams_catalog.sources.get(source_name)
             src_spool = spool_summary.sources.get(source_name)
             latest_compacted_hour, compacted_obs_files = _scan_compacted_observations(lake, source_name)
             enabled = src_cfg is not None and src_cfg.enabled
+            due_for_source = (
+                tuple(
+                    j
+                    for j in CAPTURE_JOB_NAMES
+                    if is_job_due(
+                        spool,
+                        source_name,
+                        j,
+                        cadence_cfg.catalog_interval_seconds if j == "catalog" else snapshot_interval,
+                        checked_at_utc,
+                    )
+                )
+                if enabled
+                else ()
+            )
             sources_status[source_name] = MarketSourceStatus(
                 source_name=source_name,
                 enabled=enabled,
@@ -655,7 +659,7 @@ def get_market_streams_status(
                 uncompacted_drift=src_spool.uncompacted_drift if src_spool else 0,
                 cooldown_until_utc=src_spool.cooldown_until_utc if src_spool else None,
                 open_circuit_breakers=src_spool.open_circuit_breakers if src_spool else 0,
-                due_jobs=cadence_eval.due_jobs_by_source.get(source_name, ()) if enabled else (),
+                due_jobs=due_for_source,
                 backfill_due=enabled
                 and is_backfill_due(spool, source_name, streams_catalog.defaults.cadence, now_utc=checked_at_utc),
                 job_watermarks=src_spool.job_watermarks if src_spool else {},
@@ -664,9 +668,9 @@ def get_market_streams_status(
     return MarketStreamsStatus(
         checked_at_utc=checked_at_utc,
         spool_exists=lake.markets_spool_db_path.is_file(),
-        nearest_kickoff_utc=cadence_eval.nearest_kickoff_utc,
-        kickoff_source=cadence_eval.kickoff_source,
-        snapshot_interval_seconds=cadence_eval.snapshot_interval_seconds,
+        nearest_kickoff_utc=nearest_kickoff_utc,
+        kickoff_source=kickoff_source,
+        snapshot_interval_seconds=snapshot_interval,
         uncompacted_observations=spool_summary.uncompacted_observations,
         uncompacted_blobs=spool_summary.uncompacted_blobs,
         uncompacted_cycles=spool_summary.uncompacted_cycles,
@@ -720,12 +724,6 @@ def _slot_base_interval_seconds(
     has_tier2: bool,
     now_utc: datetime,
 ) -> float:
-    if source_name == "kalshi":
-        if tier_key == "tier1":
-            return float(cadence.tier1_kalshi_interval_seconds)
-        if tier_key == "tier2":
-            return float(compute_snapshot_interval_seconds(nearest_tier2_kickoff_utc, cadence, now_utc=now_utc))
-        return float(cadence.tier3_futures_interval_seconds)
     if source_name == "polymarket":
         if tier_key == "tier1":
             return float(
@@ -822,9 +820,7 @@ class StreamCollectorDaemon:
         self._plugins = plugins
         self._lock_retry_seconds = float(lock_retry_seconds)
 
-        self._source_locks: dict[str, threading.Lock] = {
-            name: threading.Lock() for name in ("bovada", "kalshi", "polymarket")
-        }
+        self._source_locks: dict[str, threading.Lock] = {name: threading.Lock() for name in ("bovada", "polymarket")}
         self._active_worker_futures: set[asyncio.Future[Any]] = set()
         self._stop_event: asyncio.Event | None = None
         self._schedule_wake_event: asyncio.Event | None = None
@@ -897,13 +893,6 @@ class StreamCollectorDaemon:
     @property
     def clv_tracker(self) -> ClvAnchorTracker | None:
         return self._clv_tracker
-
-    def request_stop(self) -> None:
-        """Signal the running daemon loop to stop cleanly."""
-        if self._stop_event is not None:
-            self._stop_event.set()
-        if self._schedule_wake_event is not None:
-            self._schedule_wake_event.set()
 
     def heartbeat_snapshot(self) -> dict[str, Any]:
         """Build the current JSON-serializable `collector_heartbeat.json` payload."""
@@ -1002,11 +991,11 @@ class StreamCollectorDaemon:
         desired: dict[tuple[str, str], tuple[frozenset[str], tuple[str, ...]]] = {}
         for source_name in active_sources:
             cat_jobs: tuple[str, ...] = ("catalog",) if catalog_due_by_source.get(source_name, False) else ()
-            if source_name in {"kalshi", "polymarket"}:
+            if source_name == "polymarket":
                 if has_tier1:
-                    desired[(source_name, "tier1")] = (frozenset({"tier1"}), (*cat_jobs, "snapshot", "depth"))
+                    desired[(source_name, "tier1")] = (frozenset({"tier1"}), (*cat_jobs, "snapshot"))
                 if has_tier2:
-                    desired[(source_name, "tier2")] = (frozenset({"tier2"}), (*cat_jobs, "snapshot", "depth"))
+                    desired[(source_name, "tier2")] = (frozenset({"tier2"}), (*cat_jobs, "snapshot"))
                 desired[(source_name, "tier3")] = (frozenset({"tier3"}), ("catalog", "snapshot"))
             else:
                 active_tiers = frozenset(
@@ -1183,9 +1172,7 @@ class StreamCollectorDaemon:
                     if self._once:
                         merged_tiers = once_tiers
                         merged_jobs: tuple[str, ...] = (
-                            ("catalog", "snapshot", "depth")
-                            if source_name in {"kalshi", "polymarket"}
-                            else ("snapshot",)
+                            ("catalog", "snapshot") if source_name == "polymarket" else ("snapshot",)
                         )
                     else:
                         merged_tiers = frozenset().union(*(s.tiers for s in slots_for_source))

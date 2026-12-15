@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 
 import polars as pl
 
+from nfl_lake.platform.clock import ensure_utc
 from nfl_lake.platform.layer import resolve_table_parquet_files, resolve_table_parquet_source
 from nfl_lake.platform.store import LakeStore, hash_files_sha256
 from nfl_lake.silver.nfl.checks import CheckOutcome, CheckReport, DataCheck
@@ -24,15 +24,6 @@ _POLARS_DTYPES: dict[str, pl.DataType] = {
 def parse_polars_schema(spec: str) -> dict[str, pl.DataType]:
     """Expand a space-separated `column:code` specification (`s/i/f/b/t`) into an ordered Polars schema."""
     return {name: _POLARS_DTYPES[code] for name, code in (token.split(":") for token in spec.split())}
-
-
-def ensure_utc(value: object) -> datetime:
-    """Coerce a datetime or ISO-8601 string to a timezone-aware UTC datetime."""
-    if isinstance(value, str):
-        value = datetime.fromisoformat(value)
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    raise ValueError(f"unsupported timestamp value: {value!r}")
 
 
 def hash_existing_files(lake: LakeStore, base_dir: Path, filenames: Sequence[str]) -> dict[str, str]:
@@ -67,25 +58,15 @@ def bad_unit_float_sql(column: str, *, tolerance: float = 1e-9) -> str:
 
 
 def build_silver_markets_checks() -> tuple[DataCheck, ...]:
-    """Return all DuckDB checks gating publication of `silver.market_*` tables."""
-    unique_specs = (
-        ("event", ("source_name", "source_event_id")),
-        ("quote", ("source_name", "source_market_id", "selection_key", "captured_at_utc")),
-        ("orderbook", ("source_name", "source_market_id", "token_side", "captured_at_utc")),
-        ("settlement", ("source_name", "source_market_id", "selection_key")),
-    )
+    """Return all DuckDB checks gating publication of `silver.market_quote`."""
     q_unit = " OR ".join(
         bad_unit_float_sql(c) for c in ("implied_probability", "vig_free_probability", "bid_price", "ask_price")
     )
-    ob_unit = " OR ".join(bad_unit_float_sql(c) for c in ("bid_price", "ask_price", "midpoint_probability"))
-    ob_depth = " OR ".join(
-        f"(NOT isfinite({c}) OR {c} < -1e-9)"
-        for c in ("top3_bid_depth_usd", "top3_ask_depth_usd", "total_book_depth_usd")
-    )
     return (
-        *(
-            build_unique_key_check(f"markets_{s}_unique_non_null_key", f"silver_markets.market_{s}", k)
-            for s, k in unique_specs
+        build_unique_key_check(
+            "markets_quote_unique_non_null_key",
+            "silver_markets.market_quote",
+            ("source_name", "source_market_id", "selection_key", "captured_at_utc"),
         ),
         DataCheck(
             "markets_quote_valid_probabilities_and_odds",
@@ -100,23 +81,12 @@ def build_silver_markets_checks() -> tuple[DataCheck, ...]:
             "OR (volume_usd IS NOT NULL AND (NOT isfinite(volume_usd) OR volume_usd < -1e-9))",
         ),
         DataCheck(
-            "markets_orderbook_valid_bounds",
-            "error",
-            "Orderbook bid/ask/mid lie in [0, 1], bid_price <= ask_price, and depth values are non-negative finite floats.",
-            "SELECT source_name, source_market_id, token_side, captured_at_utc, "
-            "bid_price, ask_price, midpoint_probability, total_book_depth_usd "
-            f"FROM silver_markets.market_orderbook WHERE {ob_unit} "
-            f"OR (bid_price IS NOT NULL AND ask_price IS NOT NULL AND bid_price > ask_price + 1e-9) OR {ob_depth}",
-        ),
-        DataCheck(
             "markets_pre_kickoff_flag_strict",
             "error",
             "Every row marked is_pre_kickoff = true strictly precedes kickoff_utc.",
             "SELECT source_name, source_market_id, captured_at_utc, kickoff_utc FROM silver_markets.market_quote "
             "WHERE is_pre_kickoff = true AND (kickoff_utc IS NULL OR captured_at_utc >= kickoff_utc "
-            "OR last_seen_at_utc >= kickoff_utc) UNION ALL "
-            "SELECT source_name, source_market_id, captured_at_utc, kickoff_utc FROM silver_markets.market_orderbook "
-            "WHERE is_pre_kickoff = true AND (kickoff_utc IS NULL OR captured_at_utc >= kickoff_utc)",
+            "OR last_seen_at_utc >= kickoff_utc)",
         ),
         DataCheck(
             "markets_quote_valid_scd2_intervals",
@@ -131,9 +101,9 @@ def build_silver_markets_checks() -> tuple[DataCheck, ...]:
         DataCheck(
             "markets_bovada_game_match_complete",
             "error",
-            "Every Bovada NFL game event resolves to a canonical silver.game game_id.",
-            "SELECT source_event_id, event_title, away_team, home_team, kickoff_utc FROM silver_markets.market_event "
-            "WHERE source_name = 'bovada' AND event_scope = 'game' AND game_id IS NULL",
+            "Every Bovada NFL game quote resolves to a canonical silver.game game_id.",
+            "SELECT DISTINCT source_event_id, source_market_id, kickoff_utc FROM silver_markets.market_quote "
+            "WHERE source_name = 'bovada' AND market_type != 'future' AND game_id IS NULL",
         ),
         DataCheck(
             "markets_bovada_player_resolution_hard_floor",
@@ -152,13 +122,6 @@ def build_silver_markets_checks() -> tuple[DataCheck, ...]:
             "SELECT DISTINCT game_id, team, player_name, prop_stat FROM silver_markets.market_quote "
             "WHERE source_name = 'bovada' AND market_type = 'player_prop' AND game_period = 'game' "
             "AND game_id IS NOT NULL AND gsis_id IS NULL ORDER BY game_id, team, player_name, prop_stat",
-        ),
-        DataCheck(
-            "markets_settlement_valid_values",
-            "error",
-            "Every non-null settlement_value lies in [0, 1] and is finite.",
-            "SELECT source_name, source_market_id, selection_key, settlement_value "
-            f"FROM silver_markets.market_settlement WHERE {bad_unit_float_sql('settlement_value')}",
         ),
     )
 

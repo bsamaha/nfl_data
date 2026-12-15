@@ -38,22 +38,23 @@ from nfl_lake.bronze.batch.catalog import load_catalog
 from nfl_lake.bronze.batch.ingest import run_update
 from nfl_lake.bronze.batch.source import LocalFolderSource
 from nfl_lake.gold.features.builder import (
-    FEATURE_TABLE_NAMES,
+    FEATURE_TABLE_KEYS,
     FEATURE_TABLE_SPECS,
+    FEATURES_LAYER_SPEC,
     FeaturesBuildFailed,
     FeaturesRebuiltBeforeKickoff,
     build_feature_tables,
     build_feature_validation_checks,
-    features_needs_rebuild,
     verify_feature_tables,
 )
+from nfl_lake.platform import layer
 from nfl_lake.platform.changes import floats_differ_sql
-from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
+from nfl_lake.platform.query import connect_lake, run_read_only_query
 from nfl_lake.platform.sql import ExecutionBudget, open_utc_duckdb, quote_name, sql_path, use_execution_budget
 from nfl_lake.platform.store import LakeStore, compute_file_sha256, list_snapshots
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
 from nfl_lake.silver.nfl.checks import CheckOutcome, parquet_column_types
-from nfl_lake.silver.nfl.core import BuildSummary, build_silver_nfl_tables
+from nfl_lake.silver.nfl.core import build_silver_nfl_tables
 
 
 def _lit_cols(mapping: dict[str, object], *, dtype: pl.DataType | None = None) -> list[pl.Expr]:
@@ -664,35 +665,6 @@ def _populate_multiweek_lake(lake: LakeStore) -> None:
             ),
         )
 
-    write_clean(
-        lake,
-        "expected_fantasy_points_week",
-        "ep_weekly_2025.parquet",
-        pl.DataFrame(
-            {
-                "game_id": ["2025_01_KC_BUF"] * 2,
-                "player_id": ["00-KCQB1", "00-KCWR1"],
-                "season": ["2025"] * 2,
-                "week": [1, 1],
-                "posteam": ["KC", "KC"],
-                "receptions": [0.0, 12.0],
-                "receptions_exp": [0.0, 10.5],
-                "total_fantasy_points": [19.0, 39.5],
-                "total_fantasy_points_exp": [18.5, 21.0],
-                "total_touchdown_exp": [1.8, 0.9],
-                **filler(
-                    "pass_completions_exp pass_yards_gained_exp rec_yards_gained_exp rush_yards_gained_exp "
-                    "pass_touchdown_exp rec_touchdown_exp rush_touchdown_exp pass_two_point_conv_exp "
-                    "rec_two_point_conv_exp rush_two_point_conv_exp pass_first_down_exp rec_first_down_exp "
-                    "rush_first_down_exp pass_interception_exp rec_interception_exp pass_fantasy_points_exp "
-                    "rec_fantasy_points_exp rush_fantasy_points_exp total_yards_gained_exp total_first_down_exp",
-                    1.0,
-                    2,
-                ),
-            }
-        ),
-    )
-
     assert build_silver_nfl_tables(lake).published
 
 
@@ -828,10 +800,11 @@ def _columns_named_by(outcome: CheckOutcome) -> set[tuple[str, str]]:
 def _lake_with_the_league_core(league_build: LeagueBuild, tmp_path: Path) -> LakeStore:
     lake = LakeStore(tmp_path / "lake")
     shutil.copytree(league_build.lake.core_dir, lake.core_dir)
-    lake.save_core_state(league_build.lake.load_core_state())
+    lake.save_layer_state("core", league_build.lake.load_layer_state("core"))
     return lake
 
 
+@pytest.mark.slow
 def test_each_rule_a_table_builder_breaks_fails_its_own_check_and_no_other(league_build: LeagueBuild, tmp_path: Path):
     lake = _lake_with_the_league_core(league_build, tmp_path)
     team_spec, player_spec = FEATURE_TABLE_SPECS
@@ -950,6 +923,7 @@ def _rebuild_multiweek(multiweek_lake: LakeStore) -> tuple[pl.DataFrame, pl.Data
     return read_features(multiweek_lake, "team_game_features"), read_features(multiweek_lake, "player_game_features")
 
 
+@pytest.mark.slow
 def test_a_team_row_holding_the_future_score_in_rest_days_publishes_nothing(league_build: LeagueBuild, tmp_path: Path):
     errors = _run_broken_team_build(
         league_build,
@@ -968,6 +942,7 @@ def test_a_team_row_holding_the_future_score_in_rest_days_publishes_nothing(leag
     assert ("team_game_features", "team_rest_days") in _columns_named_by(errors["features_known_before_kickoff"])
 
 
+@pytest.mark.slow
 def test_a_team_row_counting_its_projected_quarterbacks_starts_twice_publishes_nothing(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -990,7 +965,7 @@ def test_a_team_row_counting_its_projected_quarterbacks_starts_twice_publishes_n
 
 def _build_with_a_player_column_emptied(
     league_build: LeagueBuild, lake_dir: Path, column: str, emptied: pl.Expr
-) -> BuildSummary:
+) -> layer.LayerBuildSummary:
     team_spec, player_spec = FEATURE_TABLE_SPECS
 
     def build_player_rows_with_the_column_emptied(connection, core_dir: Path, staged_dir: Path) -> int:
@@ -1005,6 +980,7 @@ def _build_with_a_player_column_emptied(
     return build_feature_tables(_lake_with_the_league_core(league_build, lake_dir), table_specs=misbehaving_specs)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("within_allowance", [True, False], ids=["within_two_se", "beyond_two_se"])
 def test_a_next_games_share_short_of_its_margin_publishes_only_while_within_two_standard_errors(
     league_build: LeagueBuild, tmp_path: Path, within_allowance: bool
@@ -1023,7 +999,7 @@ def test_a_next_games_share_short_of_its_margin_publishes_only_while_within_two_
     assert fewest_filled_rows_that_pass < floor * next_game_rows.height
     filled_next_game_row = next_games & pl.col(column).is_not_null()
 
-    def build_with_filled_next_game_rows(filled_rows: int, lake_dir: Path) -> BuildSummary:
+    def build_with_filled_next_game_rows(filled_rows: int, lake_dir: Path) -> layer.LayerBuildSummary:
         rows_to_empty = next_game_rows[column].is_not_null().sum() - filled_rows
         emptied = filled_next_game_row & (filled_next_game_row.cum_sum() <= rows_to_empty)
         return _build_with_a_player_column_emptied(league_build, lake_dir, column, emptied)
@@ -1042,6 +1018,7 @@ def test_a_next_games_share_short_of_its_margin_publishes_only_while_within_two_
         }
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("at_half", [True, False], ids=["at_half", "under_half"])
 def test_a_positions_chart_share_on_the_next_games_publishes_only_while_at_least_half_its_earlier_share(
     league_build: LeagueBuild, tmp_path: Path, at_half: bool
@@ -1065,7 +1042,7 @@ def test_a_positions_chart_share_on_the_next_games_publishes_only_while_at_least
     assert fewest_filled_rows_that_pass / next_game_rows.height < earlier_share - 0.10 - two_standard_errors
     filled_next_game_row = next_games & pl.col(column).is_not_null()
 
-    def build_with_filled_next_game_rows(filled_rows: int, lake_dir: Path) -> BuildSummary:
+    def build_with_filled_next_game_rows(filled_rows: int, lake_dir: Path) -> layer.LayerBuildSummary:
         rows_to_empty = next_game_rows[column].is_not_null().sum() - filled_rows
         emptied = a_chart_listing_no_tight_end | (
             filled_next_game_row & (filled_next_game_row.cum_sum() <= rows_to_empty)
@@ -1118,12 +1095,13 @@ def latest_season_start(
     assert relative_checksums_under(root) == metadata["checksums"], "a test wrote to latest_season_start"
 
 
+@pytest.mark.slow
 def test_build_features_publishes_before_a_season_starts_and_after_its_first_game(
     latest_season_start: list[LeagueAsItStood],
 ):
     for build in latest_season_start:
-        assert set(build.lake.load_features_state().tables) == set(FEATURE_TABLE_NAMES)
-        for table_name in FEATURE_TABLE_NAMES:
+        assert set(build.lake.load_layer_state("features").tables) == set(FEATURE_TABLE_KEYS)
+        for table_name in FEATURE_TABLE_KEYS:
             games_to_come = read_features(build.lake, table_name).filter(pl.col("kickoff_utc") >= build.kickoff_utc)
             assert games_to_come.height > 0
 
@@ -1148,6 +1126,7 @@ def _list_the_rosters_of_the_weeks_after(league_lake: LakeStore, lake: LakeStore
     pl.concat([pl.read_parquet(availability_path), listed_before_their_games]).write_parquet(availability_path)
 
 
+@pytest.mark.slow
 def test_build_features_publishes_before_a_season_starts_whose_later_weeks_rosters_are_out(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -1162,6 +1141,7 @@ def test_build_features_publishes_before_a_season_starts_whose_later_weeks_roste
     assert sorted(team_rows["week"].unique()) == list(range(1, config.roster_weeks + 1))
 
 
+@pytest.mark.slow
 def test_build_features_publishes_after_a_seasons_first_game_with_the_next_weeks_rosters_out(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -1177,6 +1157,7 @@ def test_build_features_publishes_after_a_seasons_first_game_with_the_next_weeks
     assert sorted(unplayed["week"].unique()) == [1, 2]
 
 
+@pytest.mark.slow
 def test_build_features_publishes_when_every_game_to_come_is_at_a_retractable_stadium(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -1193,9 +1174,10 @@ def test_build_features_publishes_when_every_game_to_come_is_at_a_retractable_st
 
     build_feature_tables(lake)
 
-    assert set(lake.load_features_state().tables) == set(FEATURE_TABLE_NAMES)
+    assert set(lake.load_layer_state("features").tables) == set(FEATURE_TABLE_KEYS)
 
 
+@pytest.mark.slow
 def test_games_added_to_the_core_leave_the_rows_of_the_games_before_them_identical(
     league_build: LeagueBuild, latest_season_start: list[LeagueAsItStood]
 ):
@@ -1211,6 +1193,7 @@ def test_games_added_to_the_core_leave_the_rows_of_the_games_before_them_identic
             ] == []
 
 
+@pytest.mark.slow
 def test_row_order_invariance(league_build: LeagueBuild, tmp_path: Path):
     reversed_lake = LakeStore(tmp_path / "reversed_lake")
     for core_path in sorted(league_build.lake.core_dir.rglob("*.parquet")):
@@ -1219,7 +1202,7 @@ def test_row_order_invariance(league_build: LeagueBuild, tmp_path: Path):
         pl.read_parquet(core_path).reverse().write_parquet(reversed_path)
 
     assert build_feature_tables(reversed_lake).published
-    for table_name in FEATURE_TABLE_NAMES:
+    for table_name in FEATURE_TABLE_KEYS:
         built = read_features(league_build.lake, table_name)
         from_reversed = read_features(reversed_lake, table_name)
         assert (from_reversed.columns, from_reversed.height) == (built.columns, built.height)
@@ -1244,8 +1227,9 @@ def documented_columns(table_name: str) -> list[str]:
     return columns
 
 
+@pytest.mark.slow
 def test_published_feature_columns_are_the_documented_ones(league_build: LeagueBuild):
-    published = {table_name: read_features(league_build.lake, table_name).columns for table_name in FEATURE_TABLE_NAMES}
+    published = {table_name: read_features(league_build.lake, table_name).columns for table_name in FEATURE_TABLE_KEYS}
     for table_name, column_names in published.items():
         assert column_names == documented_columns(table_name)
     abbreviated = [
@@ -1257,6 +1241,7 @@ def test_published_feature_columns_are_the_documented_ones(league_build: LeagueB
     assert abbreviated == []
 
 
+@pytest.mark.slow
 def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league_build: LeagueBuild):
     case = fake_league.QB_RULED_OUT
     game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
@@ -1280,6 +1265,7 @@ def test_the_backup_is_the_expected_starter_when_the_starter_is_ruled_out(league
     )
 
 
+@pytest.mark.slow
 def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_build: LeagueBuild):
     case = fake_league.ON_RESERVE
     game = fake_league.games_by_team_week()[(case["season"], case["from_week"], case["team"])]
@@ -1295,6 +1281,7 @@ def test_receivers_take_the_targets_and_snaps_of_a_receiver_on_reserve(league_bu
     )
 
 
+@pytest.mark.slow
 def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and_is_absent_for_his_teammates(
     league_build: LeagueBuild,
 ):
@@ -1322,6 +1309,7 @@ def test_a_charted_2016_receiver_listed_suspended_who_plays_keeps_his_points_and
     )
 
 
+@pytest.mark.slow
 def test_a_weekly_roster_pulled_before_the_cut_to_53_gives_candidates_from_the_depth_chart_only(
     league_build: LeagueBuild,
 ):
@@ -1342,6 +1330,7 @@ def test_a_weekly_roster_pulled_before_the_cut_to_53_gives_candidates_from_the_d
     assert cut_rows.height == 0
 
 
+@pytest.mark.slow
 def test_a_candidate_whom_no_core_table_names_has_an_empty_full_name(league_build: LeagueBuild):
     rows = read_features(league_build.lake, "player_game_features")
     his_rows = rows.filter(pl.col("gsis_id") == fake_league.NOT_IN_PLAYERS["player"])
@@ -1350,6 +1339,7 @@ def test_a_candidate_whom_no_core_table_names_has_an_empty_full_name(league_buil
     assert rows.filter(pl.col("full_name") == pl.col("gsis_id")).height == 0
 
 
+@pytest.mark.slow
 def test_a_game_day_inactive_is_on_the_active_roster_and_scores_nothing(league_build: LeagueBuild):
     inactive_ids = [fake_league.player_id(team, fake_league.GAME_DAY_INACTIVE) for team in fake_league.TEAMS]
     played_team_games_with_rosters = sum(
@@ -1364,10 +1354,11 @@ def test_a_game_day_inactive_is_on_the_active_roster_and_scores_nothing(league_b
     assert [name for name in outcomes.columns if outcomes[name].ne_missing(0.0).any()] == []
 
 
+@pytest.mark.slow
 def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(league_build: LeagueBuild):
     season, config = max(fake_league.SEASONS.items())
     next_week = config.played_weeks + 1
-    for table_name in FEATURE_TABLE_NAMES:
+    for table_name in FEATURE_TABLE_KEYS:
         unplayed = read_features(league_build.lake, table_name).filter(~pl.col("is_played"))
         outcome_columns = [
             name for name in unplayed.columns if name.startswith("realized_") or name == "in_player_game"
@@ -1392,8 +1383,9 @@ def test_rows_of_unplayed_games_have_no_outcomes_and_the_windows_before_kickoff(
     assert receiver["draftkings_offense_points_season"] is not None
 
 
+@pytest.mark.slow
 def test_the_injury_report_flag_is_false_on_the_games_whose_report_is_not_out(league_build: LeagueBuild):
-    for table_name in FEATURE_TABLE_NAMES:
+    for table_name in FEATURE_TABLE_KEYS:
         rows = read_features(league_build.lake, table_name)
         flags = rows.group_by("is_played").agg(pl.col("injury_report_has_game_statuses").unique()).sort("is_played")
         assert flags.rows() == [(False, [False]), (True, [True])]
@@ -1408,6 +1400,7 @@ def _team_games_of_the_week_from(season: int, week: int, kickoff_utc: datetime) 
     }
 
 
+@pytest.mark.slow
 def test_games_not_yet_played_have_rows_once_both_teams_rosters_for_their_week_are_out(
     league_build: LeagueBuild, latest_season_start: list[LeagueAsItStood]
 ):
@@ -1419,7 +1412,7 @@ def test_games_not_yet_played_have_rows_once_both_teams_rosters_for_their_week_a
     states = [(league_build.lake, week_in_progress, first_kickoff)]
     states += [(build.lake, 1, build.kickoff_utc) for build in latest_season_start]
     for state_lake, week, kickoff_utc in states:
-        for table_name in FEATURE_TABLE_NAMES:
+        for table_name in FEATURE_TABLE_KEYS:
             unplayed = read_features(state_lake, table_name).filter(~pl.col("is_played"))
             assert set(unplayed.select("game_id", "team").iter_rows()) == _team_games_of_the_week_from(
                 season, week, kickoff_utc
@@ -1440,6 +1433,7 @@ def _roof_type_of_the_stadium(game: fake_league.Game) -> str:
     return "dome" if game.home in fake_league.DOMES else "outdoors"
 
 
+@pytest.mark.slow
 def test_roof_type_is_the_stadiums_whether_or_not_the_game_was_played(league_build: LeagueBuild):
     """The schedule says whether a retractable roof was open or closed only once the game is played
     (docs/DATA_VERIFICATION.md 2.13)."""
@@ -1460,6 +1454,7 @@ def test_roof_type_is_the_stadiums_whether_or_not_the_game_was_played(league_bui
         )
 
 
+@pytest.mark.slow
 def test_both_chart_eras_list_one_quarterback_running_back_and_tight_end_and_three_receivers_as_starters(
     league_build: LeagueBuild,
 ):
@@ -1493,6 +1488,7 @@ def test_both_chart_eras_list_one_quarterback_running_back_and_tight_end_and_thr
     assert fullback.height > 0 and not fullback["is_listed_starter"].any()
 
 
+@pytest.mark.slow
 def test_a_game_at_a_neutral_site_is_a_home_game_for_neither_team(league_build: LeagueBuild):
     case = fake_league.NEUTRAL_SITE
     neutral_game = fake_league.games_by_team_week()[(case["season"], case["week"], case["team"])]
@@ -1506,6 +1502,7 @@ def test_a_game_at_a_neutral_site_is_a_home_game_for_neither_team(league_build: 
         assert features.select(pl.col("is_neutral_site").eq_missing(is_that_game).all()).item()
 
 
+@pytest.mark.slow
 def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(league_build: LeagueBuild):
     trade = fake_league.TRADE
     new_team_game = fake_league.games_by_team_week()[(trade["season"], trade["week"], trade["to"])]
@@ -1517,6 +1514,7 @@ def test_player_traded_before_his_old_team_redraws_its_depth_chart_has_one_row(l
     assert trade_week.select("game_id", "team").rows() == [(new_team_game.game_id, trade["to"])]
 
 
+@pytest.mark.slow
 def test_the_2015_lookback_counts_receivers_by_the_position_they_played_that_season(league_build: LeagueBuild):
     """2015 has no weekly rosters, and upstream lists POSITION_TODAY's receiver as a tight end in every season
     (docs/DATA_VERIFICATION.md 2.9)."""
@@ -1528,6 +1526,7 @@ def test_the_2015_lookback_counts_receivers_by_the_position_they_played_that_sea
     )
 
 
+@pytest.mark.slow
 def test_each_opponent_column_of_a_player_row_holds_one_unit(league_build: LeagueBuild):
     opponent_rows = read_features(league_build.lake, "team_game_features").select(
         "game_id",
@@ -1569,6 +1568,7 @@ def _played_games_before(team: str, game: fake_league.Game, games: int) -> list[
     return earlier[-games:]
 
 
+@pytest.mark.slow
 def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild):
     case = fake_league.TRIES_KNEEL_AND_SPIKE
     fumbles, special_teams_only = fake_league.FUMBLES_LOST, fake_league.SPECIAL_TEAMS_ONLY
@@ -1690,6 +1690,7 @@ def test_features_count_offensive_plays_and_games_only(league_build: LeagueBuild
     ) == (0, 0, None, 0.0)
 
 
+@pytest.mark.slow
 def test_the_pass_rate_over_expected_adds_up_the_plays_of_the_last_8_games(league_build: LeagueBuild):
     played_games: dict[str, list[fake_league.Game]] = {team: [] for team in fake_league.TEAMS}
     for game in fake_league.schedule():
@@ -1705,6 +1706,7 @@ def test_the_pass_rate_over_expected_adds_up_the_plays_of_the_last_8_games(leagu
     assert team_rows["off_pass_rate_over_expected_l8"].to_list() == pytest.approx(expected, abs=1e-12)
 
 
+@pytest.mark.slow
 def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiweek_build: LakeStore):
     player_features = read_features(multiweek_build, "player_game_features")
     kc_rb2_wk2 = player_features.filter(
@@ -1723,6 +1725,7 @@ def test_vacated_carries_a_resting_veteran_and_an_unplayed_playoff_game(multiwee
     assert playoff_game["realized_draftkings_offense_points"].null_count() == playoff_game.height
 
 
+@pytest.mark.slow
 def test_quarterback_traded_before_his_old_team_redraws_its_chart_is_not_its_expected_starter(
     multiweek_lake: LakeStore,
 ):
@@ -1737,6 +1740,7 @@ def test_quarterback_traded_before_his_old_team_redraws_its_chart_is_not_its_exp
     assert player_features.filter(buf_game & pl.col("is_projected_starting_qb"))["gsis_id"].to_list() == ["00-BUFQB2"]
 
 
+@pytest.mark.slow
 def test_team_whose_charted_quarterbacks_are_all_on_reserve_has_no_expected_starter(multiweek_lake: LakeStore):
     rosters_path = multiweek_lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
     on_reserve = (pl.col("week") == 19) & pl.col("gsis_id").is_in(["00-BUFQB1", "00-BUFQB2"])
@@ -1749,6 +1753,7 @@ def test_team_whose_charted_quarterbacks_are_all_on_reserve_has_no_expected_star
     assert player_features.filter(buf_game & pl.col("is_projected_starting_qb")).height == 0
 
 
+@pytest.mark.slow
 def test_fullback_listed_beside_the_halfback_ranks_behind_him(multiweek_lake: LakeStore):
     depth_path = multiweek_lake.clean_file_path("depth_charts_week", "depth_charts_2025.parquet")
     kc_week2 = (pl.col("week") == 2) & (pl.col("club_code") == "KC")
@@ -1772,6 +1777,7 @@ def test_fullback_listed_beside_the_halfback_ranks_behind_him(multiweek_lake: La
     ]
 
 
+@pytest.mark.slow
 def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_before_kickoff(
     multiweek_lake: LakeStore,
 ):
@@ -1808,6 +1814,7 @@ def test_receivers_listed_at_one_depth_rank_are_ordered_by_their_offense_share_b
     assert kc_wrs["gsis_id"].to_list() == ["00-KCWR2", "00-KCWR1"]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("week_1_chart_formation", "week_1_chart_position", "week_1_snap_count_position"),
     [("Defense", "CB", "WR"), ("Offense", "WR", "CB")],
@@ -1843,6 +1850,7 @@ def test_a_vacated_teammate_with_no_skill_position_on_the_roster_counts_at_his_p
     assert (vacated["00-KCWR1"], vacated["00-KCRB2"]) == pytest.approx((0.5, 0.0))
 
 
+@pytest.mark.slow
 def test_pbp_opportunity_features_replace_ffopportunity_and_exclude_vegas(multiweek_lake: LakeStore):
     pbp_path = multiweek_lake.clean_file_path("pbp", "play_by_play_2025.parquet")
     pbp_existing = pl.read_parquet(pbp_path).with_columns(
@@ -2008,6 +2016,7 @@ def _add_a_game_played_today_missing_from_feeds(upstream_dir: Path) -> None:
     pl.concat([games, played_today_missing_from_feeds], how="vertical_relaxed").write_parquet(games_path)
 
 
+@pytest.mark.slow
 def test_a_dry_run_of_build_features_publishes_nothing(
     lake_before_features: IngestedLake, run_cli: Callable[..., CliResult]
 ):
@@ -2018,6 +2027,7 @@ def test_a_dry_run_of_build_features_publishes_nothing(
     assert not lake.features_dir.exists()
 
 
+@pytest.mark.slow
 def test_sync_builds_no_features_until_build_features_has_run(
     lake_before_features: IngestedLake, run_cli: Callable[..., CliResult]
 ):
@@ -2029,28 +2039,29 @@ def test_sync_builds_no_features_until_build_features_has_run(
     assert not lake.features_dir.exists()
 
 
+@pytest.mark.slow
 def test_a_published_feature_build_verifies_and_can_be_queried(
     lake_before_features: IngestedLake, run_cli: Callable[..., CliResult]
 ):
     lake, catalog_option = lake_before_features.lake, lake_before_features.catalog_option
     assert run_cli(lake.root_dir, "gold", "build", "features").exit_code == 0
-    assert features_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, FEATURES_LAYER_SPEC) is None
     status = run_cli(lake.root_dir, "status", *catalog_option)
     assert status.exit_code == 0
-    assert all(table_name in status.stdout for table_name in FEATURE_TABLE_NAMES)
+    assert all(table_name in status.stdout for table_name in FEATURE_TABLE_KEYS)
     assert run_cli(lake.root_dir, "verify", *catalog_option, "--deep").exit_code == 0
 
     with connect_lake(lake.root_dir) as connection:
         row_counts = {
             table_name: run_read_only_query(connection, f"SELECT count(*) FROM gold.{table_name}").rows[0][0]
-            for table_name in FEATURE_TABLE_NAMES
+            for table_name in FEATURE_TABLE_KEYS
         }
-        profile = profile_table(connection, "gold.player_game_features", ["realized_draftkings_offense_points"])
-    assert row_counts == {table_name: record.rows for table_name, record in lake.load_features_state().tables.items()}
-    seasons = sorted(read_features(lake, "player_game_features")["season"].unique())
-    assert [entry.season for entry in profile.entries] == seasons
+    assert row_counts == {
+        table_name: record.rows for table_name, record in lake.load_layer_state("features").tables.items()
+    }
 
 
+@pytest.mark.slow
 def test_a_feature_rebuild_from_the_same_core_writes_the_same_files(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
@@ -2060,27 +2071,29 @@ def test_a_feature_rebuild_from_the_same_core_writes_the_same_files(
     assert checksums_of_files_under(lake.features_dir) == published
 
 
+@pytest.mark.slow
 def test_build_core_puts_back_a_damaged_core_file_and_the_features_stay_current(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
     lake, catalog_option = ingested_lake.lake, ingested_lake.catalog_option
-    features_run_id = lake.load_features_state().run_id
+    features_run_id = lake.load_layer_state("features").run_id
     game_path = lake.core_dir / "game.parquet"
-    recorded_game_sha256 = lake.load_core_state().tables["game"].files[lake.relative_posix_path(game_path)]
+    recorded_game_sha256 = lake.load_layer_state("core").tables["game"].files[lake.relative_posix_path(game_path)]
     pl.read_parquet(game_path).write_parquet(game_path, compression="uncompressed")
     assert compute_file_sha256(game_path) != recorded_game_sha256
     assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 1
     assert "silver/nfl/game.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
-    assert features_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, FEATURES_LAYER_SPEC) is None
 
     assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 0
     assert compute_file_sha256(game_path) == recorded_game_sha256
     assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 0
     assert run_cli(lake.root_dir, "snapshot", "create").exit_code == 0
     assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=ingested_lake.upstream_dir).exit_code == 0
-    assert lake.load_features_state().run_id == features_run_id
+    assert lake.load_layer_state("features").run_id == features_run_id
 
 
+@pytest.mark.slow
 def test_features_behind_core_fail_verify_and_snapshot_until_sync_rebuilds_them(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
@@ -2088,7 +2101,7 @@ def test_features_behind_core_fail_verify_and_snapshot_until_sync_rebuilds_them(
     _change_a_division_flag_upstream(upstream_dir)
     assert run_cli(lake.root_dir, "bronze", "ingest", *catalog_option, source_dir=upstream_dir).exit_code == 0
     assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 0
-    assert features_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, FEATURES_LAYER_SPEC) is not None
     assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 1
     assert "silver/nfl/game.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
     assert run_cli(lake.root_dir, "snapshot", "create").exit_code == 1
@@ -2096,43 +2109,46 @@ def test_features_behind_core_fail_verify_and_snapshot_until_sync_rebuilds_them(
 
     assert run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir).exit_code == 0
     assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 0
-    assert features_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, FEATURES_LAYER_SPEC) is None
 
 
+@pytest.mark.slow
 def test_an_interrupted_feature_publish_is_put_back(ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]):
     lake = ingested_lake.lake
     published = checksums_of_files_under(lake.features_dir)
-    shutil.move(lake.features_dir, lake.features_backup_dir)
+    shutil.move(lake.features_dir, lake.gold_features_backup_dir)
     sync = run_cli(lake.root_dir, "sync", *ingested_lake.catalog_option, source_dir=ingested_lake.upstream_dir)
     assert sync.exit_code == 0
     assert checksums_of_files_under(lake.features_dir) == published
-    assert not lake.features_backup_dir.exists()
-    assert any(lake.features_backup_dir.name in line for line in sync.stderr.splitlines())
+    assert not lake.gold_features_backup_dir.exists()
+    assert any(lake.gold_features_backup_dir.name in line for line in sync.stderr.splitlines())
 
 
+@pytest.mark.slow
 def test_a_dry_run_of_sync_after_an_interrupted_core_publish_says_update_puts_it_back_and_exits_as_sync_does(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
     lake, catalog_option, upstream_dir = ingested_lake.lake, ingested_lake.catalog_option, ingested_lake.upstream_dir
-    features_run_id = lake.load_features_state().run_id
-    shutil.move(lake.core_dir, lake.core_backup_dir)
+    features_run_id = lake.load_layer_state("features").run_id
+    shutil.move(lake.core_dir, lake.silver_nfl_backup_dir)
     files_before = checksums_of_files_under(lake.root_dir)
     dry_run = run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir)
     assert dry_run.exit_code == 0
-    assert lake.core_backup_dir.name in dry_run.stdout
+    assert lake.silver_nfl_backup_dir.name in dry_run.stdout
     assert checksums_of_files_under(lake.root_dir) == files_before
     sync_run = run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir)
     assert sync_run.exit_code == 0
-    assert not lake.core_backup_dir.exists()
-    assert lake.load_features_state().run_id == features_run_id
+    assert not lake.silver_nfl_backup_dir.exists()
+    assert lake.load_layer_state("features").run_id == features_run_id
 
     _add_a_game_played_today_missing_from_feeds(upstream_dir)
     assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
-    shutil.move(lake.core_dir, lake.core_backup_dir)
+    shutil.move(lake.core_dir, lake.silver_nfl_backup_dir)
     dry_run_exit_code = run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir).exit_code
     assert dry_run_exit_code == run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("damage", ["unreadable", "missing"])
 def test_sync_rebuilds_features_whose_record_is_damaged(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult], damage: str
@@ -2148,6 +2164,7 @@ def test_sync_rebuilds_features_whose_record_is_damaged(
     assert run_cli(lake.root_dir, "verify", *catalog_option, "--deep").exit_code == 0
 
 
+@pytest.mark.slow
 def test_status_says_both_layers_need_repair_when_their_records_cannot_be_read(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
@@ -2159,8 +2176,8 @@ def test_status_says_both_layers_need_repair_when_their_records_cannot_be_read(
     status_with_damaged_core = run_cli(lake.root_dir, "status", *ingested_lake.catalog_option)
     assert status_with_damaged_core.exit_code == 0
     assert [core_file for core_file in core_files if core_file in status_with_damaged_core.stdout] == []
-    assert features_needs_rebuild(lake, after_recovery=True) is None
-    lake.save_features_state(lake.load_features_state().model_copy(update={"code_sha256": "a" * 64}))
+    assert layer.layer_needs_rebuild(lake, FEATURES_LAYER_SPEC, after_recovery=True) is None
+    lake.save_layer_state("features", lake.load_layer_state("features").model_copy(update={"code_sha256": "a" * 64}))
     status_with_features_of_other_code = run_cli(lake.root_dir, "status", *ingested_lake.catalog_option)
     assert "--dry-run" not in status_with_features_of_other_code.stdout
     (lake.manifest_dir / "features_state.json").write_text("{", encoding="utf-8")
@@ -2169,6 +2186,7 @@ def test_status_says_both_layers_need_repair_when_their_records_cannot_be_read(
     assert "manifest/core_state.json" in status.stdout and "manifest/features_state.json" in status.stdout
 
 
+@pytest.mark.slow
 def test_sync_keeps_the_features_current_while_the_core_build_waits_for_a_recent_game(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
@@ -2176,21 +2194,22 @@ def test_sync_keeps_the_features_current_while_the_core_build_waits_for_a_recent
     _change_a_division_flag_upstream(upstream_dir)
     assert run_cli(lake.root_dir, "bronze", "ingest", *catalog_option, source_dir=upstream_dir).exit_code == 0
     assert run_cli(lake.root_dir, "silver", "build", "nfl").exit_code == 0
-    assert features_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, FEATURES_LAYER_SPEC) is not None
     _add_a_game_played_today_missing_from_feeds(upstream_dir)
     assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
-    assert features_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, FEATURES_LAYER_SPEC) is None
     assert run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir).exit_code == 3
 
     (lake.features_dir / "team_game_features.parquet").write_bytes(b"damaged")
     assert "gold/features/team_game_features.parquet" in run_cli(lake.root_dir, "status", *catalog_option).stdout
     assert run_cli(lake.root_dir, "sync", *catalog_option, source_dir=upstream_dir).exit_code == 3
-    assert features_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, FEATURES_LAYER_SPEC) is None
 
     (lake.core_dir / "game.parquet").unlink()
     assert run_cli(lake.root_dir, "sync", *catalog_option, "--dry-run", source_dir=upstream_dir).exit_code == 1
 
 
+@pytest.mark.slow
 def test_a_damaged_core_blocks_the_feature_build(ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]):
     lake = ingested_lake.lake
     published = published_features(lake)
@@ -2201,12 +2220,13 @@ def test_a_damaged_core_blocks_the_feature_build(ingested_lake: IngestedLake, ru
     assert published_features(lake) == published
 
 
+@pytest.mark.slow
 def test_a_snapshot_records_the_code_each_layer_was_built_by(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
     lake = ingested_lake.lake
-    lake.save_core_state(lake.load_core_state().model_copy(update={"code_sha256": "a" * 64}))
-    features_state = lake.load_features_state()
+    lake.save_layer_state("core", lake.load_layer_state("core").model_copy(update={"code_sha256": "a" * 64}))
+    features_state = lake.load_layer_state("features")
     assert run_cli(lake.root_dir, "snapshot", "create", "--name", "both_layers").exit_code == 0
     [record] = list_snapshots(lake).records
     assert (record.code_sha256, record.features_code_sha256) == ("a" * 64, features_state.code_sha256)
@@ -2217,14 +2237,15 @@ def test_a_snapshot_records_the_code_each_layer_was_built_by(
     assert counted == ((features_state.tables["player_game_features"].rows,),)
 
 
+@pytest.mark.slow
 def test_verify_refuses_feature_tables_other_code_or_draftkings_rules_built_until_build_features_rebuilds_them(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
     lake, catalog_option = ingested_lake.lake, ingested_lake.catalog_option
-    built_here = lake.load_features_state()
+    built_here = lake.load_layer_state("features")
     assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 0
     for recorded in ("code_sha256", "draftkings_sha256"):
-        lake.save_features_state(built_here.model_copy(update={recorded: "a" * 64}))
+        lake.save_layer_state("features", built_here.model_copy(update={recorded: "a" * 64}))
         assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 1, recorded
     assert run_cli(lake.root_dir, "snapshot", "create", "--name", "of_other_rules").exit_code == 0
     assert run_cli(lake.root_dir, "verify", *catalog_option, "--snapshot", "of_other_rules").exit_code == 0
@@ -2232,6 +2253,7 @@ def test_verify_refuses_feature_tables_other_code_or_draftkings_rules_built_unti
     assert run_cli(lake.root_dir, "verify", *catalog_option).exit_code == 0
 
 
+@pytest.mark.slow
 def test_a_snapshot_leaves_out_the_quality_report_of_another_feature_build(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
 ):
@@ -2250,6 +2272,7 @@ def test_a_snapshot_leaves_out_the_quality_report_of_another_feature_build(
     assert run_cli(lake.root_dir, "snapshot", "verify", "without_it").exit_code == 0
 
 
+@pytest.mark.slow
 def test_a_feature_build_that_fails_a_check_publishes_nothing(
     league_build: LeagueBuild, tmp_path: Path, run_cli: Callable[..., CliResult]
 ):
@@ -2271,6 +2294,7 @@ def test_a_feature_build_that_fails_a_check_publishes_nothing(
     assert published_features(lake) == published
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to move a folder that holds an open file")
 def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_waits(
     ingested_lake: IngestedLake, run_cli: Callable[..., CliResult]
@@ -2290,6 +2314,7 @@ def test_a_deferred_sync_whose_feature_build_fails_still_says_the_core_build_wai
     assert team_features_path.read_bytes() == b"damaged"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "edited_column",
     [
@@ -2307,34 +2332,36 @@ def test_a_rebuild_from_the_published_inputs_that_changes_a_table_publishes_noth
     team_path = multiweek_lake.features_dir / "team_game_features.parquet"
     pl.read_parquet(team_path).with_columns(edited_column).write_parquet(team_path)
     edited_bytes = team_path.read_bytes()
-    features_state = multiweek_lake.load_features_state()
+    features_state = multiweek_lake.load_layer_state("features")
     team_record = features_state.tables["team_game_features"]
     edited_files = {rel_path: compute_file_sha256(team_path) for rel_path in team_record.files}
     edited_tables = {
         **features_state.tables,
         "team_game_features": team_record.model_copy(update={"files": edited_files}),
     }
-    multiweek_lake.save_features_state(features_state.model_copy(update={"tables": edited_tables}))
-    assert features_needs_rebuild(multiweek_lake) is None
+    multiweek_lake.save_layer_state("features", features_state.model_copy(update={"tables": edited_tables}))
+    assert layer.layer_needs_rebuild(multiweek_lake, FEATURES_LAYER_SPEC) is None
 
     for dry_run in (True, False):
         with pytest.raises(FeaturesBuildFailed):
             build_feature_tables(multiweek_lake, dry_run=dry_run)
         assert team_path.read_bytes() == edited_bytes
 
-    multiweek_lake.save_features_state(
-        multiweek_lake.load_features_state().model_copy(update={"duckdb_version": "1.5.6"})
+    multiweek_lake.save_layer_state(
+        "features",
+        multiweek_lake.load_layer_state("features").model_copy(update={"duckdb_version": "1.5.6"}),
     )
     assert build_feature_tables(multiweek_lake).published
     assert team_path.read_bytes() != edited_bytes
 
 
+@pytest.mark.slow
 def test_a_change_to_only_the_core_tables_the_features_do_not_read_leaves_them_current(multiweek_lake: LakeStore):
     published = {
-        name: compute_file_sha256(multiweek_lake.features_dir / f"{name}.parquet") for name in FEATURE_TABLE_NAMES
+        name: compute_file_sha256(multiweek_lake.features_dir / f"{name}.parquet") for name in FEATURE_TABLE_KEYS
     }
 
-    core_state = multiweek_lake.load_core_state()
+    core_state = multiweek_lake.load_layer_state("core")
     emptied_tables = {}
     for table_name in ("depth_chart_snapshot", "depth_chart_week"):
         table_record = core_state.tables[table_name]
@@ -2347,16 +2374,19 @@ def test_a_change_to_only_the_core_tables_the_features_do_not_read_leaves_them_c
             rel_path: compute_file_sha256(multiweek_lake.root_dir / rel_path) for rel_path in table_record.files
         }
         emptied_tables[table_name] = table_record.model_copy(update={"rows": 0, "files": emptied_files})
-    multiweek_lake.save_core_state(core_state.model_copy(update={"tables": {**core_state.tables, **emptied_tables}}))
+    multiweek_lake.save_layer_state(
+        "core", core_state.model_copy(update={"tables": {**core_state.tables, **emptied_tables}})
+    )
 
-    assert features_needs_rebuild(multiweek_lake) is None
+    assert layer.layer_needs_rebuild(multiweek_lake, FEATURES_LAYER_SPEC) is None
     assert build_feature_tables(multiweek_lake).published
     rebuilt = {
-        name: compute_file_sha256(multiweek_lake.features_dir / f"{name}.parquet") for name in FEATURE_TABLE_NAMES
+        name: compute_file_sha256(multiweek_lake.features_dir / f"{name}.parquet") for name in FEATURE_TABLE_KEYS
     }
     assert rebuilt == published
 
 
+@pytest.mark.slow
 def test_feature_tables_pass_the_vocabulary_audit_with_no_baseline_entries(league_build: LeagueBuild):
     report = audit_lake_vocabulary(league_build.lake.root_dir, schemas=("gold",))
     assert report.passed
@@ -2366,6 +2396,7 @@ def test_feature_tables_pass_the_vocabulary_audit_with_no_baseline_entries(leagu
     assert report.stale_baseline == ()
 
 
+@pytest.mark.slow
 def test_week_one_vacated_shares_reset_at_season_boundary_and_small_sample_ratios_shrink(league_build: LeagueBuild):
     player_features = read_features(league_build.lake, "player_game_features")
     week1 = player_features.filter((pl.col("week") == 1) & (pl.col("game_type") == "REG"))
@@ -2394,6 +2425,7 @@ def test_week_one_vacated_shares_reset_at_season_boundary_and_small_sample_ratio
         assert zero_carry_non_rb["yards_per_carry_l8"].null_count() == zero_carry_non_rb.height
 
 
+@pytest.mark.slow
 def test_cut_rebuilds_hardlink_historical_play_files_and_fall_back_on_oserror(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -2451,6 +2483,7 @@ def test_cut_rebuilds_hardlink_historical_play_files_and_fall_back_on_oserror(
     assert relative_checksums_under(lake_fallback.features_dir) == relative_checksums_under(lake_linked.features_dir)
 
 
+@pytest.mark.slow
 def test_parallel_cut_rebuilds_execute_concurrently_and_match_sequential_bit_for_bit(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -2481,6 +2514,7 @@ def test_parallel_cut_rebuilds_execute_concurrently_and_match_sequential_bit_for
     assert relative_checksums_under(lake_par.features_dir) == relative_checksums_under(lake_seq.features_dir)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("budget_threads", "expected_threads"),
     [(None, 4), (2, 2), (4, 4), (8, 4)],
@@ -2490,7 +2524,7 @@ def test_write_feature_parquet_caps_duckdb_threads_at_min_four_and_budget(
 ):
     lake = LakeStore(tmp_path / f"lake_threads_{budget_threads}")
     shutil.copytree(multiweek_lake.core_dir, lake.core_dir)
-    lake.save_core_state(multiweek_lake.load_core_state())
+    lake.save_layer_state("core", multiweek_lake.load_layer_state("core"))
 
     observed_threads: list[int] = []
 
@@ -2584,6 +2618,7 @@ def _naive_two_pass_rebuild_diffs(
     return connection.sql(query).fetchall()
 
 
+@pytest.mark.slow
 def test_features_known_before_kickoff_single_pass_matches_naive_two_pass_diff(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -2699,6 +2734,7 @@ def test_features_known_before_kickoff_single_pass_matches_naive_two_pass_diff(
                 assert len(single_pass_rows) > 0
 
 
+@pytest.mark.slow
 def test_available_ranking_newly_promoted_starter_returning_crowding_and_vacated_carry_gain(multiweek_lake: LakeStore):
     stats_path = multiweek_lake.clean_file_path("stats_player_week", "stats_player_week_2025.parquet")
     snaps_path = multiweek_lake.clean_file_path("snap_counts", "snap_counts_2025.parquet")
@@ -2842,6 +2878,7 @@ def test_available_ranking_newly_promoted_starter_returning_crowding_and_vacated
     ) == (0.0, 0.0, 0.0)
 
 
+@pytest.mark.slow
 def test_neutral_tempo_ftn_pfr_endzone_adot_weight_and_outlier_bounds(multiweek_lake: LakeStore):
     players_path = multiweek_lake.clean_file_path("players", "players.parquet")
     players_df = pl.read_parquet(players_path)
@@ -3152,6 +3189,7 @@ def test_neutral_tempo_ftn_pfr_endzone_adot_weight_and_outlier_bounds(multiweek_
     assert w2_snap_after.equals(w2_snap_before)
 
 
+@pytest.mark.slow
 def test_ftn_and_pfr_features_are_null_before_onset_and_never_read_pbp_participation(league_build: LeagueBuild):
     team_features = read_features(league_build.lake, "team_game_features")
     player_features = read_features(league_build.lake, "player_game_features")
@@ -3199,6 +3237,7 @@ def test_ftn_and_pfr_features_are_null_before_onset_and_never_read_pbp_participa
     assert builder_tokens.isdisjoint(forbidden_2026_cols)
 
 
+@pytest.mark.slow
 def test_vegas_or_ffopportunity_columns_fail_validation(league_build: LeagueBuild, tmp_path: Path):
     lake = _lake_with_the_league_core(league_build, tmp_path)
     team_spec, player_spec = FEATURE_TABLE_SPECS
@@ -3237,6 +3276,7 @@ def test_vegas_or_ffopportunity_columns_fail_validation(league_build: LeagueBuil
     }
 
 
+@pytest.mark.slow
 def test_weather_intake_trajectory_anatomy_starter_outs_and_qb_gap(multiweek_lake: LakeStore):
     rosters_path = multiweek_lake.clean_file_path("weekly_rosters", "roster_weekly_2025.parquet")
     pl.read_parquet(rosters_path).with_columns(
@@ -3339,9 +3379,10 @@ def test_weather_intake_trajectory_anatomy_starter_outs_and_qb_gap(multiweek_lak
         .otherwise(pl.lit(None, dtype=pl.Datetime("us", "UTC")))
         .alias("gameday_status_published_utc"),
     ).write_parquet(pwa_path)
-    core_state = multiweek_lake.load_core_state()
+    core_state = multiweek_lake.load_layer_state("core")
     pwa_rec = core_state.tables["player_week_availability"]
-    multiweek_lake.save_core_state(
+    multiweek_lake.save_layer_state(
+        "core",
         core_state.model_copy(
             update={
                 "tables": {
@@ -3351,7 +3392,7 @@ def test_weather_intake_trajectory_anatomy_starter_outs_and_qb_gap(multiweek_lak
                     ),
                 }
             }
-        )
+        ),
     )
 
     weather_dir = multiweek_lake.bronze_dir / "weather" / "season=2025" / "week=4"
@@ -3454,7 +3495,7 @@ def test_weather_intake_trajectory_anatomy_starter_outs_and_qb_gap(multiweek_lak
     ).write_parquet(traj_dir / "snapshot_20250928T180000Z.parquet")
 
     assert build_feature_tables(multiweek_lake).published
-    assert features_needs_rebuild(multiweek_lake) is None
+    assert layer.layer_needs_rebuild(multiweek_lake, FEATURES_LAYER_SPEC) is None
     assert verify_feature_tables(multiweek_lake) == (2, [])
 
     team_features = read_features(multiweek_lake, "team_game_features")
@@ -3516,4 +3557,4 @@ def test_weather_intake_trajectory_anatomy_starter_outs_and_qb_gap(multiweek_lak
         ),
         encoding="utf-8",
     )
-    assert features_needs_rebuild(multiweek_lake) is not None
+    assert layer.layer_needs_rebuild(multiweek_lake, FEATURES_LAYER_SPEC) is not None

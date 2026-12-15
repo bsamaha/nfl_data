@@ -10,12 +10,12 @@ from compression import zstd
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import numpy as np
 import polars as pl
 import pytest
 import yaml
 
 from nfl_lake import cli
+from nfl_lake.platform import layer
 from nfl_lake.platform.query import connect_lake, run_read_only_query
 from nfl_lake.platform.sql import open_utc_duckdb, sql_path
 from nfl_lake.platform.store import (
@@ -30,24 +30,14 @@ from nfl_lake.platform.store import (
 )
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary, audit_python_models
 from nfl_lake.silver.dfs import (
-    SILVER_DFS_TABLE_NAMES,
+    SILVER_DFS_LAYER_SPEC,
+    SILVER_DFS_TABLE_KEYS,
     DfsSilverBuildFailed,
     build_silver_dfs_tables,
-    find_silver_dfs_damage,
-    read_contest_lineups,
-    render_silver_dfs_readme,
     run_silver_dfs_checks,
-    silver_dfs_needs_rebuild,
     verify_silver_dfs_tables,
 )
 from nfl_lake.silver.dfs.lineups import CLASSIC_SLOTS, SHOWDOWN_SLOTS, contest_lineup_parquet_schema
-from nfl_lake.silver.dfs.state import (
-    load_dfs_silver_state,
-    save_dfs_silver_state,
-    silver_dfs_backup_dir,
-    silver_dfs_dir,
-    silver_dfs_was_built_by_this_code,
-)
 
 ZERO_COL_STUB_PARQUET_BYTES = b"PAR1\x15\x00\x15\x00\x15\x00,\x15\x00\x15\x00\x15\x00\x15\x00\x00\x00\x15\x04\x19\x00\x00\x00\x16\x00\x1c\x00\x00\x00\x00\x00\x15\x02\x00\x00\x00\x19\x00\x00\x00\x00\x00\x00PAR1"
 
@@ -302,10 +292,10 @@ def _seed_and_build(tmp_path: Path, name: str = "lake") -> LakeStore:
 
 
 def _run_published_checks(lake: LakeStore) -> tuple[set[str], set[str]]:
-    con, folder = open_utc_duckdb(), silver_dfs_dir(lake)
+    con, folder = open_utc_duckdb(), lake.silver_dfs_dir
     try:
         con.execute("CREATE SCHEMA IF NOT EXISTS silver_dfs")
-        for tbl in SILVER_DFS_TABLE_NAMES:
+        for tbl in SILVER_DFS_TABLE_KEYS:
             pq = sql_path(folder / f"{tbl}.parquet")
             con.execute(f"CREATE OR REPLACE VIEW silver_dfs.{tbl} AS SELECT * FROM read_parquet('{pq}')")
         rep = run_silver_dfs_checks(con, lake, include_bronze_reconciliation=False)
@@ -322,19 +312,20 @@ def test_build_verify_lineups_and_lock_rebuild(tmp_path: Path) -> None:
     assert verify_silver_dfs_tables(lake, snapshot=True) == (0, [])
 
     dry_summary = build_silver_dfs_tables(lake, dry_run=True)
-    assert dry_summary.dry_run and not dry_summary.published and not silver_dfs_dir(lake).exists()
+    assert dry_summary.dry_run and not dry_summary.published and not lake.silver_dfs_dir.exists()
 
     summary = build_silver_dfs_tables(lake)
     assert summary.published and summary.check_report.passed
-    assert set(summary.table_rows) == set(SILVER_DFS_TABLE_NAMES)
+    assert set(summary.table_rows) == set(SILVER_DFS_TABLE_KEYS)
     exp = {"dfs_contest": 3, "dfs_contest_payout": 3, "dfs_props_consensus": 2, "dfs_game_line": 3, "dfs_weather": 3}
     assert {k: summary.table_rows[k] for k in exp} == exp
 
     checked, errors = verify_silver_dfs_tables(lake, deep=True)
-    assert checked == len(SILVER_DFS_TABLE_NAMES) and errors == []
-    assert find_silver_dfs_damage(lake) is None and silver_dfs_needs_rebuild(lake) is None
+    assert checked == len(SILVER_DFS_TABLE_KEYS) and errors == []
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is None
+    assert layer.layer_needs_rebuild(lake, SILVER_DFS_LAYER_SPEC) is None
 
-    dfs_dir = silver_dfs_dir(lake)
+    dfs_dir = lake.silver_dfs_dir
     salary_cols = set(pl.read_parquet_schema(dfs_dir / "dfs_salary.parquet"))
     assert "realized_draftkings_points" not in salary_cols and "fantasy_pts" not in salary_cols
     sal_df = pl.read_parquet(dfs_dir / "dfs_salary.parquet")
@@ -351,9 +342,6 @@ def test_build_verify_lineups_and_lock_rebuild(tmp_path: Path) -> None:
     assert by_pid["7008"]["at_slate_lock_projection"] == 14.0 and by_pid["7008"]["at_slate_lock_fallback_used"]
     assert by_pid["7009"]["at_slate_lock_projection"] is None
 
-    recomp = pl.read_parquet(dfs_dir / "dfs_contest_projected_ownership_recomputed.parquet")
-    assert recomp.height == 2 and recomp.select(pl.col("computed_after_slate").all()).item()
-
     weather_probs = pl.read_parquet(dfs_dir / "dfs_weather.parquet").sort("weather_id")["precipitation_probability"]
     assert weather_probs.to_list() == pytest.approx([0.1, 0.0, 0.0])
 
@@ -366,18 +354,8 @@ def test_build_verify_lineups_and_lock_rebuild(tmp_path: Path) -> None:
     assert known[("9001", "2026_01_KC_LV")] is False
     assert known[("9002", "2026_01_KC_LV")] is True
 
-    classic_lu = read_contest_lineups(lake.root_dir, 20001)
-    assert classic_lu.contest_format == "classic" and classic_lu.entry_count == 2 and classic_lu.slots == CLASSIC_SLOTS
-    assert classic_lu.player_ids.shape == (2, 9) and classic_lu.salaries.shape == (2, 9)
-    assert classic_lu.salaries[0].tolist() == [5100, 5200, 5500, 5300, 5600, 5900, 6200, 5800, 3200]
-    assert classic_lu.salaries[1].tolist() == [5400, 5200, 5500, 5300, 5600, 5900, 6200, 6100, 3200]
-    assert np.allclose(classic_lu.lineup_points, [140.5, 120.0]) and np.allclose(classic_lu.payouts, [40.0, 0.0])
-    assert classic_lu.usernames is None and classic_lu.user_hashes[0] == hashlib.sha256(b"alice").hexdigest()
-
-    sd_lu = read_contest_lineups(lake.root_dir, "20002", include_usernames=True)
-    assert sd_lu.contest_format == "showdown" and sd_lu.slots == SHOWDOWN_SLOTS
-    assert sd_lu.player_ids.shape == (2, 6) and sd_lu.usernames == ("charlie", "dana")
-    assert sd_lu.salaries[0].tolist() == [15000, 5800, 5900, 6000, 6100, 6200]
+    assert len(CLASSIC_SLOTS) == 9 and len(SHOWDOWN_SLOTS) == 6
+    assert set(contest_lineup_parquet_schema("classic")) >= {"contest_id", "QB", "FLEX"}
 
     with connect_lake(lake.root_dir) as conn:
         res = run_read_only_query(conn, "SELECT contest_id, room_label FROM silver.dfs_contest ORDER BY contest_id")
@@ -390,6 +368,7 @@ def test_build_verify_lineups_and_lock_rebuild(tmp_path: Path) -> None:
     assert verify_silver_dfs_tables(lake, deep=True)[1]
 
 
+@pytest.mark.slow
 def test_cli_silver_build_dfs_and_verify_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -409,12 +388,11 @@ def test_cli_silver_build_dfs_and_verify_failure(
     with pytest.raises(DfsSilverBuildFailed):
         build_silver_dfs_tables(lake)
 
-    assert "1,631" in render_silver_dfs_readme()
 
-
+@pytest.mark.slow
 def test_check_mutations_salary_lock_and_prelock_guards(tmp_path: Path) -> None:
     lake = _seed_and_build(tmp_path)
-    dfs_dir = silver_dfs_dir(lake)
+    dfs_dir = lake.silver_dfs_dir
     sal_p, vp_p = dfs_dir / "dfs_salary.parquet", dfs_dir / "dfs_vendor_projection.parquet"
     sal_orig, vp_orig = sal_p.read_bytes(), vp_p.read_bytes()
 
@@ -471,59 +449,63 @@ def test_check_mutations_salary_lock_and_prelock_guards(tmp_path: Path) -> None:
         build_silver_dfs_tables(lake_bad)
 
 
+@pytest.mark.slow
 def test_state_recovery_damage_and_rebuild_paths(tmp_path: Path) -> None:
     empty = LakeStore(tmp_path / "empty")
-    assert find_silver_dfs_damage(empty) is None and silver_dfs_needs_rebuild(empty) is None
+    assert layer.find_layer_damage(empty, SILVER_DFS_LAYER_SPEC) is None
+    assert layer.layer_needs_rebuild(empty, SILVER_DFS_LAYER_SPEC) is None
 
     lake = LakeStore(tmp_path / "lake")
     _seed_silver_nfl(lake)
     _seed_bronze_stat_api(lake)
-    assert silver_dfs_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, SILVER_DFS_LAYER_SPEC) is not None
 
-    dfs_dir, bak_dir = silver_dfs_dir(lake), silver_dfs_backup_dir(lake)
+    dfs_dir, bak_dir = lake.silver_dfs_dir, lake.silver_dfs_backup_dir
     dfs_dir.mkdir(parents=True, exist_ok=True)
     (dfs_dir / "orphan.parquet").write_bytes(b"x")
-    assert find_silver_dfs_damage(lake) is not None and verify_silver_dfs_tables(lake)[1]
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is not None and verify_silver_dfs_tables(lake)[1]
     shutil.rmtree(dfs_dir)
 
     assert build_silver_dfs_tables(lake).published
-    state = load_dfs_silver_state(lake)
-    assert state is not None and silver_dfs_was_built_by_this_code(state)
+    state = lake.load_layer_state("dfs_silver")
+    assert state is not None and layer.layer_was_built_by_this_code(SILVER_DFS_LAYER_SPEC, state)
 
     stale = state.model_copy(update={"code_sha256": "0" * 64})
-    save_dfs_silver_state(lake, stale)
-    assert not silver_dfs_was_built_by_this_code(stale) and silver_dfs_needs_rebuild(lake) is not None
+    lake.save_layer_state("dfs_silver", stale)
+    assert not layer.layer_was_built_by_this_code(SILVER_DFS_LAYER_SPEC, stale)
+    assert layer.layer_needs_rebuild(lake, SILVER_DFS_LAYER_SPEC) is not None
     assert verify_silver_dfs_tables(lake)[1]
     assert verify_silver_dfs_tables(lake, snapshot=True)[1] == []
-    save_dfs_silver_state(lake, state)
+    lake.save_layer_state("dfs_silver", state)
 
     teams_p = lake.bronze_dir / "stat_api/nfl/teams.parquet"
     teams_orig = teams_p.read_bytes()
     teams_p.write_bytes(teams_orig + b" ")
-    assert silver_dfs_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, SILVER_DFS_LAYER_SPEC) is not None
     assert verify_silver_dfs_tables(lake)[1]
     teams_p.write_bytes(teams_orig)
 
     game_p = lake.silver_nfl_dir / "game.parquet"
     game_orig = game_p.read_bytes()
     game_p.write_bytes(game_orig + b" ")
-    assert silver_dfs_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, SILVER_DFS_LAYER_SPEC) is not None
     assert verify_silver_dfs_tables(lake)[1]
     game_p.write_bytes(game_orig)
 
     w_p = dfs_dir / "dfs_weather.parquet"
     w_orig = w_p.read_bytes()
     w_p.unlink()
-    assert find_silver_dfs_damage(lake) is not None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is not None
     w_p.write_bytes(w_orig)
 
     shutil.move(dfs_dir, bak_dir)
-    assert find_silver_dfs_damage(lake) is not None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is not None
     assert recover_interrupted_layer_publish(lake, "dfs_silver") is not None
     assert not bak_dir.exists() and verify_silver_dfs_tables(lake)[1] == []
 
     shutil.copytree(dfs_dir, bak_dir)
-    assert find_silver_dfs_damage(lake) is not None and find_silver_dfs_damage(lake, after_recovery=True) is None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is not None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC, after_recovery=True) is None
     assert recover_interrupted_layer_publish(lake, "dfs_silver") is not None and not bak_dir.exists()
 
     shutil.copytree(dfs_dir, bak_dir)
@@ -532,30 +514,10 @@ def test_state_recovery_damage_and_rebuild_paths(tmp_path: Path) -> None:
     assert not bak_dir.exists() and w_p.is_file() and verify_silver_dfs_tables(lake)[1] == []
 
 
-def test_read_contest_lineups_errors_and_empty_or_invalid_parquet(tmp_path: Path) -> None:
-    lake = _seed_and_build(tmp_path)
-    with pytest.raises(KeyError):
-        read_contest_lineups(lake.root_dir, "999999")
-    with pytest.raises(FileNotFoundError):
-        read_contest_lineups(lake.root_dir, "20003")
-
-    lu_p = lake.bronze_dir / "stat_api/dfs/contest_lineups_dk/season=2026_classic.parquet"
-    pl.DataFrame(schema=contest_lineup_parquet_schema("classic")).write_parquet(lu_p)
-    empty_lu = read_contest_lineups(lake.root_dir, 20001)
-    assert empty_lu.entry_count == 0 and empty_lu.player_ids.shape == (0, 9) and empty_lu.salaries.shape == (0, 9)
-
-    pl.DataFrame({"contest_id": ["20001"], "bad_salary": [5000]}).write_parquet(lu_p)
-    with pytest.raises(ValueError):
-        read_contest_lineups(lake.root_dir, 20001)
-
-    pl.DataFrame({"bad_a": [1], "bad_b": [2]}).write_parquet(lu_p)
-    with pytest.raises(ValueError):
-        read_contest_lineups(lake.root_dir, 20001)
-
-
+@pytest.mark.slow
 def test_unit_range_checks_on_weather_precipitation_and_ownership(tmp_path: Path) -> None:
     lake = _seed_and_build(tmp_path)
-    dfs_dir = silver_dfs_dir(lake)
+    dfs_dir = lake.silver_dfs_dir
 
     w_p = dfs_dir / "dfs_weather.parquet"
     w_orig = w_p.read_bytes()
@@ -574,13 +536,6 @@ def test_unit_range_checks_on_weather_precipitation_and_ownership(tmp_path: Path
     assert "dfs_actual_ownership_range" in _run_published_checks(lake)[0]
     own_p.write_bytes(own_orig)
 
-    recomp_p = dfs_dir / "dfs_contest_projected_ownership_recomputed.parquet"
-    recomp_orig = recomp_p.read_bytes()
-    for col in ("projected_ownership", "captain_ownership", "flex_ownership"):
-        pl.read_parquet(recomp_p).with_columns(pl.lit(1.2).alias(col)).write_parquet(recomp_p)
-        assert "dfs_contest_projected_ownership_recomputed_range" in _run_published_checks(lake)[0]
-    recomp_p.write_bytes(recomp_orig)
-
     vp_p = dfs_dir / "dfs_vendor_projection.parquet"
     vp_orig = vp_p.read_bytes()
     for col in ("at_slate_lock_projected_ownership", "final_pre_kickoff_projected_ownership"):
@@ -589,6 +544,7 @@ def test_unit_range_checks_on_weather_precipitation_and_ownership(tmp_path: Path
     vp_p.write_bytes(vp_orig)
 
 
+@pytest.mark.slow
 def test_snapshot_includes_silver_dfs_and_status_reports_stale_inputs_with_code_mismatch(
     tmp_path: Path, run_cli
 ) -> None:
@@ -600,19 +556,20 @@ def test_snapshot_includes_silver_dfs_and_status_reports_stale_inputs_with_code_
         )
         for name in ("game", "player")
     }
-    lake.save_core_state(
+    lake.save_layer_state(
+        "core",
         CoreState(
             run_id="core_20260913T120000Z_0001",
             built_at="2026-09-13T12:00:00Z",
             clean_inputs={},
             tables=core_tables,
-        )
+        ),
     )
     lake.save_ingest_manifest({})
 
     snap = create_snapshot(lake, name="dfs_included")
     snap_paths = {entry.relative_path for entry in snap.files}
-    expected_dfs_paths = {f"silver/dfs/{name}.parquet" for name in SILVER_DFS_TABLE_NAMES} | {
+    expected_dfs_paths = {f"silver/dfs/{name}.parquet" for name in SILVER_DFS_TABLE_KEYS} | {
         "manifest/dfs_silver_state.json",
         "manifest/dfs_quality_report.json",
     }
@@ -631,9 +588,9 @@ def test_snapshot_includes_silver_dfs_and_status_reports_stale_inputs_with_code_
         create_snapshot(lake, name="untracked_dfs")
     dfs_state_path.write_bytes(saved_state_bytes)
 
-    state = load_dfs_silver_state(lake)
+    state = lake.load_layer_state("dfs_silver")
     assert state is not None
-    save_dfs_silver_state(lake, state.model_copy(update={"code_sha256": "0" * 64}))
+    lake.save_layer_state("dfs_silver", state.model_copy(update={"code_sha256": "0" * 64}))
     teams_path = lake.bronze_dir / "stat_api" / "nfl" / "teams.parquet"
     teams_path.write_bytes(teams_path.read_bytes() + b" ")
 
@@ -646,20 +603,21 @@ def test_snapshot_includes_silver_dfs_and_status_reports_stale_inputs_with_code_
     assert any("--dry-run" in line for line in dfs_lines)
 
 
+@pytest.mark.slow
 def test_silver_dfs_damage_verify_hashes_and_stat_cache(tmp_path: Path, run_cli) -> None:
     lake = _seed_and_build(tmp_path)
-    dfs_dir = silver_dfs_dir(lake)
+    dfs_dir = lake.silver_dfs_dir
     w_path = dfs_dir / "dfs_weather.parquet"
     w_orig = w_path.read_bytes()
 
     pl.read_parquet(w_path).with_columns(pl.lit(99.0).alias("temperature")).write_parquet(w_path)
-    assert find_silver_dfs_damage(lake) is None
-    assert find_silver_dfs_damage(lake, verify_hashes=True) is not None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC, verify_hashes=True) is not None
     assert verify_silver_dfs_tables(lake, deep=True)[1]
     w_path.write_bytes(w_orig)
-    assert find_silver_dfs_damage(lake, verify_hashes=True) is None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC, verify_hashes=True) is None
 
-    assert silver_dfs_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, SILVER_DFS_LAYER_SPEC) is None
     db_path = sha256_cache_path(lake.root_dir)
     assert db_path.is_file()
 
@@ -669,42 +627,21 @@ def test_silver_dfs_damage_verify_hashes_and_stat_cache(tmp_path: Path, run_cli)
     teams_path.write_bytes(b" " * len(teams_orig))
     os.utime(teams_path, ns=(st.st_atime_ns, st.st_mtime_ns))
     assert compute_file_sha256(teams_path, lake_root=lake.root_dir) == hashlib.sha256(teams_orig).hexdigest()
-    assert silver_dfs_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, SILVER_DFS_LAYER_SPEC) is None
 
     os.utime(teams_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
-    assert silver_dfs_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, SILVER_DFS_LAYER_SPEC) is not None
     teams_path.write_bytes(teams_orig)
     os.utime(teams_path, ns=(st.st_atime_ns, st.st_mtime_ns))
-    assert silver_dfs_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, SILVER_DFS_LAYER_SPEC) is None
 
     catalog_path = tmp_path / "datasets.yml"
     catalog_path.write_text(yaml.safe_dump({"default_repo": "example/repo", "datasets": {}}), encoding="utf-8")
     status = run_cli(lake.root_dir, "status", "--catalog", str(catalog_path))
     assert status.exit_code == 0 and "silver/dfs" in status.stdout
 
-
-def test_consolidated_lineups_parquet_multi_contest_salary_join_and_schema_guards(tmp_path: Path) -> None:
-    lake = _seed_and_build(tmp_path)
     lu_p = lake.bronze_dir / "stat_api/dfs/contest_lineups_dk/season=2026_classic.parquet"
     orig_df = pl.read_parquet(lu_p)
-    extra_row = pl.DataFrame(
-        [("20003", "9001", 110.0, 0.0, 1, "carol", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 999999, 8099)],
-        schema=contest_lineup_parquet_schema("classic"),
-        orient="row",
-    )
-    pl.concat([orig_df, extra_row]).write_parquet(lu_p)
-
-    lu_20001 = read_contest_lineups(lake.root_dir, "20001")
-    assert lu_20001.entry_count == 2
-    assert lu_20001.usernames is None
-
-    sal_p = silver_dfs_dir(lake) / "dfs_salary.parquet"
-    sal_orig = sal_p.read_bytes()
-    sal_p.unlink()
-    with pytest.raises(FileNotFoundError):
-        read_contest_lineups(lake.root_dir, "20001")
-    sal_p.write_bytes(sal_orig)
-
     orig_df.with_columns(pl.lit(5000, dtype=pl.Int32).alias("QB_salary")).write_parquet(lu_p)
     with pytest.raises(DfsSilverBuildFailed):
         build_silver_dfs_tables(lake)
@@ -714,3 +651,28 @@ def test_consolidated_lineups_parquet_multi_contest_salary_join_and_schema_guard
     _write_zstd(legacy_csv, "contest_id\n20001\n")
     with pytest.raises(DfsSilverBuildFailed):
         build_silver_dfs_tables(lake)
+
+
+@pytest.mark.slow
+def test_projection_slate_reconciliation_handles_json_variants(tmp_path: Path) -> None:
+    lake = _seed_and_build(tmp_path)
+    proj_dir = lake.bronze_dir / "stat_api" / "dfs" / "projections_dk_2026"
+    payloads = (
+        b'{"projection_status":"available","slate":{"id":1}}',
+        b'{"projection_status":"none_by_design","slate":{"id":2}}',
+        b'{\n  "projection_status": "available",\n  "slate": {"id": 3}\n}',
+        b'{"slate":{"id":4},"projection_status":"available"}',
+        b'{"projection_status":"avail\\u0061ble"}',
+    )
+    for idx, raw in enumerate(payloads):
+        (proj_dir / f"slate_{idx}.json.zst").write_bytes(zstd.compress(raw))
+    con = open_utc_duckdb()
+    try:
+        con.execute("CREATE SCHEMA silver_dfs")
+        for table in SILVER_DFS_TABLE_KEYS:
+            pq = sql_path(lake.silver_dfs_dir / f"{table}.parquet")
+            con.execute(f"CREATE OR REPLACE VIEW silver_dfs.{table} AS SELECT * FROM read_parquet('{pq}')")
+        recon = next(o for o in run_silver_dfs_checks(con, lake).outcomes if o.name == "dfs_bronze_row_reconciliation")
+        assert recon.failure_count == 1 and recon.sample_rows == [("projected_slates", 1, 5)]
+    finally:
+        con.close()

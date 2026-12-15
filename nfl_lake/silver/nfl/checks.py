@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -26,7 +25,6 @@ from nfl_lake.platform.sql import (
     TEMPERATURE_IN_WEATHER_TEXT,
     WIND_IN_WEATHER_TEXT,
     depth_chart_slot_sql,
-    normalize_franchise_code_sql,
     skill_position_sql,
     snap_counts_with_player_sql,
     split_names,
@@ -73,8 +71,6 @@ _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP = (
     ),
 )
 _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP_SQL_LIST = ", ".join(f"'{g}'" for g in _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP)
-# Seasons where upstream participation lists hold != 11 players on hundreds of plays (docs/DATA_VERIFICATION.md 2.11).
-_SEASONS_WITH_PARTICIPATION_COUNTS_OFF = "2016, 2018, 2019"
 # Max in-season FTN pull lag measured at 52.5 days after kickoff (docs/DATA_VERIFICATION.md 2.20).
 _DAYS_FTN_MAY_TAKE_TO_CHART_A_GAME = 60
 _SAMPLE_ROW_LIMIT = 5
@@ -132,7 +128,7 @@ _PG_PASS_THROUGH_COLS = split_names(
     "target_share air_yards_share wopr roster_position offense_snaps defense_snaps st_snaps"
 )
 _PG_FEED_COLS = split_names(
-    "ngs_pass_cpoe ngs_rush_efficiency ngs_rec_avg_separation expected_total_fantasy_points ngs_rush_ryoe "
+    "ngs_pass_cpoe ngs_rush_efficiency ngs_rec_avg_separation ngs_rush_ryoe "
     "pfr_pass_times_pressured pfr_rush_yards_before_contact pfr_rec_drops pfr_def_pressures"
 )
 
@@ -240,13 +236,9 @@ def _orphan_fk_checks(clean_dir: Path, sched_sql: str, clean_paths: Mapping[str,
     sources = " UNION ".join(f"SELECT '{n}' AS source, game_id FROM read_parquet('{clean_paths[n]}')" for n in srcs)
     q = f"WITH all_game_ids AS ({sources}) SELECT all_game_ids.source, all_game_ids.game_id FROM all_game_ids LEFT JOIN read_parquet('{sched_sql}') g USING (game_id) WHERE g.game_id IS NULL"
     checks = [_check("clean_no_orphan_game_ids", "All game_ids in pbp, stats, snaps, PFR exist in schedules", q)]
-    for ds, name, uopt in (
-        ("pbp_participation", "clean_participation_no_orphan_game_ids", ", union_by_name=true"),
-        ("ftn_charting", "clean_ftn_no_orphan_game_ids", ""),
-    ):
-        if any((clean_dir / ds).glob("*.parquet")):
-            q = f"SELECT DISTINCT src.nflverse_game_id AS game_id FROM read_parquet('{clean_paths[ds]}'{uopt}) src LEFT JOIN read_parquet('{sched_sql}') g ON src.nflverse_game_id = g.game_id WHERE g.game_id IS NULL"
-            checks.append(_check(name, f"nflverse_game_id in {ds} exists in schedules", q))
+    if any((clean_dir / "ftn_charting").glob("*.parquet")):
+        q = f"SELECT DISTINCT src.nflverse_game_id AS game_id FROM read_parquet('{clean_paths['ftn_charting']}') src LEFT JOIN read_parquet('{sched_sql}') g ON src.nflverse_game_id = g.game_id WHERE g.game_id IS NULL"
+        checks.append(_check("clean_ftn_no_orphan_game_ids", "nflverse_game_id in ftn_charting exists in schedules", q))
     return checks
 
 
@@ -307,10 +299,7 @@ def _lag_warn_checks(
         ):
             q = f"SELECT game_id, season, week, gameday FROM ({uncharted}) WHERE gameday {op} DATE '{ftn_cutoff_sql}' ORDER BY season, week, game_id"
             checks.append(_check(name, desc, q, sev))
-    for name, ms, ds, uflag in (
-        ("clean_expected_points_in_season_lag", 2016, "expected_fantasy_points_week", True),
-        ("clean_pfr_in_season_lag", 2018, "pfr_week_pass", False),
-    ):
+    for name, ms, ds, uflag in (("clean_pfr_in_season_lag", 2018, "pfr_week_pass", False),):
         if any((clean_dir / ds).glob("*.parquet")):
             uo = ", union_by_name=true" if uflag else ""
             q = (
@@ -335,13 +324,11 @@ def build_clean_readiness_checks(clean_dir: Path, *, as_of_date: date | None = N
             "stats_player_week",
             "stats_team_week",
             "snap_counts",
-            "pbp_participation",
             "ftn_charting",
             "pfr_week_pass",
             "pfr_week_rush",
             "pfr_week_rec",
             "pfr_week_def",
-            "expected_fantasy_points_week",
         )
     }
     reg_check = _check(
@@ -652,22 +639,6 @@ def build_silver_nfl_view_checks(
         )
         c_ftn = sql_path(clean_dir / "ftn_charting" / "*.parquet")
         c_ngs = {k: sql_path(clean_dir / f"ngs_{k}" / f"ngs_{k}.parquet") for k in ("passing", "rushing", "receiving")}
-        part_seasons = sorted(
-            int(m.group(1))
-            for p in (clean_dir / "pbp_participation").glob("*.parquet")
-            if (m := re.fullmatch(r"pbp_participation_(\d{4})", p.stem)) is not None
-        )
-        has_ep = any((clean_dir / "expected_fantasy_points_week").glob("*.parquet"))
-    else:
-        part_seasons = []
-        pg_types = view_column_types(connection, "silver_nfl.player_game")
-        has_ep = "expected_total_fantasy_points" in pg_types and bool(
-            connection.sql(
-                "SELECT 1 FROM silver_nfl.player_game WHERE expected_total_fantasy_points IS NOT NULL LIMIT 1"
-            ).fetchall()
-        )
-    part_seasons_sql = ", ".join(str(s) for s in part_seasons)
-    ep_cov_sql = " OR count(pg.expected_total_fantasy_points) < 0.15 * count(*)" if has_ep else ""
     season_after_bad_box = 1 + max(int(g.split("_")[0]) for g in _GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP)
 
     anchor_query = " UNION ALL ".join(
@@ -702,19 +673,7 @@ def build_silver_nfl_view_checks(
         ("game_depth_chart.game_id", "game_depth_chart", "game_id", "game", "game_id", ""),
         ("player_game.gsis_id", "player_game", "gsis_id", "player", "gsis_id", f"c.season >= {STRICT_MIN_SEASON} AND"),
     )
-    gate_rules = (
-        (
-            "play_type IS DISTINCT FROM 'pass'",
-            split_names("was_pressure defense_man_zone_type defense_coverage_type ftn_read_thrown"),
-        ),
-        ("qb_dropback IS DISTINCT FROM 1", split_names("number_of_pass_rushers time_to_throw route ngs_air_yards")),
-        (
-            "play_type IN ('kickoff', 'punt', 'extra_point', 'field_goal')",
-            split_names(
-                "offense_rb_count offense_te_count offense_wr_count defense_dl_count defense_lb_count defense_db_count"
-            ),
-        ),
-    )
+    gate_rules = (("play_type IS DISTINCT FROM 'pass'", ("ftn_read_thrown",)),)
     checks: list[DataCheck] = [
         _unique_key_check(effective_keys),
         _foreign_key_check(
@@ -787,14 +746,6 @@ def build_silver_nfl_view_checks(
         "core_snap_count_position_agrees_with_the_roster",
         f"snap_count_position matches roster >=95% ({STRICT_MIN_SEASON}+)",
         q,
-    )
-
-    q = f"WITH pne AS (SELECT season, posteam AS team, 'offense' AS side, count(*) AS plays FROM silver_nfl.play WHERE play_type IN ('pass', 'run') AND n_offense != 11 GROUP BY ALL UNION ALL SELECT season, defteam, 'defense', count(*) FROM silver_nfl.play WHERE play_type IN ('pass', 'run') AND n_defense != 11 GROUP BY ALL) SELECT season, team, side, plays FROM pne WHERE plays > 20 AND season NOT IN ({_SEASONS_WITH_PARTICIPATION_COUNTS_OFF})"
-    add(
-        "core_participation_lists_eleven_per_side",
-        f"!=11 players outside {_SEASONS_WITH_PARTICIPATION_COUNTS_OFF} (DATA_VERIFICATION.md 2.11)",
-        q,
-        "warn",
     )
 
     q = f"SELECT game_id, season FROM silver_nfl.game WHERE box_scores_add_up = false AND game_id NOT IN ({_GAMES_WHOSE_BOX_SCORES_DO_NOT_ADD_UP_SQL_LIST})"
@@ -896,8 +847,8 @@ def build_silver_nfl_view_checks(
     q = f"SELECT season, count(*) AS n_rows, {_pct_selects(_PG_PASS_THROUGH_COLS)} FROM silver_nfl.player_game WHERE season >= 2009 GROUP BY season HAVING count(*) >= 1000 AND ({_coverage_having((('target_share', 0.99), ('air_yards_share', 0.99), ('wopr', 0.99)))} OR (season >= {STRICT_MIN_SEASON} AND ({_coverage_having((('roster_position', 0.99), ('offense_snaps', 0.99), ('defense_snaps', 0.99), ('st_snaps', 0.99)))}))) UNION ALL SELECT season, count(*) AS n_rows, {_pct_selects(_PG_PASS_THROUGH_COLS)} FROM silver_nfl.player_game WHERE (offense_snaps IS NULL) != (defense_snaps IS NULL) OR (offense_snaps IS NULL) != (st_snaps IS NULL) GROUP BY season"
     add("core_player_game_pass_through_coverage", "player_game pass-through fill floors & snap nullness", q)
 
-    q = f"WITH lw AS (SELECT season, week FROM silver_nfl.player_game ORDER BY season DESC, week DESC LIMIT 1) SELECT pg.season, CASE WHEN pg.game_type = 'REG' THEN 'week ' || pg.week ELSE 'postseason' END AS period, count(*) AS n_rows, {_pct_selects(_PG_FEED_COLS, alias='pg')} FROM silver_nfl.player_game pg CROSS JOIN lw WHERE pg.season >= {STRICT_MIN_SEASON} AND NOT (pg.season = lw.season AND pg.week > lw.week - 2) GROUP BY pg.season, period HAVING count(*) >= 500 AND ({_coverage_having((('ngs_pass_cpoe', 0.01), ('ngs_rush_efficiency', 0.01), ('ngs_rec_avg_separation', 0.01)), alias='pg')}{ep_cov_sql} OR (pg.season >= 2018 AND ({_coverage_having((('ngs_rush_ryoe', 0.01), ('pfr_pass_times_pressured', 0.01), ('pfr_rush_yards_before_contact', 0.05), ('pfr_rec_drops', 0.10), ('pfr_def_pressures', 0.20)), alias='pg')})))"
-    add("core_player_game_feed_coverage_by_week", f"Weekly NGS/EP/RYOE/PFR coverage floors ({STRICT_MIN_SEASON}+)", q)
+    q = f"WITH lw AS (SELECT season, week FROM silver_nfl.player_game ORDER BY season DESC, week DESC LIMIT 1) SELECT pg.season, CASE WHEN pg.game_type = 'REG' THEN 'week ' || pg.week ELSE 'postseason' END AS period, count(*) AS n_rows, {_pct_selects(_PG_FEED_COLS, alias='pg')} FROM silver_nfl.player_game pg CROSS JOIN lw WHERE pg.season >= {STRICT_MIN_SEASON} AND NOT (pg.season = lw.season AND pg.week > lw.week - 2) GROUP BY pg.season, period HAVING count(*) >= 500 AND ({_coverage_having((('ngs_pass_cpoe', 0.01), ('ngs_rush_efficiency', 0.01), ('ngs_rec_avg_separation', 0.01)), alias='pg')} OR (pg.season >= 2018 AND ({_coverage_having((('ngs_rush_ryoe', 0.01), ('pfr_pass_times_pressured', 0.01), ('pfr_rush_yards_before_contact', 0.05), ('pfr_rec_drops', 0.10), ('pfr_def_pressures', 0.20)), alias='pg')})))"
+    add("core_player_game_feed_coverage_by_week", f"Weekly NGS/RYOE/PFR coverage floors ({STRICT_MIN_SEASON}+)", q)
 
     q = f"SELECT game_id, gsis_id, full_name, career_position, offense_snaps FROM silver_nfl.player_game WHERE season >= {STRICT_MIN_SEASON} AND NOT has_stat_line AND roster_position IS NULL AND coalesce(offense_snaps, 0) >= 20 AND career_position IN ('CB', 'DB', 'S', 'FS', 'SS', 'SAF', 'LB', 'ILB', 'MLB', 'OLB', 'DE', 'DT', 'NT', 'DL')"
     add(
@@ -1035,13 +986,6 @@ def build_silver_nfl_view_checks(
             )
             q = f"WITH ngs_all AS ({ngs_union}) SELECT n.kind, n.season, n.week, n.gsis_id FROM ngs_all n LEFT JOIN silver_nfl.player_game pg USING (season, week, gsis_id) WHERE pg.gsis_id IS NULL"
             add("core_ngs_weekly_join_complete", "All weekly NGS rows join into player_game", q)
-        if has_ep:
-            c_ep = sql_path(clean_dir / "expected_fantasy_points_week" / "*.parquet")
-            q = f"SELECT ep.game_id, ep.player_id AS gsis_id, ep.posteam, pg.team FROM read_parquet('{c_ep}', union_by_name=true) ep LEFT JOIN silver_nfl.player_game pg ON pg.game_id = ep.game_id AND pg.gsis_id = ep.player_id WHERE pg.gsis_id IS NULL OR {normalize_franchise_code_sql('ep.posteam')} IS DISTINCT FROM pg.team"
-            add("core_expected_points_rows_in_player_game", "EP rows match player_game (DATA_VERIFICATION.md 2.14)", q)
-
-            q = f"SELECT pg.season, count(*) AS matched_rows, count(*) FILTER (WHERE ep.receptions IS DISTINCT FROM pg.receptions) AS receptions_differ FROM read_parquet('{c_ep}', union_by_name=true) ep JOIN silver_nfl.player_game pg ON pg.game_id = ep.game_id AND pg.gsis_id = ep.player_id GROUP BY pg.season HAVING count(*) FILTER (WHERE ep.receptions IS DISTINCT FROM pg.receptions) > 0.005 * count(*)"
-            add("core_expected_points_agree_on_receptions", "EP matches player_game.receptions >=99.5%", q)
         sa_ps_dir = set_aside_dir / "stats_player_week"
         if any(sa_ps_dir.glob("*.parquet")):
             c_sa = sql_path(sa_ps_dir / "*.parquet")
@@ -1063,33 +1007,6 @@ def build_silver_nfl_view_checks(
             )
             q = f"WITH cg AS (SELECT DISTINCT nflverse_game_id AS game_id FROM read_parquet('{c_ftn}', union_by_name=true)) SELECT p.season, p.game_id, count(*) FILTER (WHERE p.play_type IN ({_FTN_CHARTED_PLAY_TYPES})) AS eligible_plays, {ftn_sels}, count(*) FILTER (WHERE p.play_type = 'pass') AS pass_plays, count(p.ftn_read_thrown) FILTER (WHERE p.play_type = 'pass') AS with_read_thrown FROM silver_nfl.play p JOIN cg USING (game_id) WHERE p.season >= 2023 GROUP BY p.season, p.game_id HAVING {' OR '.join(f'{a} != eligible_plays' for _, a in ftn_cols)} OR with_read_thrown != pass_plays"
             add("core_play_ftn_coverage_since_2023", "2023+ charted games fill FTN fields", q)
-
-    if has_ep:
-        q = "SELECT season, count(*) AS rows_with_expected_points, count(*) FILTER (WHERE agrees IS NOT TRUE) AS rows_off_ppr FROM (SELECT season, abs(expected_total_fantasy_points + total_fantasy_points_over_expected - fantasy_points_ppr) <= 0.1 AS agrees FROM silver_nfl.player_game WHERE expected_total_fantasy_points IS NOT NULL) GROUP BY season HAVING count(*) FILTER (WHERE agrees IS NOT TRUE) > 0.05 * count(*)"
-        add("core_expected_points_actual_agrees_with_ppr", "EP actual matches fantasy_points_ppr +-0.1 >=95%", q)
-    if part_seasons:
-        part_cols = (
-            ("offense_personnel", "with_off_personnel"),
-            ("defense_personnel", "with_def_personnel"),
-            ("offense_formation", "with_off_formation"),
-            ("defenders_in_box", "with_box"),
-            ("offense_players", "with_off_players"),
-            ("defense_players", "with_def_players"),
-            ("offense_rb_count", "with_off_rb_count"),
-            ("defense_db_count", "with_def_db_count"),
-        )
-        q = f"WITH ss AS (SELECT season, count(*) AS plays, count(offense_rb_count) AS with_off_rb_count, count(defense_db_count) AS with_def_db_count, avg((offense_rb_count = 1 AND offense_te_count = 1)::INTEGER) AS raw_11, avg(defense_db_count) AS raw_db FROM silver_nfl.play WHERE season IN ({part_seasons_sql}) AND play_type IN ('pass', 'run') GROUP BY season) SELECT season, plays, round(raw_11, 3) AS share_1_rb_1_te, round(raw_db, 2) AS average_defensive_backs FROM ss WHERE with_off_rb_count = 0 OR with_def_db_count = 0 OR (plays >= 1000 AND (raw_11 IS NULL OR raw_11 NOT BETWEEN 0.4 AND 0.8 OR raw_db IS NULL OR raw_db NOT BETWEEN 4.5 AND 5.2))"
-        add(
-            "core_personnel_counts_steady_across_seasons",
-            "11-personnel in [0.4, 0.8] and DBs in [4.5, 5.2] (DATA_VERIFICATION.md 2.11)",
-            q,
-        )
-
-        q = f"WITH fs AS (SELECT game_id, posteam AS team, any_value(season) AS season, any_value(week) AS week, arg_min(offense_players, (order_sequence, play_id)) AS players FROM silver_nfl.play WHERE season IN ({part_seasons_sql}) AND play_type IN ('pass', 'run', 'qb_kneel', 'qb_spike') AND offense_players IS NOT NULL AND two_point_conv_result IS NULL GROUP BY game_id, posteam), otf AS (SELECT game_id, team, season, week, unnest(string_split(players, ';')) AS gsis_id FROM fs), qof AS (SELECT f.game_id, f.team, min(r.gsis_id) AS qb_id, count(*) AS quarterbacks FROM otf f JOIN silver_nfl.player_week_availability r ON r.season = f.season AND r.week = f.week AND r.team = f.team AND r.gsis_id = f.gsis_id AND r.roster_position = 'QB' GROUP BY f.game_id, f.team), db AS (SELECT DISTINCT game_id, posteam AS team, coalesce(passer_player_id, rusher_player_id) AS qb_id FROM silver_nfl.play WHERE season IN ({part_seasons_sql}) AND qb_dropback = 1), st AS ({_played_teams_sql('SIDE_qb_id AS qb_id')}) SELECT q.game_id, q.team, q.qb_id AS quarterback_on_the_field, s.qb_id AS game_qb_id FROM qof q JOIN db d USING (game_id, team, qb_id) JOIN st s ON s.game_id = q.game_id AND s.team = q.team WHERE q.quarterbacks = 1 AND s.qb_id IS DISTINCT FROM q.qb_id ORDER BY q.game_id, q.team"
-        add("core_starting_qb_took_the_first_snap", "Sole first-snap dropback QB matches game starter", q)
-
-        q = f"SELECT season, count(*) AS scrimmage_plays, {', '.join(f'count({c}) AS {a}' for c, a in part_cols)} FROM silver_nfl.play WHERE season IN ({part_seasons_sql}) AND play_type IN ('pass', 'run') GROUP BY season HAVING count(*) >= 1000 AND ({_coverage_having([(c, 0.98) for c, _ in part_cols])})"
-        add("core_play_participation_coverage", ">=98% scrimmage plays carry participation & counts", q)
 
     return checks
 

@@ -130,48 +130,14 @@ All URLs have the form `https://github.com/nflverse/nflverse-data/releases/downl
 - **Rows to drop:** `week = 0` rows are season totals (444, 555 and 1,367 rows).
 - **Quirks:** team column is `team_abbr` and uses `LAR` instead of `LA`. Because Next Gen Stats counts the Pro Bowl bye week, Super Bowl rows are numbered one week higher than `schedules` and `stats_player_week` (`week = 22` in 2016–2020 and `week = 23` in 2021+); subtract 1 for Super Bowl rows before joining. The files hold far fewer players than player stats do (709 distinct receivers across all seasons), so treat a missing row as "not published", not as zero. `aggressiveness`, `expected_completion_percentage`, `percent_attempts_gte_eight_defenders` and `percent_share_of_intended_air_yards` run from 0 to 100, where `rush_pct_over_expected` runs from 0 to 1; `player_game` divides the four by 100.
 
-### Participation and FTN charting
+### FTN charting
 
-- **Participation:** one row per play with formation, personnel, players on the field, coverage and pressure. Key `nflverse_game_id, play_id`, unique, and every game from 2016 to 2025 is covered. There is no 2026 file; the last update was February 2026, after the postseason.
-- **Personnel format changed in 2023.** Through 2022 the common value is `1 RB, 1 TE, 3 WR` and 24% of plays are null. From 2023 it is `1 C, 2 G, 1 QB, 1 RB, 2 T, 1 TE, 3 WR` and no plays are null, and special-teams plays have personnel too. `play_id` also changed from integer to double in 2023. The `play` table adds counts that read both formats alike (`offense_rb_count` and the rest).
-- **Other fields changed meaning in 2023.** `was_pressure` and `number_of_pass_rushers` are filled on run plays from 2023 and on dropbacks only before; `play` keeps `was_pressure`, `ftn_read_thrown` and the two coverage columns on `play_type = 'pass'` only, and `number_of_pass_rushers`, `time_to_throw` and `route` on dropbacks (`qb_dropback = 1`) only. `offense_formation` is `SHOTGUN`, `SINGLEBACK`, `I_FORM`, `EMPTY`, `PISTOL`, `JUMBO` or `WILDCAT` through 2022 and `SHOTGUN`, `UNDER CENTER` or `PISTOL` from 2023; `route` uses other words from 2023 too: `HITCH`, `IN` and `OUT` through 2022, and `HITCH/CURL`, `IN/DIG`, `QUICK OUT`, `DEEP OUT` and `SWING` among others from 2023. `play` passes both vocabularies through.
-- **FTN charting:** one row per play with play action, motion, screen, RPO, blitzers and similar flags. Key `nflverse_game_id, nflverse_play_id`, unique. Covers 2022–2026 and is published in-season; the 2026 file already had week 11. Upstream pulled 2026's week 1 from FTN as late as 52.5 days after kickoff, so `silver build nfl` fails only on a game played more than 60 days ago that FTN still lacks (`docs/DATA_VERIFICATION.md` Section 2.20).
+- **FTN charting:** one row per play with play action, motion, screen, RPO, blitzers and similar flags. Key `nflverse_game_id, nflverse_play_id`, unique. Covers 2022–2026 and is published in-season. `silver build nfl` fails only on a game played more than 60 days ago that FTN still lacks (`docs/DATA_VERIFICATION.md` Section 2.20).
 
 ### PFR advanced stats
 
-- **Weekly files:** one row per player per game for pass, rush, rec and def. Key `game_id, pfr_player_id`. The key test read only the rec files and found the key unique in every season from 2018; ingest enforced the same key on all four file types for 2018–2026.
-- **Lag:** one played 2026 game was missing.
+- **Weekly files:** one row per player per game for pass, rush, rec and def. Key `game_id, pfr_player_id`. Ingest enforces that key on all four file types for 2018–2026.
 - **Season files:** four files with all seasons. All use `pfr_id` where the weekly files use `pfr_player_id`; the rush, rec and def files also use `tm` and `pos`, and the pass file uses `team` and has no position column.
-
-### Expected fantasy points (`ffverse/ffopportunity`)
-
-Outside `nflverse-data`: release `latest-data` of `ffverse/ffopportunity`, file `ep_weekly_{Y}.parquet`, ingested as `expected_fantasy_points_week`. Measured on 24 Nov 2026 on all 21 files (2006–2026).
-
-- **Grain:** one row per player per game with a target, carry or pass: the actual stats from play-by-play, what a model expects of those plays (`_exp`), their difference (`_diff`), and the same summed over the team (`_team`). Key `game_id, player_id`, where `player_id` is the gsis ID.
-- **Rows with no player:** 6,634 rows have no player, name or position, and average 1.9 attempts: plays credited to no one. They are 6.2% of rows from 2016 on, and at most 7.2% in a season (2023). Ingest sets them aside.
-- **Key:** unique from 2016. In 2013 one player ID, `00-0028079`, is given to two players in two games, so ingest starts in 2016.
-- **Links:** from 2016, every row with a player has a `player_game` row, and the team (`posteam`, today's codes) agrees on all 57,915 of 2016–2026 (measured on 27 Nov 2026 on the clean layer of 26 Nov 2026). Its actual stats agree with player stats: receptions on 99.98% of rows (99.91–100% a season), rushing yards on 99.95% and receiving yards on 99.73% (2016–2026, on the core layer of 29 Nov 2026).
-- **Scoring:** `total_fantasy_points` is within 0.1 of `fantasy_points_ppr` on 97.7% of the rows of 2016–2026 (on the core layer of 29 Nov 2026), so the expected points are PPR points. It scores only the passes, runs and targets the model covers, with −2 for a rushing or receiving fumble lost; nflverse's PPR also counts return touchdowns and fumbles lost on sacks, and the two differ by more than 0.01 on 1,336 of the 57,915 rows of 2016–2026 (measured on 26 Nov 2026). The expected parts (receptions, yards, touchdowns, first downs) can be scored for DraftKings.
-- **Types:** `season` is text and `week` a decimal number.
-- **Checksums:** 2 of the 21 files carry a GitHub checksum, so ingest notices most changes by size and update time.
-- **In-season:** the 2026 file was updated at 16:25 UTC on 24 Nov 2026 and had every played game.
-
-## Other files, schema checked only
-
-| Dataset | File | Rows | Notes |
-|---|---|---|---|
-| Draft picks | `draft_picks/draft_picks.parquet` | 12,927 | Has `season`, `round`, `pick`, `gsis_id` and `pfr_player_id` |
-| Combine | `combine/combine.parquet` | 8,968 | PFR ID only; `ht` is a string |
-| Contracts | `contracts/historical_contracts.parquet` | 53,890 | Nested history columns; `otc_id` and `gsis_id` |
-| Officials | `officials/officials.parquet` | 22,012 | Has `game_id` and `official_id` |
-| Trades | `trades/trades.parquet` | 4,975 | PFR IDs |
-| Teams | `teams/teams_colors_logos.parquet` | 36 | Team reference table |
-| ESPN QBR | `espn_data/qbr_{week,season}_level.parquet` | 11,012 and 1,583 | ESPN player ID |
-| Legacy player stats | `player_stats/…` | 5,597 in 2024 | Seasons 1999–2024. Frozen since May 2025; do not use |
-
-One more useful source sits outside `nflverse-data`:
-
-- **`ff_playerids`** (`dynastyprocess/data`, `files/db_playerids.csv`): maps gsis to Sleeper, Yahoo, ESPN, FantasyPros, MFL and others. It has no DraftKings ID. Only the header was checked.
 
 ## Rules that apply across sources
 
@@ -553,7 +519,7 @@ Terms the meanings use:
 
 ## Gold projection tables (`data/gold/projections/`)
 
-`gold build projections` reads `data/gold/features/`, `catalog/draftkings.yml`, and, when present, the game-day roster flags of `data/silver/dfs/dfs_pregame_roster.parquet` and pre-kickoff weather readings of `data/silver/dfs/dfs_weather.parquet` (`minutes_from_start <= 0` and `reading_kind IN ('pre_kickoff', 'at_kickoff')`), staying strictly pure-fundamental and Vegas-free (no betting lines, no `ffopportunity` columns, no vendor projections, no player prop lines, and no DFS salaries). It writes two strictly pre-kickoff 4-week block walk-forward stacked DraftKings Classic projection tables covering `2018+` played games and all unplayed next-game rows (`2016–2017` serve strictly as initial training warm-up), exposed under the `gold` schema in `connect_lake`, `query`, and `profile`. Every column passes `catalog/vocabulary.yml` strict `projections` schema audit with zero baseline exceptions.
+`gold build projections` reads `data/gold/features/`, `catalog/draftkings.yml`, and, when present, the game-day roster flags of `data/silver/dfs/dfs_pregame_roster.parquet`, staying strictly pure-fundamental and Vegas-free (no betting lines, no vendor projections, no player prop lines, and no DFS salaries). It writes two strictly pre-kickoff 4-week block walk-forward stacked DraftKings Classic projection tables covering `2018+` played games and all unplayed next-game rows (`2016–2017` serve strictly as initial training warm-up), exposed under the `gold` schema in `connect_lake` and `query`. Every column passes `catalog/vocabulary.yml` strict `projections` schema audit with zero baseline exceptions.
 
 ### Columns of `team_game_projections` (`key: game_id, team`)
 
@@ -596,7 +562,6 @@ Terms the meanings use:
 | `projected_qb_out_team_interception_rate_delta` | `DOUBLE` | Counterfactual team interception rate shift if `QB1` sits |
 | `projected_qb_out_team_offense_points_delta` | `DOUBLE` | Counterfactual team offense points shift if `QB1` sits |
 | `projected_team_skill_draftkings_points` | `DOUBLE` | Sum of `projected_draftkings_offense_points` across the team's candidates |
-| `projected_before_inactives_team_skill_draftkings_points` | `DOUBLE` | Sum of `projected_before_inactives_draftkings_offense_points` across the team's candidates |
 | `projected_dst_sacks` | `DOUBLE` | Expected DraftKings DST sacks |
 | `projected_dst_interceptions` | `DOUBLE` | Expected DraftKings DST interceptions |
 | `projected_dst_fumble_recoveries` | `DOUBLE` | Expected DraftKings DST fumble recoveries |
@@ -673,25 +638,17 @@ Terms the meanings use:
 | `projected_draftkings_offense_points_p95` | `DOUBLE` | Unconditional 95th percentile |
 | `projected_draftkings_offense_points_standard_deviation` | `DOUBLE` | Unconditional predictive standard deviation via calibrated conditional variance and the law of total variance |
 | `projected_before_inactives_draftkings_offense_points` | `DOUBLE` | Counterfactual unconditional projection without the row's own game-day roster flags |
-| `projected_before_inactives_draftkings_offense_points_p10` | `DOUBLE` | 10th percentile without the game-day roster flags |
-| `projected_before_inactives_draftkings_offense_points_p25` | `DOUBLE` | 25th percentile without the game-day roster flags |
-| `projected_before_inactives_draftkings_offense_points_p50` | `DOUBLE` | 50th percentile without the game-day roster flags |
-| `projected_before_inactives_draftkings_offense_points_p75` | `DOUBLE` | 75th percentile without the game-day roster flags |
-| `projected_before_inactives_draftkings_offense_points_p90` | `DOUBLE` | 90th percentile without the game-day roster flags |
-| `projected_before_inactives_draftkings_offense_points_p95` | `DOUBLE` | 95th percentile without the game-day roster flags |
-| `projected_before_inactives_draftkings_offense_points_standard_deviation` | `DOUBLE` | Standard deviation without the game-day roster flags |
 
 ## Bronze market streams (`data/bronze/markets/`)
 
-Configured in `catalog/streams.yml` and `catalog/watchlist.yml`, captured into `data/bronze/markets/_spool/capture.sqlite` and `_spool/blobs/<sha[:2]>/<sha>.zst`, and compacted atomically per UTC hour by `python -m nfl_lake bronze compact` into Hive-partitioned Zstd Parquet under `data/bronze/markets/<table>/source=<src>/dt=<YYYY-MM-DD>/hr=<HH>/part_<run_id>.parquet` (`bronze_markets.*` in DuckDB with `hive_partitioning=true, union_by_name=true`, plus typed empty fallback views when no Parquet parts exist yet).
+Configured in `catalog/streams.yml` and `catalog/watchlist.yml`, captured into `data/bronze/markets/_spool/capture.sqlite` (`known_blobs.payload_zstd`), and compacted atomically per UTC hour by `python -m nfl_lake bronze compact` into Hive-partitioned Zstd Parquet under `data/bronze/markets/<table>/source=<src>/dt=<YYYY-MM-DD>/hr=<HH>/part_<run_id>.parquet` plus daily solid Zstd LDM bundles (`bundles/source=<src>/dt=<YYYY-MM-DD>/`; `bronze_markets.*` in DuckDB with `hive_partitioning=true, union_by_name=true`, plus typed empty fallback views when no Parquet parts exist yet).
 
 ### Stream sources
 
 | Source | Endpoints & Base URLs | Rate Limit | NFL-Only Scope & Job Behavior |
 |---|---|---|---|
-| `bovada` | `GET /football/nfl` (`https://www.bovada.lv/services/sports/event/coupon/events/A/description`, `marketFilterId=all&preMatchOnly=true&lang=en`) | `0.5` req/s (`burst_capacity: 1`) | Prematch NFL coupon. Empty `{}` / `[]` is valid (`complete`, `item_count=0`); non-empty responses validate event list and non-empty `displayGroups`. In `--auto`, shares one fetch when `snapshot` and `depth` are both due. `backfill` is a clean no-op. |
-| `kalshi` | `GET /series`, `GET /markets`, `GET /markets/{ticker}/orderbook_fp`, `GET /series/{series_ticker}/markets/{ticker}/candlesticks` (`https://api.elections.kalshi.com/trade-api/v2`) | `2.5` req/s (`burst_capacity: 2`) | `catalog` discovers `category=Sports` series matching `KXNFL*` (excluding `KXMVE*` parlays) + `pinned_series_tickers`. `snapshot` paginates `status=open` markets (`limit=1000`). `depth` fetches `orderbook_fp` up to `max_depth_markets` (`200`). `backfill` fetches incremental `60m` `/candlesticks` (`backfill_lookback_days: 7`) + `status=settled` markets. |
-| `polymarket` | Gamma `GET /events` (`https://gamma-api.polymarket.com`), CLOB `POST /books` and `GET /prices-history` (`https://clob.polymarket.com`), Data API `GET /v2/markets` (`https://data-api.polymarket.com`) | `4.0` req/s (`burst_capacity: 4`) | `catalog` / `snapshot` paginate Gamma `tag_slug=nfl`, `active=true`, `closed=false`, `enableOrderBook=true` + pinned events/tokens. `depth` batches `clobTokenIds` in chunks of `50` via `POST /books` (no `If-None-Match` on `POST`). `backfill` fetches `1h` `prices-history` (`fidelity: 60`), `data-api/v2` pinned queries, and `closed=true` Gamma sweeps. |
+| `bovada` | `GET /football/nfl` (`https://www.bovada.lv/services/sports/event/coupon/events/A/description`, `marketFilterId=all&preMatchOnly=true&lang=en`) | `0.5` req/s (`burst_capacity: 1`) | Prematch NFL coupon. Empty `{}` / `[]` is valid (`complete`, `item_count=0`); non-empty responses validate event list and non-empty `displayGroups`. `backfill` is a clean no-op. |
+| `polymarket` | Gamma `GET /events` (`https://gamma-api.polymarket.com`), CLOB `GET /prices-history` (`https://clob.polymarket.com`), Data API `GET /v2/markets` (`https://data-api.polymarket.com`) | `4.0` req/s (`burst_capacity: 4`) | `catalog` / `snapshot` paginate Gamma `tag_slug=nfl`, `active=true`, `closed=false`, `enableOrderBook=true` + pinned events/tokens. `backfill` fetches `1h` `prices-history` (`fidelity: 60`), `data-api/v2` pinned queries, and `closed=true` Gamma sweeps. |
 
 ### Tables of `bronze_markets`
 
@@ -703,11 +660,11 @@ Every `bronze_markets.*` table also exposes the three Hive partition columns `so
 |---|---|---|
 | `observation_id` | `VARCHAR` | Unique observation identifier (`obs_<hex>`) |
 | `cycle_id` | `VARCHAR` | Identifier of the capture cycle that emitted the observation |
-| `source_name` | `VARCHAR` | Stream source (`bovada`, `kalshi`, `polymarket`) |
+| `source_name` | `VARCHAR` | Stream source (`bovada`, `polymarket`) |
 | `endpoint_name` | `VARCHAR` | Endpoint key from `catalog/streams.yml` |
-| `job_name` | `VARCHAR` | Capture job (`catalog`, `snapshot`, `depth`) |
+| `job_name` | `VARCHAR` | Capture job (`catalog`, `snapshot`) |
 | `request_url` | `VARCHAR` | Full HTTP request URL |
-| `request_key` | `VARCHAR` | Stable validator/state key (URL for `GET`, deterministic hash for batched `POST`) |
+| `request_key` | `VARCHAR` | Stable validator/state key (`URL`) |
 | `captured_at_utc` | `TIMESTAMP WITH TIME ZONE` | UTC timestamp when the HTTP response completed |
 | `utc_hour` | `VARCHAR` | UTC hour key (`YYYY-MM-DDTHH`) |
 | `http_status` | `INTEGER` | HTTP status code (`200`, `304`, etc.) |
@@ -719,33 +676,18 @@ Every `bronze_markets.*` table also exposes the three Hive partition columns `so
 | `elapsed_ms` | `DOUBLE` | Request duration in milliseconds |
 | `completeness_status` | `VARCHAR` | `'complete'` or `'partial'` |
 | `completeness_detail` | `VARCHAR` | Optional diagnostic detail for partial or empty responses |
-| `item_count` | `BIGINT` | Parsed NFL items/events/markets/books count |
+| `item_count` | `BIGINT` | Parsed NFL items/events/markets count |
 | `schema_fingerprint` | `VARCHAR` | Structural JSON schema SHA-256 from `drift.py` |
 | `etag` | `VARCHAR` | Response `ETag` validator header |
 | `last_modified` | `VARCHAR` | Response `Last-Modified` validator header |
-
-#### `bronze_markets.blobs`
-
-Content-addressed globally across sources by `payload_sha256` (so duplicate payloads such as empty `{}` store one blob row at first sight).
-
-| Column | DuckDB Type | Meaning |
-|---|---|---|
-| `payload_sha256` | `VARCHAR` | SHA-256 hex digest of raw uncompressed payload bytes |
-| `raw_byte_length` | `BIGINT` | Uncompressed payload length in bytes |
-| `zstd_byte_length` | `BIGINT` | Zstd-compressed payload length in bytes |
-| `first_seen_utc` | `TIMESTAMP WITH TIME ZONE` | UTC timestamp when this digest was first stored |
-| `utc_hour` | `VARCHAR` | UTC hour key (`YYYY-MM-DDTHH`) |
-| `source_name` | `VARCHAR` | First source that observed this digest |
-| `endpoint_name` | `VARCHAR` | First endpoint that observed this digest |
-| `payload_zstd` | `BLOB` | Zstd-compressed raw payload bytes |
 
 #### `bronze_markets.cycles`
 
 | Column | DuckDB Type | Meaning |
 |---|---|---|
 | `cycle_id` | `VARCHAR` | Unique cycle identifier |
-| `source_name` | `VARCHAR` | Stream source (`bovada`, `kalshi`, `polymarket`) |
-| `job_name` | `VARCHAR` | Capture job (`catalog`, `snapshot`, `depth`, `backfill`) |
+| `source_name` | `VARCHAR` | Stream source (`bovada`, `polymarket`) |
+| `job_name` | `VARCHAR` | Capture job (`catalog`, `snapshot`, `backfill`) |
 | `started_at_utc` | `TIMESTAMP WITH TIME ZONE` | UTC cycle start timestamp |
 | `finished_at_utc` | `TIMESTAMP WITH TIME ZONE` | UTC cycle completion timestamp |
 | `utc_hour` | `VARCHAR` | UTC hour key (`YYYY-MM-DDTHH`) |
@@ -763,14 +705,14 @@ Content-addressed globally across sources by `payload_sha256` (so duplicate payl
 | Column | DuckDB Type | Meaning |
 |---|---|---|
 | `backfill_id` | `VARCHAR` | Unique backfill record identifier (`bf_<hex>`) |
-| `source_name` | `VARCHAR` | Stream source (`kalshi`, `polymarket`) |
+| `source_name` | `VARCHAR` | Stream source (`polymarket`) |
 | `entity_key` | `VARCHAR` | Market/series/token/event identifier backfilled |
-| `endpoint_name` | `VARCHAR` | Endpoint key (`candlesticks`, `markets`, `prices_history`, `data_api_v2`, `events`) |
+| `endpoint_name` | `VARCHAR` | Endpoint key (`prices_history`, `data_api_v2`, `events`) |
 | `window_start_utc` | `TIMESTAMP WITH TIME ZONE` | Backfill window start in UTC |
 | `window_end_utc` | `TIMESTAMP WITH TIME ZONE` | Backfill window end in UTC |
 | `captured_at_utc` | `TIMESTAMP WITH TIME ZONE` | UTC capture timestamp |
 | `utc_hour` | `VARCHAR` | UTC hour key (`YYYY-MM-DDTHH`) |
-| `payload_sha256` | `VARCHAR` | SHA-256 hex digest linking to `bronze_markets.blobs` |
+| `payload_sha256` | `VARCHAR` | SHA-256 hex digest of the stored Zstd payload bundle item |
 | `completeness_status` | `VARCHAR` | `'complete'` or `'partial'` |
 | `item_count` | `BIGINT` | Number of historical points/records returned |
 | `cursor_value` | `VARCHAR` | Pagination cursor or lookback watermark |
@@ -807,17 +749,14 @@ Content-addressed globally across sources by `payload_sha256` (so duplicate payl
 | `removed_paths_json` | `VARCHAR` | JSON array of missing JSON paths |
 | `type_changes_json` | `VARCHAR` | JSON object mapping changed paths to `[previous_types, current_types]` (ignoring nullability oscillation) |
 
-### Silver Markets (`silver.market_*`) and Gold Market Signals (`gold.market_slate_signals`)
+### Silver Markets (`silver.market_quote`) and Gold Market Signals (`gold.market_slate_signals`)
 
-- **`silver.market_event`** (`data/silver/markets/market_event.parquet`, key `source_name, source_event_id`): canonical event directory resolving Bovada, Kalshi (`JAC` -> `JAX`, `LAR` -> `LA`), and Polymarket game slugs to `silver.game.game_id` and `kickoff_utc`.
-- **`silver.market_quote`** (`data/silver/markets/market_quote/quote_<YYYY-MM-DD>.parquet`, key `source_name, source_market_id, selection_key, captured_at_utc`; `quote_empty.parquet` when zero rows): UTC-date partitioned time-series quotes compacted via partition-local SCD-2 interval deduplication. Consecutive identical quote-state/entity/market/pre-kickoff rows within the same UTC day collapse into one interval `[captured_at_utc, last_seen_at_utc]` carrying `observation_count` and the interval's latest `volume_usd` and `open_interest_contracts`, splitting cleanly at `is_pre_kickoff` boundaries (`last_seen_at_utc < kickoff_utc` whenever `is_pre_kickoff = true`). Includes American/decimal odds (including Bovada `"EVEN"` -> `+100`), two-way Shin de-vigged probabilities, `game_period` isolation (`game`, `first_half`, `second_half`, `first_quarter`, `second_quarter`, `third_quarter`, `fourth_quarter`, `other`), `is_alternate`, and canonical player `gsis_id`.
-- **`silver.market_orderbook`** (`data/silver/markets/market_orderbook/orderbook_<YYYY-MM-DD>.parquet`, key `source_name, source_market_id, token_side, captured_at_utc`; `orderbook_empty.parquet` when zero rows): UTC-date partitioned Kalshi `orderbook_fp` (implicit YES asks from `1.0 - NO bid`) and Polymarket CLOB order book snapshots with top-3 and total resting depth in USD.
-- **`silver.market_settlement`** (`data/silver/markets/market_settlement.parquet`, key `source_name, source_market_id, selection_key`): exchange-settled outcomes (`kalshi`, `polymarket`) plus `silver/nfl/player_game.parquet` boxscore-graded Bovada player props (`settlement_source = 'boxscore_graded'`).
+- **`silver.market_quote`** (`data/silver/markets/market_quote/quote_<YYYY-MM-DD>.parquet`, key `source_name, source_market_id, selection_key, captured_at_utc`; `quote_empty.parquet` when zero rows): UTC-date partitioned time-series quotes compacted via partition-local SCD-2 interval deduplication (including read-only parsing of historical Kalshi captures). Consecutive identical quote-state/entity/market/pre-kickoff rows within the same UTC day collapse into one interval `[captured_at_utc, last_seen_at_utc]` carrying `observation_count` and the interval's latest `volume_usd` and `open_interest_contracts`, splitting cleanly at `is_pre_kickoff` boundaries (`last_seen_at_utc < kickoff_utc` whenever `is_pre_kickoff = true`). Includes American/decimal odds (including Bovada `"EVEN"` -> `+100`), two-way Shin de-vigged probabilities, `game_period` isolation (`game`, `first_half`, `second_half`, `first_quarter`, `second_quarter`, `third_quarter`, `fourth_quarter`, `other`), `is_alternate`, and canonical player `gsis_id`.
 - **`gold.market_slate_signals`** (`data/gold/market_signals/market_slate_signals.parquet`, key `game_id, entity_scope, entity_key, prop_stat`): strictly pre-kickoff (`captured_at_utc < kickoff_utc` and `last_seen_at_utc < kickoff_utc`, latest `latest_captured_at_utc < kickoff_utc`) full-game cross-source consensus probabilities (blending Bovada plus exchanges with `bid_ask_spread <= 0.08`), opening-to-latest Bovada line and probability steam deltas (selecting opening snapshots by `captured_at_utc.min()`, latest snapshots by `last_seen_at_utc.max()`, and summing `observation_count`), and alternate ladder tail summaries.
 
 ### Silver DFS (`silver.dfs_*`)
 
-Offline normalization of archived Stat API captures (`data/bronze/stat_api/`) joined with `silver/nfl/game.parquet` and `silver/nfl/player.parquet` by `python -m nfl_lake silver build dfs` into 13 `silver.dfs_*` Parquet tables under `data/silver/dfs/` (`dfs_slate`, `dfs_salary`, `dfs_realized_points`, `dfs_contest`, `dfs_contest_payout`, `dfs_actual_ownership`, `dfs_vendor_projection`, `dfs_contest_projected_ownership_recomputed`, `dfs_pregame_roster`, `dfs_props_consensus`, `dfs_game_line`, `dfs_weather`, and `dfs_contest_rake_summary_2026`). Full source coverage, lock-time reconstruction rules, and primary keys are documented in `nfl_lake/silver/dfs/README.md`.
+Offline normalization of archived Stat API captures (`data/bronze/stat_api/`) joined with `silver/nfl/game.parquet` and `silver/nfl/player.parquet` by `python -m nfl_lake silver build dfs` into `11` `silver.dfs_*` Parquet tables under `data/silver/dfs/` (`dfs_slate`, `dfs_salary`, `dfs_realized_points`, `dfs_contest`, `dfs_contest_payout`, `dfs_actual_ownership`, `dfs_vendor_projection`, `dfs_pregame_roster`, `dfs_props_consensus`, `dfs_game_line`, and `dfs_weather`).
 
 ### Public Ground-Truth Intake (`bronze/intake/`, `bronze/weather/`)
 
@@ -827,6 +766,5 @@ Offline normalization of archived Stat API captures (`data/bronze/stat_api/`) jo
 
 ## Open questions
 
-- Exact DraftKings rules: resolved and implemented in `nfl_lake/platform/draftkings.py`, `catalog/draftkings.yml`, `catalog/draftkings_macros.sql`, `nfl_lake/silver/nfl/checks.py`, and Section 4 of `docs/DATA_VERIFICATION.md` (verified on 26 Nov 2026 against the `2016–2026` lake). Covers Classic offense (using `fumbles_lost_total`) and DST (using `team_def_sacks` and `fumble_recovery_tds - offensive_fumble_recovery_tds` directly on `team_game`, plus `points_allowed_excluding_offense`).
-- What update schedule to rely on. On 21 Nov 2026 files were updated between 14:00 and 17:00 UTC and again after 22:00 UTC. The schedule nflverse states was not checked.
+- Exact DraftKings rules: resolved and implemented in `nfl_lake/platform/draftkings.py`, `catalog/draftkings.yml`, `catalog/draftkings_macros.sql`, `nfl_lake/silver/nfl/checks.py`, and Section 4 of `docs/DATA_VERIFICATION.md`. Covers Classic offense (using `fumbles_lost_total`) and DST (using `team_def_sacks` and `fumble_recovery_tds - offensive_fumble_recovery_tds` directly on `team_game`, plus `points_allowed_excluding_offense`).
 - How far back the training window should go. Five sources start between 2013 and 2022 (see the table), and `docs/DATA_VERIFICATION.md` shows `2016–2026` is 100% clean across every cross-source total while `1999–2015` has upstream gaps (missing `1999` gametimes, three `1999–2000` play-less games, missing `2001–2002` JAX team rows, and `2002–2008` missing targets).

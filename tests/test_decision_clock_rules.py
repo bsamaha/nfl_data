@@ -29,11 +29,7 @@ from nfl_lake.platform.clock import (
 )
 from nfl_lake.platform.sql import ExecutionBudget, open_utc_duckdb, use_execution_budget
 from nfl_lake.platform.store import LakeStore
-from nfl_lake.silver.dfs import (
-    build_silver_dfs_tables,
-    compute_2026_fill_and_rake_summary,
-    compute_2026_room_fee_rake_summary,
-)
+from nfl_lake.silver.dfs import build_silver_dfs_tables
 from nfl_lake.silver.markets import build_silver_markets_tables
 from tests.test_silver_markets import BUF_NE_KICKOFF, bovada_event, bovada_ou, seed_silver_nfl
 
@@ -477,8 +473,7 @@ def test_markets_and_signals_reject_null_and_exact_kickoff_bovada_quotes(tmp_pat
     ).write_parquet(bov_dir / "part_0.parquet")
 
     assert build_silver_markets_tables(lake).published
-    settle = pl.read_parquet(lake.silver_markets_dir / "market_settlement.parquet")
-    assert settle.is_empty()
+    assert pl.read_parquet(lake.silver_markets_dir / "market_quote" / "*.parquet").is_empty()
     assert build_market_signals_tables(lake).published
     signals = pl.read_parquet(lake.gold_market_signals_dir / "market_slate_signals.parquet")
     assert signals.is_empty()
@@ -739,9 +734,6 @@ def test_silver_dfs_naive_timestamps_null_recomputed_and_classifications(tmp_pat
     ).write_parquet(stat / "nfl/game_weathers/season=2026.parquet")
 
     assert build_silver_dfs_tables(lake).published
-    recomp = pl.read_parquet(lake.silver_dfs_dir / "dfs_contest_projected_ownership_recomputed.parquet")
-    assert recomp["as_of_utc"].to_list() == [None]
-    assert recomp["computed_after_slate"].to_list() == [None]
 
     lines = pl.read_parquet(lake.silver_dfs_dir / "dfs_game_line.parquet").sort("line_id")
     assert lines["line_kind"].to_list() == ["pregame", "post_kickoff", "unknown"]
@@ -755,55 +747,7 @@ def test_silver_dfs_naive_timestamps_null_recomputed_and_classifications(tmp_pat
     assert props["captured_at_utc"].to_list()[3] is None
 
 
-def test_rake_analysis_accepts_explicit_decision_clock() -> None:
-    con = open_utc_duckdb()
-    try:
-        con.execute(
-            """
-            CREATE TABLE dfs_contest AS
-            SELECT * FROM (VALUES
-                ('c1', 's1', 2026, 'NFL $5 Double Up', 'classic', 'cash', 5.0, 100.0, 20, 20,
-                 TRUE, TIMESTAMPTZ '2026-09-13 17:00:00+00', 0.0),
-                ('c2', 's2', 2026, 'NFL $5 Double Up', 'classic', 'cash', 5.0, 100.0, 20, 20,
-                 TRUE, TIMESTAMPTZ '2026-12-06 18:00:00+00', 0.0)
-            ) AS t(contest_id, slate_id, season, contest_name, format, room_label, entry_fee_usd,
-                   prize_pool_usd, entry_count, max_entries, is_guaranteed, start_time_utc, effective_rake);
-            CREATE TABLE dfs_slate AS
-            SELECT * FROM (VALUES
-                ('s1', TRUE, 2),
-                ('s2', FALSE, 14)
-            ) AS t(slate_id, is_main, week);
-            """
-        )
-        early = compute_2026_fill_and_rake_summary(
-            con, clock=SlateLockCutoff(datetime(2026, 10, 1, 0, 0, tzinfo=UTC), enforce_per_game_kickoff=False)
-        )
-        exact_inclusive = compute_2026_fill_and_rake_summary(
-            con,
-            clock=SlateLockCutoff(datetime(2026, 9, 13, 17, 0, tzinfo=UTC), enforce_per_game_kickoff=False),
-            inclusive=True,
-        )
-        exact_exclusive = compute_2026_fill_and_rake_summary(
-            con,
-            clock=SlateLockCutoff(datetime(2026, 9, 13, 17, 0, tzinfo=UTC), enforce_per_game_kickoff=False),
-            inclusive=False,
-        )
-        late = compute_2026_room_fee_rake_summary(
-            con, clock=SlateLockCutoff(datetime(2026, 12, 7, 0, 0, tzinfo=UTC), enforce_per_game_kickoff=False)
-        )
-        wk = compute_2026_fill_and_rake_summary(con, clock=CompletedWeekCutoff(max_season=2026, max_week=10))
-        strict_now = compute_2026_fill_and_rake_summary(con, clock=PerGameKickoffCutoff(strict=True))
-    finally:
-        con.close()
-
-    assert early["contest_count"].to_list() == [1]
-    assert exact_inclusive["contest_count"].to_list() == [1]
-    assert exact_exclusive["contest_count"].to_list() == []
-    assert late["contest_count"].to_list() == [2]
-    assert wk["contest_count"].to_list() == [1]
-    assert strict_now["contest_count"].to_list() == [1, 1]
-
-
+@pytest.mark.slow
 def test_projections_pregame_roster_ignores_showdown_and_comparison_fails_loudly(league_build, tmp_path: Path) -> None:
     lake_copy = league_build.copy_to(tmp_path / "lake").lake
     assert build_projection_tables(lake_copy).published
@@ -979,6 +923,7 @@ def test_decision_clock_ast_rule_catches_synthetic_violations() -> None:
     ]
 
 
+@pytest.mark.slow
 def test_projections_nested_execution_budget_caps_live_worker_threads(league_build, tmp_path: Path) -> None:
     lake_two = league_build.copy_to(tmp_path / "lake_two").lake
     lake_one = league_build.copy_to(tmp_path / "lake_one").lake

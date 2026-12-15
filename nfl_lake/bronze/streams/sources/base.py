@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from nfl_lake.bronze.streams.cadence import CAPTURE_JOB_NAMES, VolatilityBurstTracker
-from nfl_lake.bronze.streams.config import StreamsCatalog, WatchlistCatalog, ensure_utc
+from nfl_lake.bronze.streams.config import StreamsCatalog, WatchlistCatalog
 from nfl_lake.bronze.streams.drift import (
     detect_schema_drift,
     extract_schema_signature,
@@ -23,6 +23,7 @@ from nfl_lake.bronze.streams.drift import (
 )
 from nfl_lake.bronze.streams.spool import CompletenessStatus, DriftWriteRecord, EndpointStateRecord, StreamSpool
 from nfl_lake.bronze.streams.transport import DlqWriteRecord, HttpTransport, TransportError, truncate_utf8_snippet
+from nfl_lake.platform.clock import ensure_utc
 from nfl_lake.platform.sql import resolve_max_threads
 from nfl_lake.platform.store import LakeStore
 

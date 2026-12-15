@@ -14,13 +14,14 @@ from zoneinfo import ZoneInfo
 
 import polars as pl
 
-from nfl_lake.bronze.streams.config import CadenceConfig, TieredCadenceConfig, ensure_utc
+from nfl_lake.bronze.streams.config import CadenceConfig, TieredCadenceConfig
 from nfl_lake.bronze.streams.spool import StreamSpool
+from nfl_lake.platform.clock import ensure_utc
 from nfl_lake.platform.sql import open_utc_duckdb, sql_path
 from nfl_lake.platform.store import LakeStore, utc_now
 
-DEFAULT_MARKET_SOURCES: tuple[str, ...] = ("bovada", "kalshi", "polymarket")
-CAPTURE_JOB_NAMES: tuple[str, ...] = ("catalog", "snapshot", "depth")
+DEFAULT_MARKET_SOURCES: tuple[str, ...] = ("bovada", "polymarket")
+CAPTURE_JOB_NAMES: tuple[str, ...] = ("catalog", "snapshot")
 DEFAULT_CADENCE_TOLERANCE_SECONDS = 300
 MarketTier = Literal["tier1", "tier2", "tier3"]
 _EASTERN_TZ = ZoneInfo("America/New_York")
@@ -43,32 +44,6 @@ def _is_elapsed_due(
     return last_run is None or (now_utc - last_run).total_seconds() >= _effective_due_threshold(
         interval_seconds, tolerance_seconds
     )
-
-
-@dataclass(frozen=True)
-class DueJob:
-    """Cadence evaluation for one `(source_name, job_name)` capture job."""
-
-    source_name: str
-    job_name: str
-    interval_seconds: int
-    last_run_at_utc: datetime | None
-    due: bool
-
-
-@dataclass(frozen=True)
-class CadenceEvaluation:
-    """Kickoff-aware cadence decision across all evaluated sources and capture jobs."""
-
-    now_utc: datetime
-    nearest_kickoff_utc: datetime | None
-    kickoff_source: str
-    snapshot_interval_seconds: int
-    due_jobs_by_source: dict[str, tuple[str, ...]]
-    jobs: tuple[DueJob, ...]
-
-    def is_due(self, source_name: str, job_name: str) -> bool:
-        return job_name in self.due_jobs_by_source.get(source_name, ())
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,43 +387,19 @@ def compute_snapshot_interval_seconds(
     return cadence_config.snapshot_far_interval_seconds
 
 
-def evaluate_due_jobs(
-    lake: LakeStore,
+def is_job_due(
     spool: StreamSpool,
-    cadence_config: CadenceConfig | None = None,
+    source_name: str,
+    job_name: str,
+    interval_seconds: int,
     now_utc: datetime | None = None,
     *,
-    sources: Sequence[str] = DEFAULT_MARKET_SOURCES,
     tolerance_seconds: int | None = None,
-) -> CadenceEvaluation:
-    """Evaluate which of `(catalog, snapshot, depth)` are due per source under kickoff-aware cadence."""
-    config = cadence_config or CadenceConfig()
-    current_utc = ensure_utc(now_utc or utc_now())
-    nearest_kickoff_utc, kickoff_source = find_nearest_upcoming_kickoff(lake, now_utc=current_utc)
-    snapshot_interval = compute_snapshot_interval_seconds(nearest_kickoff_utc, config, now_utc=current_utc)
-
-    due_jobs_by_source: dict[str, tuple[str, ...]] = {}
-    jobs: list[DueJob] = []
-    for source_name in sources:
-        due_for_source: list[str] = []
-        for job_name in CAPTURE_JOB_NAMES:
-            interval = config.catalog_interval_seconds if job_name == "catalog" else snapshot_interval
-            watermark = spool.get_job_watermark(source_name, job_name)
-            last_run = watermark.last_run_at_utc if watermark is not None else None
-            due = _is_elapsed_due(last_run, current_utc, interval, tolerance_seconds)
-            if due:
-                due_for_source.append(job_name)
-            jobs.append(DueJob(source_name, job_name, interval, last_run, due))
-        due_jobs_by_source[source_name] = tuple(due_for_source)
-
-    return CadenceEvaluation(
-        now_utc=current_utc,
-        nearest_kickoff_utc=nearest_kickoff_utc,
-        kickoff_source=kickoff_source,
-        snapshot_interval_seconds=snapshot_interval,
-        due_jobs_by_source=due_jobs_by_source,
-        jobs=tuple(jobs),
-    )
+) -> bool:
+    """Return True when `job_name` for `source_name` has never run or exceeded `interval_seconds`."""
+    watermark = spool.get_job_watermark(source_name, job_name)
+    last_run = watermark.last_run_at_utc if watermark is not None else None
+    return _is_elapsed_due(last_run, ensure_utc(now_utc or utc_now()), interval_seconds, tolerance_seconds)
 
 
 def is_backfill_due(

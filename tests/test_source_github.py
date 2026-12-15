@@ -18,7 +18,6 @@ from conftest import FakeHttpResponse, make_catalog, make_http_error
 from nfl_lake.bronze.batch.source import (
     FetchResult,
     GitHubReleasesSource,
-    ReleaseRoutedSource,
     SourceError,
     UpstreamFile,
 )
@@ -156,12 +155,13 @@ def test_two_repositories_keep_each_others_pages_in_the_listing_cache(tmp_path):
         return FakeHttpResponse(json.dumps(release_pages[repo]).encode(), headers={"ETag": f'"etag-{repo}"'})
 
     open_url, requests = canned_opener(respond)
-    source = ReleaseRoutedSource(
-        [GitHubReleasesSource(repo, listing_cache_path=listing_cache_path, open_url=open_url) for repo in release_pages]
-    )
+    sources = {
+        repo: GitHubReleasesSource(repo, listing_cache_path=listing_cache_path, open_url=open_url)
+        for repo in release_pages
+    }
 
-    first_listing = source.list_files()
-    second_listing = source.list_files()
+    first_listing = {tag: f for src in sources.values() for tag, f in src.list_files().items()}
+    second_listing = {tag: f for src in sources.values() for tag, f in src.list_files().items()}
 
     assert sorted(first_listing) == ["latest-data", "pbp"] and second_listing == first_listing
     assert [request.get_header("If-none-match") for request in requests[2:]] == [
@@ -261,12 +261,6 @@ def test_listing_reply_that_is_not_a_release_listing_is_tried_again_and_then_ref
 def test_cli_reads_each_catalog_repo_with_a_token_cleaned_of_its_line_break(monkeypatch, tmp_path):
     catalog = make_catalog(
         pbp={"release": "pbp", "file_pattern": "a.parquet", "key": ["play_id"]},
-        expected={
-            "repo": "ffverse/ffopportunity",
-            "release": "latest-data",
-            "file_pattern": "b.parquet",
-            "key": ["id"],
-        },
     )
     lake = LakeStore(tmp_path / "lake")
     monkeypatch.delenv("NFL_LAKE_SOURCE_DIR", raising=False)
@@ -274,11 +268,8 @@ def test_cli_reads_each_catalog_repo_with_a_token_cleaned_of_its_line_break(monk
 
     source = open_source(catalog, lake)
 
-    assert isinstance(source, ReleaseRoutedSource)
-    assert [(github.repo, github.token) for github in source.sources] == [
-        ("example/repo", "t0ken"),
-        ("ffverse/ffopportunity", "t0ken"),
-    ]
+    assert isinstance(source, GitHubReleasesSource)
+    assert (source.repo, source.token) == ("example/repo", "t0ken")
 
     monkeypatch.setenv("GITHUB_TOKEN", "s3cret\nvalue")
     with pytest.raises(ValueError) as refusal:

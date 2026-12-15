@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
+from zoneinfo import ZoneInfo
 
 import polars as pl
+
+_EASTERN_TZ = ZoneInfo("America/New_York")
 
 
 def parse_strict_utc(value: datetime | str) -> datetime:
@@ -27,6 +32,92 @@ def parse_strict_utc(value: datetime | str) -> datetime:
             raise ValueError(f"naive timestamp string is not allowed: {value!r}")
         return parsed.astimezone(UTC)
     raise ValueError(f"unsupported timestamp value: {value!r}")
+
+
+def ensure_utc(value: object) -> datetime:
+    """Coerce a datetime or ISO-8601 string (naive values treated as UTC) to timezone-aware UTC."""
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        value = datetime.fromisoformat(text)
+    if isinstance(value, datetime):
+        return (
+            value
+            if value.tzinfo is UTC
+            else (value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC))
+        )
+    raise ValueError(f"unsupported timestamp value: {value!r}")
+
+
+@lru_cache(maxsize=16384)
+def _parse_optional_utc_str(text: str, *, allow_unix_epoch: bool) -> datetime | None:
+    if not allow_unix_epoch or "-" in text or ":" in text:
+        try:
+            return ensure_utc(text)
+        except ValueError:
+            if not allow_unix_epoch:
+                return None
+    try:
+        epoch = float(text)
+    except ValueError:
+        try:
+            return ensure_utc(text)
+        except ValueError:
+            return None
+    if not math.isfinite(epoch):
+        return None
+    try:
+        return datetime.fromtimestamp(epoch / 1000.0 if abs(epoch) > 1e11 else epoch, tz=UTC)
+    except OSError, OverflowError, ValueError:
+        return None
+
+
+def parse_optional_utc(value: object, *, allow_unix_epoch: bool = False) -> datetime | None:
+    """Best-effort UTC coercion returning `None` for missing or invalid timestamps."""
+    if value is None:
+        return None
+    if type(value) is datetime:
+        return value if value.tzinfo is UTC else ensure_utc(value)
+    if isinstance(value, datetime):
+        return ensure_utc(value)
+    if isinstance(value, str):
+        text = value.strip()
+        return _parse_optional_utc_str(text, allow_unix_epoch=allow_unix_epoch) if text else None
+    if allow_unix_epoch and isinstance(value, int | float) and not isinstance(value, bool):
+        epoch = float(value)
+        if not math.isfinite(epoch):
+            return None
+        try:
+            return datetime.fromtimestamp(epoch / 1000.0 if abs(epoch) > 1e11 else epoch, tz=UTC)
+        except OSError, OverflowError, ValueError:
+            return None
+    return None
+
+
+def parse_eastern_schedule_kickoff(gameday: object, gametime: object) -> datetime | None:
+    """Parse NFL schedule `(gameday, gametime)` Eastern local clock fields to UTC."""
+    day_text = str(gameday).strip() if gameday is not None else ""
+    time_text = str(gametime).strip() if gametime is not None else ""
+    if not day_text or not time_text:
+        return None
+    stamp = f"{day_text} {time_text}"
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(stamp, fmt).replace(tzinfo=_EASTERN_TZ).astimezone(UTC)
+        except ValueError:
+            continue
+    return None
+
+
+def polars_parse_utc_expr(expr: pl.Expr) -> pl.Expr:
+    """Parse an ISO-8601 string or datetime Polars expression to `Datetime('us', 'UTC')`."""
+    return (
+        expr.cast(pl.String)
+        .str.strip_chars()
+        .replace("", None)
+        .str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False)
+    )
 
 
 def _format_duckdb_timestamptz(value: datetime) -> str:

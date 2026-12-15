@@ -23,7 +23,6 @@ defaults:
     backfill_interval_seconds: 86400
     tier1_window_hours: 4.0
     tier1_bovada_interval_seconds: 180
-    tier1_kalshi_interval_seconds: 300
     tier1_polymarket_gamma_interval_seconds: 1800
     tier2_window_days: 7
     tier2_polymarket_gamma_interval_seconds: 7200
@@ -54,31 +53,6 @@ sources:
           preMatchOnly: "true"
           lang: "en"
 
-  kalshi:
-    # Paused until re-enabled; polling defects resolved in docs/DATA_VERIFICATION.md §7.
-    enabled: false
-    base_url: "https://api.elections.kalshi.com/trade-api/v2"
-    rate_limit_rps: 6.0
-    burst_capacity: 6
-    max_workers: 4
-    headers:
-      Accept: "application/json"
-    endpoints:
-      series:
-        path: "/series"
-        method: "GET"
-        params:
-          category: "Sports"
-      markets:
-        path: "/markets"
-        method: "GET"
-      orderbook:
-        path: "/markets/{ticker}/orderbook"
-        method: "GET"
-      candlesticks:
-        path: "/series/{series_ticker}/markets/{ticker}/candlesticks"
-        method: "GET"
-
   polymarket:
     enabled: true
     base_url: "https://gamma-api.polymarket.com"
@@ -104,11 +78,6 @@ sources:
       events:
         path: "/events"
         method: "GET"
-      books:
-        path: "/books"
-        method: "POST"
-        base_url_key: "clob"
-        batch_size: 200
       ws_market:
         path: "/ws/market"
         method: "WS"

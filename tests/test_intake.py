@@ -124,6 +124,7 @@ def test_capture_injury_trajectory_writes_immutable_snapshots(lake: LakeStore) -
     assert lv_row["captured_at_utc"] == t_wed
 
 
+@pytest.mark.slow
 def test_capture_gameday_inactives_resolves_gsis_and_populates_silver_availability(lake: LakeStore) -> None:
     populate_valid_clean_lake(lake, cast_int32=True, include_player_status=True)
     schedules_path = lake.clean_dir / "schedules" / "games.parquet"
@@ -205,7 +206,7 @@ def test_capture_gameday_inactives_resolves_gsis_and_populates_silver_availabili
     assert by_name["Unknown Practice Guy"]["gsis_id"] is None
 
     core_build = build_silver_nfl_tables(lake)
-    assert core_build.report.passed
+    assert core_build.check_report.passed
 
     pwa = pl.read_parquet(lake.silver_nfl_dir / "player_week_availability.parquet")
     kc_qb = pwa.filter((pl.col("season") == 2025) & (pl.col("week") == 1) & (pl.col("gsis_id") == "00-KCQB"))

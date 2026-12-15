@@ -50,7 +50,6 @@ from nfl_lake.silver.nfl.checks import CheckSeverity, DataCheck, parquet_column_
 from nfl_lake.silver.nfl.core import (
     CORE_TABLE_SPECS,
     BuildFailed,
-    BuildSummary,
     TableSpec,
     build_tables,
     finalize_layer_build,
@@ -396,14 +395,14 @@ def _collect_features_extra_inputs(lake: LakeStore) -> dict[str, str]:
 
 def list_changed_features_bronze_inputs(lake: LakeStore, features_state: FeaturesState | None = None) -> list[str]:
     """Optional `bronze/intake/injury_trajectory` and `bronze/weather` inputs whose digest differs from state."""
-    state = lake.load_features_state() if features_state is None else features_state
+    state = lake.load_layer_state("features") if features_state is None else features_state
     recorded = {} if state is None else {k: v for k, v in state.extra_inputs.items() if k.startswith("bronze/")}
     return list_changed_extra_inputs(lake, recorded, _collect_bronze_intake_and_weather_inputs(lake))
 
 
 def list_changed_features_dfs_weather_inputs(lake: LakeStore, features_state: FeaturesState | None = None) -> list[str]:
     """Optional `silver/dfs/dfs_weather.parquet` input whose digest differs from `features_state.extra_inputs`."""
-    state = lake.load_features_state() if features_state is None else features_state
+    state = lake.load_layer_state("features") if features_state is None else features_state
     recorded = {} if state is None else {k: v for k, v in state.extra_inputs.items() if k.startswith("silver/dfs/")}
     return list_changed_extra_inputs(lake, recorded, _collect_dfs_weather_inputs(lake))
 
@@ -1592,15 +1591,11 @@ _VEGAS_FEATURE_COLUMNS = frozenset(
     split_names(
         "favored_by total_line team_implied_total opponent_implied_total team_vig_free_win_probability line_as_of_utc "
         "spread_line home_implied_total away_implied_total home_moneyline away_moneyline "
-        "home_vig_free_win_probability away_vig_free_win_probability home_spread_odds away_spread_odds over_odds under_odds"
+        "home_vig_free_win_probability away_vig_free_win_probability home_spread_odds away_spread_odds over_odds under_odds "
+        "prior_games_with_expected_fantasy_points_l8 expected_total_fantasy_points_l8 "
+        "expected_total_fantasy_points_l3 expected_receptions_l8 expected_total_touchdown_l8 "
+        "fantasy_points_over_expected_l8"
     )
-)
-_FFOPPORTUNITY_FEATURE_PREFIXES = (
-    "expected_total_fantasy_points",
-    "expected_receptions",
-    "expected_total_touchdown",
-    "fantasy_points_over_expected",
-    "prior_games_with_expected_fantasy_points",
 )
 _UNPLAYED_TEAM_GAMES_SQL = " UNION ALL ".join(
     f"SELECT game_id, season, week, kickoff_utc, {side}_team AS team FROM core.game WHERE season >= {STRICT_MIN_SEASON} AND home_score IS NULL"
@@ -2315,15 +2310,15 @@ def build_feature_validation_checks(
         if forbidden_found
         else "SELECT CAST(NULL AS VARCHAR) AS forbidden_column WHERE false"
     )
-    vegas_or_ffopp_found = sorted(
+    vegas_found = sorted(
         f"{tn}.{c}"
         for tn, cols in (("team_game_features", team_types), ("player_game_features", player_types))
         for c in cols
-        if c in _VEGAS_FEATURE_COLUMNS or c.startswith(_FFOPPORTUNITY_FEATURE_PREFIXES)
+        if c in _VEGAS_FEATURE_COLUMNS
     )
     vegas_or_ffopp_sql = (
-        " UNION ALL ".join(f"SELECT '{item}' AS forbidden_column" for item in vegas_or_ffopp_found)
-        if vegas_or_ffopp_found
+        " UNION ALL ".join(f"SELECT '{item}' AS forbidden_column" for item in vegas_found)
+        if vegas_found
         else "SELECT CAST(NULL AS VARCHAR) AS forbidden_column WHERE false"
     )
     lineup_sql = ", ".join(
@@ -2432,7 +2427,6 @@ FEATURE_TABLE_SPECS: tuple[TableSpec, ...] = (
         ),
     ),
 )
-FEATURE_TABLE_NAMES = tuple(spec.name for spec in FEATURE_TABLE_SPECS)
 FEATURE_TABLE_KEYS = {spec.name: spec.key_columns for spec in FEATURE_TABLE_SPECS}
 
 
@@ -2442,18 +2436,13 @@ def _silver_nfl_is_damaged(lake: LakeStore, after_recovery: bool) -> bool:
 
 FEATURES_LAYER_SPEC = layer.LayerSpec(
     layer_key="features",
-    layer_name="gold/features",
-    state_filename="features_state.json",
-    report_filename="features_quality_report.json",
-    build_command="gold build features",
     table_heading="feature table",
     table_keys=FEATURE_TABLE_KEYS,
-    load_state_fn=lambda lake: lake.load_features_state(),
-    save_state_fn=lambda lake, state: lake.save_features_state(state),
-    load_report_fn=lambda lake: lake.load_features_quality_report(),
-    save_report_fn=lambda lake, quality_report: lake.save_features_quality_report(quality_report),
     code_sha256_fn=hash_features_code,
-    was_built_by_this_code_fn=features_was_built_by_this_code,
+    was_built_by_this_code_fn=lambda state: (
+        state.code_sha256 == hash_features_code()
+        and state.draftkings_sha256 == compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
+    ),
     input_specs=(
         layer.LayerInputSpec(
             "silver/nfl",
@@ -2488,7 +2477,7 @@ def build_feature_tables(
     dry_run: bool = False,
     table_specs: Sequence[TableSpec] = FEATURE_TABLE_SPECS,
     link_file: Callable[[Path, Path], None] = os.link,
-) -> BuildSummary:
+) -> layer.LayerBuildSummary:
     """Build Classic feature tables into staging, run checks, and publish atomically unless `dry_run`."""
     build_started, started_at = time.monotonic(), utc_now()
     run_id = f"feat_{started_at:%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:4]}"
@@ -2503,9 +2492,9 @@ def build_feature_tables(
                 [f"data/silver/nfl needs repair before building features ({core_damage}); run silver build nfl"]
             )
         _require_core_inputs(lake)
-        core_state = lake.load_core_state()
+        core_state = lake.load_layer_state("core")
         core_run_id = core_state.run_id if core_state is not None else ""
-        published_state = lake.load_features_state() if find_features_damage(lake) is None else None
+        published_state = lake.load_layer_state("features") if find_features_damage(lake) is None else None
         shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
             core_inputs = _hash_core_inputs(lake)
@@ -2573,11 +2562,6 @@ def build_feature_tables(
 def find_features_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a short reason when `data/gold/features/` does not match `features_state.json`, or None when intact."""
     return layer.find_layer_damage(lake, FEATURES_LAYER_SPEC, after_recovery=after_recovery)
-
-
-def features_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
-    """Return a short reason why `data/gold/features/` needs rebuilding, or None when intact and current."""
-    return layer.layer_needs_rebuild(lake, FEATURES_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def verify_feature_tables(lake: LakeStore, *, deep: bool = False, snapshot: bool = False) -> tuple[int, list[str]]:

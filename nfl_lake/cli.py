@@ -32,8 +32,7 @@ from .gold.features import builder as gold_features
 from .gold.market_signals import builder as market_signals_builder
 from .gold.projections import builder as gold_projections
 from .gold.projections import comparison as vendor_comparison
-from .platform import layer, store
-from .platform import migrate as lake_migrate
+from .platform import clock, layer, store
 from .platform import query as lake_query
 from .platform.changes import format_table_change
 from .platform.sql import open_utc_duckdb, sql_path
@@ -87,16 +86,11 @@ def open_source(
     token = os.getenv("GITHUB_TOKEN", "").strip()
     if not (token.isascii() and token.isprintable() and " " not in token):
         raise ValueError("GITHUB_TOKEN holds a space, a line break or another character a token cannot have")
-    return batch_source.ReleaseRoutedSource(
-        [
-            batch_source.GitHubReleasesSource(
-                repo,
-                token=token or None,
-                listing_cache_path=lake.manifest_dir / "listing_cache.json",
-                write_cache=not dry_run,
-            )
-            for repo in catalog.repositories()
-        ]
+    return batch_source.GitHubReleasesSource(
+        catalog.default_repo,
+        token=token or None,
+        listing_cache_path=lake.manifest_dir / "listing_cache.json",
+        write_cache=not dry_run,
     )
 
 
@@ -336,7 +330,6 @@ def _exit_on_stream_errors(has_errors: bool, outcomes: Sequence[Any], status_att
 def _cmd_bronze_capture(args: argparse.Namespace) -> None:
     summary = stream_runner.run_capture(
         _open_lake(),
-        auto=args.auto,
         job=args.job,
         sources=args.sources,
         streams_catalog_path=args.streams_catalog,
@@ -563,34 +556,22 @@ def _cmd_status(args: argparse.Namespace) -> None:
     _print_scheduled_jobs_status(lake, streams_status.nearest_kickoff_utc)
 
 
-def _parse_utc_timestamp(raw_value: object) -> datetime | None:
-    if not isinstance(raw_value, str) or not (text := raw_value.strip()):
-        return None
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-
-
-def _format_job_age(delta: timedelta) -> str:
-    secs = int(delta.total_seconds())
-    if secs < 0:
-        return "0s" if secs >= -5 else "future"
-    if secs < 3600:
-        return f"{secs}s" if secs < 60 else f"{secs // 60}m"
-    if secs < 86400:
-        h, m = divmod(secs // 60, 60)
-        return f"{h}h{m:02d}m"
-    d, h = divmod(secs // 3600, 24)
-    return f"{d}d{h}h"
+def _format_job_age(age: timedelta) -> str:
+    minutes = max(0, int(age.total_seconds()) // 60)
+    hours, rem_min = divmod(minutes, 60)
+    days, rem_hours = divmod(hours, 24)
+    if days > 0:
+        return f"{days}d {rem_hours}h"
+    if hours > 0:
+        return f"{hours}h {rem_min}m"
+    return f"{rem_min}m"
 
 
 def _entry_last_success_utc(entry: dict[str, Any]) -> datetime | None:
-    if (last_success := _parse_utc_timestamp(entry.get("last_success_at_utc"))) is not None:
+    if (last_success := clock.parse_optional_utc(entry.get("last_success_at_utc"))) is not None:
         return last_success
     if entry.get("succeeded") is True or entry.get("exit_code") == 0:
-        return _parse_utc_timestamp(entry.get("finished_at_utc"))
+        return clock.parse_optional_utc(entry.get("finished_at_utc"))
     return None
 
 
@@ -613,7 +594,7 @@ def _print_collector_heartbeat_status(lake: store.LakeStore, now: datetime, *, i
 
     state = str(hb.get("state") or "unknown")
     updated_raw = hb.get("updated_at_utc")
-    updated_dt = _parse_utc_timestamp(updated_raw)
+    updated_dt = clock.parse_optional_utc(updated_raw)
     updated_text = _fmt_iso(updated_dt, str(updated_raw) if updated_raw else "-")
     age_seconds = max(0, int((now - updated_dt).total_seconds())) if updated_dt is not None else None
     age_text = f"{age_seconds}s" if age_seconds is not None else "-"
@@ -679,7 +660,7 @@ def _print_scheduled_jobs_status(
             print(f"{job_name:<{job_width}}{'-':<22}{'-':>6}  invalid")
             continue
         last_run_raw = raw_entry.get("finished_at_utc") or raw_entry.get("started_at_utc")
-        last_run_dt = _parse_utc_timestamp(last_run_raw)
+        last_run_dt = clock.parse_optional_utc(last_run_raw)
         last_run_text = _fmt_iso(last_run_dt, str(last_run_raw) if last_run_raw else "-")
         exit_code = raw_entry.get("exit_code")
         age_text = _format_job_age(now - last_run_dt) if last_run_dt is not None else "-"
@@ -709,7 +690,7 @@ def _print_layer_status(
     layer_name, build_cmd = spec.layer_name, spec.build_command
     quality_path = lake.manifest_dir / spec.report_filename
     try:
-        state = spec.load_state_fn(lake)
+        state = spec.load_state(lake)
     except ValueError:
         state = None
     damage = layer.find_layer_damage(lake, spec)
@@ -737,7 +718,7 @@ def _print_layer_status(
             what_changes = "" if upstream_damage is not None else f"; {build_cmd} --dry-run shows what changes"
             print(f"{layer_name} was built by other {spec.code_mismatch_subject} than this checkout's{what_changes}")
         try:
-            qr = spec.load_report_fn(lake)
+            qr = spec.load_report(lake)
         except ValueError as error:
             print(f"{layer_name} quality: {error}")
         else:
@@ -858,28 +839,21 @@ _DERIVED_LAYERS: tuple[_CliLayer, ...] = (
 
 
 def _print_build_summary(
-    summary: silver_nfl.BuildSummary
-    | silver_markets.SilverMarketsBuildSummary
-    | market_signals.MarketSignalsBuildSummary
-    | silver_dfs.DfsSilverBuildSummary,
-    layer: str,
+    summary: layer.LayerBuildSummary,
+    layer_name: str,
     table_label: str,
 ) -> None:
     print(f"{summary.run_id}: ok" if summary.published else f"{summary.run_id}: ok (dry run, nothing published)")
-    is_nfl_build = isinstance(summary, silver_nfl.BuildSummary)
-    row_counts = summary.row_counts_by_table if is_nfl_build else summary.table_rows
-    report = summary.report if is_nfl_build else summary.check_report
-    width = max([len(table_label), *(len(name) for name in row_counts)]) + 2
-    for table_name, row_count in row_counts.items():
-        print(f"  {layer}/{table_name:<{width}}{row_count:>11,} rows")
-    print(f"  checks: {len(report.outcomes)} run, 0 errors, {len(report.warnings)} warning(s)")
-    for warning in report.warnings:
+    width = max([len(table_label), *(len(name) for name in summary.table_rows)]) + 2
+    for table_name, row_count in summary.table_rows.items():
+        print(f"  {layer_name}/{table_name:<{width}}{row_count:>11,} rows")
+    print(
+        f"  checks: {len(summary.check_report.outcomes)} run, 0 errors, {len(summary.check_report.warnings)} warning(s)"
+    )
+    for warning in summary.check_report.warnings:
         print(f"  WARN {nfl_checks.format_check_outcome(warning)}")
-    changes = summary.changes if is_nfl_build else (list(summary.table_changes.values()) or None)
-    if changes is None:
-        if is_nfl_build:
-            print(f"  no published {table_label}s to compare with")
-    else:
+    changes = list(summary.table_changes.values()) or None
+    if changes is not None:
         print(f"  against the {table_label}s published before:")
         for table_change in changes:
             print(f"    {format_table_change(table_change)}")
@@ -926,7 +900,6 @@ def _cmd_markets_refresh(args: argparse.Namespace) -> None:
     else:
         capture = stream_runner.run_capture(
             lake,
-            auto=False,
             job="snapshot",
             sources=sources,
             streams_catalog_path=args.streams_catalog,
@@ -1014,7 +987,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             for entry in gold_sync_layers:
                 spec = entry.spec
                 damage, layer_would_rebuild = layer.find_layer_damage(lake, spec), False
-                if damage is not None or spec.load_state_fn(lake) is not None:
+                if damage is not None or lake.load_layer_state(spec.layer_key) is not None:
                     if (reason := layer.layer_needs_rebuild(lake, spec, after_recovery=True)) is not None:
                         print(f"{spec.layer_name}: would rebuild ({reason})")
                         layer_would_rebuild = True
@@ -1049,7 +1022,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
 
         for entry in gold_sync_layers:
             spec = entry.spec
-            if layer.find_layer_damage(lake, spec) is not None or spec.load_state_fn(lake) is not None:
+            if layer.find_layer_damage(lake, spec) is not None or lake.load_layer_state(spec.layer_key) is not None:
                 if (reason := layer.layer_needs_rebuild(lake, spec)) is not None:
                     print(f"{spec.layer_name}: rebuilding ({reason})")
                     try:
@@ -1135,7 +1108,7 @@ def _cmd_verify(args: argparse.Namespace) -> None:
                     ]
                 )
             elif (
-                (core_state := target.load_core_state()) is not None
+                (core_state := target.load_layer_state("core")) is not None
                 and snap.record is not None
                 and core_state.clean_inputs != snap.record.bronze_clean_checksums
             ):
@@ -1157,43 +1130,6 @@ def _cmd_verify(args: argparse.Namespace) -> None:
     if errors:
         _exit_with_errors(errors)
     print(f"verified {checked} file(s): ok")
-
-
-def _print_storage_migration_summary(summary: lake_migrate.StorageMigrationSummary) -> None:
-    prefix = "dry run: " if summary.dry_run else ""
-    print(
-        f"{prefix}{'would migrate' if summary.dry_run else 'migrated'} storage at {summary.root_dir} "
-        f"(include_open_day={summary.include_open_day})"
-    )
-    print(
-        f"  lineups: {len(summary.converted_lineup_files)} parquet file(s), "
-        f"{summary.removed_lineup_csv_files} csv.zst removed"
-    )
-    print(
-        f"  stat_api_json: {len(summary.bundled_stat_api_json_dirs)} dir(s), "
-        f"{summary.removed_stat_api_json_files} json removed"
-    )
-    print(f"  raw_players_removed={summary.removed_raw_player_files}")
-    if summary.removed_stale_files:
-        print(f"  stale_files_removed={len(summary.removed_stale_files)}")
-    if summary.removed_snapshots:
-        print(f"  snapshots_removed={','.join(summary.removed_snapshots)}")
-    if (mkt := summary.market_migration) is not None:
-        print(
-            f"  markets: bundles={len(mkt.written_bundle_files)} (days={mkt.migrated_bundle_days}), "
-            f"ws_hours={mkt.re_coalesced_ws_hours}, ws_obs={mkt.ws_observations_before}->{mkt.ws_observations_after}, "
-            f"removed_blobs={mkt.removed_blob_parquet_files}, removed_shards={mkt.removed_legacy_blob_shards}"
-        )
-
-
-def _cmd_migrate_storage(args: argparse.Namespace) -> None:
-    _print_storage_migration_summary(
-        lake_migrate.migrate_storage(
-            _open_lake(),
-            include_open_day=args.include_open_day,
-            dry_run=args.dry_run,
-        )
-    )
 
 
 def _try_unlink(path: Path) -> bool:
@@ -1227,15 +1163,6 @@ def _cmd_query(args: argparse.Namespace) -> None:
     sql = args.file.read_text(encoding="utf-8") if args.file is not None else args.sql
     with lake_query.connect_lake(_open_lake().root_dir, snapshot=args.snapshot) as connection:
         print(lake_query.format_query_result(lake_query.run_read_only_query(connection, sql), args.format))
-
-
-def _cmd_profile(args: argparse.Namespace) -> None:
-    with lake_query.connect_lake(_open_lake().root_dir, snapshot=args.snapshot) as connection:
-        print(
-            lake_query.format_table_profile(
-                lake_query.profile_table(connection, args.table, args.columns or None), args.format
-            )
-        )
 
 
 def _cmd_snapshot_create(args: argparse.Namespace) -> None:
@@ -1341,9 +1268,7 @@ def _build_parser() -> argparse.ArgumentParser:
         stream_catalog=True,
         sources_help="Comma-separated stream sources. Default: all enabled.",
     )
-    capture_mode = bronze_capture.add_mutually_exclusive_group(required=True)
-    capture_mode.add_argument("--auto", action="store_true", help="Run kickoff-aware due capture jobs.")
-    capture_mode.add_argument("--job", choices=("catalog", "snapshot", "depth"), help="Explicit capture job.")
+    bronze_capture.add_argument("--job", required=True, choices=("catalog", "snapshot"), help="Explicit capture job.")
     bronze_compact = add_command(bronze_subs, "compact", _cmd_bronze_compact, "Compact closed spool hours to Parquet.")
     bronze_compact.add_argument("--include-open-hour", action="store_true", help="Include the current open UTC hour.")
     add_command(
@@ -1502,13 +1427,6 @@ def _build_parser() -> argparse.ArgumentParser:
     q_src.add_argument("--file", type=Path, help="Path to a SQL file to run.")
     add_query_output_args(query_parser, "Frozen snapshot ID to query instead of live lake.")
 
-    profile_parser = add_command(
-        subparsers, "profile", _cmd_profile, "Profile coverage, nulls, stats, and distinct counts for a table."
-    )
-    profile_parser.add_argument("table", help="Table name (e.g. silver.game, bronze_nflverse.pbp, or game).")
-    profile_parser.add_argument("columns", nargs="*", help="Columns to profile. Default: all columns.")
-    add_query_output_args(profile_parser, "Frozen snapshot ID to profile instead of live lake.")
-
     snap_subs = add_group(
         subparsers, "snapshot", "snapshot_command", "Create, list, or verify frozen consumer snapshots."
     )
@@ -1523,25 +1441,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     snap_verify.add_argument("snapshot_id", help="Snapshot identifier to verify.")
 
-    migrate_storage_parser = add_command(
-        subparsers,
-        "migrate-storage",
-        _cmd_migrate_storage,
-        "Run zero-legacy Wave 3 storage migration across Bronze lineups, stat_api bundles, markets, and raw players.",
-        dry_run_help="Preview planned storage migrations without changing files.",
-    )
-    migrate_storage_parser.add_argument(
-        "--include-open-day",
-        action="store_true",
-        help="Also bundle and migrate the current open UTC market day.",
-    )
-
     unlock_parser = add_command(
         subparsers, "unlock", _cmd_unlock, "Clear a per-resource lock (or all locks) left by a killed command."
     )
     unlock_scope = unlock_parser.add_mutually_exclusive_group()
     unlock_scope.add_argument(
-        "--resource", help="Lock resource name to clear (e.g. nflverse, bovada, silver_nfl, snapshot, migrate)."
+        "--resource", help="Lock resource name to clear (e.g. nflverse, bovada, silver_nfl, snapshot)."
     )
     unlock_scope.add_argument("--all", action="store_true", help="Clear all lock files under _locks/.")
     return parser

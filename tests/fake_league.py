@@ -47,7 +47,6 @@ TEAMS = (
     "TEN",
     "WAS",
 )
-DATASETS_NOT_GENERATED = ("pbp_participation",)
 LOOKBACK_SEASON = 2015
 LOOKBACK_WR_POINTS_PER_GAME = 36.0
 
@@ -86,7 +85,6 @@ FIRST_SEASON_WITH = {
     "rosters": 2016,
     "next_gen_stats": 2016,
     "rushing_yards_over_expected": 2018,
-    "expected_points": 2016,
     "pfr": 2018,
     "ftn": 2022,
 }
@@ -1011,17 +1009,6 @@ FTN_SCHEMA = _schema(
     ("is_interception_worthy is_throw_away is_catchable_ball is_contested_ball is_created_reception", FLAG),
     ("is_drop is_qb_sneak is_qb_fault_sack", FLAG),
 )
-EXPECTED_POINTS_STATS = (
-    "pass_completions receptions pass_yards_gained rec_yards_gained rush_yards_gained pass_touchdown rec_touchdown "
-    "rush_touchdown pass_two_point_conv rec_two_point_conv rush_two_point_conv pass_first_down rec_first_down "
-    "rush_first_down pass_interception rec_interception pass_fantasy_points rec_fantasy_points rush_fantasy_points "
-    "total_yards_gained total_touchdown total_first_down total_fantasy_points"
-)
-EXPECTED_POINTS_SCHEMA = _schema(
-    ("season posteam game_id player_id", TEXT),
-    ("week receptions total_fantasy_points", REAL),
-    (" ".join(f"{stat}_exp" for stat in EXPECTED_POINTS_STATS.split()), REAL),
-)
 PFR_STAT_COLUMNS = {
     "pass": "passing_drops passing_drop_pct passing_bad_throws passing_bad_throw_pct times_sacked times_blitzed times_hurried times_hit times_pressured times_pressured_pct",
     "rush": "rushing_yards_before_contact rushing_yards_before_contact_avg rushing_yards_after_contact rushing_yards_after_contact_avg rushing_broken_tackles",
@@ -1060,8 +1047,6 @@ def league_files() -> FileSet:
         if season >= FIRST_SEASON_WITH["rosters"]:
             frames[("weekly_rosters", f"roster_weekly_{season}.parquet")] = _roster_frame(season, config)
             frames[("injuries", f"injuries_{season}.parquet")] = _injury_frame(season, config)
-        if season >= FIRST_SEASON_WITH["expected_points"]:
-            frames[("latest-data", f"ep_weekly_{season}.parquet")] = _expected_points_frame(sides)
         if season >= FIRST_SEASON_WITH["pfr"]:
             for kind in PFR_STAT_COLUMNS:
                 frames[("pfr_advstats", f"advstats_week_{kind}_{season}.parquet")] = _pfr_frame(sides, kind)
@@ -1427,31 +1412,6 @@ def _snapshot_frame(season: int) -> pl.DataFrame:
                 )
             )
     return pl.DataFrame(rows, schema=SNAPSHOT_SCHEMA, orient="row")
-
-
-def _expected_points_frame(sides: list[TeamGame]) -> pl.DataFrame:
-    rows = []
-    for side in sides:
-        for gsis_id, line in side.lines.items():
-            if not (line["targets"] or line["carries"] or line["attempts"]):
-                continue
-            actual = line["fantasy_points_ppr"]
-            touchdowns = line["passing_tds"] + line["rushing_tds"] + line["receiving_tds"]
-            rows.append(
-                {
-                    "season": str(side.game.season),
-                    "posteam": side.team,
-                    "week": side.game.week,
-                    "game_id": side.game.game_id,
-                    "player_id": gsis_id,
-                    "receptions": line["receptions"],
-                    "total_fantasy_points": actual,
-                    "receptions_exp": round(0.9 * line["receptions"] + 0.17, 3),
-                    "total_fantasy_points_exp": round(0.83 * actual + 1.37, 3),
-                    "total_touchdown_exp": round(0.31 * touchdowns + 0.12, 3),
-                }
-            )
-    return pl.DataFrame(rows, schema=EXPECTED_POINTS_SCHEMA).with_columns(pl.col(pl.Float64).fill_null(0.7))
 
 
 def _pfr_frame(sides: list[TeamGame], kind: str) -> pl.DataFrame:

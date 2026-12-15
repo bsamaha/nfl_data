@@ -22,7 +22,9 @@ from email.message import Message
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
-from .config import StreamsCatalog, ensure_utc
+from nfl_lake.platform.clock import ensure_utc
+
+from .config import StreamsCatalog
 
 _UNSET_JSON: Any = object()
 _READ_CHUNK_BYTES = 65536
@@ -339,11 +341,6 @@ class InMemoryTransportStateStore:
         self._breakers: dict[tuple[str, str], CircuitBreakerState] = {}
         self._validators: dict[tuple[str, str, str], EndpointValidators] = {}
         self._dlq_entries: list[DlqWriteRecord] = []
-
-    @property
-    def dlq_entries(self) -> tuple[DlqWriteRecord, ...]:
-        with self._lock:
-            return tuple(self._dlq_entries)
 
     def get_source_cooldown_until(self, source_name: str) -> datetime | None:
         with self._lock:

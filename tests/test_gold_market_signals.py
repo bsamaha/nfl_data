@@ -18,7 +18,8 @@ from nfl_lake.bronze.streams.config import load_streams_catalog
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.cli import main as cli_main
 from nfl_lake.gold import market_signals
-from nfl_lake.platform import store
+from nfl_lake.gold.market_signals.builder import MARKET_SIGNALS_LAYER_SPEC
+from nfl_lake.platform import layer, store
 from nfl_lake.platform.query import connect_lake
 from nfl_lake.silver.markets import build_silver_markets_tables
 from tests.test_silver_markets import (
@@ -124,13 +125,10 @@ def test_gold_market_signals_strict_pre_kickoff_steam_and_consensus(tmp_path: Pa
     summary = market_signals.build_market_signals_tables(lake, dry_run=False)
     assert summary.published and not summary.check_report.errors
     assert (
-        market_signals.find_market_signals_damage(lake) is None
-        and market_signals.market_signals_needs_rebuild(lake) is None
+        layer.find_layer_damage(lake, MARKET_SIGNALS_LAYER_SPEC) is None
+        and layer.layer_needs_rebuild(lake, MARKET_SIGNALS_LAYER_SPEC) is None
     )
-    assert market_signals.verify_market_signals_tables(lake, deep=True) == (
-        len(market_signals.GOLD_MARKET_SIGNAL_TABLE_NAMES),
-        [],
-    )
+    assert market_signals.verify_market_signals_tables(lake, deep=True) == (1, [])
 
     signals = pl.read_parquet(sig_path)
     assert signals.filter(pl.col("latest_captured_at_utc") >= BUF_NE_KICKOFF).is_empty()
@@ -169,6 +167,7 @@ def test_gold_market_signals_strict_pre_kickoff_steam_and_consensus(tmp_path: Pa
         assert con.execute("SELECT COUNT(*) FROM gold.market_slate_signals").fetchall()[0][0] == signals.height
 
 
+@pytest.mark.slow
 def test_cli_silver_gold_markets_and_snapshot_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lake = store.LakeStore(tmp_path)
     _seed_two_timestamp_lake(lake)
@@ -195,18 +194,21 @@ def test_cli_silver_gold_markets_and_snapshot_roundtrip(tmp_path: Path, monkeypa
         )
         for n in ("game", "player", "player_week_availability")
     }
-    lake.save_core_state(
+    lake.save_layer_state(
+        "core",
         store.CoreState(
             run_id="core_test_1",
             built_at="2026-12-03T12:00:00Z",
             clean_inputs={},
             tables=core_tables,
             code_sha256=store.hash_silver_nfl_code(),
-        )
+        ),
     )
-    assert lake.create_snapshot(name="snap_m2", note="milestone2").snapshot_id == "snap_m2"
-    assert not lake.verify_snapshot("snap_m2").errors
-    assert market_signals.verify_market_signals_tables(lake.snapshot_store("snap_m2"), deep=True, snapshot=True) == (
+    assert store.create_snapshot(lake, name="snap_m2", note="milestone2").snapshot_id == "snap_m2"
+    assert not store.verify_snapshot(lake, "snap_m2").errors
+    assert market_signals.verify_market_signals_tables(
+        store.snapshot_store(lake, "snap_m2"), deep=True, snapshot=True
+    ) == (
         1,
         [],
     )
@@ -284,7 +286,12 @@ def test_gold_spread_underdog_matches_kalshi_opponent_complement(tmp_path: Path)
     assert spreads["NE"]["contributing_source_count"] == 1
 
     enabled_data = load_streams_catalog().model_dump(mode="json")
-    enabled_data["sources"]["kalshi"]["enabled"] = True
+    enabled_data["sources"]["kalshi"] = {
+        "enabled": True,
+        "base_url": "https://api.elections.kalshi.com",
+        "rate_limit_rps": 5.0,
+        "endpoints": {},
+    }
     enabled_catalog = tmp_path / "streams_kalshi_enabled.yml"
     enabled_catalog.write_text(yaml.safe_dump(enabled_data), encoding="utf-8")
     assert market_signals.build_market_signals_tables(lake, streams_catalog_path=enabled_catalog).published
@@ -326,26 +333,24 @@ def test_cli_markets_refresh_exits_nonzero_when_source_skipped(tmp_path: Path, m
     assert cooldown_exc.value.code != 0
 
 
+@pytest.mark.slow
 def test_market_signals_detects_untracked_parquet_and_row_count_tampering(tmp_path: Path) -> None:
     lake = store.LakeStore(tmp_path)
     _seed_two_timestamp_lake(lake)
     assert build_silver_markets_tables(lake, dry_run=False).published
     assert market_signals.build_market_signals_tables(lake, dry_run=False).published
-    assert market_signals.find_market_signals_damage(lake) is None
-    assert market_signals.market_signals_needs_rebuild(lake) is None
-    assert market_signals.verify_market_signals_tables(lake, deep=False) == (
-        len(market_signals.GOLD_MARKET_SIGNAL_TABLE_NAMES),
-        [],
-    )
+    assert layer.find_layer_damage(lake, MARKET_SIGNALS_LAYER_SPEC) is None
+    assert layer.layer_needs_rebuild(lake, MARKET_SIGNALS_LAYER_SPEC) is None
+    assert market_signals.verify_market_signals_tables(lake, deep=False) == (1, [])
 
     for rel_extra in (Path("extra.parquet"), Path("sub") / "extra.parquet"):
         extra = lake.gold_market_signals_dir / rel_extra
         extra.parent.mkdir(parents=True, exist_ok=True)
         pl.DataFrame({"probe": [1]}).write_parquet(extra)
-        assert market_signals.find_market_signals_damage(lake) is not None
-        assert market_signals.market_signals_needs_rebuild(lake) is not None
+        assert layer.find_layer_damage(lake, MARKET_SIGNALS_LAYER_SPEC) is not None
+        assert layer.layer_needs_rebuild(lake, MARKET_SIGNALS_LAYER_SPEC) is not None
         checked, errors = market_signals.verify_market_signals_tables(lake, deep=False)
-        assert checked == len(market_signals.GOLD_MARKET_SIGNAL_TABLE_NAMES)
+        assert checked == 1
         assert len(errors) == 1
         extra.unlink()
         if extra.parent != lake.gold_market_signals_dir:
@@ -356,17 +361,18 @@ def test_market_signals_detects_untracked_parquet_and_row_count_tampering(tmp_pa
     assert sig_df.height >= 2
     sig_df.head(sig_df.height - 1).write_parquet(sig_path)
     checked, errors = market_signals.verify_market_signals_tables(lake, deep=False)
-    assert checked == len(market_signals.GOLD_MARKET_SIGNAL_TABLE_NAMES)
+    assert checked == 1
     assert len(errors) == 1
 
 
+@pytest.mark.slow
 def test_market_signals_tracks_only_market_quote_and_verifies_code_and_upstream_freshness(tmp_path: Path) -> None:
     lake = store.LakeStore(tmp_path)
     _seed_two_timestamp_lake(lake)
     assert build_silver_markets_tables(lake, dry_run=False).published
     assert market_signals.build_market_signals_tables(lake, dry_run=False).published
 
-    state = lake.load_market_signals_state()
+    state = lake.load_layer_state("market_signals")
     assert state is not None
     expected_quote_inputs = {
         lake.relative_posix_path(p) for p in sorted((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
@@ -376,50 +382,43 @@ def test_market_signals_tracks_only_market_quote_and_verifies_code_and_upstream_
         "silver/markets/market_quote/quote_2026-12-06.parquet",
     }
     assert set(state.markets_silver_inputs) == expected_quote_inputs
-
-    unused_paths = [
-        lake.silver_markets_dir / "market_event.parquet",
-        *sorted((lake.silver_markets_dir / "market_orderbook").glob("*.parquet")),
-    ]
-    assert unused_paths
-    for unused_path in unused_paths:
-        pl.read_parquet(unused_path).write_parquet(unused_path, compression="uncompressed")
-    assert market_signals.market_signals_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, MARKET_SIGNALS_LAYER_SPEC) is None
     assert market_signals.verify_market_signals_tables(lake, deep=False) == (1, [])
 
-    lake.save_market_signals_state(state.model_copy(update={"code_sha256": "0" * 64}))
+    lake.save_layer_state("market_signals", state.model_copy(update={"code_sha256": "0" * 64}))
     checked_code, errors_code = market_signals.verify_market_signals_tables(lake, deep=False)
     assert checked_code == 1 and len(errors_code) == 1
     assert market_signals.verify_market_signals_tables(lake, deep=False, snapshot=True) == (1, [])
-    lake.save_market_signals_state(state)
+    lake.save_layer_state("market_signals", state)
 
     q_path = min((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
     pl.read_parquet(q_path).write_parquet(q_path, compression="uncompressed")
-    assert market_signals.market_signals_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, MARKET_SIGNALS_LAYER_SPEC) is not None
     checked_q, errors_q = market_signals.verify_market_signals_tables(lake, deep=False)
     assert checked_q == 1 and len(errors_q) == 1
     checked_q_snap, errors_q_snap = market_signals.verify_market_signals_tables(lake, deep=False, snapshot=True)
     assert checked_q_snap == 1 and len(errors_q_snap) == 1
 
 
+@pytest.mark.slow
 def test_status_reports_upstream_staleness_with_code_mismatch_for_market_layers(tmp_path: Path, run_cli) -> None:
     lake = store.LakeStore(tmp_path)
     _seed_two_timestamp_lake(lake)
     assert build_silver_markets_tables(lake, dry_run=False).published
     assert market_signals.build_market_signals_tables(lake, dry_run=False).published
 
-    ms_state = lake.load_markets_silver_state()
+    ms_state = lake.load_layer_state("markets_silver")
     assert ms_state is not None
-    lake.save_markets_silver_state(ms_state.model_copy(update={"code_sha256": "0" * 64}))
+    lake.save_layer_state("markets_silver", ms_state.model_copy(update={"code_sha256": "0" * 64}))
     obs_files = sorted((lake.markets_dir / "observations").rglob("*.parquet"))
     assert obs_files
     obs_target = obs_files[0]
     pl.read_parquet(obs_target).write_parquet(obs_target, compression="uncompressed")
     obs_rel = lake.relative_posix_path(obs_target)
 
-    sig_state = lake.load_market_signals_state()
+    sig_state = lake.load_layer_state("market_signals")
     assert sig_state is not None
-    lake.save_market_signals_state(sig_state.model_copy(update={"code_sha256": "0" * 64}))
+    lake.save_layer_state("market_signals", sig_state.model_copy(update={"code_sha256": "0" * 64}))
     q_path = min((lake.silver_markets_dir / "market_quote").glob("quote_*.parquet"))
     pl.read_parquet(q_path).write_parquet(q_path, compression="uncompressed")
 
@@ -647,7 +646,7 @@ def test_gold_market_signals_legacy_single_file_market_quote_fallback(tmp_path: 
     summary = market_signals.build_market_signals_tables(lake, dry_run=False)
     assert summary.published and not summary.check_report.errors
     assert market_signals.verify_market_signals_tables(lake, deep=True) == (1, [])
-    state = lake.load_market_signals_state()
+    state = lake.load_layer_state("market_signals")
     assert state is not None
     assert set(state.markets_silver_inputs) == {"silver/markets/market_quote.parquet"}
 
@@ -662,6 +661,7 @@ def test_gold_market_signals_legacy_single_file_market_quote_fallback(tmp_path: 
     assert row["bovada_line_steam_delta"] == 10.0
 
 
+@pytest.mark.slow
 def test_gold_market_signals_stat_cache_and_deep_tamper_detection(tmp_path: Path) -> None:
     lake = store.LakeStore(tmp_path)
     _seed_two_timestamp_lake(lake)
@@ -707,6 +707,7 @@ def test_gold_market_signals_stat_cache_and_deep_tamper_detection(tmp_path: Path
     assert len(errors_deep) == 1 and q_rel in errors_deep[0]
 
 
+@pytest.mark.slow
 def test_gold_market_signals_partitioned_single_file_parity_and_refresh_dry_run(tmp_path: Path, run_cli) -> None:
     part_lake = store.LakeStore(tmp_path / "part")
     _seed_two_timestamp_lake(part_lake)
@@ -810,7 +811,12 @@ def test_gold_yes_only_td_props_and_paused_kalshi_consensus(tmp_path: Path) -> N
     )
 
     enabled_data = load_streams_catalog().model_dump(mode="json")
-    enabled_data["sources"]["kalshi"]["enabled"] = True
+    enabled_data["sources"]["kalshi"] = {
+        "enabled": True,
+        "base_url": "https://api.elections.kalshi.com",
+        "rate_limit_rps": 5.0,
+        "endpoints": {},
+    }
     enabled_catalog = tmp_path / "streams_enabled.yml"
     enabled_catalog.write_text(yaml.safe_dump(enabled_data), encoding="utf-8")
     assert market_signals.build_market_signals_tables(lake, streams_catalog_path=enabled_catalog).published

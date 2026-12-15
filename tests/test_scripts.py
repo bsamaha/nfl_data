@@ -56,6 +56,7 @@ def _run_heartbeat(lake_dir: Path, as_of_utc: str, *extra_args: str) -> subproce
     )
 
 
+@pytest.mark.slow
 def test_scheduled_job_suppresses_clixml_progress_noise(tmp_path):
     lake_dir = tmp_path / "lake"
     lake_dir.mkdir()
@@ -125,6 +126,7 @@ def test_scheduled_job_suppresses_clixml_progress_noise(tmp_path):
     assert re.search(r'S="progress"', compact_log) is None
 
 
+@pytest.mark.slow
 def test_job_common_clixml_filter_and_silent_progress_prefix():
     common = SCRIPTS_DIR / "_job_common.ps1"
     ps_script = f"""
@@ -160,6 +162,7 @@ Write-Output "SILENT_COUNT=$count"
     assert "SILENT_COUNT=1" in proc.stdout
 
 
+@pytest.mark.slow
 def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_path):
     lake_dir = tmp_path / "lake"
     logs_dir = lake_dir / "_logs"
@@ -362,6 +365,7 @@ def test_heartbeat_monitors_all_three_jobs_and_fails_immediately_on_errors(tmp_p
     assert "state=off_window_idle" in _parse_status_lines(off_window_absent_proc.stdout)["NFLData_StreamCollector"]
 
 
+@pytest.mark.slow
 def test_install_and_uninstall_scripts_parse_cleanly_and_register_stream_collector():
     script_names = ("install_tasks.ps1", "uninstall_tasks.ps1", "check_job_heartbeat.ps1", "promote_release.ps1")
     parse_checks = "\n".join(
@@ -425,6 +429,7 @@ def test_install_and_uninstall_scripts_parse_cleanly_and_register_stream_collect
         assert removed_task in uninstall_text
 
 
+@pytest.mark.slow
 def test_writer_marker_written_when_jobs_are_installed_lets_only_that_checkout_take_a_lock(tmp_path):
     lake = LakeStore(tmp_path / "lake")
 
@@ -509,6 +514,7 @@ def _run_promote(
     )
 
 
+@pytest.mark.slow
 def test_promote_moves_release_to_master_when_every_check_passes(tmp_path):
     repo, release, _, master_commit = _repo_with_release_one_commit_behind_master(tmp_path)
 
@@ -523,6 +529,7 @@ def test_promote_moves_release_to_master_when_every_check_passes(tmp_path):
     assert nothing_left.returncode == 0, nothing_left.stdout + nothing_left.stderr
 
 
+@pytest.mark.slow
 def test_promote_leaves_release_alone_when_a_check_fails(tmp_path):
     repo, release, first_commit, _ = _repo_with_release_one_commit_behind_master(tmp_path)
     ran_after_the_failure = tmp_path / "ran_after_the_failure.txt"
@@ -537,6 +544,7 @@ def test_promote_leaves_release_alone_when_a_check_fails(tmp_path):
     assert not ran_after_the_failure.exists()
 
 
+@pytest.mark.slow
 def test_promote_ships_the_commit_it_checked_when_master_moves_during_the_run(tmp_path):
     repo, release, _, checked_commit = _repo_with_release_one_commit_behind_master(tmp_path)
     merge_during_the_run = (
@@ -551,6 +559,7 @@ def test_promote_ships_the_commit_it_checked_when_master_moves_during_the_run(tm
     assert _git(release, "rev-parse", "HEAD") == checked_commit
 
 
+@pytest.mark.slow
 def test_promote_checks_write_to_a_scratch_copy_of_the_lake(tmp_path):
     repo, _, _, _ = _repo_with_release_one_commit_behind_master(tmp_path)
     live_table = tmp_path / "lake" / "silver" / "table.txt"
@@ -570,6 +579,7 @@ def test_promote_checks_write_to_a_scratch_copy_of_the_lake(tmp_path):
     assert live_table.read_text(encoding="utf-8") == "live\n"
 
 
+@pytest.mark.slow
 def test_promote_puts_release_back_when_its_environment_cannot_be_rebuilt(tmp_path):
     repo, release, first_commit, _ = _repo_with_release_one_commit_behind_master(tmp_path)
 
@@ -580,6 +590,7 @@ def test_promote_puts_release_back_when_its_environment_cannot_be_rebuilt(tmp_pa
     assert (release / "version.txt").read_text(encoding="utf-8") == "first\n"
 
 
+@pytest.mark.slow
 def test_promote_works_on_its_own_repo_when_the_environment_names_another(tmp_path):
     repo, release, _, master_commit = _repo_with_release_one_commit_behind_master(tmp_path)
     other_repo = tmp_path / "other_repo"
@@ -596,6 +607,7 @@ def test_promote_works_on_its_own_repo_when_the_environment_names_another(tmp_pa
     assert len(_git(other_repo, "worktree", "list").splitlines()) == 1
 
 
+@pytest.mark.slow
 def test_promote_copies_bronze_markets_only_when_include_bronze_markets_is_set(tmp_path):
     repo, release, _, master_commit = _repo_with_release_one_commit_behind_master(tmp_path)
     market_marker = tmp_path / "lake" / "bronze" / "markets" / "bundles" / "sample.txt"

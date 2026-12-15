@@ -33,10 +33,11 @@ from nfl_lake.bronze.batch.source import LocalFolderSource
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.cli import main
 from nfl_lake.gold.features.builder import build_feature_tables
+from nfl_lake.platform.layer import LayerBuildSummary
 from nfl_lake.platform.sql import ExecutionBudget, configure_execution_budget, json_scalar
 from nfl_lake.platform.store import LakeLocked, LakeStore, compute_file_sha256, replace_with_retry
 from nfl_lake.silver.nfl.checks import CheckOutcome, CheckReport
-from nfl_lake.silver.nfl.core import BuildSummary, build_silver_nfl_tables
+from nfl_lake.silver.nfl.core import build_silver_nfl_tables
 
 if os.environ.get("PYTEST_XDIST_WORKER"):
     configure_execution_budget(ExecutionBudget(max_threads=1, duckdb_threads=1, duckdb_memory_limit="2GB"))
@@ -133,8 +134,8 @@ class IngestedLake:
 
 @dataclass(frozen=True)
 class LeagueBuild(IngestedLake):
-    core: BuildSummary
-    features: BuildSummary
+    core: LayerBuildSummary
+    features: LayerBuildSummary
 
 
 def checksums_of_files_under(root_dir: Path) -> dict[Path, str]:
@@ -149,11 +150,12 @@ def relative_checksums_under(root_dir: Path) -> dict[str, str]:
     }
 
 
-def serialize_build_summary(summary: BuildSummary) -> dict[str, object]:
+def serialize_build_summary(summary: LayerBuildSummary) -> dict[str, object]:
     return {
         "run_id": summary.run_id,
-        "row_counts_by_table": dict(summary.row_counts_by_table),
+        "row_counts_by_table": dict(summary.table_rows),
         "published": summary.published,
+        "dry_run": summary.dry_run,
         "outcomes": [
             {
                 "name": outcome.name,
@@ -164,12 +166,12 @@ def serialize_build_summary(summary: BuildSummary) -> dict[str, object]:
                 "sample_rows": [[json_scalar(value) for value in row] for row in outcome.sample_rows],
                 "query_error": outcome.query_error,
             }
-            for outcome in summary.report.outcomes
+            for outcome in summary.check_report.outcomes
         ],
     }
 
 
-def deserialize_build_summary(payload: dict[str, object]) -> BuildSummary:
+def deserialize_build_summary(payload: dict[str, object]) -> LayerBuildSummary:
     outcomes = [
         CheckOutcome(
             name=str(item["name"]),
@@ -182,12 +184,13 @@ def deserialize_build_summary(payload: dict[str, object]) -> BuildSummary:
         )
         for item in payload["outcomes"]
     ]
-    return BuildSummary(
+    return LayerBuildSummary(
         run_id=str(payload["run_id"]),
-        row_counts_by_table={str(key): int(val) for key, val in payload["row_counts_by_table"].items()},
-        report=CheckReport(outcomes=outcomes),
         published=bool(payload["published"]),
-        changes=None,
+        dry_run=bool(payload.get("dry_run", False)),
+        table_rows={str(key): int(val) for key, val in payload["row_counts_by_table"].items()},
+        check_report=CheckReport(outcomes=outcomes),
+        table_changes={},
     )
 
 
@@ -249,8 +252,6 @@ def league_build(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LeagueBui
         upstream_dir, catalog_path = root / "upstream", root / "datasets.yml"
         fake_league.league_files().write_upstream(upstream_dir)
         catalog_spec = yaml.safe_load(REPO_CATALOG.read_text(encoding="utf-8"))
-        for dataset_name in fake_league.DATASETS_NOT_GENERATED:
-            del catalog_spec["datasets"][dataset_name]
         catalog_path.write_text(yaml.safe_dump(catalog_spec, sort_keys=False), encoding="utf-8")
         lake = LakeStore(root / "lake")
         run_update(load_catalog(catalog_path), LocalFolderSource(upstream_dir), lake)
@@ -397,7 +398,6 @@ _TWO_GAME_RELEASES = {
     "injuries": "injuries",
     "snap_counts": "snap_counts",
     "pbp": "pbp",
-    "pbp_participation": "pbp_participation",
     "ftn_charting": "ftn_charting",
     "depth_charts_snapshot": "depth_charts",
     "depth_charts_week": "depth_charts_week",
@@ -408,13 +408,11 @@ _TWO_GAME_RELEASES = {
     "pfr_week_rush": "pfr_advstats",
     "pfr_week_rec": "pfr_advstats",
     "pfr_week_def": "pfr_advstats",
-    "expected_fantasy_points_week": "latest-data",
 }
 
 
 def build_two_game_frames(
     *,
-    include_expected_points: bool = False,
     include_player_status: bool = False,
     include_passing_epa: bool = False,
 ) -> list[tuple[str, str, pl.DataFrame]]:
@@ -725,29 +723,6 @@ def build_two_game_frames(
 
     files.append(
         (
-            "pbp_participation",
-            "pbp_participation_2025.parquet",
-            pl.DataFrame(
-                {
-                    "nflverse_game_id": [GAME_1],
-                    "play_id": [1.0],
-                    "offense_formation": ["SHOTGUN"],
-                    "was_pressure": [False],
-                    **filler(
-                        "offense_personnel defense_personnel offense_players defense_players route "
-                        "defense_man_zone_type defense_coverage_type",
-                        "x",
-                        1,
-                    ),
-                    **filler("defenders_in_box number_of_pass_rushers n_offense n_defense", 11, 1),
-                    **filler("ngs_air_yards time_to_throw", 2.5, 1),
-                }
-            ),
-        )
-    )
-
-    files.append(
-        (
             "ftn_charting",
             "ftn_charting_2025.parquet",
             pl.DataFrame(
@@ -913,47 +888,6 @@ def build_two_game_frames(
             )
         )
 
-    if include_expected_points:
-        ep_stat_columns = words(
-            "pass_completions receptions pass_yards_gained rec_yards_gained rush_yards_gained "
-            "pass_touchdown rec_touchdown rush_touchdown pass_two_point_conv rec_two_point_conv "
-            "rush_two_point_conv pass_first_down rec_first_down rush_first_down pass_interception "
-            "rec_interception pass_fantasy_points rec_fantasy_points rush_fantasy_points "
-            "total_yards_gained total_touchdown total_first_down"
-        )
-        ep_valid_rows = [
-            (GAME_1, "00-LVQB", "OAK", 0),
-            (GAME_1, "00-LVRB", "OAK", 0),
-            (GAME_1, "00-LVWR", "OAK", 20),
-            (GAME_1, "00-KCQB", "KC", 0),
-            (GAME_1, "00-KCRB", "KC", 0),
-            (GAME_1, "00-KCWR", "KC", 24),
-            (GAME_2, "00-BUFQB", "BUF", 0),
-            (GAME_2, "00-BUFRB", "BUF", 0),
-            (GAME_2, "00-BUFWR", "BUF", 22),
-            (GAME_2, "00-LAQB", "LAR", 0),
-            (GAME_2, "00-LARB", "LAR", 0),
-            (GAME_2, "00-LAWR", "LAR", 18),
-            (GAME_1, None, "OAK", 0),
-        ]
-        ppr_by_player = dict(spw_frame.select("player_id", "fantasy_points_ppr").iter_rows())
-        ep_frame = pl.DataFrame(
-            {
-                "game_id": [r[0] for r in ep_valid_rows],
-                "player_id": [r[1] for r in ep_valid_rows],
-                "posteam": [r[2] for r in ep_valid_rows],
-                "season": [2025] * len(ep_valid_rows),
-                "total_fantasy_points": [ppr_by_player.get(r[1], 0.0) for r in ep_valid_rows],
-                "total_fantasy_points_exp": [10.0 + idx for idx in range(len(ep_valid_rows))],
-                **{
-                    f"{name}_exp": [float(r[3]) if name == "receptions" else 1.0 for r in ep_valid_rows]
-                    for name in ep_stat_columns
-                },
-                "receptions": [r[3] for r in ep_valid_rows],
-            }
-        )
-        files.append(("expected_fantasy_points_week", "ep_weekly_2025.parquet", ep_frame))
-
     return files
 
 
@@ -966,7 +900,6 @@ def populate_valid_clean_lake(
 ) -> None:
     """Populate a small 2025 clean lake that passes every Silver NFL check."""
     frames = build_two_game_frames(
-        include_expected_points=False,
         include_player_status=include_player_status,
         include_passing_epa=include_passing_epa,
     )
@@ -989,7 +922,7 @@ def build_upstream_mirror(upstream_dir: Path, catalog_path: Path) -> None:
     }
     catalog_path.write_text(yaml.safe_dump({"default_repo": "example/repo", "datasets": datasets}), encoding="utf-8")
 
-    for dataset_name, filename, frame in build_two_game_frames(include_expected_points=True):
+    for dataset_name, filename, frame in build_two_game_frames():
         out_path = upstream_dir / _TWO_GAME_RELEASES[dataset_name] / filename
         out_path.parent.mkdir(parents=True, exist_ok=True)
         frame.write_parquet(out_path)
@@ -1052,8 +985,7 @@ def spool_observation(
     previous_sha256: str | None = None,
 ) -> str:
     raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
-    blob = spool.write_blob_if_new(raw, source_name=src, endpoint_name=ep, first_seen_utc=ts)
-    spool.record_observation(
+    batch = spool.record_capture_batch(
         cycle_id=cid,
         source_name=src,
         endpoint_name=ep,
@@ -1063,7 +995,7 @@ def spool_observation(
         captured_at_utc=ts,
         http_status=200,
         not_modified=False,
-        payload_sha256=blob.payload_sha256,
+        payload_bytes=raw,
         previous_sha256=previous_sha256,
         wire_bytes=len(raw),
         raw_byte_length=len(raw),
@@ -1071,4 +1003,5 @@ def spool_observation(
         completeness_status="complete",
         item_count=items,
     )
-    return blob.payload_sha256
+    assert batch.blob_result is not None
+    return batch.blob_result.payload_sha256

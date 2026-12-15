@@ -6,20 +6,25 @@ import contextlib
 import io
 import json
 import logging
-import re
 import urllib.error
 import urllib.request
-import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import polars as pl
 
-from nfl_lake.platform.store import LakeStore, format_utc_iso, replace_with_retry, utc_now
+from nfl_lake.platform.clock import ensure_utc, parse_eastern_schedule_kickoff, parse_optional_utc
+from nfl_lake.platform.entities import normalize_player_name, normalize_team_code, normalize_team_expr
+from nfl_lake.platform.store import (
+    LakeStore,
+    format_utc_iso,
+    utc_now,
+    write_json_atomic,
+    write_parquet_atomic,
+)
 
 logger = logging.getLogger("nfl_lake")
 
@@ -33,23 +38,6 @@ NFLVERSE_WEEKLY_ROSTERS_URL_TEMPLATE = (
 ESPN_SUMMARY_URL_TEMPLATE = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event={event_id}"
 ESPN_SCOREBOARD_URL_TEMPLATE = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={season}&seasontype={seasontype}&week={week}"
 NWS_POINTS_URL_TEMPLATE = "https://api.weather.gov/points/{lat:.4f},{lon:.4f}"
-
-_EASTERN_TZ = ZoneInfo("America/New_York")
-_SUFFIX_PATTERN = re.compile(r"\b(jr|sr|ii|iii|iv|v)\b\.?", re.IGNORECASE)
-
-_TEAM_CODE_ALIASES: dict[str, str] = {
-    "OAK": "LV",
-    "SD": "LAC",
-    "STL": "LA",
-    "LAR": "LA",
-    "WSH": "WAS",
-    "JAC": "JAX",
-    "ARZ": "ARI",
-    "BLT": "BAL",
-    "CLV": "CLE",
-    "HST": "HOU",
-    "SL": "LA",
-}
 
 NFL_STADIUM_COORDINATES: dict[str, tuple[float, float, bool]] = {
     "ARI": (33.5276, -112.2626, True),
@@ -127,8 +115,6 @@ class InjuryTrajectorySummary:
     captured_at_utc: datetime
     output_path: Path
     row_count: int
-    injury_row_count: int
-    roster_row_count: int
 
 
 @dataclass(frozen=True)
@@ -156,15 +142,7 @@ class WeatherIntakeSummary:
 
 def _normalize_team(raw: object) -> str:
     text = str(raw or "").strip().upper()
-    return _TEAM_CODE_ALIASES.get(text, text)
-
-
-def _normalize_name(name: object) -> str:
-    cleaned = _SUFFIX_PATTERN.sub(
-        "",
-        str(name or "").strip().lower().replace(".", "").replace("'", "").replace("-", " "),
-    )
-    return " ".join(cleaned.split())
+    return normalize_team_code(text) or text
 
 
 def _clean_opt_str(value: object) -> str | None:
@@ -174,25 +152,8 @@ def _clean_opt_str(value: object) -> str | None:
     return text or None
 
 
-def _ensure_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
-def _parse_utc_timestamp(value: object) -> datetime | None:
-    if isinstance(value, datetime):
-        return _ensure_utc(value)
-    if not isinstance(value, str) or not (text := value.strip()):
-        return None
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    try:
-        return _ensure_utc(datetime.fromisoformat(text))
-    except ValueError:
-        return None
-
-
 def _stamp_utc(timestamp: datetime) -> str:
-    return _ensure_utc(timestamp).strftime("%Y%m%dT%H%M%SZ")
+    return ensure_utc(timestamp).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _fetch_bytes(
@@ -231,39 +192,6 @@ def _fetch_json(
         raise IntakeError(f"invalid JSON while {operation} ({url}): {error}") from error
 
 
-def _write_parquet_atomic(frame: pl.DataFrame, dest_path: Path) -> None:
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = dest_path.parent / f".{dest_path.name}.{uuid.uuid4().hex[:8]}.tmp"
-    try:
-        frame.write_parquet(temp_path)
-        replace_with_retry(temp_path, dest_path)
-    finally:
-        temp_path.unlink(missing_ok=True)
-
-
-def _write_json_atomic(payload: Mapping[str, Any], dest_path: Path) -> None:
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = dest_path.parent / f".{dest_path.name}.{uuid.uuid4().hex[:8]}.tmp"
-    try:
-        temp_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        replace_with_retry(temp_path, dest_path)
-    finally:
-        temp_path.unlink(missing_ok=True)
-
-
-def _parse_schedule_kickoff(gameday: object, gametime: object) -> datetime | None:
-    day_text, time_text = _clean_opt_str(gameday), _clean_opt_str(gametime)
-    if day_text is None or time_text is None:
-        return None
-    stamp = f"{day_text} {time_text}"
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return datetime.strptime(stamp, fmt).replace(tzinfo=_EASTERN_TZ).astimezone(UTC)
-        except ValueError:
-            continue
-    return None
-
-
 def _load_schedule_rows(lake: LakeStore) -> list[dict[str, Any]]:
     game_path = lake.silver_nfl_dir / "game.parquet"
     if not game_path.is_file():
@@ -295,9 +223,9 @@ def _load_schedule_rows(lake: LakeStore) -> list[dict[str, Any]]:
     rows = pl.read_parquet(game_path, columns=wanted).to_dicts()
     for row in rows:
         if row.get("kickoff_utc") is None:
-            row["kickoff_utc"] = _parse_schedule_kickoff(row.get("gameday"), row.get("gametime"))
+            row["kickoff_utc"] = parse_eastern_schedule_kickoff(row.get("gameday"), row.get("gametime"))
         else:
-            row["kickoff_utc"] = _parse_utc_timestamp(row["kickoff_utc"])
+            row["kickoff_utc"] = parse_optional_utc(row["kickoff_utc"])
         row["home_team"] = _normalize_team(row.get("home_team"))
         row["away_team"] = _normalize_team(row.get("away_team"))
     return rows
@@ -319,7 +247,7 @@ def _resolve_target_season_week(
     if not filtered:
         raise IntakeError(f"no schedule rows found for season {season}")
 
-    cutoff = _ensure_utc(now_utc) - timedelta(hours=12)
+    cutoff = ensure_utc(now_utc) - timedelta(hours=12)
     unplayed_upcoming = [
         r
         for r in filtered
@@ -359,18 +287,6 @@ def _clean_text_expr(col_name: str, *, available_cols: set[str]) -> pl.Expr:
     )
 
 
-def _normalize_team_expr(available_cols: set[str]) -> pl.Expr:
-    if "team" not in available_cols:
-        return pl.lit(None, dtype=pl.String).alias("team")
-    upper_team = pl.col("team").cast(pl.String).str.strip_chars().str.to_uppercase()
-    return (
-        pl.when(upper_team.is_null() | (upper_team == ""))
-        .then(pl.lit(None, dtype=pl.String))
-        .otherwise(upper_team.replace(_TEAM_CODE_ALIASES))
-        .alias("team")
-    )
-
-
 def _empty_typed_frame(schema: Mapping[str, pl.DataType]) -> pl.DataFrame:
     return pl.DataFrame(schema=dict(schema))
 
@@ -386,7 +302,7 @@ def capture_injury_trajectory(
 ) -> InjuryTrajectorySummary:
     """Fetch nflverse `injuries` and `weekly_rosters` and write an immutable timestamped Parquet snapshot."""
     with lake.acquire_lock("intake"):
-        captured_at = _ensure_utc(utc_clock())
+        captured_at = ensure_utc(utc_clock())
         schedule_rows = _load_schedule_rows(lake)
         target_season, target_week = _resolve_target_season_week(
             schedule_rows, season=season, week=week, now_utc=captured_at
@@ -427,7 +343,7 @@ def capture_injury_trajectory(
                 pl.col("season").cast(pl.Int32).alias("season"),
                 pl.col("week").cast(pl.Int32).alias("week"),
                 _clean_text_expr("game_type", available_cols=inj_cols),
-                _normalize_team_expr(inj_cols),
+                normalize_team_expr(available_cols=inj_cols),
                 _clean_text_expr("gsis_id", available_cols=inj_cols),
                 _clean_text_expr("report_status", available_cols=inj_cols),
                 _clean_text_expr("practice_status", available_cols=inj_cols),
@@ -467,7 +383,7 @@ def capture_injury_trajectory(
                 pl.col("season").cast(pl.Int32).alias("season"),
                 pl.col("week").cast(pl.Int32).alias("week"),
                 _clean_text_expr("game_type", available_cols=ros_cols).alias("roster_game_type"),
-                _normalize_team_expr(ros_cols),
+                normalize_team_expr(available_cols=ros_cols),
                 _clean_text_expr("gsis_id", available_cols=ros_cols),
                 _clean_text_expr(roster_status_src, available_cols=ros_cols).alias("roster_status"),
                 _clean_text_expr("status_description_abbr", available_cols=ros_cols),
@@ -507,15 +423,13 @@ def capture_injury_trajectory(
             / f"week={target_week:02d}"
             / f"snapshot_{_stamp_utc(captured_at)}.parquet"
         )
-        _write_parquet_atomic(combined, out_path)
+        write_parquet_atomic(combined, out_path)
         return InjuryTrajectorySummary(
             season=target_season,
             week=target_week,
             captured_at_utc=captured_at,
             output_path=out_path,
             row_count=combined.height,
-            injury_row_count=inj.height,
-            roster_row_count=ros.height,
         )
 
 
@@ -541,7 +455,7 @@ def _load_player_resolution_maps(
                 if espn := _clean_opt_str(row.get("espn_id")):
                     espn_to_gsis.setdefault(espn, gsis)
                 if name_col and team_col:
-                    norm_name = _normalize_name(row.get(name_col))
+                    norm_name = normalize_player_name(row.get(name_col))
                     norm_team = _normalize_team(row.get(team_col))
                     if norm_name and norm_team:
                         name_team_candidates.setdefault((norm_name, norm_team), set()).add(gsis)
@@ -562,7 +476,7 @@ def _load_player_resolution_maps(
                     continue
                 if espn := _clean_opt_str(row.get("espn_id")):
                     espn_candidates.setdefault(espn, set()).add(gsis)
-                norm_name = _normalize_name(row.get("full_name"))
+                norm_name = normalize_player_name(row.get("full_name"))
                 norm_team = _normalize_team(row.get("team"))
                 if norm_name and norm_team:
                     if row.get("season") == season and row.get("week") == week:
@@ -610,7 +524,7 @@ def _parse_espn_summary_statuses(
     espn_to_gsis: Mapping[str, str],
     name_team_to_gsis: Mapping[tuple[str, str], str],
 ) -> list[dict[str, Any]]:
-    default_pub = _parse_utc_timestamp(payload.get("publishedAt") or payload.get("timestamp")) or captured_at
+    default_pub = parse_optional_utc(payload.get("publishedAt") or payload.get("timestamp")) or captured_at
     merged: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     def _record(
@@ -627,12 +541,12 @@ def _parse_espn_summary_statuses(
         player_name = _clean_opt_str(athlete.get("displayName") or athlete.get("fullName") or athlete.get("shortName"))
         if not espn_id and not player_name:
             return
-        norm_name = _normalize_name(player_name)
+        norm_name = normalize_player_name(player_name)
         gsis_id = (espn_to_gsis.get(espn_id) if espn_id else None) or (
             name_team_to_gsis.get((norm_name, team)) if norm_name else None
         )
         dedupe_id = gsis_id or (f"espn:{espn_id}" if espn_id else f"name:{norm_name}")
-        pub_dt = _parse_utc_timestamp(published_raw) or default_pub
+        pub_dt = parse_optional_utc(published_raw) or default_pub
         key = (game_id, team, dedupe_id)
         existing = merged.get(key)
         if existing is not None and existing["game_status"] == "INACTIVE" and game_status != "INACTIVE":
@@ -772,7 +686,7 @@ def capture_gameday_inactives(
 ) -> GamedayInactivesSummary:
     """Fetch public ESPN game summary active/inactive statuses, resolve `gsis_id`, and write timestamped Parquet."""
     with lake.acquire_lock("intake"):
-        captured_at = _ensure_utc(utc_clock())
+        captured_at = ensure_utc(utc_clock())
         schedule_rows = _load_schedule_rows(lake)
         target_season, target_week = _resolve_target_season_week(
             schedule_rows, season=season, week=week, now_utc=captured_at
@@ -844,7 +758,7 @@ def capture_gameday_inactives(
             / f"week={target_week:02d}"
             / f"inactives_{_stamp_utc(captured_at)}.parquet"
         )
-        _write_parquet_atomic(frame, out_path)
+        write_parquet_atomic(frame, out_path)
         return GamedayInactivesSummary(
             season=target_season,
             week=target_week,
@@ -869,7 +783,7 @@ def capture_nws_weather(
 ) -> WeatherIntakeSummary:
     """Fetch pre-lock NOAA NWS hourly forecasts for outdoor NFL stadiums and write timestamped JSON snapshots."""
     with lake.acquire_lock("intake"):
-        captured_at = _ensure_utc(utc_clock())
+        captured_at = ensure_utc(utc_clock())
         schedule_rows = _load_schedule_rows(lake)
         target_season, target_week = _resolve_target_season_week(
             schedule_rows, season=season, week=week, now_utc=captured_at
@@ -946,7 +860,7 @@ def capture_nws_weather(
             snapshot_payload["week"] = target_week
 
             dest_path = out_dir / f"{team}_{stamp}.json"
-            _write_json_atomic(snapshot_payload, dest_path)
+            write_json_atomic(dest_path, snapshot_payload, indent=2)
             written_files.append(dest_path)
             written_teams.append(team)
 

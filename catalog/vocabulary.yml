@@ -15,7 +15,6 @@ contexts:
     strict_column_audit: false
     pass_through_tables: [play]
     owned_column_prefixes:
-      - expected_
       - ngs_
       - pfr_
       - ftn_
@@ -62,12 +61,10 @@ table_contexts:
   silver.dfs_contest_payout: silver_dfs
   silver.dfs_actual_ownership: silver_dfs
   silver.dfs_vendor_projection: silver_dfs
-  silver.dfs_contest_projected_ownership_recomputed: silver_dfs
   silver.dfs_pregame_roster: silver_dfs
   silver.dfs_props_consensus: silver_dfs
   silver.dfs_game_line: silver_dfs
   silver.dfs_weather: silver_dfs
-  silver.dfs_contest_rake_summary_2026: silver_dfs
 
 canonical_keys:
   game_id:
@@ -204,19 +201,6 @@ canonical_keys:
     description: True when `captured_at_utc` strictly precedes `kickoff_utc`.
 
 prefixes:
-  expected_:
-    meaning: ffopportunity play-level expected stats model and trailing averages of it
-    time_boundary: post_play_model
-    allowed_schemas: [silver, gold]
-    forbidden_patterns:
-      - "(^|_)expected_(starting_)?qb_"
-      - "(^|_)expected_(ownership|points|value|salary|payout)"
-  is_expected_:
-    meaning: reserved; ambiguous with expected_* play-value model (use is_projected_*)
-    time_boundary: pre_kickoff
-    allowed_schemas: []
-    forbidden_patterns:
-      - "(^|_)is_expected_"
   projected_:
     meaning: pre-kickoff model forecast, starter attribute, or projected field ownership
     time_boundary: pre_kickoff
@@ -306,18 +290,12 @@ forbidden_abbreviations:
   - pattern: pass_yd
     canonical: passing_yards
     description: Spell out passing_yards in full.
-  - pattern: exp_fp
-    canonical: expected_fantasy_points
-    description: Spell out expected_fantasy_points in full.
   - pattern: fumble_rec
     canonical: fumble_recovery
     description: Spell out fumble_recovery in full.
   - pattern: pfr_pass_pressured_pct
     canonical: pfr_pass_times_pressured_pct
     description: Match silver.player_game.pfr_pass_times_pressured_pct spelling.
-  - pattern: expected_total_touchdowns
-    canonical: expected_total_touchdown
-    description: Match silver.player_game.expected_total_touchdown spelling.
   - pattern: rush_yac
     canonical: rush_yards_after_contact
     description: Avoid overloading receiving yac (yards after catch) with rushing yards after contact.
@@ -503,7 +481,6 @@ time_boundary_rules:
         - short_name
         - full_name
   require_lookback_prefixes:
-    - expected_
     - ngs_
     - pfr_
 
@@ -618,13 +595,12 @@ python_audit:
     - bronze.streams.sources.__init__
     - bronze.streams.sources.base
     - bronze.streams.sources.bovada
-    - bronze.streams.sources.kalshi
     - bronze.streams.sources.polymarket
     - platform.__init__
     - platform.changes
     - platform.clock
+    - platform.entities
     - platform.layer
-    - platform.migrate
     - platform.query
     - platform.sql
     - platform.store
@@ -633,9 +609,7 @@ python_audit:
     - silver.dfs.__init__
     - silver.dfs.builder
     - silver.dfs.checks
-    - silver.dfs.docs
     - silver.dfs.lineups
-    - silver.dfs.rake_analysis
     - silver.dfs.state
     - silver.markets.__init__
     - silver.markets.builder
@@ -664,7 +638,6 @@ known_baseline:
     - silver.dfs_actual_ownership.salary
     - silver.dfs_actual_ownership.slot
     - silver.dfs_contest.status
-    - silver.dfs_contest_projected_ownership_recomputed.position
     - silver.dfs_salary.position
     - silver.dfs_salary.salary
     - silver.dfs_vendor_projection.position
@@ -675,7 +648,6 @@ known_baseline:
   abbreviation_drift:
     - silver.dfs_actual_ownership.actual_ownership
     - silver.dfs_contest.room_label
-    - silver.dfs_contest_rake_summary_2026.room_label
     - silver.dfs_props_consensus.outcome_type
     - silver.dfs_slate.draft_group_id
     - silver.dfs_vendor_projection.baseline_fantasy_pts

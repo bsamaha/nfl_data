@@ -9,13 +9,12 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
-from operator import itemgetter
 from typing import Any
 
-from nfl_lake.silver.markets.entities import (
+from nfl_lake.platform.clock import ensure_utc, parse_optional_utc
+from nfl_lake.platform.entities import (
     EntityResolver,
     GameMatch,
-    _ensure_utc,
     extract_player_and_team,
     normalize_team_code,
     split_concatenated_teams,
@@ -82,11 +81,6 @@ _POLY_PROPS_TEXT = (
     "two_plus_touchdowns:two_plus_tds three_plus_touchdowns:three_plus_tds"
 )
 _POLY_PROP_STATS = dict(item.split(":") for item in _POLY_PROPS_TEXT.split())
-_SETTLEMENT_KEYS_TEXT = (
-    "source_name source_event_id source_market_id selection_key game_id season week team gsis_id "
-    "market_type prop_stat line_value"
-)
-_SETTLEMENT_KEYS = tuple(_SETTLEMENT_KEYS_TEXT.split())
 
 _BOVADA_MULTI_TD_RE = re.compile(r"^(?:(?:player )?to score ([23]) or more|(?:to score )?([23])\+) touchdowns$")
 _TO_SCORE_PREFIX_RE = re.compile(r"^to\s+score\s+(?:first|last|anytime)\s+(?:goal|touchdown)\s+", re.IGNORECASE)
@@ -188,37 +182,8 @@ def _clean_bid_ask(raw_bid: object, raw_ask: object) -> tuple[float | None, floa
     return bid, ask, None
 
 
-@lru_cache(maxsize=8192)
-def _parse_utc_str(text: str) -> datetime | None:
-    if ("-" in text or ":" in text) and (dt := _ensure_utc(text)) is not None:
-        return dt
-    try:
-        val = float(text)
-    except ValueError:
-        return _ensure_utc(text)
-    if not math.isfinite(val):
-        return None
-    try:
-        return datetime.fromtimestamp(val / 1000.0 if abs(val) > 1e11 else val, tz=UTC)
-    except OSError, OverflowError, ValueError:
-        return None
-
-
 def _parse_utc(raw: object) -> datetime | None:
-    t = type(raw)
-    if t is datetime:
-        return raw if raw.tzinfo is UTC else _ensure_utc(raw)
-    if t is str:
-        return _parse_utc_str(text) if (text := raw.strip()) else None
-    if t is int or t is float:
-        val = float(raw)
-        if not math.isfinite(val):
-            return None
-        try:
-            return datetime.fromtimestamp(val / 1000.0 if abs(val) > 1e11 else val, tz=UTC)
-        except OSError, OverflowError, ValueError:
-            return None
-    return _ensure_utc(raw)
+    return parse_optional_utc(raw, allow_unix_epoch=True)
 
 
 @lru_cache(maxsize=4096)
@@ -264,20 +229,6 @@ class _EventContext:
             "season": game.season if game else None,
             "week": game.week if game else None,
             "kickoff_utc": kickoff_utc,
-        }
-
-    def event_row(self, scope: str, title: str, slug: str | None, away: str | None, home: str | None) -> dict[str, Any]:
-        state = "matched_game" if self.game else ("season_future" if scope == "season_future" else "unmatched_game")
-        return {
-            **self.base,
-            "event_scope": scope,
-            "event_title": title,
-            "event_slug": slug,
-            "away_team": self.game.away_team if self.game else away,
-            "home_team": self.game.home_team if self.game else home,
-            "first_captured_at_utc": self.captured_at_utc,
-            "latest_captured_at_utc": self.captured_at_utc,
-            "entity_match_state": state,
         }
 
     def quote_row(
@@ -337,15 +288,6 @@ class _EventContext:
         }
 
 
-def _settlement_from_quote(quote: Mapping[str, Any], value: float, settled_at_utc: datetime) -> dict[str, Any]:
-    row = {k: quote[k] for k in _SETTLEMENT_KEYS}
-    row["settlement_source"] = "exchange_settled"
-    row["settlement_value"] = value
-    row["graded_stat_value"] = None
-    row["settled_at_utc"] = settled_at_utc
-    return row
-
-
 def _parse_book_levels(raw_levels: object, *, scale_cents: bool = False) -> list[tuple[float, float]]:
     if not isinstance(raw_levels, list):
         return []
@@ -363,56 +305,6 @@ def _parse_book_levels(raw_levels: object, *, scale_cents: bool = False) -> list
             if 0.0 <= p <= 1.0:
                 out.append((p, s))
     return out
-
-
-def _orderbook_row(
-    source_name: str,
-    source_market_id: str,
-    captured_at_utc: datetime,
-    meta: Mapping[str, Any],
-    bids: list[tuple[float, float]],
-    asks: list[tuple[float, float]],
-    *,
-    kickoff_override: datetime | None = None,
-    has_kickoff_override: bool = False,
-) -> dict[str, Any]:
-    s_bids = sorted(bids, key=itemgetter(0), reverse=True)
-    s_asks = sorted(asks, key=itemgetter(0))
-    bid = s_bids[0][0] if s_bids else None
-    ask = s_asks[0][0] if s_asks else None
-    if bid is not None and ask is not None:
-        if bid > ask:
-            bid = ask = spread = None
-        else:
-            spread = ask - bid
-    else:
-        spread = None
-    if has_kickoff_override:
-        kickoff = kickoff_override
-    else:
-        raw_ko = meta.get("kickoff_utc")
-        kickoff = raw_ko if isinstance(raw_ko, datetime) and raw_ko.tzinfo is UTC else _parse_utc(raw_ko)
-    return {
-        "source_name": source_name,
-        "source_market_id": source_market_id,
-        "token_side": str(meta.get("token_side") or "asset"),
-        "captured_at_utc": captured_at_utc,
-        "source_event_id": meta.get("source_event_id"),
-        "game_id": meta.get("game_id"),
-        "season": meta.get("season"),
-        "week": meta.get("week"),
-        "kickoff_utc": kickoff,
-        "bid_price": bid,
-        "ask_price": ask,
-        "midpoint_probability": 0.5 * (bid + ask) if bid is not None and ask is not None else None,
-        "bid_ask_spread": spread,
-        "bid_level_count": len(s_bids),
-        "ask_level_count": len(s_asks),
-        "top3_bid_depth_usd": sum(p * q for p, q in s_bids[:3]),
-        "top3_ask_depth_usd": sum(p * q for p, q in s_asks[:3]),
-        "total_book_depth_usd": sum(p * q for p, q in s_bids) + sum(p * q for p, q in s_asks),
-        "is_pre_kickoff": None if kickoff is None else captured_at_utc < kickoff,
-    }
 
 
 def _bovada_game_period(period_obj: object, market_desc: str, outcome_desc: str = "") -> str:
@@ -577,11 +469,11 @@ def _parse_bovada_market(
 
 def parse_bovada_coupon(
     payload: object, *, captured_at_utc: datetime, resolver: EntityResolver
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Parse one Bovada NFL coupon JSON payload into `(event_rows, quote_rows)`."""
+) -> list[dict[str, Any]]:
+    """Parse one Bovada NFL coupon JSON payload into `silver.market_quote` rows."""
     if not isinstance(payload, list):
-        return [], []
-    event_rows, quote_rows = [], []
+        return []
+    quote_rows: list[dict[str, Any]] = []
     for group in payload:
         if not isinstance(group, Mapping):
             continue
@@ -608,22 +500,13 @@ def parse_bovada_coupon(
                 start_utc,
                 captured_at_utc,
             )
-            event_rows.append(
-                ctx.event_row(
-                    "game" if (away_team and home_team) else "other",
-                    event_title,
-                    _text(event, "link") or None,
-                    away_team,
-                    home_team,
-                )
-            )
             for dg in event.get("displayGroups") or ():
                 if isinstance(dg, Mapping):
                     dg_lower = _text(dg, "description").lower()
                     for market in dg.get("markets") or ():
                         if isinstance(market, Mapping):
                             quote_rows.extend(_parse_bovada_market(market, dg_lower, ctx, resolver))
-    return event_rows, quote_rows
+    return quote_rows
 
 
 @lru_cache(maxsize=32768)
@@ -666,12 +549,11 @@ def _classify_kalshi_series(series_code: str, title: str) -> tuple[str, str | No
 
 def parse_kalshi_markets(
     payload: object, *, captured_at_utc: datetime, resolver: EntityResolver
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Parse one Kalshi `/markets` payload into `(event_rows, quote_rows, settlement_rows)`."""
+) -> list[dict[str, Any]]:
+    """Parse one historical Kalshi `/markets` payload into `silver.market_quote` rows."""
     if not isinstance(payload, Mapping) or not isinstance(markets := payload.get("markets"), list):
-        return [], [], []
-    events_by_id: dict[str, dict[str, Any]] = {}
-    quote_rows, settlement_rows = [], []
+        return []
+    quote_rows: list[dict[str, Any]] = []
 
     for market in markets:
         if not isinstance(market, Mapping) or not (ticker := _text(market, "ticker")):
@@ -685,7 +567,6 @@ def parse_kalshi_markets(
         market_type = "future" if event_scope == "season_future" else market_type
 
         ctx = _EventContext("kalshi", event_ticker, game, hint_dt, captured_at_utc)
-        events_by_id.setdefault(event_ticker, ctx.event_row(event_scope, title, None, away_team, home_team))
         yes_bid, yes_ask, spread = _clean_bid_ask(market.get("yes_bid_dollars"), market.get("yes_ask_dollars"))
         mid_prob = (
             0.5 * (yes_bid + yes_ask)
@@ -722,38 +603,12 @@ def parse_kalshi_markets(
         spec = (market_type, prop_stat, game_period, is_alt)
         entity = (team_code, gsis_id, player_name, match_state)
         vol, oi = _safe_float(market.get("volume_fp")), _safe_float(market.get("open_interest_fp"))
-        quote = ctx.quote_row(
-            ticker, "yes", spec, side, line_value, entity, exchange=(mid_prob, yes_bid, yes_ask, spread, vol, oi)
+        quote_rows.append(
+            ctx.quote_row(
+                ticker, "yes", spec, side, line_value, entity, exchange=(mid_prob, yes_bid, yes_ask, spread, vol, oi)
+            )
         )
-        quote_rows.append(quote)
-        status, res = _text(market, "status").lower(), _text(market, "result").lower()
-        if status in {"settled", "finalized"} and res in {"yes", "no"}:
-            settled_at = _parse_utc(market.get("updated_time")) or close_utc or captured_at_utc
-            settlement_rows.append(_settlement_from_quote(quote, 1.0 if res == "yes" else 0.0, settled_at))
-    return list(events_by_id.values()), quote_rows, settlement_rows
-
-
-def parse_kalshi_orderbook(
-    payload: object, *, ticker: str, captured_at_utc: datetime, resolver: EntityResolver
-) -> dict[str, Any] | None:
-    """Parse one Kalshi `/orderbook` (`orderbook_fp`) payload into a `silver.market_orderbook` row."""
-    if not isinstance(payload, Mapping) or not isinstance(
-        book := (payload.get("orderbook_fp") or payload.get("orderbook")), Mapping
-    ):
-        return None
-    # Kalshi returns resting YES bids and resting NO bids; YES asks are implicit `1.0 - NO bid`.
-    raw_yes, raw_no = book.get("yes_dollars"), book.get("no_dollars")
-    yes_bids = _parse_book_levels(book.get("yes") if raw_yes is None else raw_yes, scale_cents=raw_yes is None)
-    yes_asks = [
-        (1.0 - p, q)
-        for p, q in _parse_book_levels(book.get("no") if raw_no is None else raw_no, scale_cents=raw_no is None)
-    ]
-    _, hint_dt, away_team, home_team, _ = _parse_kalshi_ticker_matchup(ticker)
-    game = resolver.resolve_game(away_team, home_team, hint_dt)
-    event_id = ticker.rsplit("-", 1)[0] if "-" in ticker else ""
-    ctx = _EventContext("kalshi", event_id, game, hint_dt, captured_at_utc)
-    meta = {**ctx.base, "source_event_id": event_id or None, "token_side": "yes"}
-    return _orderbook_row("kalshi", ticker, captured_at_utc, meta, yes_bids, yes_asks)
+    return quote_rows
 
 
 @lru_cache(maxsize=1024)
@@ -774,17 +629,18 @@ def _classify_poly_market(sports_type: str, event_scope: str) -> tuple[str, str 
 
 def parse_polymarket_events(
     payload: object, *, captured_at_utc: datetime, resolver: EntityResolver
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Parse one Polymarket Gamma `/events` page into `(events, quotes, settlements, token_index)`."""
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Parse one Polymarket Gamma `/events` page into `(quotes, token_index)`."""
     events = payload.get("events") if isinstance(payload, Mapping) else payload
     if not isinstance(events, list):
-        return [], [], [], {}
-    event_rows, quote_rows, settlement_rows, token_index = [], [], [], {}
+        return [], {}
+    quote_rows: list[dict[str, Any]] = []
+    token_index: dict[str, dict[str, Any]] = {}
 
     for event in events:
         if not isinstance(event, Mapping) or not (source_event_id := _text(event, "id")):
             continue
-        slug, title = _text(event, "slug").lower(), _text(event, "title")
+        slug = _text(event, "slug").lower()
         start_utc = _parse_utc(event.get("startTime") or event.get("endDate"))
         away_team, home_team = None, None
         if slug_match := _POLY_SLUG_GAME_RE.match(slug):
@@ -793,7 +649,6 @@ def parse_polymarket_events(
         game = resolver.resolve_game(away_team, home_team, start_utc)
         event_scope = "game" if slug_match else ("season_future" if slug.startswith("pro-football-") else "other")
         ctx = _EventContext("polymarket", source_event_id, game, start_utc, captured_at_utc)
-        event_rows.append(ctx.event_row(event_scope, title, slug or None, away_team, home_team))
 
         for market in event.get("markets") or ():
             if not isinstance(market, Mapping):
@@ -880,59 +735,13 @@ def parse_polymarket_events(
                         "selection_side": side,
                         "line_value": row_line,
                     }
-                if bool(market.get("closed", False)) and raw_prob in {0.0, 1.0} and idx == 0:
-                    closed_at = _parse_utc(market.get("closedTime") or event.get("endDate")) or captured_at_utc
-                    settlement_rows.append(_settlement_from_quote(quote, raw_prob, closed_at))
             for token_idx in range(len(outcomes), len(tokens)):
                 token_index[tokens[token_idx]] = {
                     **base_token,
                     "token_side": "yes" if token_idx == 0 else "no",
                     "outcome_index": token_idx,
                 }
-    return event_rows, quote_rows, settlement_rows, token_index
-
-
-def _poly_book_orderbook(
-    book: Mapping[str, Any],
-    *,
-    captured_at_utc: datetime,
-    meta: Mapping[str, Any],
-    asset_id: str,
-) -> dict[str, Any] | None:
-    if not (market_id := str(meta.get("source_market_id") or _text(book, "market") or asset_id).strip()):
-        return None
-    raw_bids = book.get("bids") if book.get("bids") is not None else book.get("buys")
-    raw_asks = book.get("asks") if book.get("asks") is not None else book.get("sells")
-    return _orderbook_row(
-        str(meta.get("source_name") or "polymarket"),
-        market_id,
-        captured_at_utc,
-        meta,
-        _parse_book_levels(raw_bids),
-        _parse_book_levels(raw_asks),
-    )
-
-
-def parse_polymarket_books(
-    payload: object, *, captured_at_utc: datetime, token_index: Mapping[str, Mapping[str, Any]]
-) -> list[dict[str, Any]]:
-    """Parse one Polymarket CLOB `POST /books` batch into `silver.market_orderbook` rows."""
-    raw_books = payload.get("books") if isinstance(payload, Mapping) else payload
-    books = raw_books if isinstance(raw_books, list) else ([payload] if isinstance(payload, Mapping) else None)
-    if books is None:
-        return []
-    rows: list[dict[str, Any]] = []
-    for book in books:
-        if not isinstance(book, Mapping):
-            continue
-        asset_id = _text(book, "asset_id")
-        if (
-            ob := _poly_book_orderbook(
-                book, captured_at_utc=captured_at_utc, meta=token_index.get(asset_id, {}), asset_id=asset_id
-            )
-        ) is not None:
-            rows.append(ob)
-    return rows
+    return quote_rows, token_index
 
 
 def _resolve_ws_timestamp(raw_ts: object, raw_received: object, fallback_utc: datetime) -> datetime:
@@ -992,54 +801,14 @@ def _ws_quote_from_template(
     return row
 
 
-def _ws_settlement_rows(
-    event: Mapping[str, Any],
-    *,
-    settled_at_utc: datetime,
-    token_index: Mapping[str, Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    raw_assets = _parse_json_list(
-        event.get("assets_ids") if event.get("assets_ids") is not None else event.get("asset_ids")
-    )
-    raw_outcomes = [str(o).strip().lower() for o in _parse_json_list(event.get("outcomes"))]
-    outcome_by_asset = {
-        aid: raw_outcomes[i]
-        for i, raw_aid in enumerate(raw_assets)
-        if i < len(raw_outcomes) and (aid := str(raw_aid).strip())
-    }
-    winning_asset_id = _text(event, "winning_asset_id")
-    winning_outcome = _text(event, "winning_outcome").lower()
-    candidates: list[str] = []
-    seen: set[str] = set()
-    for raw_aid in (*raw_assets, event.get("asset_id"), winning_asset_id):
-        if (aid := str(raw_aid or "").strip()) and aid not in seen:
-            seen.add(aid)
-            candidates.append(aid)
-
-    out: list[dict[str, Any]] = []
-    outer_market = _text(event, "market")
-    for aid in candidates:
-        if (meta := token_index.get(aid)) is None:
-            continue
-        if winning_asset_id:
-            val = 1.0 if aid == winning_asset_id else 0.0
-        elif winning_outcome:
-            outcome_name = outcome_by_asset.get(aid)
-            sel_side = str(meta.get("selection_side") or "").lower()
-            tok_side = str(meta.get("token_side") or "").lower()
-            if outcome_name:
-                val = 1.0 if outcome_name == winning_outcome else 0.0
-            elif sel_side and sel_side != "other":
-                val = 1.0 if sel_side == winning_outcome else 0.0
-            elif tok_side:
-                val = 1.0 if tok_side == winning_outcome else 0.0
-            else:
-                continue
-        else:
-            continue
-        _, template, _ = _normalize_ws_meta(meta, aid, outer_market)
-        out.append(_settlement_from_quote(template, val, settled_at_utc))
-    return out
+def _book_bbo_mid(raw_bids: object, raw_asks: object) -> tuple[float | None, float | None, float | None, float | None]:
+    bid = max((p for p, _ in _parse_book_levels(raw_bids)), default=None)
+    ask = min((p for p, _ in _parse_book_levels(raw_asks)), default=None)
+    if bid is not None and ask is not None:
+        if bid > ask:
+            return None, None, None, None
+        return bid, ask, ask - bid, 0.5 * (bid + ask)
+    return bid, ask, None, bid if bid is not None else ask
 
 
 def parse_polymarket_ws_batch(
@@ -1047,8 +816,8 @@ def parse_polymarket_ws_batch(
     *,
     fallback_captured_at_utc: datetime,
     token_index: Mapping[str, Mapping[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Parse a Polymarket CLOB WebSocket `ws_market` envelope or event list into `(quotes, orderbooks, settlements)`."""
+) -> list[dict[str, Any]]:
+    """Parse a Polymarket CLOB WebSocket `ws_market` envelope or event list into `silver.market_quote` rows."""
     if isinstance(payload, Mapping) and isinstance(raw_events := payload.get("events"), list):
         events = raw_events
     elif isinstance(payload, list):
@@ -1056,12 +825,10 @@ def parse_polymarket_ws_batch(
     elif isinstance(payload, Mapping):
         events = [payload]
     else:
-        return [], [], []
+        return []
 
-    fallback_utc = _ensure_utc(fallback_captured_at_utc) or fallback_captured_at_utc
+    fallback_utc = ensure_utc(fallback_captured_at_utc) or fallback_captured_at_utc
     quotes: list[dict[str, Any]] = []
-    orderbooks: list[dict[str, Any]] = []
-    settlements: list[dict[str, Any]] = []
     meta_cache: dict[tuple[str, str], tuple[str, dict[str, Any], datetime | None]] = {}
 
     def _get_resolved(
@@ -1077,7 +844,7 @@ def parse_polymarket_ws_batch(
         if not isinstance(event, Mapping):
             continue
         event_type = (_text(event, "event_type") or _text(event, "type")).lower()
-        if event_type == "new_market":
+        if event_type in {"new_market", "market_resolved"}:
             continue
         raw_ev_ts = event.get("timestamp")
         raw_ev_rec = event.get("received_at_utc")
@@ -1092,23 +859,9 @@ def parse_polymarket_ws_batch(
                 continue
             raw_bids = event.get("bids") if event.get("bids") is not None else event.get("buys")
             raw_asks = event.get("asks") if event.get("asks") is not None else event.get("sells")
-            ob = _orderbook_row(
-                template["source_name"],
-                market_id,
-                event_ts,
-                meta,
-                _parse_book_levels(raw_bids),
-                _parse_book_levels(raw_asks),
-                kickoff_override=kickoff,
-                has_kickoff_override=True,
-            )
-            orderbooks.append(ob)
-            if (prob := ob["midpoint_probability"]) is not None:
-                quotes.append(
-                    _ws_quote_from_template(
-                        template, kickoff, event_ts, prob, ob["bid_price"], ob["ask_price"], ob["bid_ask_spread"]
-                    )
-                )
+            bid, ask, spread, prob = _book_bbo_mid(raw_bids, raw_asks)
+            if prob is not None:
+                quotes.append(_ws_quote_from_template(template, kickoff, event_ts, prob, bid, ask, spread))
         elif event_type in {"price_change", "best_bid_ask"}:
             changes = event.get("price_changes") if event_type == "price_change" else None
             items = changes if isinstance(changes, list) and changes else (event,)
@@ -1148,7 +901,5 @@ def parse_polymarket_ws_batch(
             market_id, template, kickoff = _get_resolved(meta, asset_id, _text(event, "market"))
             if market_id:
                 quotes.append(_ws_quote_from_template(template, kickoff, event_ts, prob, None, None, None))
-        elif event_type == "market_resolved":
-            settlements.extend(_ws_settlement_rows(event, settled_at_utc=event_ts, token_index=token_index))
 
-    return quotes, orderbooks, settlements
+    return quotes

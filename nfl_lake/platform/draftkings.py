@@ -164,11 +164,6 @@ _OFFENSE_BONUSES = (
 )
 
 
-def _col_prefix(alias: str) -> str:
-    cleaned = alias.strip().rstrip(".")
-    return f"{cleaned}." if cleaned else ""
-
-
 def _sql_double(value: float) -> str:
     return f"CAST({float(value)!r} AS DOUBLE)"
 
@@ -263,34 +258,12 @@ def _dst_exprs(p: str, *, indent: str | None = None, close_indent: str = "") -> 
     }
 
 
-def offense_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> str:
-    """DuckDB SQL expression for DraftKings offensive player points using `DOUBLE` arithmetic."""
-    o = (_load_default_rules() if rules is None else rules).offense
-    exprs = _offense_exprs(_col_prefix(alias))
-    bonuses = [_yardage_bonus_sql(exprs[col], getattr(o, bonus)) for col, bonus in _OFFENSE_BONUSES]
-    return _weighted_sum_sql(o, tuple(_OFFENSE_COL_MAP), exprs, *bonuses)
-
-
-def dst_touchdowns_sql(*, alias: str = "") -> str:
-    """DuckDB SQL expression for the touchdowns a DraftKings DST scores: defensive, fumble return and kick or punt
-    return touchdowns (`DOUBLE`)."""
-    p = _col_prefix(alias)
-    return f"({_sql_col(p, 'def_tds')} + {_defense_fumble_return_tds_sql(p)} + {_sql_col(p, 'special_teams_tds')})"
-
-
-def dst_points_sql(rules: DraftKingsRules | None = None, *, alias: str = "") -> str:
-    """DuckDB SQL expression for DraftKings DST points (`NULL` when `points_allowed_excluding_offense` is NULL, non-finite, or negative)."""
-    d = (_load_default_rules() if rules is None else rules).dst
-    exprs = _dst_exprs(_col_prefix(alias))
-    return _weighted_sum_sql(d, tuple(_DST_COL_MAP), exprs, _points_allowed_case_sql(exprs["points_allowed"], d))
-
-
 def _macro_sql(header: str, items: Sequence[str], suffix: str) -> str:
     return f"CREATE OR REPLACE MACRO {header}(\n" + ",\n".join(f"    {item}" for item in items) + f"\n){suffix};"
 
 
 def generate_draftkings_macros_sql(rules: DraftKingsRules | None = None) -> str:
-    """Compile DuckDB SQL macros from `DraftKingsRules` matching `offense_points_sql`/`dst_points_sql`."""
+    """Compile DuckDB SQL macros from `DraftKingsRules` (`nfl_data/catalog/draftkings.yml`)."""
     resolved = _load_default_rules() if rules is None else rules
     o, d = resolved.offense, resolved.dst
     off_fields, dst_fields = tuple(_OFFENSE_COL_MAP), tuple(_DST_COL_MAP)

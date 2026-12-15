@@ -62,7 +62,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -365,7 +365,7 @@ def _hash_relative_files(package_dir: Path, file_paths: Sequence[Path]) -> str:
     return digest.hexdigest()
 
 
-_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py", "clock.py")
+_SHARED_PLATFORM_MODULES = ("sql.py", "store.py", "changes.py", "clock.py", "entities.py")
 
 
 def _sorted_unique_paths(package_dir: Path, paths: Sequence[Path]) -> tuple[Path, ...]:
@@ -543,8 +543,6 @@ class MarketPartitionRecord(_CoreRecord):
     dt: str
     filename: str
     row_count: int = Field(ge=0)
-    min_captured_at_utc: str
-    max_captured_at_utc: str
     sha256: Sha256Hex
 
 
@@ -565,10 +563,10 @@ class MarketSignalsState(_CoreRecord):
 
     run_id: str
     built_at: str
-    markets_silver_run_id: str
     markets_silver_inputs: dict[LakeRelativePath, Sha256Hex]
     tables: dict[str, CoreTableRecord]
     code_sha256: Sha256Hex = ""
+    source_policy_sha256: Sha256Hex = ""
 
 
 class DfsSilverState(_CoreRecord):
@@ -637,14 +635,9 @@ class SnapshotRecord(_CoreRecord):
     created_at: str
     snapshot_format: Literal["medallion_lean"] = "medallion_lean"
     core_run_id: str | None = None
-    core_built_at: str | None = None
     features_run_id: str | None = None
-    features_built_at: str | None = None
-    projections_run_id: str | None = None
-    projections_built_at: str | None = None
     code_sha256: Sha256Hex = ""
     features_code_sha256: Sha256Hex | None = None
-    projections_code_sha256: Sha256Hex | None = None
     bronze_clean_checksums: dict[LakeRelativePath, Sha256Hex] = Field(default_factory=dict)
     bronze_set_aside_checksums: dict[LakeRelativePath, Sha256Hex] = Field(default_factory=dict)
     bronze_market_watermarks: dict[str, dict[str, object]] = Field(default_factory=dict)
@@ -752,14 +745,35 @@ def _lock_file_is_held(lock_file: Path) -> bool:
     return not isinstance(lock_info, dict) or _lock_holder_is_running(lock_info)
 
 
-def write_json_atomic(dest_path: Path, payload: dict) -> None:
+def write_json_atomic(dest_path: Path, payload: Mapping[str, Any], *, indent: int | None = 1) -> None:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = dest_path.parent / f"{dest_path.name}.tmp"
-    with open(temp_path, "w", encoding="utf-8") as file_handle:
-        file_handle.write(json.dumps(payload, indent=1, sort_keys=True))
-        file_handle.flush()
-        os.fsync(file_handle.fileno())
-    replace_with_retry(temp_path, dest_path)
+    temp_path = dest_path.parent / f".{dest_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as file_handle:
+            file_handle.write(json.dumps(payload, indent=indent, sort_keys=True))
+            file_handle.flush()
+            os.fsync(file_handle.fileno())
+        replace_with_retry(temp_path, dest_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def write_parquet_atomic(frame: Any, dest_path: Path, **parquet_kwargs: Any) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = dest_path.parent / f".{dest_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        frame.write_parquet(temp_path, **parquet_kwargs)
+        replace_with_retry(temp_path, dest_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def hardlink_or_copyfile(src_path: Path, dst_path: Path, *, link_file: Callable[[Path, Path], None] = os.link) -> None:
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link_file(src_path, dst_path)
+    except OSError:
+        shutil.copy2(src_path, dst_path)
 
 
 class LakeStore:
@@ -774,7 +788,6 @@ class LakeStore:
         self.markets_dir = self.bronze_dir / "markets"
         self.markets_spool_dir = self.markets_dir / "_spool"
         self.markets_spool_db_path = self.markets_spool_dir / "capture.sqlite"
-        self.markets_spool_blobs_dir = self.markets_spool_dir / "blobs"
         self.silver_dir = self.root_dir / "silver"
         self.silver_nfl_dir = self.silver_dir / "nfl"
         self.silver_markets_dir = self.silver_dir / "markets"
@@ -810,18 +823,6 @@ class LakeStore:
     @property
     def projections_dir(self) -> Path:
         return self.gold_projections_dir
-
-    @property
-    def core_backup_dir(self) -> Path:
-        return self.silver_nfl_backup_dir
-
-    @property
-    def features_backup_dir(self) -> Path:
-        return self.gold_features_backup_dir
-
-    @property
-    def projections_backup_dir(self) -> Path:
-        return self.gold_projections_backup_dir
 
     @property
     def collector_heartbeat_path(self) -> Path:
@@ -934,77 +935,19 @@ class LakeStore:
             filename, QualityReport, f"is not a quality report written by {build_cmd}; run {build_cmd} to replace it"
         )
 
-    def load_core_state(self) -> CoreState | None:
-        return self._load_state("core_state.json", CoreState, "silver build nfl")
+    def load_layer_state(self, layer_key: str) -> Any:
+        desc = LAYER_DESCRIPTORS[layer_key]
+        return self._load_state(desc.state_filename, desc.state_model, desc.build_command)
 
-    def save_core_state(self, core_state: CoreState) -> None:
-        self._save_manifest_model("core_state.json", core_state)
+    def save_layer_state(self, layer_key: str, state: _PublishedLayerState) -> None:
+        self._save_manifest_model(LAYER_DESCRIPTORS[layer_key].state_filename, state)
 
-    def load_quality_report(self) -> QualityReport | None:
-        return self._load_quality_report("quality_report.json", "silver build nfl")
+    def load_layer_report(self, layer_key: str) -> QualityReport | None:
+        desc = LAYER_DESCRIPTORS[layer_key]
+        return self._load_quality_report(desc.report_filename, desc.build_command)
 
-    def save_quality_report(self, quality_report: QualityReport) -> None:
-        self._save_manifest_model("quality_report.json", quality_report)
-
-    def load_features_state(self) -> FeaturesState | None:
-        return self._load_state("features_state.json", FeaturesState, "gold build features")
-
-    def save_features_state(self, features_state: FeaturesState) -> None:
-        self._save_manifest_model("features_state.json", features_state)
-
-    def load_features_quality_report(self) -> QualityReport | None:
-        return self._load_quality_report("features_quality_report.json", "gold build features")
-
-    def save_features_quality_report(self, quality_report: QualityReport) -> None:
-        self._save_manifest_model("features_quality_report.json", quality_report)
-
-    def load_projections_state(self) -> ProjectionsState | None:
-        return self._load_state("projections_state.json", ProjectionsState, "gold build projections")
-
-    def save_projections_state(self, projections_state: ProjectionsState) -> None:
-        self._save_manifest_model("projections_state.json", projections_state)
-
-    def load_projections_quality_report(self) -> QualityReport | None:
-        return self._load_quality_report("projections_quality_report.json", "gold build projections")
-
-    def save_projections_quality_report(self, quality_report: QualityReport) -> None:
-        self._save_manifest_model("projections_quality_report.json", quality_report)
-
-    def load_markets_silver_state(self) -> MarketsSilverState | None:
-        return self._load_state("markets_silver_state.json", MarketsSilverState, "silver build markets")
-
-    def save_markets_silver_state(self, state: MarketsSilverState) -> None:
-        self._save_manifest_model("markets_silver_state.json", state)
-
-    def load_markets_quality_report(self) -> QualityReport | None:
-        return self._load_quality_report("markets_quality_report.json", "silver build markets")
-
-    def save_markets_quality_report(self, quality_report: QualityReport) -> None:
-        self._save_manifest_model("markets_quality_report.json", quality_report)
-
-    def load_market_signals_state(self) -> MarketSignalsState | None:
-        return self._load_state("market_signals_state.json", MarketSignalsState, "gold build market-signals")
-
-    def save_market_signals_state(self, state: MarketSignalsState) -> None:
-        self._save_manifest_model("market_signals_state.json", state)
-
-    def load_market_signals_quality_report(self) -> QualityReport | None:
-        return self._load_quality_report("market_signals_quality_report.json", "gold build market-signals")
-
-    def save_market_signals_quality_report(self, quality_report: QualityReport) -> None:
-        self._save_manifest_model("market_signals_quality_report.json", quality_report)
-
-    def load_dfs_silver_state(self) -> DfsSilverState | None:
-        return self._load_state("dfs_silver_state.json", DfsSilverState, "silver build dfs")
-
-    def save_dfs_silver_state(self, state: DfsSilverState) -> None:
-        self._save_manifest_model("dfs_silver_state.json", state)
-
-    def load_dfs_quality_report(self) -> QualityReport | None:
-        return self._load_quality_report("dfs_quality_report.json", "silver build dfs")
-
-    def save_dfs_quality_report(self, quality_report: QualityReport) -> None:
-        self._save_manifest_model("dfs_quality_report.json", quality_report)
+    def save_layer_report(self, layer_key: str, quality_report: QualityReport) -> None:
+        self._save_manifest_model(LAYER_DESCRIPTORS[layer_key].report_filename, quality_report)
 
     def _write_json_manifest(self, filename: str, payload: dict) -> None:
         write_json_atomic(self.manifest_dir / filename, payload)
@@ -1270,77 +1213,78 @@ type _PublishedLayerState = (
 
 
 @dataclass(frozen=True)
-class _LayerSpec:
+class LayerDescriptor:
     layer_path: str
-    backup_name: str
     state_filename: str
     report_filename: str
     build_command: str
-    lock_resource: str
-    load_state: Callable[[LakeStore], _PublishedLayerState | None]
-    load_report: Callable[[LakeStore], QualityReport | None]
+    state_model: type[_PublishedLayerState]
+
+    @property
+    def backup_name(self) -> str:
+        return f"_{self.layer_path.replace('/', '_')}_backup"
+
+    @property
+    def lock_resource(self) -> str:
+        return self.layer_path.replace("/", "_")
 
 
-def _layer_spec(key: str, lpath: str, cmd: str, st: str, rpt: str) -> _LayerSpec:
-    return _LayerSpec(
-        lpath,
-        f"_{lpath.replace('/', '_')}_backup",
-        f"{st}.json",
-        f"{rpt}.json",
-        cmd,
-        lpath.replace("/", "_"),
-        lambda lake: getattr(lake, f"load_{st}")(),
-        lambda lake: getattr(lake, f"load_{rpt}")(),
-    )
-
-
-_LAYER_SPECS: dict[str, _LayerSpec] = {
-    row[0]: _layer_spec(*row)
-    for row in (
-        ("core", "silver/nfl", "silver build nfl", "core_state", "quality_report"),
-        ("features", "gold/features", "gold build features", "features_state", "features_quality_report"),
-        (
-            "projections",
-            "gold/projections",
-            "gold build projections",
-            "projections_state",
-            "projections_quality_report",
-        ),
-        ("markets_silver", "silver/markets", "silver build markets", "markets_silver_state", "markets_quality_report"),
-        (
-            "market_signals",
-            "gold/market_signals",
-            "gold build market-signals",
-            "market_signals_state",
-            "market_signals_quality_report",
-        ),
-        ("dfs_silver", "silver/dfs", "silver build dfs", "dfs_silver_state", "dfs_quality_report"),
-    )
+LAYER_DESCRIPTORS: dict[str, LayerDescriptor] = {
+    "core": LayerDescriptor("silver/nfl", "core_state.json", "quality_report.json", "silver build nfl", CoreState),
+    "features": LayerDescriptor(
+        "gold/features", "features_state.json", "features_quality_report.json", "gold build features", FeaturesState
+    ),
+    "projections": LayerDescriptor(
+        "gold/projections",
+        "projections_state.json",
+        "projections_quality_report.json",
+        "gold build projections",
+        ProjectionsState,
+    ),
+    "markets_silver": LayerDescriptor(
+        "silver/markets",
+        "markets_silver_state.json",
+        "markets_quality_report.json",
+        "silver build markets",
+        MarketsSilverState,
+    ),
+    "market_signals": LayerDescriptor(
+        "gold/market_signals",
+        "market_signals_state.json",
+        "market_signals_quality_report.json",
+        "gold build market-signals",
+        MarketSignalsState,
+    ),
+    "dfs_silver": LayerDescriptor(
+        "silver/dfs", "dfs_silver_state.json", "dfs_quality_report.json", "silver build dfs", DfsSilverState
+    ),
 }
 
 
-def _holds_recorded_layer(lake: LakeStore, folder: Path, spec: _LayerSpec) -> bool:
+def _holds_recorded_layer(lake: LakeStore, folder: Path, layer_key: str, desc: LayerDescriptor) -> bool:
     try:
-        state = spec.load_state(lake)
+        state = lake.load_layer_state(layer_key)
     except ValueError:
         return False
-    return state is not None and _holds_recorded_tables(folder, spec.layer_path, state.tables)
+    return state is not None and _holds_recorded_tables(folder, desc.layer_path, state.tables)
 
 
 def recover_interrupted_layer_publish(lake: LakeStore, layer_key: str) -> str | None:
     """Restore a published layer from its backup directory when an earlier publish died mid-swap."""
-    spec = _LAYER_SPECS[layer_key]
-    layer_dir = lake.root_dir / spec.layer_path
-    backup_dir = lake.root_dir / spec.backup_name
+    desc = LAYER_DESCRIPTORS[layer_key]
+    layer_dir = lake.root_dir / desc.layer_path
+    backup_dir = lake.root_dir / desc.backup_name
     if not backup_dir.exists():
         return None
     if layer_dir.exists():
-        if _holds_recorded_layer(lake, layer_dir, spec) or not _holds_recorded_layer(lake, backup_dir, spec):
+        if _holds_recorded_layer(lake, layer_dir, layer_key, desc) or not _holds_recorded_layer(
+            lake, backup_dir, layer_key, desc
+        ):
             shutil.rmtree(backup_dir, ignore_errors=True)
-            note = f"removed leftover {backup_dir.name}/ from an interrupted {spec.layer_path} publish"
+            note = f"removed leftover {backup_dir.name}/ from an interrupted {desc.layer_path} publish"
             logger.warning("%s", note)
             return note
-        unrecorded_dir = lake.staging_dir / f"unrecorded_{spec.layer_path.replace('/', '_')}_{uuid.uuid4().hex[:8]}"
+        unrecorded_dir = lake.staging_dir / f"unrecorded_{desc.lock_resource}_{uuid.uuid4().hex[:8]}"
         shutil.rmtree(unrecorded_dir, ignore_errors=True)
         unrecorded_dir.parent.mkdir(parents=True, exist_ok=True)
         replace_with_retry(layer_dir, unrecorded_dir)
@@ -1351,23 +1295,23 @@ def recover_interrupted_layer_publish(lake: LakeStore, layer_key: str) -> str | 
     else:
         layer_dir.parent.mkdir(parents=True, exist_ok=True)
         replace_with_retry(backup_dir, layer_dir)
-    note = f"restored {spec.layer_path}/ from {backup_dir.name}/ after interrupted {spec.layer_path} publish"
+    note = f"restored {desc.layer_path}/ from {backup_dir.name}/ after interrupted {desc.layer_path} publish"
     logger.warning("%s", note)
     return note
 
 
 def recovery_restores_recorded_layer(lake: LakeStore, layer_key: str) -> bool:
     """True when `recover_interrupted_layer_publish` would put back a backup holding every recorded file."""
-    spec = _LAYER_SPECS[layer_key]
-    layer_dir = lake.root_dir / spec.layer_path
-    backup_dir = lake.root_dir / spec.backup_name
+    desc = LAYER_DESCRIPTORS[layer_key]
+    layer_dir = lake.root_dir / desc.layer_path
+    backup_dir = lake.root_dir / desc.backup_name
     if (
         not backup_dir.exists()
-        or not (lake.manifest_dir / spec.state_filename).is_file()
-        or not _holds_recorded_layer(lake, backup_dir, spec)
+        or not (lake.manifest_dir / desc.state_filename).is_file()
+        or not _holds_recorded_layer(lake, backup_dir, layer_key, desc)
     ):
         return False
-    state = spec.load_state(lake)
+    state = lake.load_layer_state(layer_key)
     if state is None:
         return False
     recorded = {rel_path for table in state.tables.values() for rel_path in table.files}
@@ -1376,7 +1320,9 @@ def recovery_restores_recorded_layer(lake: LakeStore, layer_key: str) -> bool:
         for path in backup_dir.rglob("*.parquet")
         if path.is_file()
     }
-    return backup_files <= recorded and (not layer_dir.exists() or not _holds_recorded_layer(lake, layer_dir, spec))
+    return backup_files <= recorded and (
+        not layer_dir.exists() or not _holds_recorded_layer(lake, layer_dir, layer_key, desc)
+    )
 
 
 def list_changed_files(current: dict[str, str], recorded: dict[str, str]) -> list[str]:
@@ -1406,13 +1352,13 @@ def list_changed_core_inputs(lake: LakeStore, features_state: FeaturesState) -> 
     Only the Silver NFL tables of which `features_state.json` records a file are compared, so a table it records no
     file of does not count, while a new or missing file of a recorded table does.
     """
-    return _list_changed_recorded_inputs(lake.load_core_state, features_state.core_inputs)
+    return _list_changed_recorded_inputs(lambda: lake.load_layer_state("core"), features_state.core_inputs)
 
 
 def list_changed_features_inputs(lake: LakeStore, projections_state: ProjectionsState) -> list[str]:
     """The Gold feature files whose checksum in `features_state.json` is not the one `projections_state.json` records,
     sorted."""
-    return _list_changed_recorded_inputs(lake.load_features_state, projections_state.features_inputs)
+    return _list_changed_recorded_inputs(lambda: lake.load_layer_state("features"), projections_state.features_inputs)
 
 
 def list_changed_extra_inputs(
@@ -1533,7 +1479,7 @@ def _scan_and_verify_parquet_layer(
 
 def _validate_published_layer_matches_state(
     lake: LakeStore,
-    spec: _LayerSpec,
+    spec: LayerDescriptor,
     tables: dict[str, CoreTableRecord],
     *,
     bypass_cache: bool = False,
@@ -1678,8 +1624,6 @@ def _collect_bronze_market_watermarks(lake: LakeStore) -> dict[str, dict[str, ob
                     hours_by_src.setdefault(src, set()).add(
                         f"{hr_dir.parent.name.removeprefix('dt=')}T{hr_dir.name.removeprefix('hr=')}"
                     )
-                    if tdir.name == "blobs":
-                        blob_files_by_src[src] = blob_files_by_src.get(src, 0) + n_pq
         for src, hours in hours_by_src.items():
             sorted_h = sorted(hours)
             e = _entry(src)
@@ -1701,16 +1645,16 @@ def _collect_optional_snapshot_layer(
     missing_prerequisite_error: str | None = None,
     bypass_cache: bool = False,
 ) -> tuple[_PublishedLayerState | None, list[Path], list[str], bool]:
-    spec = _LAYER_SPECS[layer_key]
+    spec = LAYER_DESCRIPTORS[layer_key]
     layer_dir = lake.root_dir / spec.layer_path
     if _is_reparse_link(layer_dir):
         raise ValueError(f"cannot create snapshot: {spec.layer_path}/ is a symlink or junction")
-    state = spec.load_state(lake)
+    state = lake.load_layer_state(layer_key)
     if state is not None:
         if missing_prerequisite_error is not None:
             raise ValueError(missing_prerequisite_error)
         parquet_files = _validate_published_layer_matches_state(lake, spec, state.tables, bypass_cache=bypass_cache)
-        report = spec.load_report(lake)
+        report = lake.load_layer_report(layer_key)
         include_report = report is not None and report.run_id == state.run_id
         manifest_names = [spec.state_filename, *([spec.report_filename] if include_report else [])]
         return state, parquet_files, manifest_names, include_report
@@ -1722,13 +1666,6 @@ def _collect_optional_snapshot_layer(
     if allow_raw_parquets_without_state and layer_dir.is_dir():
         return None, list(_iter_safe_parquet_files(lake, layer_dir).values()), [], False
     return None, [], [], False
-
-
-def _hardlink_or_copyfile(src_path: Path, dst_path: Path, *, link_file: Callable[[Path, Path], None] = os.link) -> None:
-    try:
-        link_file(src_path, dst_path)
-    except OSError:
-        shutil.copyfile(src_path, dst_path)
 
 
 def create_snapshot(
@@ -1747,14 +1684,14 @@ def create_snapshot(
 
     created_at = utc_now()
     with lake.acquire_lock("snapshot"), use_sha256_cache(lake.root_dir, bypass_cache=True):
-        lock_resources = ("nflverse", *(spec.lock_resource for spec in _LAYER_SPECS.values()))
+        lock_resources = ("nflverse", *(spec.lock_resource for spec in LAYER_DESCRIPTORS.values()))
         if active_locks := [resource for resource in lock_resources if lake.is_lock_held(resource)]:
             raise LakeLocked(
                 "cannot create snapshot while a build/ingest lock is active or an interrupted publish backup exists "
                 f"(active locks: {', '.join(active_locks)})"
             )
         if existing_backups := [
-            spec.backup_name for spec in _LAYER_SPECS.values() if (lake.root_dir / spec.backup_name).exists()
+            spec.backup_name for spec in LAYER_DESCRIPTORS.values() if (lake.root_dir / spec.backup_name).exists()
         ]:
             raise ValueError(
                 "cannot create snapshot while a build/ingest lock is active or an interrupted publish backup exists "
@@ -1768,8 +1705,8 @@ def create_snapshot(
             if _is_reparse_link(path):
                 raise ValueError(f"{label} is a symlink or junction")
 
-        core_spec = _LAYER_SPECS["core"]
-        core_state = lake.load_core_state()
+        core_spec = LAYER_DESCRIPTORS["core"]
+        core_state = lake.load_layer_state("core")
         if core_state is None:
             raise ValueError("cannot create snapshot: manifest/core_state.json is missing; run silver build nfl first")
         silver_nfl_files = _validate_published_layer_matches_state(
@@ -1826,7 +1763,7 @@ def create_snapshot(
             _check_extra_stale(
                 projections_state,
                 list_changed_features_inputs(lake, projections_state),
-                ("silver/dfs/dfs_pregame_roster.parquet", "silver/dfs/dfs_weather.parquet"),
+                ("silver/dfs/dfs_pregame_roster.parquet",),
                 "gold/projections/",
                 "gold/features/",
                 "gold build projections",
@@ -1869,7 +1806,7 @@ def create_snapshot(
             )
         bronze_market_watermarks = _collect_bronze_market_watermarks(lake)
 
-        quality_report = lake.load_quality_report()
+        quality_report = lake.load_layer_report("core")
         include_quality_report = quality_report is not None and quality_report.run_id == core_state.run_id
 
         if name is not None:
@@ -1922,7 +1859,7 @@ def create_snapshot(
                 rel_posix = lake.relative_posix_path(src_path)
                 dst_path = staged_dir / rel_posix
                 dst_path.parent.mkdir(parents=True, exist_ok=True)
-                _hardlink_or_copyfile(src_path, dst_path, link_file=link_file)
+                hardlink_or_copyfile(src_path, dst_path, link_file=link_file)
                 copied_paths.append((rel_posix, dst_path))
             digests = hash_files_sha256([dst for _, dst in copied_paths], bypass_cache=True)
             entries = sorted(
@@ -1937,14 +1874,9 @@ def create_snapshot(
                 created_at=format_utc_iso(created_at),
                 snapshot_format="medallion_lean",
                 core_run_id=core_state.run_id,
-                core_built_at=core_state.built_at,
                 features_run_id=features_state.run_id if features_state is not None else None,
-                features_built_at=features_state.built_at if features_state is not None else None,
-                projections_run_id=projections_state.run_id if projections_state is not None else None,
-                projections_built_at=projections_state.built_at if projections_state is not None else None,
                 code_sha256=core_state.code_sha256,
                 features_code_sha256=features_state.code_sha256 if features_state is not None else None,
-                projections_code_sha256=projections_state.code_sha256 if projections_state is not None else None,
                 bronze_clean_checksums=actual_clean_hashes,
                 bronze_set_aside_checksums=actual_set_aside_hashes,
                 bronze_market_watermarks=bronze_market_watermarks,
@@ -1963,13 +1895,13 @@ def create_snapshot(
         (
             features_state is not None and not include_features_report,
             "features quality report",
-            _LAYER_SPECS["features"],
+            LAYER_DESCRIPTORS["features"],
             features_state,
         ),
         (
             projections_state is not None and not include_projections_report,
             "projections quality report",
-            _LAYER_SPECS["projections"],
+            LAYER_DESCRIPTORS["projections"],
             projections_state,
         ),
     ):

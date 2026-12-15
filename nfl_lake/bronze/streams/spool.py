@@ -17,7 +17,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from nfl_lake.bronze.streams.config import ensure_utc
 from nfl_lake.bronze.streams.drift import (
     merge_schema_signatures,
 )
@@ -25,7 +24,8 @@ from nfl_lake.bronze.streams.drift import (
     schema_fingerprint as compute_schema_fingerprint,
 )
 from nfl_lake.bronze.streams.transport import CircuitBreakerState, DlqWriteRecord, EndpointValidators
-from nfl_lake.platform.store import LakeStore, utc_now
+from nfl_lake.platform.clock import ensure_utc
+from nfl_lake.platform.store import LakeStore
 
 CompletenessStatus = Literal["complete", "partial"]
 _VALID_COMPLETENESS = frozenset({"complete", "partial"})
@@ -534,13 +534,6 @@ class StreamSpool:
             except sqlite3.OperationalError:
                 return None
 
-    def read_blob_bytes(self, payload_sha256: str) -> bytes:
-        """Read and decompress a spooled Zstd blob from `known_blobs.payload_zstd`."""
-        row = self._fetch_one("SELECT payload_zstd FROM known_blobs WHERE payload_sha256 = ?", (payload_sha256,))
-        if row is None or row[0] is None:
-            raise FileNotFoundError(f"missing spooled blob for {payload_sha256}")
-        return zstd.decompress(bytes(row[0]))
-
     def _lookup_known_blob(self, payload_sha256: str) -> BlobWriteResult | None:
         with self._cache_lock:
             cached = self._known_blobs.get(payload_sha256)
@@ -593,32 +586,6 @@ class StreamSpool:
             if rows:
                 raw_byte_length, zstd_byte_length = int(rows[0][0]), int(rows[0][1])
         return BlobWriteResult(payload_sha256, raw_byte_length, zstd_byte_length, was_new)
-
-    def write_blob_if_new(
-        self,
-        payload_bytes: bytes,
-        *,
-        source_name: str,
-        endpoint_name: str,
-        first_seen_utc: datetime | None = None,
-        payload_sha256: str | None = None,
-    ) -> BlobWriteResult:
-        """Compress an unseen payload with Zstd and store it inline in `known_blobs`."""
-        self._require_writable()
-        self.ensure_schema()
-        effective_sha = payload_sha256 or hashlib.sha256(payload_bytes).hexdigest()
-        if (existing := self._lookup_known_blob(effective_sha)) is not None:
-            return existing
-        compressed = zstd.compress(payload_bytes)
-        seen_at = ensure_utc(first_seen_utc or utc_now())
-        with self._write_lock:
-            with self._write_transaction() as connection:
-                result = self._insert_known_blob_in_tx(
-                    connection, effective_sha, len(payload_bytes), compressed, source_name, endpoint_name, seen_at
-                )
-            with self._cache_lock:
-                self._known_blobs[result.payload_sha256] = (result.raw_byte_length, result.zstd_byte_length)
-        return result
 
     def get_source_cooldown_until(self, source_name: str) -> datetime | None:
         """Return the latest source-wide cooldown timestamp across all endpoints for `source_name`."""
@@ -792,10 +759,6 @@ class StreamSpool:
         """Append a dead-letter error record with bounded body snippet to `spooled_dlq`."""
         self.record_row("dlq", asdict(entry))
 
-    def record_observation(self, **kwargs: Any) -> str:
-        """Append a captured HTTP observation or 304 heartbeat to `spooled_observations`."""
-        return self.record_capture_batch(**kwargs, persist_endpoint_state=False).observation_id
-
     def record_cycle(self, **values: object) -> str:
         """Record a polling cycle summary in `spooled_cycles`."""
         return self.record_row("cycles", values)
@@ -803,10 +766,6 @@ class StreamSpool:
     def record_backfill(self, **values: object) -> str:
         """Record an incremental historical backfill capture in `spooled_backfill`."""
         return self.record_row("backfill", values)
-
-    def record_drift(self, **values: object) -> str:
-        """Record a structural JSON schema drift event in `spooled_drift`."""
-        return self.record_row("drift", values)
 
     def get_endpoint_state(self, source_name: str, endpoint_name: str, request_key: str) -> EndpointStateRecord | None:
         """Load the persisted state row for `(source_name, endpoint_name, request_key)`."""
@@ -1168,30 +1127,6 @@ class StreamSpool:
                 with self._cache_lock:
                     for sha in deleted_ws_shas:
                         self._known_blobs.pop(sha, None)
-
-    def delete_compacted_ws_known_blobs(self) -> int:
-        """Delete already-compacted `ws_market` rows from `known_blobs` and return deleted count."""
-        self._require_writable()
-        if not self.db_path.is_file():
-            return 0
-        with self._write_lock:
-            with self._write_transaction() as connection:
-                ws_shas = [
-                    str(r[0])
-                    for r in connection.execute(
-                        "SELECT payload_sha256 FROM known_blobs "
-                        "WHERE endpoint_name = 'ws_market' AND compacted_at_utc IS NOT NULL"
-                    ).fetchall()
-                ]
-                cursor = connection.execute(
-                    "DELETE FROM known_blobs WHERE endpoint_name = 'ws_market' AND compacted_at_utc IS NOT NULL"
-                )
-                deleted = max(0, int(cursor.rowcount))
-            if ws_shas:
-                with self._cache_lock:
-                    for sha in ws_shas:
-                        self._known_blobs.pop(sha, None)
-        return deleted
 
     def reclaim_space(self) -> None:
         """Truncate the SQLite WAL and `VACUUM` the spool database to reclaim freed pages."""

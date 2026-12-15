@@ -15,14 +15,13 @@ from conftest import GAME_1, populate_valid_clean_lake, relative_checksums_under
 from nfl_lake.bronze.streams.compact import compact_market_spool
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.gold.market_signals.builder import MarketSignalsBuildFailed, build_market_signals_tables
+from nfl_lake.platform import layer
 from nfl_lake.platform.changes import compare_table
 from nfl_lake.platform.sql import open_utc_duckdb
 from nfl_lake.platform.store import (
-    CoreState,
     DfsSilverState,
     LakeLocked,
     LakeStore,
-    MarketSignalsState,
     MarketsSilverState,
     ProjectionsState,
     compute_file_sha256,
@@ -35,11 +34,9 @@ from nfl_lake.platform.store import (
 )
 from nfl_lake.silver.dfs.builder import build_silver_dfs_tables, verify_silver_dfs_tables
 from nfl_lake.silver.dfs.state import (
+    SILVER_DFS_LAYER_SPEC,
     DfsSilverBuildFailed,
     collect_silver_nfl_inputs,
-    find_silver_dfs_damage,
-    silver_dfs_backup_dir,
-    silver_dfs_dir,
 )
 from nfl_lake.silver.markets.builder import SilverMarketsBuildFailed, build_silver_markets_tables
 from nfl_lake.silver.nfl.checks import build_silver_nfl_view_checks, register_silver_nfl_views, run_checks
@@ -60,24 +57,29 @@ class _DummyBuildError(RuntimeError):
     pass
 
 
-class _FailingCoreStateStore(LakeStore):
-    def save_core_state(self, core_state: CoreState) -> None:
-        raise OSError("injected core_state write failure")
+class _FailingLayerStateStore(LakeStore):
+    fail_layer_key: str = ""
+
+    def save_layer_state(self, layer_key: str, state: object) -> None:
+        if layer_key == self.fail_layer_key:
+            raise OSError(f"injected {layer_key} state write failure")
+        super().save_layer_state(layer_key, state)
 
 
-class _FailingMarketsStateStore(LakeStore):
-    def save_markets_silver_state(self, state: MarketsSilverState) -> None:
-        raise OSError("injected markets_silver_state write failure")
+class _FailingCoreStateStore(_FailingLayerStateStore):
+    fail_layer_key = "core"
 
 
-class _FailingSignalsStateStore(LakeStore):
-    def save_market_signals_state(self, state: MarketSignalsState) -> None:
-        raise OSError("injected market_signals_state write failure")
+class _FailingMarketsStateStore(_FailingLayerStateStore):
+    fail_layer_key = "markets_silver"
 
 
-class _FailingDfsStateStore(LakeStore):
-    def save_dfs_silver_state(self, state: DfsSilverState) -> None:
-        raise OSError("injected dfs_silver_state write failure")
+class _FailingSignalsStateStore(_FailingLayerStateStore):
+    fail_layer_key = "market_signals"
+
+
+class _FailingDfsStateStore(_FailingLayerStateStore):
+    fail_layer_key = "dfs_silver"
 
 
 def _seed_market_stream(lake: LakeStore, *, extra_ts: datetime | None = None) -> None:
@@ -473,11 +475,12 @@ def test_publish_layer_two_step_rollback_and_warnings(tmp_path: Path) -> None:
     assert not backup_dir.exists()
 
 
+@pytest.mark.slow
 def test_publish_layer_post_publish_oserror_allows_snapshot(tmp_path: Path) -> None:
     lake = LakeStore(tmp_path / "snap_post_fail")
     populate_valid_clean_lake(lake)
     assert build_silver_nfl_tables(lake).published
-    core_state = lake.load_core_state()
+    core_state = lake.load_layer_state("core")
     assert core_state is not None
     ingest_manifest = {}
     for rel_path, sha in core_state.clean_inputs.items():
@@ -506,11 +509,11 @@ def test_publish_layer_post_publish_oserror_allows_snapshot(tmp_path: Path) -> N
     lake.save_ingest_manifest(ingest_manifest)
 
     lake.silver_markets_dir.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame({"id": [1]}).write_parquet(lake.silver_markets_dir / "market_event.parquet")
+    pl.DataFrame({"id": [1]}).write_parquet(lake.silver_markets_dir / "market_quote.parquet")
 
     staged = tmp_path / "staged_markets"
     staged.mkdir()
-    new_pq = staged / "market_event.parquet"
+    new_pq = staged / "market_quote.parquet"
     pl.DataFrame({"id": [2]}).write_parquet(new_pq)
     state = MarketsSilverState(
         run_id="mkt_post_err",
@@ -518,9 +521,9 @@ def test_publish_layer_post_publish_oserror_allows_snapshot(tmp_path: Path) -> N
         bronze_market_inputs={},
         silver_nfl_inputs={},
         tables={
-            "market_event": {
+            "market_quote": {
                 "rows": 1,
-                "files": {"silver/markets/market_event.parquet": compute_file_sha256(new_pq)},
+                "files": {"silver/markets/market_quote.parquet": compute_file_sha256(new_pq)},
             }
         },
         code_sha256="0" * 64,
@@ -533,7 +536,7 @@ def test_publish_layer_post_publish_oserror_allows_snapshot(tmp_path: Path) -> N
         staged_dir=staged,
         published_dir=lake.silver_markets_dir,
         backup_dir=lake.silver_markets_backup_dir,
-        save_state=lambda: lake.save_markets_silver_state(state),
+        save_state=lambda: lake.save_layer_state("markets_silver", state),
         save_quality_report=lambda: None,
         build_error_type=SilverMarketsBuildFailed,
         layer_name="silver/markets",
@@ -541,12 +544,13 @@ def test_publish_layer_post_publish_oserror_allows_snapshot(tmp_path: Path) -> N
         post_publish=fail_post,
     )
     assert not lake.silver_markets_backup_dir.exists()
-    loaded = lake.load_markets_silver_state()
+    loaded = lake.load_layer_state("markets_silver")
     assert loaded is not None and loaded.run_id == "mkt_post_err"
     snap = create_snapshot(lake, name="snap_after_post_err")
     assert snap.snapshot_id == "snap_after_post_err"
 
 
+@pytest.mark.slow
 def test_silver_nfl_rollback_and_dry_run_preserves_backup(tmp_path: Path) -> None:
     lake = LakeStore(tmp_path / "lake")
     populate_valid_clean_lake(lake)
@@ -573,6 +577,7 @@ def test_silver_nfl_rollback_and_dry_run_preserves_backup(tmp_path: Path) -> Non
     assert not lake.silver_nfl_backup_dir.exists()
 
 
+@pytest.mark.slow
 def test_markets_and_signals_rollback_sidecar_and_dry_run(tmp_path: Path) -> None:
     lake = LakeStore(tmp_path / "lake")
     _seed_market_stream(lake)
@@ -616,6 +621,7 @@ def test_markets_and_signals_rollback_sidecar_and_dry_run(tmp_path: Path) -> Non
     assert not lake.gold_market_signals_backup_dir.exists()
 
 
+@pytest.mark.slow
 def test_silver_dfs_rollback_sha256_recovery_damage_and_snapshot_guard(tmp_path: Path) -> None:
     lake = LakeStore(tmp_path / "lake")
     populate_valid_clean_lake(lake)
@@ -637,40 +643,40 @@ def test_silver_dfs_rollback_sha256_recovery_damage_and_snapshot_guard(tmp_path:
         build_silver_dfs_tables(_FailingDfsStateStore(lake.root_dir))
     assert relative_checksums_under(lake.silver_dfs_dir) == before_dfs
     assert dfs_state_path.read_bytes() == before_state
-    assert not silver_dfs_backup_dir(lake).exists()
+    assert not lake.silver_dfs_backup_dir.exists()
 
-    shutil.copytree(silver_dfs_dir(lake), silver_dfs_backup_dir(lake))
-    weather_path = silver_dfs_dir(lake) / "dfs_weather.parquet"
+    shutil.copytree(lake.silver_dfs_dir, lake.silver_dfs_backup_dir)
+    weather_path = lake.silver_dfs_dir / "dfs_weather.parquet"
     weather_orig = weather_path.read_bytes()
     weather_path.write_bytes(b"corrupted-bytes-same-filename")
-    assert find_silver_dfs_damage(lake) is not None
-    assert find_silver_dfs_damage(lake, after_recovery=True) is None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is not None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC, after_recovery=True) is None
     note = recover_interrupted_layer_publish(lake, "dfs_silver")
-    assert note is not None and not silver_dfs_backup_dir(lake).exists()
-    assert compute_file_sha256(weather_path) == compute_file_sha256(silver_dfs_dir(lake) / "dfs_weather.parquet")
+    assert note is not None and not lake.silver_dfs_backup_dir.exists()
+    assert compute_file_sha256(weather_path) == compute_file_sha256(lake.silver_dfs_dir / "dfs_weather.parquet")
     assert weather_path.read_bytes() == weather_orig
-    assert find_silver_dfs_damage(lake) is None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is None
     assert verify_silver_dfs_tables(lake, deep=True)[1] == []
 
     weather_path.write_bytes(b"corrupted-no-backup")
-    assert find_silver_dfs_damage(lake) is not None
-    assert find_silver_dfs_damage(lake, after_recovery=True) is not None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is not None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC, after_recovery=True) is not None
     weather_path.write_bytes(weather_orig)
 
     for rel_extra in (Path("extra.parquet"), Path("nested") / "extra.parquet"):
-        extra = silver_dfs_dir(lake) / rel_extra
+        extra = lake.silver_dfs_dir / rel_extra
         extra.parent.mkdir(parents=True, exist_ok=True)
         pl.DataFrame({"probe": [1]}).write_parquet(extra)
-        assert find_silver_dfs_damage(lake) is not None
+        assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is not None
         assert verify_silver_dfs_tables(lake, deep=False)[1]
         extra.unlink()
-        if extra.parent != silver_dfs_dir(lake):
+        if extra.parent != lake.silver_dfs_dir:
             extra.parent.rmdir()
 
     weather_df = pl.read_parquet(weather_path)
     assert weather_df.height >= 2
     weather_df.head(weather_df.height - 1).write_parquet(weather_path)
-    assert find_silver_dfs_damage(lake) is not None
+    assert layer.find_layer_damage(lake, SILVER_DFS_LAYER_SPEC) is not None
     assert verify_silver_dfs_tables(lake, deep=False)[1]
     weather_path.write_bytes(weather_orig)
     assert verify_silver_dfs_tables(lake, deep=True)[1] == []
@@ -682,8 +688,8 @@ def test_silver_dfs_rollback_sha256_recovery_damage_and_snapshot_guard(tmp_path:
     copied_dfs_state = DfsSilverState.model_validate_json(dfs_state_path.read_text(encoding="utf-8")).model_copy(
         update={"silver_nfl_inputs": collect_silver_nfl_inputs(snap_lake)}
     )
-    snap_lake.save_dfs_silver_state(copied_dfs_state)
-    core_state = snap_lake.load_core_state()
+    snap_lake.save_layer_state("dfs_silver", copied_dfs_state)
+    core_state = snap_lake.load_layer_state("core")
     assert core_state is not None
     ingest_manifest = {}
     for rel_path, sha in core_state.clean_inputs.items():
@@ -1101,7 +1107,7 @@ def _create_synthetic_silver_nfl_views(conn) -> None:
                0.65::DOUBLE AS ngs_pass_expected_completion_pct, 0.25::DOUBLE AS ngs_rush_pct_8_box,
                0.30::DOUBLE AS ngs_rec_intended_air_yards_share, 28::INTEGER AS ngs_pass_attempts,
                NULL::DOUBLE AS ngs_pass_cpoe, NULL::DOUBLE AS ngs_rush_efficiency,
-               NULL::DOUBLE AS ngs_rec_avg_separation, NULL::DOUBLE AS expected_total_fantasy_points,
+               NULL::DOUBLE AS ngs_rec_avg_separation,
                NULL::DOUBLE AS ngs_rush_ryoe, NULL::INTEGER AS pfr_pass_times_pressured,
                NULL::INTEGER AS pfr_rush_yards_before_contact, NULL::INTEGER AS pfr_rec_drops,
                NULL::INTEGER AS pfr_def_pressures
@@ -1111,7 +1117,7 @@ def _create_synthetic_silver_nfl_views(conn) -> None:
                0, 0, 0, 0, 0, 0, 0, 50, 0, 0,
                1.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.4::DOUBLE, 0.5::DOUBLE, 1.35::DOUBLE,
                44.0::DOUBLE, 0.2::DOUBLE, 0.65::DOUBLE, 0.25::DOUBLE, 0.30::DOUBLE, NULL::INTEGER,
-               NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE,
+               NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE,
                NULL::INTEGER, NULL::INTEGER, NULL::INTEGER, NULL::INTEGER
         UNION ALL
         SELECT '2025_01_BUF_NE', '00-QBBUF', 2025, 1, 'REG', 'BUF', 'NE', 'BUF QB', 'QB', 'QB', 'QB', true,
@@ -1119,7 +1125,7 @@ def _create_synthetic_silver_nfl_views(conn) -> None:
                0, 0, 0, 0, 0, 0, 0, 50, 0, 0,
                1.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE,
                33.8::DOUBLE, 0.2::DOUBLE, 0.65::DOUBLE, 0.25::DOUBLE, 0.30::DOUBLE, 25::INTEGER,
-               NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE,
+               NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE,
                NULL::INTEGER, NULL::INTEGER, NULL::INTEGER, NULL::INTEGER
         UNION ALL
         SELECT '2025_01_BUF_NE', '00-WRBUF', 2025, 1, 'REG', 'BUF', 'NE', 'BUF WR', 'WR', 'WR', 'WR', true,
@@ -1127,7 +1133,7 @@ def _create_synthetic_silver_nfl_views(conn) -> None:
                0, 0, 0, 0, 0, 0, 0, 50, 0, 0,
                1.0::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE, 0.4::DOUBLE, 0.5::DOUBLE, 1.35::DOUBLE,
                54.0::DOUBLE, 0.2::DOUBLE, 0.65::DOUBLE, 0.25::DOUBLE, 0.30::DOUBLE, NULL::INTEGER,
-               NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE,
+               NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE,
                NULL::INTEGER, NULL::INTEGER, NULL::INTEGER, NULL::INTEGER
         """
     )
@@ -1284,11 +1290,8 @@ def test_view_checks_run_against_in_memory_values_views_and_catch_injected_fault
             SELECT '2025_01_BUF_NE' AS game_id, 2 AS play_id, 2025 AS season, 1 AS week,
                    'NE' AS home_team, 'BUF' AS away_team, 'NE' AS posteam, 'BUF' AS defteam,
                    'run' AS play_type, 2 AS order_sequence, 0 AS qb_dropback,
-                   true AS was_pressure, NULL::VARCHAR AS defense_man_zone_type, NULL::VARCHAR AS defense_coverage_type,
-                   NULL::VARCHAR AS ftn_read_thrown, NULL::INTEGER AS number_of_pass_rushers,
-                   NULL::DOUBLE AS time_to_throw, NULL::VARCHAR AS route, NULL::DOUBLE AS ngs_air_yards,
-                   1 AS offense_rb_count, 1 AS offense_te_count, 1 AS offense_wr_count,
-                   3 AS defense_dl_count, 2 AS defense_lb_count, 4 AS defense_db_count
+                   'CHECK_DOWN'::VARCHAR AS ftn_read_thrown,
+                   NULL::DOUBLE AS ngs_air_yards
             """
         )
         assert run_one("core_play_pass_through_gating_valid") == 1
@@ -1296,6 +1299,7 @@ def test_view_checks_run_against_in_memory_values_views_and_catch_injected_fault
         conn.close()
 
 
+@pytest.mark.slow
 def test_register_silver_nfl_views_registers_all_tables_on_built_lake(tmp_path: Path) -> None:
     lake = LakeStore(tmp_path / "lake")
     populate_valid_clean_lake(lake)

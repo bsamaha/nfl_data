@@ -15,11 +15,8 @@ from pydantic import ValidationError
 from nfl_lake.platform.draftkings import (
     DEFAULT_DRAFTKINGS_MACROS_PATH,
     DEFAULT_DRAFTKINGS_PATH,
-    dst_points_sql,
-    dst_touchdowns_sql,
     generate_draftkings_macros_sql,
     load_draftkings_rules,
-    offense_points_sql,
     register_draftkings_macros,
 )
 from nfl_lake.silver.nfl.checks import build_core_validation_checks, run_checks
@@ -57,14 +54,15 @@ def _duckdb_type(key: str, val: object) -> str:
     return "BIGINT"
 
 
-def _duckdb_eval_one(sql_expr: str, row: dict[str, object]) -> float | int | None:
+def _duckdb_eval_one(macro_name: str, row: dict[str, object], rules=None) -> float | int | None:
     connection = duckdb.connect(":memory:")
     try:
+        register_draftkings_macros(connection, rules)
         cols_ddl = ", ".join(f"{key} {_duckdb_type(key, val)}" for key, val in row.items())
         placeholders = ", ".join("?" for _ in row)
         connection.execute(f"CREATE TABLE tbl ({cols_ddl})")
         connection.execute(f"INSERT INTO tbl VALUES ({placeholders})", list(row.values()))
-        result = connection.execute(f"SELECT {sql_expr} FROM tbl").fetchone()
+        result = connection.execute(f"SELECT {macro_name}(tbl) FROM tbl").fetchone()
     finally:
         connection.close()
     assert result is not None
@@ -85,97 +83,6 @@ def test_compiled_draftkings_macros_sql_matches_generator():
     assert max(len(line) for line in sql.splitlines()) <= 120
 
 
-def test_draftkings_macros_match_legacy_sql_across_edges_and_left_join_nulls(tmp_path: Path):
-    offense_cases = [
-        _off_row(passing_yards=61, rushing_yards=8),
-        _off_row(passing_yards=299, passing_tds=2, rushing_yards=99, receiving_yards=99),
-        _off_row(
-            passing_yards=300,
-            passing_tds=3,
-            passing_interceptions=1,
-            rushing_yards=100,
-            rushing_tds=1,
-            receiving_yards=100,
-            receiving_tds=1,
-            receptions=7,
-            fumbles_lost_total=1,
-            passing_2pt_conversions=1,
-            rushing_2pt_conversions=1,
-            receiving_2pt_conversions=1,
-            special_teams_tds=1,
-            offensive_fumble_recovery_tds=1,
-        ),
-        _off_row(),
-        {k: None for k in STAT_KEYS_OFFENSE},
-    ]
-    dst_cases = [
-        _dst_row(points_allowed_excluding_offense=0, team_def_sacks=4.0, def_safeties=1),
-        _dst_row(points_allowed_excluding_offense=6, def_interceptions=2, def_punt_blocks=1),
-        _dst_row(points_allowed_excluding_offense=13, fumble_recovery_opp=1, def_pat_blocks=1),
-        _dst_row(points_allowed_excluding_offense=20, fumble_recovery_tds=2, offensive_fumble_recovery_tds=1),
-        _dst_row(points_allowed_excluding_offense=27, def_tds=1, special_teams_tds=1, def_fg_blocks=1),
-        _dst_row(points_allowed_excluding_offense=34, def_2pt_made=1),
-        _dst_row(points_allowed_excluding_offense=35),
-        _dst_row(points_allowed_excluding_offense=-1, team_def_sacks=2.0),
-        _dst_row(points_allowed_excluding_offense=None, team_def_sacks=2.0),
-        _dst_row(points_allowed_excluding_offense=float("nan")),
-        _dst_row(points_allowed_excluding_offense=float("inf")),
-    ]
-
-    raw_custom = yaml.safe_load(DEFAULT_DRAFTKINGS_PATH.read_text(encoding="utf-8"))
-    raw_custom["offense"]["passing_tds"] = 6
-    raw_custom["offense"]["passing_300_yards_bonus"] = {"threshold": 250, "points": 5}
-    raw_custom["dst"]["points_allowed_brackets"] = {"0-3": 12, "4-10": 5, "11+": -2}
-    custom_path = tmp_path / "custom_dk.yml"
-    custom_path.write_text(yaml.safe_dump(raw_custom), encoding="utf-8")
-    custom_rules = load_draftkings_rules(custom_path)
-
-    for rules_arg in (None, custom_rules):
-        connection = duckdb.connect(":memory:")
-        try:
-            register_draftkings_macros(connection, rules_arg)
-
-            off_cols_ddl = ", ".join(f"{k} DOUBLE" for k in STAT_KEYS_OFFENSE)
-            connection.execute(f"CREATE TABLE pg (row_id INTEGER, {off_cols_ddl})")
-            for idx, row in enumerate(offense_cases):
-                vals = [idx, *[row[k] for k in STAT_KEYS_OFFENSE]]
-                placeholders = ", ".join("?" for _ in vals)
-                connection.execute(f"INSERT INTO pg VALUES ({placeholders})", vals)
-            connection.execute("CREATE TABLE pg_keys (row_id INTEGER)")
-            for idx in range(len(offense_cases) + 1):
-                connection.execute("INSERT INTO pg_keys VALUES (?)", [idx])
-
-            off_rows = connection.execute(
-                f"SELECT k.row_id, {offense_points_sql(rules_arg, alias='pg')}, dk_offense_points_row(pg) "
-                "FROM pg_keys k LEFT JOIN pg USING (row_id) ORDER BY k.row_id"
-            ).fetchall()
-            assert len(off_rows) == len(offense_cases) + 1
-            for _, legacy_val, macro_val in off_rows:
-                assert macro_val == legacy_val
-
-            dst_cols_ddl = ", ".join(f"{k} DOUBLE" for k in STAT_KEYS_DST)
-            connection.execute(f"CREATE TABLE tg (row_id INTEGER, {dst_cols_ddl})")
-            for idx, row in enumerate(dst_cases):
-                vals = [idx, *[row[k] for k in STAT_KEYS_DST]]
-                placeholders = ", ".join("?" for _ in vals)
-                connection.execute(f"INSERT INTO tg VALUES ({placeholders})", vals)
-            connection.execute("CREATE TABLE tg_keys (row_id INTEGER)")
-            for idx in range(len(dst_cases) + 1):
-                connection.execute("INSERT INTO tg_keys VALUES (?)", [idx])
-
-            dst_rows = connection.execute(
-                f"SELECT k.row_id, {dst_points_sql(rules_arg, alias='tg')}, dk_dst_points_row(tg), "
-                f"{dst_touchdowns_sql(alias='tg')}, dk_dst_touchdowns_row(tg) "
-                "FROM tg_keys k LEFT JOIN tg USING (row_id) ORDER BY k.row_id"
-            ).fetchall()
-            assert len(dst_rows) == len(dst_cases) + 1
-            for _, legacy_pts, macro_pts, legacy_tds, macro_tds in dst_rows:
-                assert macro_pts == legacy_pts
-                assert macro_tds == legacy_tds
-        finally:
-            connection.close()
-
-
 def test_custom_yaml_weights_propagate_to_duckdb_sql(tmp_path: Path):
     raw = yaml.safe_load(DEFAULT_DRAFTKINGS_PATH.read_text(encoding="utf-8"))
     raw["offense"]["passing_tds"] = 6
@@ -187,8 +94,10 @@ def test_custom_yaml_weights_propagate_to_duckdb_sql(tmp_path: Path):
     rules = load_draftkings_rules(custom_path)
 
     player_row = _off_row(passing_yards=260, passing_tds=2)
-    assert _duckdb_eval_one(offense_points_sql(rules), player_row) == pytest.approx(260 * 0.04 + 2 * 6 + 5)
-    assert _duckdb_eval_one(dst_points_sql(rules), _dst_row(points_allowed_excluding_offense=4)) == pytest.approx(5.0)
+    assert _duckdb_eval_one("dk_offense_points_row", player_row, rules) == pytest.approx(260 * 0.04 + 2 * 6 + 5)
+    assert _duckdb_eval_one("dk_dst_points_row", _dst_row(points_allowed_excluding_offense=4), rules) == pytest.approx(
+        5.0
+    )
 
 
 def _with_extra_offense_field(raw: dict) -> None:
@@ -222,16 +131,16 @@ def test_invalid_draftkings_yaml_rejected(tmp_path: Path, mutator):
 
 
 def test_edge_cases_return_fumbles_st_fumble_tds_and_brackets():
-    assert _duckdb_eval_one(offense_points_sql(), _off_row(fumbles_lost_total=1)) == pytest.approx(-1.0)
+    assert _duckdb_eval_one("dk_offense_points_row", _off_row(fumbles_lost_total=1)) == pytest.approx(-1.0)
     kicking_unit = _dst_row(fumble_recovery_tds=1, points_allowed_excluding_offense=14)
-    assert _duckdb_eval_one(dst_points_sql(), kicking_unit) == pytest.approx(7.0)
-    assert _duckdb_eval_one(dst_points_sql(), {**kicking_unit, "offensive_fumble_recovery_tds": 1}) == pytest.approx(
+    assert _duckdb_eval_one("dk_dst_points_row", kicking_unit) == pytest.approx(7.0)
+    assert _duckdb_eval_one("dk_dst_points_row", {**kicking_unit, "offensive_fumble_recovery_tds": 1}) == pytest.approx(
         1.0
     )
     assert _duckdb_eval_one(
-        dst_points_sql(), _dst_row(team_def_sacks=2, def_sacks=1.0, points_allowed_excluding_offense=14)
+        "dk_dst_points_row", _dst_row(team_def_sacks=2, def_sacks=1.0, points_allowed_excluding_offense=14)
     ) == pytest.approx(3.0)
-    assert _duckdb_eval_one(dst_points_sql(), _dst_row(points_allowed_excluding_offense=None)) is None
+    assert _duckdb_eval_one("dk_dst_points_row", _dst_row(points_allowed_excluding_offense=None)) is None
 
 
 def test_section_5_anchor_scores():
@@ -266,14 +175,14 @@ def test_section_5_anchor_scores():
         ({}, 0.0),
     )
     for stats, expected in offense_cases:
-        assert _duckdb_eval_one(offense_points_sql(), _off_row(**stats)) == pytest.approx(expected)
+        assert _duckdb_eval_one("dk_offense_points_row", _off_row(**stats)) == pytest.approx(expected)
 
     assert _duckdb_eval_one(
-        dst_points_sql(),
+        "dk_dst_points_row",
         _dst_row(team_def_sacks=3.0, def_interceptions=3, def_tds=2, points_allowed_excluding_offense=32),
     ) == pytest.approx(20.0)
     assert _duckdb_eval_one(
-        dst_points_sql(), _dst_row(def_interceptions=2, points_allowed_excluding_offense=29)
+        "dk_dst_points_row", _dst_row(def_interceptions=2, points_allowed_excluding_offense=29)
     ) == pytest.approx(3.0)
 
 

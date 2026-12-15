@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 import urllib.parse
 from collections.abc import Mapping
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,13 +19,6 @@ _SOURCE_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-def ensure_utc(timestamp: datetime) -> datetime:
-    """Return `timestamp` normalized to UTC."""
-    if timestamp.tzinfo is None:
-        return timestamp.replace(tzinfo=UTC)
-    return timestamp.astimezone(UTC)
 
 
 def _require_http_url(url: str, field_name: str) -> None:
@@ -59,7 +51,6 @@ class TieredCadenceConfig(CadenceConfig):
 
     tier1_window_hours: float = Field(4.0, gt=0)
     tier1_bovada_interval_seconds: int = Field(180, ge=30)
-    tier1_kalshi_interval_seconds: int = Field(300, ge=30)
     tier1_polymarket_gamma_interval_seconds: int = Field(1800, ge=60)
     tier2_window_days: int = Field(7, ge=1)
     tier2_polymarket_gamma_interval_seconds: int = Field(7200, ge=60)
@@ -256,44 +247,20 @@ class BovadaWatchlistConfig(_StrictModel):
     pinned_event_ids: tuple[str, ...] = ()
 
 
-class KalshiWatchlistConfig(_StrictModel):
-    """NFL-only discovery and backfill rules for Kalshi."""
-
-    series_category: str = "Sports"
-    series_prefixes: tuple[str, ...] = ("KXNFL",)
-    snapshot_series_prefixes: tuple[str, ...] = ()
-    exclude_prefixes: tuple[str, ...] = ("KXMVE",)
-    depth_exclude_suffixes: tuple[str, ...] = ()
-    pinned_series_tickers: tuple[str, ...] = ()
-    pinned_market_tickers: tuple[str, ...] = ()
-    max_depth_markets: int = Field(50, ge=1)
-    depth_min_volume: float = Field(0.0, ge=0.0)
-    depth_lookahead_days: int | None = Field(default=None, ge=1)
-    candlestick_period_interval_minutes: int = Field(60, ge=1)
-    backfill_lookback_days: int = Field(7, ge=1)
-
-
 class PolymarketWatchlistConfig(_StrictModel):
-    """NFL-only discovery, order-book batching, and backfill rules for Polymarket."""
+    """NFL-only discovery and backfill rules for Polymarket."""
 
     gamma_tag_slug: str = "nfl"
     gamma_page_limit: int = Field(100, ge=1, le=500)
     require_active: bool = True
     require_closed: bool = False
     require_enable_order_book: bool = True
-    books_batch_size: int = Field(200, ge=1, le=500)
     game_slug_prefixes: tuple[str, ...] = ()
-    depth_yes_token_only: bool = False
-    depth_min_volume_usd: float = Field(0.0, ge=0.0)
-    depth_require_book_quote: bool = False
-    depth_lookahead_days: int | None = Field(default=None, ge=1)
     pinned_event_ids: tuple[str, ...] = ()
     pinned_token_ids: tuple[str, ...] = ()
     enable_prices_history_backfill: bool = False
-    prices_history_interval: str = "1h"
     prices_history_fidelity: int = Field(60, ge=1)
     backfill_lookback_days: int = Field(7, ge=1)
-    data_api_version: str = "v2"
     ws_lookahead_days: int = Field(7, ge=1)
     gamma_rest_tier1_interval_seconds: int = Field(1800, ge=60)
     gamma_rest_tier2_interval_seconds: int = Field(7200, ge=60)
@@ -304,7 +271,6 @@ class WatchlistCatalog(_StrictModel):
 
     sport: Literal["nfl"] = "nfl"
     bovada: BovadaWatchlistConfig = Field(default_factory=BovadaWatchlistConfig)
-    kalshi: KalshiWatchlistConfig = Field(default_factory=KalshiWatchlistConfig)
     polymarket: PolymarketWatchlistConfig = Field(default_factory=PolymarketWatchlistConfig)
 
 

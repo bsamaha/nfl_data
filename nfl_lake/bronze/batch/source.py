@@ -1,8 +1,7 @@
 """Where upstream files come from.
 
-`GitHubReleasesSource` reads the public releases of one GitHub repository, and `ReleaseRoutedSource` reads several
-as one. `LocalFolderSource` reads a folder laid out as `<release>/<file>`; the tests use it, and it also works as an
-offline mirror.
+`GitHubReleasesSource` reads the public releases of one GitHub repository, and `LocalFolderSource` reads a folder laid
+out as `<release>/<file>`; the tests use it, and it also works as an offline mirror.
 """
 
 from __future__ import annotations
@@ -12,17 +11,16 @@ import hashlib
 import http.client
 import json
 import logging
-import os
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple, Protocol, TypeVar
 
-from nfl_lake.platform.store import compute_file_sha256, format_utc_iso
+from nfl_lake.platform.store import compute_file_sha256, format_utc_iso, write_json_atomic
 
 logger = logging.getLogger("nfl_lake")
 USER_AGENT = "nfl-lake-ingest"
@@ -185,10 +183,7 @@ class GitHubReleasesSource:
             return
         cache = {url: page for url, page in cached_pages.items() if not self._is_own_page(url)} | own_pages
         with contextlib.suppress(OSError):
-            self.listing_cache_path.parent.mkdir(parents=True, exist_ok=True)
-            temp_path = self.listing_cache_path.with_suffix(".json.tmp")
-            temp_path.write_text(json.dumps(cache, sort_keys=True), encoding="utf-8")
-            os.replace(temp_path, self.listing_cache_path)
+            write_json_atomic(self.listing_cache_path, cache, indent=None)
 
     def _retry_transient_errors(self, operation: str, action: Callable[[], ResultT]) -> ResultT:
         """Run `action` up to `max_attempts` times.
@@ -337,35 +332,6 @@ class GitHubReleasesSource:
             if isinstance(error, SourceError):
                 raise
             raise SourceError(f"cannot write {dest_path}: {error}") from error
-
-
-class ReleaseRoutedSource:
-    """Several upstreams read as one, routing each release tag to the source that listed it.
-
-    A release name may be listed by one of them only, since datasets find their files by release name.
-    """
-
-    def __init__(self, sources: Sequence[UpstreamSource]):
-        self.sources = tuple(sources)
-        self.listing_lag_seconds = max((source.listing_lag_seconds for source in self.sources), default=0.0)
-        self._source_by_release: dict[str, UpstreamSource] = {}
-
-    def list_files(self) -> UpstreamListing:
-        listing: UpstreamListing = {}
-        source_by_release: dict[str, UpstreamSource] = {}
-        for source in self.sources:
-            for release_tag, files_by_name in source.list_files().items():
-                if release_tag in listing:
-                    raise SourceError(f"two upstream repositories have a release named {release_tag!r}")
-                listing[release_tag] = files_by_name
-                source_by_release[release_tag] = source
-        self._source_by_release = source_by_release
-        return listing
-
-    def fetch(self, upstream_file: UpstreamFile, dest_path: Path) -> FetchResult:
-        if upstream_file.release_tag not in self._source_by_release:
-            raise SourceError(f"release {upstream_file.release_tag!r} is not in the last listing")
-        return self._source_by_release[upstream_file.release_tag].fetch(upstream_file, dest_path)
 
 
 class LocalFolderSource:

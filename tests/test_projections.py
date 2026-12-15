@@ -21,11 +21,10 @@ import nfl_lake
 from nfl_lake.gold.projections.builder import (
     MODEL_ID,
     PROJECTION_MIN_SEASON,
-    PROJECTION_TABLE_NAMES,
+    PROJECTION_TABLE_SPECS,
+    PROJECTIONS_LAYER_SPEC,
     ProjectionsBuildFailed,
     build_projection_tables,
-    find_projections_damage,
-    projections_needs_rebuild,
     run_walk_forward_projection_model,
     verify_projection_tables,
 )
@@ -33,7 +32,8 @@ from nfl_lake.gold.projections.comparison import (
     compare_lake_vs_vendor_projections,
     format_vendor_comparison_report,
 )
-from nfl_lake.platform.query import connect_lake, profile_table, run_read_only_query
+from nfl_lake.platform import layer
+from nfl_lake.platform.query import connect_lake, run_read_only_query
 from nfl_lake.platform.sql import ExecutionBudget
 from nfl_lake.platform.store import (
     CoreTableRecord,
@@ -47,6 +47,8 @@ from nfl_lake.platform.store import (
 from nfl_lake.platform.vocabulary import audit_lake_vocabulary
 from nfl_lake.silver.dfs import hash_silver_dfs_code
 
+PROJECTION_TABLE_NAMES = tuple(spec.name for spec in PROJECTION_TABLE_SPECS)
+
 
 @pytest.fixture(scope="module")
 def baseline_projections_lake(
@@ -55,7 +57,7 @@ def baseline_projections_lake(
     def _build(root: Path) -> dict[str, object]:
         lake = league_build.copy_to(root).lake
         summary = build_projection_tables(lake)
-        assert summary.published and summary.report.passed
+        assert summary.published and summary.check_report.passed
         return {"checksums": relative_checksums_under(lake.root_dir)}
 
     root, metadata = shared_fixture_dir(tmp_path_factory, "baseline_projections_lake", _build)
@@ -76,7 +78,7 @@ def _failed_check_names(error: ProjectionsBuildFailed) -> set[str]:
 
 
 def _resave_features_state(lake) -> None:
-    feat_state = lake.load_features_state()
+    feat_state = lake.load_layer_state("features")
     assert feat_state is not None
     updated_tables = dict(feat_state.tables)
     for name in ("team_game_features", "player_game_features"):
@@ -85,7 +87,7 @@ def _resave_features_state(lake) -> None:
         updated_tables[name] = feat_state.tables[name].model_copy(
             update={"files": {rel: compute_file_sha256(path)}, "rows": len(pl.read_parquet(path))}
         )
-    lake.save_features_state(feat_state.model_copy(update={"tables": updated_tables}))
+    lake.save_layer_state("features", feat_state.model_copy(update={"tables": updated_tables}))
 
 
 def _edit_features(lake, edit_team=None, edit_player=None) -> None:
@@ -141,33 +143,34 @@ def _run_expecting_failure(lake, mutate_staged, *, base_runner=run_walk_forward_
     return _failed_check_names(exc_info.value)
 
 
+@pytest.mark.slow
 def test_build_projections_dry_run_publish_determinism_and_vocabulary(league_build: LeagueBuild, tmp_path: Path):
     copy = league_build.copy_to(tmp_path)
     lake = copy.lake
 
     dry_summary = build_projection_tables(lake, dry_run=True)
     assert not dry_summary.published
-    assert dry_summary.report.passed
+    assert dry_summary.check_report.passed
     assert not lake.projections_dir.exists()
     assert not (lake.manifest_dir / "projections_state.json").exists()
 
     summary = build_projection_tables(lake)
     assert summary.published
-    assert summary.report.passed
-    assert set(summary.row_counts_by_table) == set(PROJECTION_TABLE_NAMES)
+    assert summary.check_report.passed
+    assert set(summary.table_rows) == set(PROJECTION_TABLE_NAMES)
     assert lake.projections_dir.is_dir()
     assert not list(lake.staging_dir.iterdir())
-    assert not lake.projections_backup_dir.exists()
+    assert not lake.gold_projections_backup_dir.exists()
 
-    state = lake.load_projections_state()
+    state = lake.load_layer_state("projections")
     assert state is not None
     assert state.run_id == summary.run_id
     assert state.model_id == MODEL_ID
     assert state.features_run_id == league_build.features.run_id
-    assert projections_needs_rebuild(lake) is None
-    assert find_projections_damage(lake) is None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is None
+    assert layer.find_layer_damage(lake, PROJECTIONS_LAYER_SPEC) is None
 
-    quality = lake.load_projections_quality_report()
+    quality = lake.load_layer_report("projections")
     assert quality is not None
     assert quality.run_id == summary.run_id
 
@@ -177,8 +180,8 @@ def test_build_projections_dry_run_publish_determinism_and_vocabulary(league_bui
 
     rebuild_summary = build_projection_tables(lake)
     assert rebuild_summary.published
-    assert rebuild_summary.changes is not None
-    assert all(change.unchanged for change in rebuild_summary.changes)
+    assert rebuild_summary.table_changes
+    assert all(change.unchanged for change in rebuild_summary.table_changes.values())
     second_hashes = {
         name: compute_file_sha256(lake.projections_dir / f"{name}.parquet") for name in PROJECTION_TABLE_NAMES
     }
@@ -334,6 +337,7 @@ def _a_game_in_the_middle_of_the_projected_seasons(features_dir: Path) -> dict:
     return played.row(played.height // 2, named=True)
 
 
+@pytest.mark.slow
 def test_a_games_results_and_roster_flags_change_no_projection_of_that_game_or_an_earlier_one(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -384,6 +388,7 @@ def test_a_games_results_and_roster_flags_change_no_projection_of_that_game_or_a
     assert _rows_that_differ(built, with_other_pace, pl.col("game_id") == game["game_id"]) > 0
 
 
+@pytest.mark.slow
 def test_a_feature_holding_the_games_own_points_is_caught_by_changing_that_games_results(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -405,6 +410,7 @@ def test_a_feature_holding_the_games_own_points_is_caught_by_changing_that_games
     )
 
 
+@pytest.mark.slow
 def test_nonzero_ruled_out_projection_fails_inactive_and_bye_zero_and_publishes_nothing(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -424,6 +430,7 @@ def test_nonzero_ruled_out_projection_fails_inactive_and_bye_zero_and_publishes_
     assert "projections_inactive_and_bye_zero" in _run_expecting_failure(lake, mutate)
 
 
+@pytest.mark.slow
 def test_worse_than_baseline_model_fails_walk_forward_gate_and_publishes_nothing(
     league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path
 ):
@@ -480,6 +487,7 @@ def test_worse_than_baseline_model_fails_walk_forward_gate_and_publishes_nothing
     )
 
 
+@pytest.mark.slow
 def test_broken_team_conservation_and_duplicate_keys_fail_and_publish_nothing(
     league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path
 ):
@@ -514,6 +522,7 @@ def test_broken_team_conservation_and_duplicate_keys_fail_and_publish_nothing(
     assert {"projections_one_row_per_key", "projections_share_conservation"} <= failed
 
 
+@pytest.mark.slow
 def test_null_projections_fail_inactive_and_range_checks_and_publish_nothing(league_build: LeagueBuild, tmp_path: Path):
     lake = league_build.copy_to(tmp_path).lake
     _mark_one_player_out(lake)
@@ -542,6 +551,7 @@ def test_null_projections_fail_inactive_and_range_checks_and_publish_nothing(lea
     assert {"projections_inactive_and_bye_zero", "projections_no_nonfinite_floats_and_valid_ranges"} <= failed
 
 
+@pytest.mark.slow
 def test_projections_needs_rebuild_after_features_recovery_and_when_features_missing(
     baseline_projections_lake: LakeStore, tmp_path: Path
 ):
@@ -550,16 +560,17 @@ def test_projections_needs_rebuild_after_features_recovery_and_when_features_mis
         lake,
         edit_team=lambda df: df.with_columns((pl.col("off_plays_per_game_l8") + 0.0001).alias("off_plays_per_game_l8")),
     )
-    shutil.move(str(lake.features_dir), str(lake.features_backup_dir))
+    shutil.move(str(lake.features_dir), str(lake.gold_features_backup_dir))
 
-    assert projections_needs_rebuild(lake) is None
-    assert projections_needs_rebuild(lake, after_recovery=True) is not None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC, after_recovery=True) is not None
 
-    shutil.rmtree(lake.features_backup_dir)
+    shutil.rmtree(lake.gold_features_backup_dir)
     (lake.manifest_dir / "features_state.json").unlink()
-    assert projections_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is not None
 
 
+@pytest.mark.slow
 def test_zero_draft_round_and_missing_optional_features_build_cleanly(league_build: LeagueBuild, tmp_path: Path):
     lake = league_build.copy_to(tmp_path).lake
     optional_cols = ("off_neutral_seconds_per_play_l8", "average_depth_of_target_l8")
@@ -581,9 +592,10 @@ def test_zero_draft_round_and_missing_optional_features_build_cleanly(league_bui
         ),
     )
     summary = build_projection_tables(lake)
-    assert summary.published and summary.report.passed and summary.row_counts_by_table["player_game_projections"] > 0
+    assert summary.published and summary.check_report.passed and summary.table_rows["player_game_projections"] > 0
 
 
+@pytest.mark.slow
 def test_small_warmup_with_negative_mean_points_clamps_prior_nonnegative(league_build: LeagueBuild, tmp_path: Path):
     lake = league_build.copy_to(tmp_path).lake
     tf = pl.read_parquet(lake.features_dir / "team_game_features.parquet")
@@ -620,7 +632,7 @@ def test_small_warmup_with_negative_mean_points_clamps_prior_nonnegative(league_
         ),
     )
     summary = build_projection_tables(lake)
-    assert summary.published and summary.report.passed
+    assert summary.published and summary.check_report.passed
     pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
     assert len(pp) > 0
     assert float(pp["projected_draftkings_offense_points_if_plays"].min()) >= 0.0
@@ -628,9 +640,7 @@ def test_small_warmup_with_negative_mean_points_clamps_prior_nonnegative(league_
 
 
 @pytest.mark.slow
-def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
-    league_build: LeagueBuild, tmp_path: Path, run_cli
-):
+def test_projections_cli_query_verify_sync_recovery_and_snapshot(league_build: LeagueBuild, tmp_path: Path, run_cli):
     copy = league_build.copy_to(tmp_path)
     lake = copy.lake
 
@@ -655,9 +665,6 @@ def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
         )
         assert int(query_result.rows[0][0]) > 0
         assert int(query_result.rows[0][1]) >= PROJECTION_MIN_SEASON
-        profile_result = profile_table(conn, "gold.team_game_projections", ["projected_draftkings_dst_points"])
-        assert profile_result.table == "gold.team_game_projections"
-        assert len(profile_result.entries) >= 1
 
     snap_res: CliResult = run_cli(lake.root_dir, "snapshot", "create", "--name", "proj_snap_v1")
     assert snap_res.exit_code == 0
@@ -672,10 +679,10 @@ def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
     )
     assert snap_query.exit_code == 0
 
-    shutil.move(str(lake.projections_dir), str(lake.projections_backup_dir))
-    assert find_projections_damage(lake) is not None
-    assert find_projections_damage(lake, after_recovery=True) is None
-    assert projections_needs_rebuild(lake, after_recovery=True) is None
+    shutil.move(str(lake.projections_dir), str(lake.gold_projections_backup_dir))
+    assert layer.find_layer_damage(lake, PROJECTIONS_LAYER_SPEC) is not None
+    assert layer.find_layer_damage(lake, PROJECTIONS_LAYER_SPEC, after_recovery=True) is None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC, after_recovery=True) is None
 
     sync_dry: CliResult = run_cli(
         lake.root_dir, "sync", "--dry-run", *copy.catalog_option, source_dir=copy.upstream_dir
@@ -686,16 +693,17 @@ def test_projections_cli_query_profile_verify_sync_recovery_and_snapshot(
     recovered_note = recover_interrupted_layer_publish(lake, "projections")
     assert recovered_note is not None
     assert lake.projections_dir.is_dir()
-    assert not lake.projections_backup_dir.exists()
+    assert not lake.gold_projections_backup_dir.exists()
 
     (lake.projections_dir / "team_game_projections.parquet").unlink()
-    assert find_projections_damage(lake) is not None
+    assert layer.find_layer_damage(lake, PROJECTIONS_LAYER_SPEC) is not None
     sync_res: CliResult = run_cli(lake.root_dir, "sync", *copy.catalog_option, source_dir=copy.upstream_dir)
     assert sync_res.exit_code == 0
     assert (lake.projections_dir / "team_game_projections.parquet").is_file()
-    assert find_projections_damage(lake) is None
+    assert layer.find_layer_damage(lake, PROJECTIONS_LAYER_SPEC) is None
 
 
+@pytest.mark.slow
 def test_saturated_participation_probability_fails_publish_check(league_build: LeagueBuild, tmp_path: Path):
     lake = league_build.copy_to(tmp_path).lake
     pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
@@ -748,6 +756,7 @@ def test_saturated_participation_probability_fails_publish_check(league_build: L
     assert "projections_participation_probability_not_saturated" in _run_expecting_failure(lake, mutate)
 
 
+@pytest.mark.slow
 def test_snapshot_regime_adapts_backup_qb_projections_without_lookahead(league_build: LeagueBuild, tmp_path: Path):
     lake = league_build.copy_to(tmp_path).lake
     pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
@@ -799,12 +808,13 @@ def test_snapshot_regime_adapts_backup_qb_projections_without_lookahead(league_b
     assert snapshot_late_mean < weekly_mean
 
 
+@pytest.mark.slow
 def test_live_as_of_timestamp_injury_flag_masked_accuracy_and_missing_injury_warning(
     league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path, run_cli
 ):
     lake = baseline_projections_lake
 
-    quality = lake.load_projections_quality_report()
+    quality = lake.load_layer_report("projections")
     assert quality is not None
     by_name = {check.name: check for check in quality.checks}
     accuracy = by_name["projections_before_inactives_accuracy_summary"]
@@ -855,7 +865,7 @@ def test_live_as_of_timestamp_injury_flag_masked_accuracy_and_missing_injury_war
     future_summary = build_projection_tables(future_lake)
     assert future_summary.published
 
-    future_state = future_lake.load_projections_state()
+    future_state = future_lake.load_layer_state("projections")
     assert future_state is not None
     expected_live_as_of = datetime.fromisoformat(future_state.built_at)
     f_pp = pl.read_parquet(future_lake.projections_dir / "player_game_projections.parquet")
@@ -869,7 +879,7 @@ def test_live_as_of_timestamp_injury_flag_masked_accuracy_and_missing_injury_war
     )
     assert unplayed_ts == [expected_live_as_of]
 
-    future_quality = future_lake.load_projections_quality_report()
+    future_quality = future_lake.load_layer_report("projections")
     assert future_quality is not None
     future_checks = {c.name: c for c in future_quality.checks}
     assert future_checks["projections_unplayed_missing_injury_report"].failure_count > 0
@@ -881,10 +891,11 @@ def test_live_as_of_timestamp_injury_flag_masked_accuracy_and_missing_injury_war
     assert "report_status" in status_res.stdout
 
     rebuilt = build_projection_tables(future_lake)
-    assert rebuilt.changes is not None
-    assert all(change.unchanged for change in rebuilt.changes)
+    assert rebuilt.table_changes
+    assert all(change.unchanged for change in rebuilt.table_changes.values())
 
 
+@pytest.mark.slow
 def test_published_quantiles_include_p10_p25_p95_and_monotonic(baseline_projections_lake: LakeStore):
     lake = baseline_projections_lake
     pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
@@ -901,6 +912,7 @@ def test_published_quantiles_include_p10_p25_p95_and_monotonic(baseline_projecti
         assert tp.select((pl.col(a) <= pl.col(b) + 1e-9).all()).item()
 
 
+@pytest.mark.slow
 def test_exact_softmax_share_conservation_and_active_expectation_identity(
     baseline_projections_lake: LakeStore,
 ):
@@ -978,6 +990,7 @@ def test_exact_softmax_share_conservation_and_active_expectation_identity(
     assert opp_sym.select((pl.col("projected_opponent_points") - pl.col("opp_pts")).abs().max()).item() < 1e-6
 
 
+@pytest.mark.slow
 def test_game_day_roster_flags_inform_only_their_own_played_game_and_stamp_it_just_before_kickoff(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -1057,10 +1070,6 @@ def test_game_day_roster_flags_inform_only_their_own_played_game_and_stamp_it_ju
     assert pp.filter(inactive_team_game)["projection_as_of_utc"].unique().to_list() == [just_before_kickoff]
     team_row = tp.filter(inactive_team_game).row(0, named=True)
     assert team_row["projection_as_of_utc"] == just_before_kickoff
-    assert (
-        team_row["projected_before_inactives_team_skill_draftkings_points"]
-        > team_row["projected_team_skill_draftkings_points"]
-    )
 
     for ignored_target in (late_game_target, moved_game_target):
         ignored = projected(ignored_target)
@@ -1073,17 +1082,14 @@ def test_game_day_roster_flags_inform_only_their_own_played_game_and_stamp_it_ju
     assert 0 < unplayed.height < other_rows_of_the_week.height
     with_flags = "projected_draftkings_offense_points"
     before = "projected_before_inactives_draftkings_offense_points"
-    for suffix in ("", "_p10", "_p25", "_p50", "_p75", "_p90", "_p95", "_standard_deviation"):
-        assert (
-            other_rows_of_the_week[f"{with_flags}{suffix}"].to_list()
-            == other_rows_of_the_week[f"{before}{suffix}"].to_list()
-        )
+    assert other_rows_of_the_week[with_flags].to_list() == other_rows_of_the_week[before].to_list()
 
 
+@pytest.mark.slow
 def test_upgraded_publish_gates_are_blocking_and_reject_degraded_quantiles_and_scaling(
     league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path
 ):
-    quality = baseline_projections_lake.load_projections_quality_report()
+    quality = baseline_projections_lake.load_layer_report("projections")
     assert quality is not None
     checks = {c.name: c for c in quality.checks}
     assert checks["projections_walk_forward_upgraded_gate"].severity == "error"
@@ -1224,19 +1230,15 @@ def test_upgraded_publish_gates_are_blocking_and_reject_degraded_quantiles_and_s
         staged_pp = staged_dir / "player_game_projections.parquet"
         pl.read_parquet(staged_pp).with_columns(
             pl.when(pl.col("projected_draftkings_offense_points") < 2.0)
-            .then(pl.col(f"{prefix}_p50"))
-            .otherwise(pl.col(f"{prefix}_p25"))
-            .alias(f"{prefix}_p25")
-            for prefix in (
-                "projected_draftkings_offense_points",
-                "projected_before_inactives_draftkings_offense_points",
-            )
+            .then(pl.col("projected_draftkings_offense_points_p50"))
+            .otherwise(pl.col("projected_draftkings_offense_points_p25"))
+            .alias("projected_draftkings_offense_points_p25")
         ).write_parquet(staged_pp)
         return counts
 
     warned = build_projection_tables(lake2, model_runner=degrade_a_cell_warned_of_by_name)
     assert warned.published
-    under_2_p25 = next(w for w in warned.report.warnings if w.name == "projections_quantile_coverage_under_2_p25")
+    under_2_p25 = next(w for w in warned.check_report.warnings if w.name == "projections_quantile_coverage_under_2_p25")
     assert under_2_p25.severity == "warn"
     assert [(row[0], row[1]) for row in under_2_p25.sample_rows] == [("<2", "p25")]
     assert abs(under_2_p25.sample_rows[0][3] - 0.25) > 0.06
@@ -1305,6 +1307,7 @@ def test_upgraded_publish_gates_are_blocking_and_reject_degraded_quantiles_and_s
     assert "projections_no_nonfinite_floats_and_valid_ranges" in _failed_check_names(neg_exc.value)
 
 
+@pytest.mark.slow
 def test_vendor_head_to_head_comparison_report_and_cli(baseline_projections_lake: LakeStore, tmp_path: Path, run_cli):
     lake = _copy_lake(baseline_projections_lake, tmp_path)
 
@@ -1369,6 +1372,7 @@ def test_vendor_head_to_head_comparison_report_and_cli(baseline_projections_lake
     assert "lake_mean_absolute_error" in cli_res.stdout
 
 
+@pytest.mark.slow
 def test_each_build_records_how_both_projections_did_against_the_vendor_and_status_shows_it(
     league_build: LeagueBuild, tmp_path: Path, run_cli
 ):
@@ -1390,7 +1394,7 @@ def test_each_build_records_how_both_projections_did_against_the_vendor_and_stat
     ).write_parquet(lake.silver_dfs_dir / "dfs_vendor_projection.parquet")
 
     assert build_projection_tables(lake).published
-    quality = lake.load_projections_quality_report()
+    quality = lake.load_layer_report("projections")
     assert quality is not None
     vendor_check = next(check for check in quality.checks if check.name == "projections_vendor_comparison")
     assert vendor_check.severity == "warn"
@@ -1417,29 +1421,30 @@ def test_each_build_records_how_both_projections_did_against_the_vendor_and_stat
         {"at_slate_lock_projection": "final_pre_kickoff_projection"}
     ).write_parquet(lake.silver_dfs_dir / "dfs_vendor_projection.parquet")
     assert build_projection_tables(lake).published
-    quality = lake.load_projections_quality_report()
+    quality = lake.load_layer_report("projections")
     assert quality is not None
     unusable = next(check for check in quality.checks if check.name == "projections_vendor_comparison")
     assert (unusable.severity, unusable.failure_count, unusable.sample_rows) == ("warn", 1, [])
 
 
+@pytest.mark.slow
 def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_rebuild(
     baseline_projections_lake: LakeStore, tmp_path: Path
 ):
     lake = _copy_lake(baseline_projections_lake, tmp_path)
-    initial_state = lake.load_projections_state()
+    initial_state = lake.load_layer_state("projections")
     assert initial_state is not None and initial_state.extra_inputs == {}
     assert not (lake.root_dir / "_cache" / "gold_projections").exists()
-    assert projections_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is None
     assert verify_projection_tables(lake) == (2, [])
 
     proj_state_path = lake.manifest_dir / "projections_state.json"
     legacy_payload = json.loads(proj_state_path.read_text(encoding="utf-8"))
     legacy_payload.pop("extra_inputs", None)
     proj_state_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
-    loaded_legacy = lake.load_projections_state()
+    loaded_legacy = lake.load_layer_state("projections")
     assert isinstance(loaded_legacy, ProjectionsState) and loaded_legacy.extra_inputs == {}
-    assert projections_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is None
     assert verify_projection_tables(lake) == (2, [])
 
     pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
@@ -1449,19 +1454,19 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
     second_target = eligible_last.row(1, named=True)
     roster_path = _write_roster(lake, [_roster_row(first_target)])
 
-    assert projections_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is not None
     assert verify_projection_tables(lake)[1]
     with pytest.raises(ValueError):
         create_snapshot(lake, name="blocked_proj_extra")
     summary2 = build_projection_tables(lake)
     assert summary2.published
     assert not (lake.root_dir / "_cache" / "gold_projections").exists()
-    assert summary2.changes is not None
-    assert all("projection_run_id" not in change.changed_columns for change in summary2.changes)
-    state2 = lake.load_projections_state()
+    assert summary2.table_changes
+    assert all("projection_run_id" not in change.changed_columns for change in summary2.table_changes.values())
+    state2 = lake.load_layer_state("projections")
     assert state2 is not None
     assert state2.extra_inputs == {"silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(roster_path)}
-    assert projections_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is None
     assert verify_projection_tables(lake) == (2, [])
 
     pp2 = pl.read_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
@@ -1472,13 +1477,13 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
 
     _write_roster(lake, [_roster_row(first_target), _roster_row(second_target)])
 
-    assert projections_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is not None
     assert verify_projection_tables(lake)[1]
     summary3 = build_projection_tables(lake)
     assert summary3.published
-    assert projections_needs_rebuild(lake) is None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is None
     assert verify_projection_tables(lake) == (2, [])
-    state3 = lake.load_projections_state()
+    state3 = lake.load_layer_state("projections")
     assert state3 is not None
     assert state3.extra_inputs == {"silver/dfs/dfs_pregame_roster.parquet": compute_file_sha256(roster_path)}
     pp3 = pl.read_parquet(lake.gold_projections_dir / "player_game_projections.parquet")
@@ -1488,20 +1493,22 @@ def test_build_projections_tracks_dfs_pregame_roster_changes_without_features_re
     assert row_second["projected_draftkings_offense_points"] == 0.0
 
     roster_path.unlink()
-    assert projections_needs_rebuild(lake) is not None
+    assert layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC) is not None
     assert verify_projection_tables(lake)[1]
 
 
+@pytest.mark.slow
 def test_create_snapshot_blocks_when_dfs_pregame_roster_added_with_valid_dfs_state(
     baseline_projections_lake: LakeStore, tmp_path: Path
 ):
     lake = _copy_lake(baseline_projections_lake, tmp_path)
-    initial_state = lake.load_projections_state()
+    initial_state = lake.load_layer_state("projections")
     assert initial_state is not None and initial_state.extra_inputs == {}
 
     pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
     roster_path = _write_roster(lake, [_roster_row(_eligible_rows_of_last_played_week(pf).row(0, named=True))])
-    lake.save_dfs_silver_state(
+    lake.save_layer_state(
+        "dfs_silver",
         DfsSilverState(
             run_id="dfs_valid_1",
             built_at="2026-12-03T12:00:00Z",
@@ -1514,7 +1521,7 @@ def test_create_snapshot_blocks_when_dfs_pregame_roster_added_with_valid_dfs_sta
                 )
             },
             code_sha256=hash_silver_dfs_code(),
-        )
+        ),
     )
 
     with pytest.raises(ValueError) as exc_info:
@@ -1527,6 +1534,7 @@ def test_create_snapshot_blocks_when_dfs_pregame_roster_added_with_valid_dfs_sta
     assert snap.snapshot_id == "unblocked_valid_dfs_state"
 
 
+@pytest.mark.slow
 def test_nonfinite_float_in_team_or_player_projections_fails_check(
     league_build: LeagueBuild, baseline_projections_lake: LakeStore, tmp_path: Path
 ):
@@ -1576,6 +1584,7 @@ def test_nonfinite_float_in_team_or_player_projections_fails_check(
         assert (expected_table, column, "1") in range_outcomes[0].sample_rows
 
 
+@pytest.mark.slow
 def test_projections_multi_worker_budget_matches_single_worker_bit_for_bit(league_build: LeagueBuild, tmp_path: Path):
     fixed_as_of = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
     seq_dir = tmp_path / "wf_seq"
@@ -1604,8 +1613,8 @@ def test_projections_multi_worker_budget_matches_single_worker_bit_for_bit(leagu
     lake_par = league_build.copy_to(tmp_path / "lake_par").lake
     summary_seq = build_projection_tables(lake_seq, budget=ExecutionBudget(max_threads=1))
     summary_par = build_projection_tables(lake_par, budget=ExecutionBudget(max_threads=2))
-    assert summary_seq.published and summary_seq.report.passed
-    assert summary_par.published and summary_par.report.passed
+    assert summary_seq.published and summary_seq.check_report.passed
+    assert summary_par.published and summary_par.check_report.passed
     for table_name in PROJECTION_TABLE_NAMES:
         frame_seq = pl.read_parquet(lake_seq.projections_dir / f"{table_name}.parquet").drop("projection_as_of_utc")
         frame_par = pl.read_parquet(lake_par.projections_dir / f"{table_name}.parquet").drop("projection_as_of_utc")
@@ -1635,6 +1644,7 @@ def test_no_pytest_xdist_worker_references_in_nfl_lake():
     assert _find_xdist_worker_refs('worker = os.environ.get("PYTEST_XDIST_WORKER")\n') == [1]
 
 
+@pytest.mark.slow
 def test_component_contract_columns_qb_deltas_injury_drag_and_bonus_probabilities(
     baseline_projections_lake: LakeStore,
 ):
@@ -1646,26 +1656,14 @@ def test_component_contract_columns_qb_deltas_injury_drag_and_bonus_probabilitie
         "is_designated_home",
         "projected_team_plays",
         "projected_team_pass_rate",
-        "projected_team_pass_rate_over_expected",
-        "projected_team_seconds_per_play",
         "projected_team_pass_attempts",
-        "projected_team_pass_yards_per_attempt",
-        "projected_team_pass_td_rate",
-        "projected_team_interception_rate",
         "projected_team_sack_rate",
         "projected_team_carries",
-        "projected_team_rush_yards_per_carry",
-        "projected_team_rush_td_rate",
-        "projected_team_pass_epa",
-        "projected_team_rushing_epa_per_carry",
-        "projected_team_fumble_lost_rate",
         "projected_team_points",
         "projected_opponent_points",
         "projected_qb_out_team_plays_delta",
         "projected_qb_out_team_pass_rate_delta",
-        "projected_qb_out_team_passing_epa_delta",
         "projected_qb_out_team_sack_rate_delta",
-        "projected_qb_out_team_interception_rate_delta",
         "projected_qb_out_team_offense_points_delta",
         "projected_dst_sacks",
         "projected_dst_interceptions",
@@ -1741,6 +1739,7 @@ def test_component_contract_columns_qb_deltas_injury_drag_and_bonus_probabilitie
     )
 
 
+@pytest.mark.slow
 def test_comparison_deduplicates_multi_slate_entities_and_computes_week_clustered_se(
     baseline_projections_lake: LakeStore, tmp_path: Path
 ):
@@ -1851,108 +1850,7 @@ def test_comparison_deduplicates_multi_slate_entities_and_computes_week_clustere
     assert all(row.mean_absolute_error_delta_standard_error > 0.0 for row in all_report.by_week)
 
 
-def test_prekickoff_weather_blocks_post_kickoff_readings_and_tracks_extra_inputs(
-    baseline_projections_lake: LakeStore, tmp_path: Path
-):
-    lake = _copy_lake(baseline_projections_lake, tmp_path)
-    features_dir = lake.features_dir
-    tf = pl.read_parquet(features_dir / "team_game_features.parquet")
-    games = tf.select(["game_id", "season", "kickoff_utc", "is_played"]).unique().sort(["kickoff_utc", "game_id"])
-
-    baseline_out = _run_model(features_dir, tmp_path / "no_weather")
-
-    post_only_path = tmp_path / "post_weather.parquet"
-    games.with_row_index("weather_id").select(
-        pl.col("weather_id").cast(pl.Int64),
-        pl.col("season").cast(pl.Int32),
-        pl.col("game_id"),
-        pl.lit(60, dtype=pl.Int32).alias("minutes_from_start"),
-        pl.lit("post_kickoff").alias("reading_kind"),
-        pl.lit(25.0).alias("wind_speed"),
-        pl.lit(40.0).alias("wind_gust"),
-        pl.lit(0.95).alias("precipitation_probability"),
-        pl.lit(False).alias("is_dome"),
-    ).write_parquet(post_only_path)
-
-    run_walk_forward_projection_model(
-        features_dir,
-        tmp_path / "post_weather_out",
-        "run_fixed",
-        live_as_of_utc=_FIXED_AS_OF,
-        weather_path=post_only_path,
-    )
-    for name in PROJECTION_TABLE_NAMES:
-        pl_testing.assert_frame_equal(
-            baseline_out[name], pl.read_parquet(tmp_path / "post_weather_out" / f"{name}.parquet")
-        )
-
-    mid_game = _a_game_in_the_middle_of_the_projected_seasons(features_dir)
-    lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
-    weather_path = lake.silver_dfs_dir / "dfs_weather.parquet"
-    weather_df = games.with_row_index("weather_id").select(
-        pl.col("weather_id").cast(pl.Int64),
-        pl.col("season").cast(pl.Int32),
-        pl.col("game_id"),
-        pl.lit(0, dtype=pl.Int32).alias("minutes_from_start"),
-        pl.lit("at_kickoff").alias("reading_kind"),
-        pl.lit(0.0).alias("wind_speed"),
-        pl.lit(0.0).alias("wind_gust"),
-        pl.lit(0.0).alias("precipitation_probability"),
-        pl.lit(False).alias("is_dome"),
-    )
-    weather_df.write_parquet(weather_path)
-
-    assert projections_needs_rebuild(lake) is not None
-    summary = build_projection_tables(lake)
-    assert summary.published and summary.report.passed
-    state = lake.load_projections_state()
-    assert state is not None
-    assert state.extra_inputs == {"silver/dfs/dfs_weather.parquet": compute_file_sha256(weather_path)}
-    assert projections_needs_rebuild(lake) is None
-
-    varied_weather_path = tmp_path / "varied_weather.parquet"
-    varied_weather_df = games.with_row_index("weather_id").select(
-        pl.col("weather_id").cast(pl.Int64),
-        pl.col("season").cast(pl.Int32),
-        pl.col("game_id"),
-        pl.lit(0, dtype=pl.Int32).alias("minutes_from_start"),
-        pl.lit("at_kickoff").alias("reading_kind"),
-        pl.when((pl.col("weather_id") % 3) == 0).then(pl.lit(22.0)).otherwise(pl.lit(6.0)).alias("wind_speed"),
-        pl.when((pl.col("weather_id") % 3) == 0).then(pl.lit(34.0)).otherwise(pl.lit(10.0)).alias("wind_gust"),
-        pl.when((pl.col("weather_id") % 4) == 0)
-        .then(pl.lit(0.80))
-        .otherwise(pl.lit(0.05))
-        .alias("precipitation_probability"),
-        pl.lit(False).alias("is_dome"),
-    )
-    varied_weather_df.write_parquet(varied_weather_path)
-
-    pre_out_1 = tmp_path / "pre_weather_1"
-    pre_out_2 = tmp_path / "pre_weather_2"
-    run_walk_forward_projection_model(
-        features_dir, pre_out_1, "run_fixed", live_as_of_utc=_FIXED_AS_OF, weather_path=varied_weather_path
-    )
-    changed_weather_path = tmp_path / "changed_weather.parquet"
-    varied_weather_df.with_columns(
-        pl.when(pl.col("game_id") == mid_game["game_id"])
-        .then(pl.lit(30.0))
-        .otherwise(pl.col("wind_speed"))
-        .alias("wind_speed"),
-        pl.when(pl.col("game_id") == mid_game["game_id"])
-        .then(pl.lit(48.0))
-        .otherwise(pl.col("wind_gust"))
-        .alias("wind_gust"),
-    ).write_parquet(changed_weather_path)
-    run_walk_forward_projection_model(
-        features_dir, pre_out_2, "run_fixed", live_as_of_utc=_FIXED_AS_OF, weather_path=changed_weather_path
-    )
-    frames_1 = {name: pl.read_parquet(pre_out_1 / f"{name}.parquet") for name in PROJECTION_TABLE_NAMES}
-    frames_2 = {name: pl.read_parquet(pre_out_2 / f"{name}.parquet") for name in PROJECTION_TABLE_NAMES}
-    earlier_games = (pl.col("kickoff_utc") <= mid_game["kickoff_utc"]) & (pl.col("game_id") != mid_game["game_id"])
-    assert _rows_that_differ(frames_1, frames_2, earlier_games) == 0
-    assert _rows_that_differ(frames_1, frames_2, pl.col("game_id") == mid_game["game_id"]) > 0
-
-
+@pytest.mark.slow
 def test_roster_anomalous_count_guard_and_qb_only_starter_lock_override(league_build: LeagueBuild, tmp_path: Path):
     lake = league_build.copy_to(tmp_path).lake
     pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
@@ -2064,7 +1962,7 @@ def test_roster_anomalous_count_guard_and_qb_only_starter_lock_override(league_b
     )
 
     summary = build_projection_tables(lake)
-    assert summary.published and summary.report.passed
+    assert summary.published and summary.check_report.passed
     pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
 
     def row_of(target: dict) -> dict:
@@ -2099,6 +1997,7 @@ def test_roster_anomalous_count_guard_and_qb_only_starter_lock_override(league_b
     )
 
 
+@pytest.mark.slow
 def test_available_effective_ranking_promotes_backup_when_starter_inactive(league_build: LeagueBuild, tmp_path: Path):
     lake = league_build.copy_to(tmp_path).lake
     pf = pl.read_parquet(lake.features_dir / "player_game_features.parquet")
@@ -2119,7 +2018,7 @@ def test_available_effective_ranking_promotes_backup_when_starter_inactive(leagu
 
     _write_roster(lake, [_roster_row(rb1)])
     summary = build_projection_tables(lake)
-    assert summary.published and summary.report.passed
+    assert summary.published and summary.check_report.passed
     pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
 
     rb1_proj = pp.filter((pl.col("game_id") == rb1["game_id"]) & (pl.col("gsis_id") == rb1["gsis_id"])).row(
@@ -2135,6 +2034,7 @@ def test_available_effective_ranking_promotes_backup_when_starter_inactive(leagu
     )
 
 
+@pytest.mark.slow
 def test_four_week_block_walk_forward_respects_block_boundaries_and_prior_oos_meta_weights(
     league_build: LeagueBuild, tmp_path: Path
 ):
@@ -2158,6 +2058,7 @@ def test_four_week_block_walk_forward_respects_block_boundaries_and_prior_oos_me
     assert _rows_that_differ(base_out, changed_out, next_block_rows) > 0
 
 
+@pytest.mark.slow
 def test_negative_checkdown_air_yards_per_target_builds_and_handles_cli_error(
     league_build: LeagueBuild, tmp_path: Path, run_cli
 ):
@@ -2176,7 +2077,7 @@ def test_negative_checkdown_air_yards_per_target_builds_and_handles_cli_error(
         ),
     )
     summary = build_projection_tables(lake)
-    assert summary.published and summary.report.passed
+    assert summary.published and summary.check_report.passed
     pp = pl.read_parquet(lake.projections_dir / "player_game_projections.parquet")
     assert float(pp["projected_air_yards_per_target"].min()) == pytest.approx(-1.5)
 

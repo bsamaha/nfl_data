@@ -24,6 +24,7 @@ from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier, XGBRegressor
 
+from nfl_lake.gold.features.builder import find_features_damage
 from nfl_lake.gold.projections.comparison import compare_lake_vs_vendor_projections
 from nfl_lake.platform import layer
 from nfl_lake.platform.changes import SAME_FLOAT_TOLERANCE
@@ -51,7 +52,7 @@ from nfl_lake.platform.store import (
     utc_now,
 )
 from nfl_lake.silver.nfl.checks import CheckOutcome, CheckSeverity, DataCheck, parquet_column_types
-from nfl_lake.silver.nfl.core import BuildFailed, BuildSummary, TableSpec, finalize_layer_build
+from nfl_lake.silver.nfl.core import BuildFailed, TableSpec, finalize_layer_build
 
 logger = logging.getLogger("nfl_lake")
 
@@ -281,64 +282,6 @@ def _resolve_silver_dfs_file(features_dir: Path, filename: str) -> Path | None:
 
 def _resolve_pregame_roster_path(features_dir: Path) -> Path | None:
     return _resolve_silver_dfs_file(features_dir, "dfs_pregame_roster.parquet")
-
-
-def _resolve_weather_path(features_dir: Path) -> Path | None:
-    return _resolve_silver_dfs_file(features_dir, "dfs_weather.parquet")
-
-
-def _load_prekickoff_weather(
-    weather_path: Path | None,
-    game_ids: np.ndarray,
-    roof_types: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    n = len(game_ids)
-    nans = np.full(n, np.nan, dtype=np.float64)
-    if weather_path is None or not weather_path.is_file():
-        return (roof_types == "dome").astype(np.float64), nans.copy(), nans.copy(), nans.copy(), nans.copy()
-    schema = set(pl.read_parquet_schema(weather_path))
-    required = {"game_id", "minutes_from_start", "reading_kind"}
-    if not required.issubset(schema):
-        return (roof_types == "dome").astype(np.float64), nans.copy(), nans.copy(), nans.copy(), nans.copy()
-    optional_cols = [
-        c
-        for c in ("temperature", "wind_speed", "wind_gust", "precipitation_probability", "is_dome", "weather_id")
-        if c in schema
-    ]
-    w_df = pl.read_parquet(weather_path, columns=[*sorted(required), *optional_cols]).filter(
-        pl.col("game_id").is_not_null()
-        & (pl.col("minutes_from_start") <= 0)
-        & pl.col("reading_kind").is_in(["pre_kickoff", "at_kickoff"])
-    )
-    if w_df.is_empty():
-        return (roof_types == "dome").astype(np.float64), nans.copy(), nans.copy(), nans.copy(), nans.copy()
-    sort_cols = ["game_id", "minutes_from_start"] + (["weather_id"] if "weather_id" in schema else [])
-    sort_desc = [False, True] + ([True] if "weather_id" in schema else [])
-    aggs: list[pl.Expr] = [pl.lit(True).alias("_has_weather")]
-    for col in ("temperature", "wind_speed", "wind_gust", "precipitation_probability"):
-        aggs.append(
-            pl.col(col).cast(pl.Float64).drop_nulls().first().alias(f"_{col}")
-            if col in schema
-            else pl.lit(None, dtype=pl.Float64).alias(f"_{col}")
-        )
-    aggs.append(
-        pl.col("is_dome").fill_null(False).any().alias("_w_dome")
-        if "is_dome" in schema
-        else pl.lit(False).alias("_w_dome")
-    )
-    collapsed = w_df.sort(sort_cols, descending=sort_desc).group_by("game_id").agg(aggs)
-    joined = pl.DataFrame({"game_id": game_ids}).join(collapsed, on="game_id", how="left")
-    has_w = joined["_has_weather"].fill_null(False).to_numpy()
-    is_dome = (has_w & joined["_w_dome"].fill_null(False).to_numpy()) | (roof_types == "dome")
-    temp_f = joined["_temperature"].to_numpy().astype(np.float64, copy=True)
-    wind_speed = joined["_wind_speed"].to_numpy().astype(np.float64, copy=True)
-    wind_gust = joined["_wind_gust"].to_numpy().astype(np.float64, copy=True)
-    precip_prob = joined["_precipitation_probability"].to_numpy().astype(np.float64, copy=True)
-    temp_f = np.where(is_dome & np.isnan(temp_f), 70.0, temp_f)
-    wind_speed = np.where(is_dome, 0.0, wind_speed)
-    wind_gust = np.where(is_dome, 0.0, wind_gust)
-    precip_prob = np.where(is_dome, 0.0, precip_prob)
-    return is_dome.astype(np.float64), temp_f, wind_speed, wind_gust, precip_prob
 
 
 def _load_pregame_roster_flags(
@@ -1322,7 +1265,6 @@ def _run_walk_forward_frames(
     *,
     live_as_of_utc: datetime | None = None,
     pregame_roster_path: Path | None = None,
-    weather_path: Path | None = None,
     budget: ExecutionBudget | None = None,
 ) -> dict[str, int]:
     staged_projections_dir.mkdir(parents=True, exist_ok=True)
@@ -1396,16 +1338,11 @@ def _run_walk_forward_frames(
         t_used_roster_flags[p_to_t[p_has_roster_flag & valid_p_t]] = True
     p_used_roster_flags = p_played & valid_p_t & t_used_roster_flags[np.maximum(p_to_t, 0)]
 
-    w_dome_fb, w_temp_fb, w_wind_fb, w_gust_fb, w_prec_fb = _load_prekickoff_weather(weather_path, t_game, t_roof)
-    t_is_dome = np.where(w_dome_fb > 0.5, 1.0, _col_bool(tf_df, "is_dome") if "is_dome" in tf_df.columns else 0.0)
-    t_temp = np.where(np.isfinite(w_temp_fb), w_temp_fb, _col_float(tf_df, "temperature_fahrenheit"))
-    t_wind = np.where(np.isfinite(w_wind_fb), w_wind_fb, _col_float(tf_df, "wind_speed_mph"))
-    t_gust = np.where(np.isfinite(w_gust_fb), w_gust_fb, _col_float(tf_df, "wind_gust_mph"))
-    t_prec = np.where(
-        np.isfinite(w_prec_fb),
-        w_prec_fb,
-        _col_float(tf_df, "precipitation_probability"),
-    )
+    t_is_dome = np.where(t_roof == "dome", 1.0, _col_bool(tf_df, "is_dome") if "is_dome" in tf_df.columns else 0.0)
+    t_temp = _col_float(tf_df, "temperature_fahrenheit")
+    t_wind = _col_float(tf_df, "wind_speed_mph")
+    t_gust = _col_float(tf_df, "wind_gust_mph")
+    t_prec = _col_float(tf_df, "precipitation_probability")
     t_temp = np.where(t_is_dome > 0.5, 70.0, np.where(np.isfinite(t_temp), t_temp, 60.0))
     t_wind = np.where(t_is_dome > 0.5, 0.0, np.where(np.isfinite(t_wind), t_wind, 7.5))
     t_gust = np.where(t_is_dome > 0.5, 0.0, np.where(np.isfinite(t_gust), t_gust, t_wind))
@@ -1732,14 +1669,8 @@ def _run_walk_forward_frames(
     )
     t_joined = pl.DataFrame({"game_id": t_game, "team": t_team}).join(p_agg_df, on=["game_id", "team"], how="left")
     y_t_att = t_joined["y_att"].fill_null(0.0).to_numpy()
-    y_t_pyds = t_joined["y_pyds"].fill_null(0.0).to_numpy()
-    y_t_ptd = t_joined["y_ptd"].fill_null(0.0).to_numpy()
-    y_t_pint = t_joined["y_pint"].fill_null(0.0).to_numpy()
     y_t_car = t_joined["y_car"].fill_null(0.0).to_numpy()
-    y_t_ruyds = t_joined["y_ruyds"].fill_null(0.0).to_numpy()
-    y_t_rutd = t_joined["y_rutd"].fill_null(0.0).to_numpy()
     y_t_tgt = t_joined["y_tgt"].fill_null(0.0).to_numpy()
-    y_t_fum = t_joined["y_fum"].fill_null(0.0).to_numpy()
     t_qb_p_act = t_joined["qb_p_act"].fill_null(0.95).to_numpy()
     t_qb_p_act_before = t_joined["qb_p_act_before"].fill_null(0.95).to_numpy()
     t_qb_p_act_feat = t_joined["qb_p_act_feat"].fill_null(0.95).to_numpy()
@@ -1765,19 +1696,6 @@ def _run_walk_forward_frames(
     y_t_plays = np.maximum(y_t_dropbacks + y_t_car, 1.0)
     y_t_pass_rate = np.clip(y_t_dropbacks / y_t_plays, 0.20, 0.90)
     y_t_sack_rate = np.clip(y_t_sacks_suffered / y_t_dropbacks, 0.0, 0.30)
-    y_t_ypa = np.clip(y_t_pyds / np.maximum(y_t_att, 1.0), 2.5, 14.0)
-    y_t_ptd_rate = np.clip(y_t_ptd / np.maximum(y_t_att, 1.0), 0.0, 0.18)
-    y_t_int_rate = np.clip(y_t_pint / np.maximum(y_t_att, 1.0), 0.0, 0.14)
-    y_t_ypc = np.clip(y_t_ruyds / np.maximum(y_t_car, 1.0), 1.5, 9.5)
-    y_t_rutd_rate = np.clip(y_t_rutd / np.maximum(y_t_car, 1.0), 0.0, 0.16)
-    y_t_fum_rate = np.clip(y_t_fum / y_t_plays, 0.0, 0.08)
-    y_t_pass_epa = 0.082 * y_t_ypa + 2.15 * y_t_ptd_rate - 4.30 * y_t_int_rate - 1.65 * y_t_sack_rate - 0.45
-    y_t_rush_epa = 0.075 * y_t_ypc + 2.00 * y_t_rutd_rate - 4.00 * y_t_fum_rate - 0.35
-    score_diff_proxy = y_t_points_scored - np.where(has_opp, y_t_points_scored[opp_idx_safe], 22.0)
-    y_t_proe = np.clip((y_t_pass_rate - 0.58) + 0.004 * score_diff_proxy, -0.35, 0.35)
-    y_t_sec_per_play = np.clip(
-        _col_float(tf_df, "combined_neutral_seconds_per_play_l8", 28.0) - 0.08 * (y_t_plays - 63.0), 21.0, 36.0
-    )
 
     t_qb_prior_starts = _col_float(tf_df, "projected_qb_prior_starts_l16", 8.0)
     t_qb_epa = _col_float(tf_df, "projected_qb_pass_epa_per_dropback_l8", 0.05)
@@ -1920,17 +1838,7 @@ def _run_walk_forward_frames(
     ] = {
         "plays": (y_t_plays, t_valid_play, 63.0, (40.0, 88.0), cf_team_all),
         "pass_rate": (y_t_pass_rate, t_valid_play, 0.58, (0.25, 0.85), cf_team_all),
-        "proe": (y_t_proe, t_valid_play, 0.0, (-0.35, 0.35), cf_team_before),
-        "sec_per_play": (y_t_sec_per_play, t_valid_play, 28.0, (21.0, 36.0), cf_team_before),
-        "pass_ypa": (y_t_ypa, t_valid_play & (y_t_att >= 5.0), 7.1, (3.5, 12.0), cf_team_before),
-        "pass_td_rate": (y_t_ptd_rate, t_valid_play & (y_t_att >= 5.0), 0.044, (0.005, 0.15), cf_team_before),
-        "pass_int_rate": (y_t_int_rate, t_valid_play & (y_t_att >= 5.0), 0.024, (0.005, 0.10), cf_team_all),
         "sack_rate": (y_t_sack_rate, t_valid_play, 0.066, (0.01, 0.25), cf_team_all),
-        "rush_ypc": (y_t_ypc, t_valid_play & (y_t_car >= 5.0), 4.3, (2.0, 8.0), cf_team_before),
-        "rush_td_rate": (y_t_rutd_rate, t_valid_play & (y_t_car >= 5.0), 0.032, (0.002, 0.12), cf_team_before),
-        "pass_epa": (y_t_pass_epa, t_valid_play & (y_t_att >= 5.0), 0.04, (-1.0, 1.0), cf_team_all),
-        "rush_epa": (y_t_rush_epa, t_valid_play & (y_t_car >= 5.0), -0.05, (-1.0, 1.0), cf_team_before),
-        "fum_rate": (y_t_fum_rate, t_valid_play, 0.010, (0.001, 0.06), cf_team_before),
         "points": (y_t_points_scored, t_played & has_opp, 22.0, (3.0, 50.0), cf_team_all),
         "targets_per_att": (
             np.clip(y_t_tgt / np.maximum(y_t_att, 1.0), 0.70, 1.08),
@@ -2305,22 +2213,10 @@ def _run_walk_forward_frames(
         - team_results["pass_rate"].counterfactual_projected["qb1_in"],
         0.0,
     )
-    qb_delta_pass_epa = np.where(
-        ambig_qb,
-        team_results["pass_epa"].counterfactual_projected["qb1_out"]
-        - team_results["pass_epa"].counterfactual_projected["qb1_in"],
-        0.0,
-    )
     qb_delta_sack_rate = np.where(
         ambig_qb,
         team_results["sack_rate"].counterfactual_projected["qb1_out"]
         - team_results["sack_rate"].counterfactual_projected["qb1_in"],
-        0.0,
-    )
-    qb_delta_int_rate = np.where(
-        ambig_qb,
-        team_results["pass_int_rate"].counterfactual_projected["qb1_out"]
-        - team_results["pass_int_rate"].counterfactual_projected["qb1_in"],
         0.0,
     )
     qb_delta_pts = np.where(
@@ -2545,9 +2441,7 @@ def _run_walk_forward_frames(
     )
 
     cond_var_eff_w = asm_w["var_cond_analytic"].copy()
-    cond_var_eff_b = asm_b["var_cond_analytic"].copy()
     pts_if_plays_w = asm_w["pts_if_plays"]
-    pts_if_plays_b = asm_b["pts_if_plays"]
     p_oof_ok = player_results["target_share"].oof_valid
     dk_l8_p = _col_float(pf_df, "draftkings_offense_points_l8", 0.0)
     for pos in _SKILL_POSITIONS:
@@ -2575,19 +2469,11 @@ def _run_walk_forward_frames(
         cond_var_eff_w = np.where(
             p_pos == pos, np.maximum(cond_var_eff_w * scale_pos, 0.30 + 0.12 * pts_if_plays_w), cond_var_eff_w
         )
-        cond_var_eff_b = np.where(
-            p_pos == pos, np.maximum(cond_var_eff_b * scale_pos, 0.30 + 0.12 * pts_if_plays_b), cond_var_eff_b
-        )
 
     pred_pts = asm_w["pts_expected"]
     before_pts = asm_b["pts_expected"]
     pred_sd = np.sqrt(
         np.maximum(pred_p_active * cond_var_eff_w + pred_p_active * (1.0 - pred_p_active) * (pts_if_plays_w**2), 0.0)
-    )
-    before_sd = np.sqrt(
-        np.maximum(
-            before_p_active * cond_var_eff_b + before_p_active * (1.0 - before_p_active) * (pts_if_plays_b**2), 0.0
-        )
     )
     played_active_oof_mask = p_oof_ok & p_played & (p_snapped > 0.5)
     pred_q = _zero_inflated_gamma_quantiles(
@@ -2601,37 +2487,18 @@ def _run_walk_forward_frames(
         played_all_active=p_played & (p_snapped > 0.5) & (prior_g8 > 0.0),
         fb_l8=dk_l8_p,
     )
-    before_q = _zero_inflated_gamma_quantiles(
-        before_p_active,
-        pts_if_plays_b,
-        cond_var_eff_b,
-        blocks=p_blocks,
-        ko_us=p_ko_us,
-        y_real=real_p_dk,
-        played_active=played_active_oof_mask,
-        played_all_active=p_played & (p_snapped > 0.5) & (prior_g8 > 0.0),
-        fb_l8=dk_l8_p,
-    )
 
     pred_q = np.where(p_eligible_with[:, None], pred_q, 0.0)
-    before_q = np.where(p_eligible_before[:, None], before_q, 0.0)
     pred_sd = np.where(p_eligible_with, pred_sd, 0.0)
-    before_sd = np.where(p_eligible_before, before_sd, 0.0)
 
     # Sorted single-order bincount avoids Polars multi-threaded float reduction jitter.
     team_proj_skill = np.bincount(p_to_t[valid_p_t], weights=pred_pts[valid_p_t], minlength=n_t).astype(np.float64)
-    team_before_skill = np.bincount(p_to_t[valid_p_t], weights=before_pts[valid_p_t], minlength=n_t).astype(np.float64)
 
     unflagged_p = ~p_used_roster_flags
     if np.any(unflagged_p):
         before_p_active[unflagged_p] = pred_p_active[unflagged_p]
         before_pts = before_pts.copy()
         before_pts[unflagged_p] = pred_pts[unflagged_p]
-        before_sd[unflagged_p] = pred_sd[unflagged_p]
-        before_q[unflagged_p] = pred_q[unflagged_p]
-    unflagged_t = ~t_used_roster_flags
-    if np.any(unflagged_t):
-        team_before_skill[unflagged_t] = team_proj_skill[unflagged_t]
 
     p_as_of_us = np.full(n_p, _UNSET_TIMESTAMP_US, dtype=np.int64)
     t_as_of_us = np.full(n_t, _UNSET_TIMESTAMP_US, dtype=np.int64)
@@ -2699,29 +2566,16 @@ def _run_walk_forward_frames(
         (
             ("projected_team_plays", t_plays[t_out_idx]),
             ("projected_team_pass_rate", t_pass_rate[t_out_idx]),
-            ("projected_team_pass_rate_over_expected", team_results["proe"].projected[t_out_idx]),
-            ("projected_team_seconds_per_play", team_results["sec_per_play"].projected[t_out_idx]),
             ("projected_team_pass_attempts", t_pass_att[t_out_idx]),
-            ("projected_team_pass_yards_per_attempt", team_results["pass_ypa"].projected[t_out_idx]),
-            ("projected_team_pass_td_rate", team_results["pass_td_rate"].projected[t_out_idx]),
-            ("projected_team_interception_rate", team_results["pass_int_rate"].projected[t_out_idx]),
             ("projected_team_sack_rate", t_sack_rate[t_out_idx]),
             ("projected_team_carries", t_carries[t_out_idx]),
-            ("projected_team_rush_yards_per_carry", team_results["rush_ypc"].projected[t_out_idx]),
-            ("projected_team_rush_td_rate", team_results["rush_td_rate"].projected[t_out_idx]),
-            ("projected_team_pass_epa", team_results["pass_epa"].projected[t_out_idx]),
-            ("projected_team_rushing_epa_per_carry", team_results["rush_epa"].projected[t_out_idx]),
-            ("projected_team_fumble_lost_rate", team_results["fum_rate"].projected[t_out_idx]),
             ("projected_team_points", t_pts[t_out_idx]),
             ("projected_opponent_points", t_opp_pts[t_out_idx]),
             ("projected_qb_out_team_plays_delta", qb_delta_plays[t_out_idx]),
             ("projected_qb_out_team_pass_rate_delta", qb_delta_pass_rate[t_out_idx]),
-            ("projected_qb_out_team_passing_epa_delta", qb_delta_pass_epa[t_out_idx]),
             ("projected_qb_out_team_sack_rate_delta", qb_delta_sack_rate[t_out_idx]),
-            ("projected_qb_out_team_interception_rate_delta", qb_delta_int_rate[t_out_idx]),
             ("projected_qb_out_team_offense_points_delta", qb_delta_pts[t_out_idx]),
             ("projected_team_skill_draftkings_points", team_proj_skill[t_out_idx]),
-            ("projected_before_inactives_team_skill_draftkings_points", team_before_skill[t_out_idx]),
             ("projected_dst_sacks", dst_sacks[t_out_idx]),
             ("projected_dst_interceptions", dst_ints[t_out_idx]),
             ("projected_dst_fumble_recoveries", dst_fums[t_out_idx]),
@@ -2806,11 +2660,6 @@ def _run_walk_forward_frames(
             ),
             ("projected_draftkings_offense_points_standard_deviation", pred_sd[p_out_idx]),
             (_BEFORE_INACTIVES_POINTS, before_pts[p_out_idx]),
-            *(
-                (f"{_BEFORE_INACTIVES_POINTS}_{sfx}", before_q[p_out_idx, i])
-                for i, sfx in enumerate(_QUANTILE_SUFFIXES)
-            ),
-            (f"{_BEFORE_INACTIVES_POINTS}_standard_deviation", before_sd[p_out_idx]),
         ),
         sort_cols=("game_id", "gsis_id"),
         bool_cols=(
@@ -2839,7 +2688,6 @@ def run_walk_forward_projection_model(
     *,
     live_as_of_utc: datetime | None = None,
     pregame_roster_path: Path | None = None,
-    weather_path: Path | None = None,
     budget: ExecutionBudget | None = None,
 ) -> dict[str, int]:
     """Run strictly point-in-time walk-forward projections from `features_dir` into `staged_projections_dir`."""
@@ -2854,12 +2702,11 @@ def run_walk_forward_projection_model(
         pregame_roster_path=pregame_roster_path
         if pregame_roster_path is not None
         else _resolve_pregame_roster_path(features_dir),
-        weather_path=weather_path if weather_path is not None else _resolve_weather_path(features_dir),
         budget=budget,
     )
 
 
-def _noop_table_builder(connection: duckdb.DuckDBPyConnection, source_dir: Path, staged_dir: Path) -> int:
+def _table_spec_builder(connection: duckdb.DuckDBPyConnection, source_dir: Path, staged_dir: Path) -> int:
     raise NotImplementedError("projection tables are built together by run_walk_forward_projection_model")
 
 
@@ -2867,7 +2714,7 @@ PROJECTION_TABLE_SPECS: tuple[TableSpec, ...] = (
     TableSpec(
         "team_game_projections",
         ("game_id", "team"),
-        _noop_table_builder,
+        _table_spec_builder,
         (
             "projected_team_points",
             "projected_team_pass_attempts",
@@ -2878,7 +2725,7 @@ PROJECTION_TABLE_SPECS: tuple[TableSpec, ...] = (
     TableSpec(
         "player_game_projections",
         ("game_id", "gsis_id"),
-        _noop_table_builder,
+        _table_spec_builder,
         (
             "report_status",
             "projected_plays_offense_probability",
@@ -2888,7 +2735,6 @@ PROJECTION_TABLE_SPECS: tuple[TableSpec, ...] = (
         ignore_columns=("projection_run_id",),
     ),
 )
-PROJECTION_TABLE_NAMES = tuple(spec.name for spec in PROJECTION_TABLE_SPECS)
 
 
 def _deterministic_projection_run_id(
@@ -2906,26 +2752,6 @@ def _deterministic_projection_run_id(
         if sha:
             digest.update(rel_path.encode() + b"=" + sha.encode() + b"\0")
     return f"proj_{digest.hexdigest()[:16]}"
-
-
-_FEATURES_INPUT_LAYER_SPEC = layer.LayerSpec(
-    layer_key="features",
-    layer_name="gold/features",
-    state_filename="features_state.json",
-    report_filename="features_quality_report.json",
-    build_command="gold build features",
-    table_heading="feature table",
-    table_keys={t: () for t in _FEATURES_TABLES_READ},
-    load_state_fn=lambda lake: lake.load_features_state(),
-    save_state_fn=lambda lake, s: lake.save_features_state(s),
-    load_report_fn=lambda lake: lake.load_features_quality_report(),
-    save_report_fn=lambda lake, qr: lake.save_features_quality_report(qr),
-    code_sha256_fn=lambda: "",
-)
-
-
-def _find_features_input_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
-    return layer.find_layer_damage(lake, _FEATURES_INPUT_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def _hash_features_inputs(lake: LakeStore) -> dict[str, str]:
@@ -3043,10 +2869,7 @@ def build_projection_validation_checks(
         *player_q_cols,
         "projected_draftkings_offense_points_standard_deviation",
     )
-    before_q_cols = tuple(f"{_BEFORE_INACTIVES_POINTS}_{s}" for s in _QUANTILE_SUFFIXES)
-    before_cols = (_BEFORE_INACTIVES_POINTS, *before_q_cols, f"{_BEFORE_INACTIVES_POINTS}_standard_deviation")
     dst_q_cols = tuple(f"projected_draftkings_dst_points_{s}" for s in _QUANTILE_SUFFIXES)
-    before_team_skill = "projected_before_inactives_team_skill_draftkings_points"
 
     key_queries = " UNION ALL ".join(
         f"SELECT '{tbl}' AS table_name, 'duplicate_or_null_key' AS issue, game_id, {ent} AS entity_key FROM read_parquet('{pp}') GROUP BY game_id, {ent} HAVING game_id IS NULL OR {ent} IS NULL OR count(*) > 1 "
@@ -3091,7 +2914,7 @@ def build_projection_validation_checks(
         "projected_hit_100_receiving_yards_probability",
         "projected_draftkings_offense_points_if_plays",
         *points_cols,
-        *before_cols,
+        _BEFORE_INACTIVES_POINTS,
     )
     p_range = _range_preds(
         (
@@ -3115,7 +2938,6 @@ def build_projection_validation_checks(
         player_q_cols,
         (
             "projected_air_yards_per_target < -2.0 - 1e-9",
-            *(f"{hi} < {lo} - 1e-9" for lo, hi in itertools.pairwise(before_q_cols)),
             *(f"{c} > 1.0 + 1e-9" for c in player_prob_cols),
             "projected_injury_drag_multiplier <= 0.0",
             "projected_injury_drag_multiplier > 1.0 + 1e-9",
@@ -3128,29 +2950,16 @@ def build_projection_validation_checks(
             "is_designated_home",
             "projected_team_plays",
             "projected_team_pass_rate",
-            "projected_team_pass_rate_over_expected",
-            "projected_team_seconds_per_play",
             "projected_team_pass_attempts",
-            "projected_team_pass_yards_per_attempt",
-            "projected_team_pass_td_rate",
-            "projected_team_interception_rate",
             "projected_team_sack_rate",
             "projected_team_carries",
-            "projected_team_rush_yards_per_carry",
-            "projected_team_rush_td_rate",
-            "projected_team_pass_epa",
-            "projected_team_rushing_epa_per_carry",
-            "projected_team_fumble_lost_rate",
             "projected_team_points",
             "projected_opponent_points",
             "projected_qb_out_team_plays_delta",
             "projected_qb_out_team_pass_rate_delta",
-            "projected_qb_out_team_passing_epa_delta",
             "projected_qb_out_team_sack_rate_delta",
-            "projected_qb_out_team_interception_rate_delta",
             "projected_qb_out_team_offense_points_delta",
             "projected_team_skill_draftkings_points",
-            before_team_skill,
             "projected_dst_sacks",
             "projected_dst_interceptions",
             "projected_dst_fumble_recoveries",
@@ -3165,20 +2974,12 @@ def build_projection_validation_checks(
         (
             "projected_team_plays",
             "projected_team_pass_rate",
-            "projected_team_seconds_per_play",
             "projected_team_pass_attempts",
-            "projected_team_pass_yards_per_attempt",
-            "projected_team_pass_td_rate",
-            "projected_team_interception_rate",
             "projected_team_sack_rate",
             "projected_team_carries",
-            "projected_team_rush_yards_per_carry",
-            "projected_team_rush_td_rate",
-            "projected_team_fumble_lost_rate",
             "projected_team_points",
             "projected_opponent_points",
             "projected_team_skill_draftkings_points",
-            before_team_skill,
             "projected_dst_sacks",
             "projected_dst_interceptions",
             "projected_dst_fumble_recoveries",
@@ -3191,11 +2992,7 @@ def build_projection_validation_checks(
         dst_q_cols,
         (
             "projected_team_pass_rate > 1.0 + 1e-9",
-            "projected_team_pass_td_rate > 1.0 + 1e-9",
-            "projected_team_interception_rate > 1.0 + 1e-9",
             "projected_team_sack_rate > 1.0 + 1e-9",
-            "projected_team_rush_td_rate > 1.0 + 1e-9",
-            "projected_team_fumble_lost_rate > 1.0 + 1e-9",
         ),
     )
 
@@ -3255,8 +3052,8 @@ def build_projection_validation_checks(
         f"UNION ALL SELECT 'team_game_projections', 'invalid_range_or_order', game_id || ':' || team FROM read_parquet('{team_proj}') WHERE {t_range} "
         f"UNION ALL SELECT 'team_game_projections', 'opponent_points_mismatch', t.game_id || ':' || t.team FROM read_parquet('{team_proj}') t JOIN read_parquet('{team_proj}') opp ON opp.game_id = t.game_id AND opp.team = t.opponent WHERE abs(t.projected_opponent_points - opp.projected_team_points) > 1e-6 "
         f"UNION ALL SELECT 'team_game_projections', 'team_skill_sum_mismatch', t.game_id || ':' || t.team FROM read_parquet('{team_proj}') t "
-        f"LEFT JOIN (SELECT game_id, team, sum(projected_draftkings_offense_points) AS sum_player_pts, sum({_BEFORE_INACTIVES_POINTS}) AS sum_before_pts FROM read_parquet('{player_proj}') GROUP BY game_id, team) p USING (game_id, team) "
-        f"WHERE t.projected_team_skill_draftkings_points IS NULL OR abs(t.projected_team_skill_draftkings_points - coalesce(p.sum_player_pts, 0.0)) > 1e-6 OR abs(t.{before_team_skill} - coalesce(p.sum_before_pts, 0.0)) > 1e-6 "
+        f"LEFT JOIN (SELECT game_id, team, sum(projected_draftkings_offense_points) AS sum_player_pts FROM read_parquet('{player_proj}') GROUP BY game_id, team) p USING (game_id, team) "
+        f"WHERE t.projected_team_skill_draftkings_points IS NULL OR abs(t.projected_team_skill_draftkings_points - coalesce(p.sum_player_pts, 0.0)) > 1e-6 "
         f"ORDER BY table_name, issue, detail"
     )
     add(
@@ -3409,16 +3206,11 @@ def build_projection_validation_checks(
             "warn",
         )
 
-    differs = " OR ".join(
-        f"{before} IS DISTINCT FROM {published}" for before, published in zip(before_cols, points_cols, strict=True)
-    )
-    team_differs = f"{before_team_skill} IS DISTINCT FROM projected_team_skill_draftkings_points"
+    differs = f"{_BEFORE_INACTIVES_POINTS} IS DISTINCT FROM projected_draftkings_offense_points"
     stamped_early = f"projection_as_of_utc < kickoff_utc - INTERVAL {_INACTIVES_KNOWN_MINUTES_BEFORE_KICKOFF} MINUTE"
     q = (
         f"SELECT 'as_of_earlier_than_the_roster_flags_it_used' AS issue, 'player_game_projections' AS table_name, game_id || ':' || gsis_id AS detail FROM read_parquet('{player_proj}') WHERE ({differs}) AND {stamped_early} "
-        f"UNION ALL SELECT 'as_of_earlier_than_the_roster_flags_it_used', 'team_game_projections', game_id || ':' || team FROM read_parquet('{team_proj}') WHERE {team_differs} AND {stamped_early} "
         f"UNION ALL SELECT 'unplayed_row_used_roster_flags', 'player_game_projections', p.game_id || ':' || p.gsis_id FROM read_parquet('{player_proj}') p JOIN read_parquet('{player_feat}') f USING (game_id, gsis_id) WHERE NOT f.is_played AND ({differs}) "
-        f"UNION ALL SELECT 'unplayed_row_used_roster_flags', 'team_game_projections', t.game_id || ':' || t.team FROM read_parquet('{team_proj}') t JOIN read_parquet('{team_feat}') f USING (game_id, team) WHERE NOT f.is_played AND {team_differs} "
         "ORDER BY issue, table_name, detail"
     )
     add(
@@ -3440,42 +3232,34 @@ def projections_was_built_by_this_code(projections_state: ProjectionsState) -> b
 
 
 def _collect_projections_extra_inputs(lake: LakeStore) -> dict[str, str]:
-    inputs: dict[str, str] = {}
-    for filename in ("dfs_pregame_roster.parquet", "dfs_weather.parquet"):
-        p = lake.silver_dfs_dir / filename
-        if p.is_file():
-            inputs[lake.relative_posix_path(p)] = compute_file_sha256(p)
-    return inputs
+    p = lake.silver_dfs_dir / "dfs_pregame_roster.parquet"
+    if p.is_file():
+        return {lake.relative_posix_path(p): compute_file_sha256(p)}
+    return {}
 
 
 def list_changed_projections_extra_inputs(
     lake: LakeStore, projections_state: ProjectionsState | None = None
 ) -> list[str]:
     """Optional `silver/dfs` inputs for `gold/projections` whose disk SHA-256 differs from `projections_state.extra_inputs`."""
-    state = lake.load_projections_state() if projections_state is None else projections_state
+    state = lake.load_layer_state("projections") if projections_state is None else projections_state
     return list_changed_extra_inputs(
         lake, {} if state is None else state.extra_inputs, _collect_projections_extra_inputs(lake)
     )
 
 
 def _features_input_is_damaged(lake: LakeStore, after_recovery: bool) -> bool:
-    return _find_features_input_damage(lake, after_recovery=after_recovery) is not None
+    return find_features_damage(lake, after_recovery=after_recovery) is not None
 
 
 PROJECTIONS_LAYER_SPEC = layer.LayerSpec(
     layer_key="projections",
-    layer_name="gold/projections",
-    state_filename="projections_state.json",
-    report_filename="projections_quality_report.json",
-    build_command="gold build projections",
     table_heading="projection table",
     table_keys={s.name: s.key_columns for s in PROJECTION_TABLE_SPECS},
-    load_state_fn=lambda lake: lake.load_projections_state(),
-    save_state_fn=lambda lake, s: lake.save_projections_state(s),
-    load_report_fn=lambda lake: lake.load_projections_quality_report(),
-    save_report_fn=lambda lake, qr: lake.save_projections_quality_report(qr),
     code_sha256_fn=hash_projections_code,
-    was_built_by_this_code_fn=projections_was_built_by_this_code,
+    was_built_by_this_code_fn=lambda s: (
+        s.code_sha256 == hash_projections_code() and s.draftkings_sha256 == compute_file_sha256(DEFAULT_DRAFTKINGS_PATH)
+    ),
     input_specs=(
         layer.LayerInputSpec(
             "feature",
@@ -3499,11 +3283,6 @@ PROJECTIONS_LAYER_SPEC = layer.LayerSpec(
 def find_projections_damage(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
     """Return a short reason when `data/gold/projections/` does not match `projections_state.json`, or None when intact."""
     return layer.find_layer_damage(lake, PROJECTIONS_LAYER_SPEC, after_recovery=after_recovery)
-
-
-def projections_needs_rebuild(lake: LakeStore, *, after_recovery: bool = False) -> str | None:
-    """Return a short reason why `data/gold/projections/` needs rebuilding, or None when intact and current."""
-    return layer.layer_needs_rebuild(lake, PROJECTIONS_LAYER_SPEC, after_recovery=after_recovery)
 
 
 def _accuracy_with_and_before_inactives(
@@ -3589,7 +3368,7 @@ def build_projection_tables(
     model_runner: ProjectionModelRunner = run_walk_forward_projection_model,
     model_id: str = MODEL_ID,
     budget: ExecutionBudget | None = None,
-) -> BuildSummary:
+) -> layer.LayerBuildSummary:
     """Build DraftKings Classic projection tables into staging, run checks, and publish atomically unless `dry_run`."""
     resolved_budget = resolve_execution_budget(budget)
     build_started, started_at = time.monotonic(), utc_now().replace(microsecond=0)
@@ -3600,20 +3379,20 @@ def build_projection_tables(
     with use_execution_budget(resolved_budget), lake.acquire_lock("gold_projections"):
         if not dry_run:
             recover_interrupted_layer_publish(lake, "projections")
-        if (features_damage := _find_features_input_damage(lake)) is not None:
+        if (features_damage := find_features_damage(lake)) is not None:
             raise ProjectionsBuildFailed(
                 [
                     f"data/gold/features needs repair before building projections ({features_damage}); run gold build features"
                 ]
             )
-        features_state = lake.load_features_state()
+        features_state = lake.load_layer_state("features")
         if features_state is None:
             raise ProjectionsBuildFailed(
                 [
                     "data/gold/features has not been built yet (manifest/features_state.json is missing); run gold build features"
                 ]
             )
-        published_state = lake.load_projections_state() if find_projections_damage(lake) is None else None
+        published_state = lake.load_layer_state("projections") if find_projections_damage(lake) is None else None
         shutil.rmtree(run_staging_dir, ignore_errors=True)
         try:
             features_inputs, extra_inputs = _hash_features_inputs(lake), _collect_projections_extra_inputs(lake)

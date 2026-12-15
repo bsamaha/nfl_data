@@ -31,7 +31,7 @@ from nfl_lake.platform.store import (
     hash_silver_nfl_code,
     validate_snapshot_id,
 )
-from nfl_lake.platform.vocabulary import VocabularyContract, analyze_schema_tokens, audit_schemas
+from nfl_lake.platform.vocabulary import VocabularyContract, audit_schemas
 from nfl_lake.silver.dfs.state import hash_silver_dfs_code
 from nfl_lake.silver.nfl.checks import DataCheck, run_checks
 
@@ -302,6 +302,7 @@ def _imports_module_target(node: ast.AST, target_parts: tuple[str, ...]) -> bool
     return False
 
 
+@pytest.mark.slow
 def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_layer_modules(
     tmp_path: Path,
 ):
@@ -314,6 +315,7 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
         "nfl_lake/platform/store.py",
         "nfl_lake/platform/changes.py",
         "nfl_lake/platform/clock.py",
+        "nfl_lake/platform/entities.py",
     }
     silver_platform_files = shared_platform_files | {"nfl_lake/platform/draftkings.py"}
     base_silver_nfl = hash_silver_nfl_code()
@@ -375,7 +377,7 @@ def test_the_core_code_fingerprint_covers_the_draftkings_rules_and_explicit_laye
             for node in ast.walk(ast.parse(module.read_text(encoding="utf-8")))
         )
     }
-    assert modules_importing_features == {"cli.py"}
+    assert modules_importing_features == {"cli.py", "gold/projections/builder.py"}
     modules_importing_projections = {
         module.relative_to(package_dir).as_posix()
         for module in package_dir.rglob("*.py")
@@ -500,48 +502,3 @@ def test_lookback_suffix_property_on_model_prefixes(
 
     bare_core = audit_schemas({("core", "player_game"): {bare_col: "DOUBLE"}}, _PROPERTY_VOCAB)
     assert [item for item in bare_core.unexpected if item.category == "time_boundary_violations"] == []
-
-
-@given(
-    table_entries=st.lists(
-        st.tuples(
-            st.sampled_from(["table_alpha", "table_beta", "table_gamma"]),
-            st.lists(
-                st.sampled_from(
-                    [
-                        "rush_yards",
-                        "rushing_yards",
-                        "touchdown",
-                        "touchdowns",
-                        "target_share",
-                        "targat_share",
-                        "dk_points",
-                    ]
-                ),
-                min_size=1,
-                max_size=4,
-            ),
-        ),
-        min_size=1,
-        max_size=3,
-        unique_by=lambda entry: entry[0],
-    )
-)
-def test_analyze_schema_tokens_is_order_invariant_and_tracks_unique_tokens(
-    table_entries: list[tuple[str, list[str]]],
-) -> None:
-    forward_schemas = {("features", table_name): {col: "DOUBLE" for col in cols} for table_name, cols in table_entries}
-    reversed_schemas = {
-        ("features", table_name): {col: "DOUBLE" for col in reversed(cols)}
-        for table_name, cols in reversed(table_entries)
-    }
-
-    first_report = analyze_schema_tokens(forward_schemas, _PROPERTY_VOCAB)
-    second_report = analyze_schema_tokens(reversed_schemas, _PROPERTY_VOCAB)
-    expected_tokens = {
-        tok for cols in forward_schemas.values() for col in cols for tok in col.lower().split("_") if tok
-    }
-
-    assert first_report.distinct_tokens == len(expected_tokens)
-    assert first_report == second_report
-    assert first_report.tables_analyzed == len(forward_schemas)

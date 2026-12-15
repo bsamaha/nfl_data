@@ -124,7 +124,7 @@ class FakeConnectionContext:
 
 
 class InMemoryDaemonRouter:
-    """Configurable offline HTTP router for Bovada, Kalshi, and Polymarket daemon tests."""
+    """Configurable offline HTTP router for Bovada and Polymarket daemon tests."""
 
     def __init__(self) -> None:
         self.requests: list[tuple[str, str]] = []
@@ -153,32 +153,6 @@ class InMemoryDaemonRouter:
                 ],
             }
         ]
-        self.kalshi_series: list[dict[str, object]] = [
-            {"ticker": "KXNFLGAME", "category": "Sports"},
-            {"ticker": "KXNFLWPMOTY", "category": "Sports"},
-        ]
-        self.kalshi_open_markets: dict[str, list[dict[str, object]]] = {
-            "KXNFLGAME": [
-                {
-                    "ticker": "KXNFLGAME-26DEC06KCLAC-KC",
-                    "series_ticker": "KXNFLGAME",
-                    "volume_24h_fp": "1200.0",
-                    "close_time": "2026-12-06T18:00:00Z",
-                    "yes_bid_dollars": "0.50",
-                    "yes_ask_dollars": "0.52",
-                }
-            ],
-            "KXNFLWPMOTY": [
-                {
-                    "ticker": "KXNFLWPMOTY-27-TKELCE87",
-                    "series_ticker": "KXNFLWPMOTY",
-                    "volume_24h_fp": "8000.0",
-                    "close_time": "2027-02-15T18:00:00Z",
-                    "yes_bid_dollars": "0.20",
-                    "yes_ask_dollars": "0.22",
-                }
-            ],
-        }
 
     def open_url(self, request: Any, *, timeout: float = 20.0) -> Any:
         del timeout
@@ -227,18 +201,6 @@ class InMemoryDaemonRouter:
             offset = int(query.get("offset", ["0"])[0])
             return json_response([] if offset > 0 else self.polymarket_events)
 
-        if "clob.polymarket.com" in host and path == "/books":
-            return json_response([{"asset_id": "tok_yes_1", "bids": [{"price": "0.49", "size": "50"}], "asks": []}])
-
-        if "kalshi.com" in host:
-            if path.endswith("/series"):
-                return json_response({"series": self.kalshi_series})
-            if path.endswith("/markets"):
-                series_ticker = query.get("series_ticker", [""])[0]
-                return json_response({"markets": self.kalshi_open_markets.get(series_ticker, [])})
-            if path.endswith("/orderbook"):
-                return json_response({"orderbook": {"yes": [[50, 100]], "no": [[48, 100]]}})
-
         raise AssertionError(f"unexpected request in offline daemon test: {request.full_url}")
 
 
@@ -246,7 +208,6 @@ def _write_streams_catalog(
     tmp_path: Path,
     *,
     bovada_enabled: bool = True,
-    kalshi_enabled: bool = False,
     polymarket_enabled: bool = False,
     ws_flush_seconds: float = 5.0,
 ) -> Path:
@@ -254,9 +215,6 @@ def _write_streams_catalog(
     raw["sources"]["bovada"]["enabled"] = bovada_enabled
     raw["sources"]["bovada"]["rate_limit_rps"] = 100.0
     raw["sources"]["bovada"]["burst_capacity"] = 20
-    raw["sources"]["kalshi"]["enabled"] = kalshi_enabled
-    raw["sources"]["kalshi"]["rate_limit_rps"] = 100.0
-    raw["sources"]["kalshi"]["burst_capacity"] = 20
     raw["sources"]["polymarket"]["enabled"] = polymarket_enabled
     raw["sources"]["polymarket"]["rate_limit_rps"] = 100.0
     raw["sources"]["polymarket"]["burst_capacity"] = 20
@@ -293,6 +251,7 @@ def _read_spool_counts(lake: LakeStore) -> dict[str, list[tuple[Any, ...]]]:
         conn.close()
 
 
+@pytest.mark.slow
 def test_daemon_collector_lock_lifecycle_and_non_blocking_snapshot(lake: LakeStore, tmp_path: Path) -> None:
     upstream_dir = tmp_path / "upstream"
     ds_catalog_path = tmp_path / "datasets.yml"
@@ -507,15 +466,14 @@ def test_daemon_clv_anchor_triggers_with_completeness_detail(lake: LakeStore, tm
     assert any(row[3] == "clv_anchor:T-90m" for row in counts["cycles"])
 
 
-def test_daemon_volatility_burst_accelerates_bovada_and_scopes_kalshi_tier1(lake: LakeStore, tmp_path: Path) -> None:
+def test_daemon_volatility_burst_accelerates_bovada(lake: LakeStore, tmp_path: Path) -> None:
     now = datetime(2026, 12, 6, 16, 0, 0, tzinfo=UTC)
     _write_upcoming_game(lake, kickoff_utc=now + timedelta(hours=2))
-    catalog_path = _write_streams_catalog(tmp_path, bovada_enabled=True, kalshi_enabled=True)
+    catalog_path = _write_streams_catalog(tmp_path, bovada_enabled=True)
     router = InMemoryDaemonRouter()
     clock = DaemonTestClock(start_utc=now, auto_advance_on_sleep=False, real_sleep_seconds=0.005)
 
     bovada_poll_times: list[float] = []
-    kalshi_series_polled: list[str] = []
     orig_open_url = router.open_url
 
     def _recording_open_url(request: Any, *, timeout: float = 20.0) -> Any:
@@ -524,10 +482,6 @@ def test_daemon_volatility_burst_accelerates_bovada_and_scopes_kalshi_tier1(lake
             bovada_poll_times.append(clock.monotonic())
             if len(bovada_poll_times) == 2:
                 router.bovada_decimal = "1.65"
-        if "kalshi.com" in parsed.netloc and parsed.path.endswith("/markets"):
-            q = urllib.parse.parse_qs(parsed.query)
-            if "series_ticker" in q:
-                kalshi_series_polled.append(q["series_ticker"][0])
         return orig_open_url(request, timeout=timeout)
 
     async def _exercise() -> tuple[StreamDaemonSummary, int]:
@@ -541,23 +495,21 @@ def test_daemon_volatility_burst_accelerates_bovada_and_scopes_kalshi_tier1(lake
             heartbeat_interval_seconds=60.0,
             watchdog_interval_seconds=15.0,
         )
-        task = asyncio.create_task(daemon.run())
-        while len(bovada_poll_times) < 1 or daemon.rest_cycles_completed < 2:
+        stop_event = asyncio.Event()
+        task = asyncio.create_task(daemon.run(stop_event))
+        while len(bovada_poll_times) < 1 or daemon.rest_cycles_completed < 1:
             await asyncio.sleep(0.005)
         clock.advance(180.0)
-        while len(bovada_poll_times) < 2 or daemon.rest_cycles_completed < 3:
+        while len(bovada_poll_times) < 2 or daemon.rest_cycles_completed < 2:
             await asyncio.sleep(0.005)
         assert daemon.bursts_active >= 1
         clock.advance(89.0)
         await asyncio.sleep(0.02)
         polls_before_90s = len(bovada_poll_times)
         clock.advance(2.0)
-        while len(bovada_poll_times) < 3 or daemon.rest_cycles_completed < 4:
+        while len(bovada_poll_times) < 3 or daemon.rest_cycles_completed < 3:
             await asyncio.sleep(0.005)
-        clock.advance(30.0)
-        while daemon.rest_cycles_completed < 5:
-            await asyncio.sleep(0.005)
-        daemon.request_stop()
+        stop_event.set()
         return await task, polls_before_90s
 
     summary, polls_before_90s = asyncio.run(_exercise())
@@ -566,7 +518,6 @@ def test_daemon_volatility_burst_accelerates_bovada_and_scopes_kalshi_tier1(lake
     assert len(bovada_poll_times) >= 3
     assert (bovada_poll_times[1] - bovada_poll_times[0]) >= 180.0
     assert 90.0 <= (bovada_poll_times[2] - bovada_poll_times[1]) <= 95.0
-    assert kalshi_series_polled.count("KXNFLGAME") > kalshi_series_polled.count("KXNFLWPMOTY")
 
 
 def test_daemon_max_seconds_exits_cleanly(lake: LakeStore, tmp_path: Path) -> None:
@@ -680,12 +631,13 @@ def test_daemon_heartbeat_lifecycle_dry_run_and_worker_drain_on_stop(lake: LakeS
             heartbeat_interval_seconds=0.05,
             watchdog_interval_seconds=0.05,
         )
-        task = asyncio.create_task(daemon.run())
+        stop_event = asyncio.Event()
+        task = asyncio.create_task(daemon.run(stop_event))
         while not router.bovada_started_event.is_set():
             await asyncio.sleep(0.005)
         running_hb = json.loads(lake.collector_heartbeat_path.read_text(encoding="utf-8"))
         assert running_hb["state"] == "running"
-        daemon.request_stop()
+        stop_event.set()
         await asyncio.sleep(0.02)
         router.bovada_delay_event.set()
         return await task

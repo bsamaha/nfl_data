@@ -12,6 +12,7 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+import yaml
 from conftest import (
     GAME_1,
     GAME_2,
@@ -50,30 +51,16 @@ def mutate_upstream_mirror(upstream_dir: Path) -> None:
     pbp_path = upstream_dir / "pbp" / "play_by_play_2025.parquet"
     pl.read_parquet(pbp_path).with_columns(pl.lit(1.5).alias("epa")).write_parquet(pbp_path)
 
-    ep_path = upstream_dir / "latest-data" / "ep_weekly_2025.parquet"
-    ep_existing = pl.read_parquet(ep_path)
-    extra_rows = [(GAME_1, f"00-OAKOL{slot}", "OAK", 0) for slot in range(1, 9)] + [
-        (GAME_2, "00-BUFOL1", "BUF", 0),
-        (GAME_2, "00-BUFOL2", "BUF", 0),
-        (GAME_2, None, "BUF", 0),
-    ]
-    extra_cols = {
-        col: [0.0 if col in {"receptions_exp", "total_fantasy_points"} else 1.0] * len(extra_rows)
-        for col in ep_existing.columns
-        if col not in {"game_id", "player_id", "posteam", "season", "total_fantasy_points_exp", "receptions"}
-    }
-    extra_ep = pl.DataFrame(
-        {
-            "game_id": [row[0] for row in extra_rows],
-            "player_id": [row[1] for row in extra_rows],
-            "posteam": [row[2] for row in extra_rows],
-            "season": [2025] * len(extra_rows),
-            "total_fantasy_points_exp": [50.0 + idx for idx in range(len(extra_rows))],
-            **extra_cols,
-            "receptions": [row[3] for row in extra_rows],
-        }
-    ).select(ep_existing.columns)
-    pl.concat([ep_existing, extra_ep]).write_parquet(ep_path)
+    spw_path = upstream_dir / "stats_player" / "stats_player_week_2025.parquet"
+    spw_existing = pl.read_parquet(spw_path)
+    extra_sa = spw_existing.head(1).with_columns(
+        pl.lit(None, dtype=pl.String).alias("player_id"),
+        pl.lit(GAME_2).alias("game_id"),
+        pl.lit(0, dtype=pl.Int64).alias("def_safeties"),
+    )
+    pl.concat([spw_existing.with_columns(pl.lit(0, dtype=pl.Int64).alias("def_safeties")), extra_sa]).write_parquet(
+        spw_path
+    )
 
 
 @pytest.fixture(scope="module")
@@ -81,6 +68,18 @@ def mirror_build(tmp_path_factory: pytest.TempPathFactory) -> Iterator[IngestedL
     def _build(root: Path) -> dict[str, object]:
         build = IngestedLake(LakeStore(root / "lake"), root / "upstream", root / "datasets.yml")
         build_upstream_mirror(build.upstream_dir, build.catalog_path)
+        cat_data = yaml.safe_load(build.catalog_path.read_text(encoding="utf-8"))
+        cat_data["datasets"]["stats_player_week"]["max_set_aside_share"] = 0.25
+        build.catalog_path.write_text(yaml.safe_dump(cat_data), encoding="utf-8")
+        spw_path = build.upstream_dir / "stats_player" / "stats_player_week_2025.parquet"
+        spw_existing = pl.read_parquet(spw_path)
+        seed_sa = spw_existing.head(1).with_columns(
+            pl.lit(None, dtype=pl.String).alias("player_id"),
+            pl.lit(0, dtype=pl.Int64).alias("def_safeties"),
+        )
+        pl.concat([spw_existing.with_columns(pl.lit(0, dtype=pl.Int64).alias("def_safeties")), seed_sa]).write_parquet(
+            spw_path
+        )
         run_update(load_catalog(build.catalog_path), LocalFolderSource(build.upstream_dir), build.lake)
         assert build_silver_nfl_tables(build.lake).published
         return {"checksums": relative_checksums_under(root)}
@@ -100,6 +99,7 @@ def _assert_cli_fails(run_cli, lake_root: Path, *args: str) -> None:
     assert code == 1 and "ERROR" in err and "Traceback" not in err
 
 
+@pytest.mark.slow
 def test_snapshot_two_cycle_isolation_across_update_and_build_core(mirrored_lake: IngestedLake, run_cli):
     lake_root = mirrored_lake.lake.root_dir
     upstream_dir, catalog_path = mirrored_lake.upstream_dir, mirrored_lake.catalog_path
@@ -133,10 +133,6 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(mirrored_lake
     baseline_outputs = [
         run_cli(lake_root, "query", sql, "--snapshot", "baseline", "--format", fmt)[1] for fmt, sql in queries
     ]
-    code, baseline_profile, p_err = run_cli(
-        lake_root, "profile", "silver.play", "--snapshot", "baseline", "--format", "json"
-    )
-    assert code == 0 and p_err == ""
 
     agg_sql = "SELECT g.stadium, count(*) AS plays, avg(p.epa) AS avg_epa FROM silver.game AS g JOIN silver.play AS p USING (game_id) GROUP BY g.stadium ORDER BY g.stadium"
     with connect_lake(lake_root, snapshot="baseline") as conn:
@@ -151,7 +147,7 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(mirrored_lake
     code, sa_out, sa_err = run_cli(
         lake_root,
         "query",
-        "SELECT count(*) AS sa_count FROM bronze_nflverse_set_aside.expected_fantasy_points_week",
+        "SELECT count(*) AS sa_count FROM bronze_nflverse_set_aside.stats_player_week",
         "--format",
         "json",
     )
@@ -160,10 +156,6 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(mirrored_lake
     for index, (fmt, sql) in enumerate(queries):
         code, q_out, q_err = run_cli(lake_root, "query", sql, "--snapshot", "baseline", "--format", fmt)
         assert code == 0 and q_err == "" and q_out == baseline_outputs[index]
-    assert (
-        run_cli(lake_root, "profile", "silver.play", "--snapshot", "baseline", "--format", "json")[1]
-        == baseline_profile
-    )
 
     with connect_lake(lake_root, snapshot="baseline") as conn:
         assert run_read_only_query(conn, agg_sql) == baseline_direct
@@ -188,6 +180,7 @@ def test_snapshot_two_cycle_isolation_across_update_and_build_core(mirrored_lake
     )
 
 
+@pytest.mark.slow
 def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_bad_manifests(
     mirrored_lake: IngestedLake, run_cli
 ):
@@ -295,6 +288,7 @@ def test_snapshot_tamper_detection_catches_mutations_deletions_extra_files_and_b
     assert verify_snapshot(lake, "target").valid
 
 
+@pytest.mark.slow
 def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_one(mirrored_lake: IngestedLake, run_cli):
     lake_root = mirrored_lake.lake.root_dir
     for name in ("first", "second"):
@@ -328,6 +322,7 @@ def test_snapshot_list_shows_the_readable_snapshots_and_names_each_unreadable_on
     assert code == 0 and [line.split()[0] for line in out.strip().splitlines()[1:]] == ["first", "second"]
 
 
+@pytest.mark.slow
 def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(mirrored_lake: IngestedLake, run_cli):
     lake_root = mirrored_lake.lake.root_dir
     assert run_cli(lake_root, "snapshot", "create", "--name", "target")[0] == 0
@@ -348,17 +343,17 @@ def test_missing_snapshot_manifest_rejected_by_connect_lake_and_snapshot_store(m
     assert list(list_snapshots(lake).unreadable) == ["target"]
     for cmd in (
         ("query", "SELECT 1", "--snapshot", "target"),
-        ("profile", "silver.game", "--snapshot", "target"),
         ("snapshot", "verify", "target"),
         ("snapshot", "list"),
     ):
         _assert_cli_fails(run_cli, lake_root, *cmd)
 
 
+@pytest.mark.slow
 def test_create_snapshot_rejects_damaged_or_colliding_core_without_backup(mirrored_lake: IngestedLake, run_cli):
     lake_root = mirrored_lake.lake.root_dir
     lake = LakeStore(lake_root)
-    assert not lake.core_backup_dir.exists()
+    assert not lake.silver_nfl_backup_dir.exists()
 
     player_parquet = lake.core_dir / "player.parquet"
     player_bytes = player_parquet.read_bytes()
@@ -396,6 +391,7 @@ def test_create_snapshot_rejects_damaged_or_colliding_core_without_backup(mirror
     assert created.snapshot_id == "intact_after_restore" and verify_snapshot(lake, "intact_after_restore").valid
 
 
+@pytest.mark.slow
 def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
     tmp_path: Path, mirrored_lake: IngestedLake, run_cli
 ):
@@ -449,7 +445,6 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
             ("snapshot", "verify", bad_id),
             ("verify", "--catalog", str(catalog_path), "--snapshot", bad_id),
             ("query", "SELECT 1", "--snapshot", bad_id),
-            ("profile", "silver.game", "--snapshot", bad_id),
         ):
             _assert_cli_fails(run_cli, lake_root, *cli_cmd)
 
@@ -461,37 +456,37 @@ def test_snapshot_validation_duplicates_missing_core_and_readonly_guards(
         ("snapshot", "verify", "missing"),
         ("verify", "--catalog", str(catalog_path), "--snapshot", "missing"),
         ("query", "SELECT 1", "--snapshot", "missing"),
-        ("profile", "silver.game", "--snapshot", "missing"),
     ):
         _assert_cli_fails(run_cli, lake_root, *cli_cmd)
 
     read_only_snap = lake.snapshot_store("Alpha")
     assert read_only_snap.read_only is True
-    core_state = read_only_snap.load_core_state()
-    quality_report = read_only_snap.load_quality_report()
+    core_state = read_only_snap.load_layer_state("core")
+    quality_report = read_only_snap.load_layer_report("core")
     assert core_state is not None and quality_report is not None
     for fn in (
         read_only_snap.acquire_lock,
         lambda: read_only_snap.create_snapshot(name="nested"),
         lambda: read_only_snap.append_run_record({}),
         lambda: read_only_snap.save_ingest_manifest({}),
-        lambda: read_only_snap.save_core_state(core_state),
-        lambda: read_only_snap.save_quality_report(quality_report),
+        lambda: read_only_snap.save_layer_state("core", core_state),
+        lambda: read_only_snap.save_layer_report("core", quality_report),
     ):
         with pytest.raises(PermissionError):
             fn()
     assert isinstance(SnapshotRecord.model_validate(lake.list_snapshots().records[0].model_dump()), SnapshotRecord)
 
 
+@pytest.mark.slow
 def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_and_formats_run_width(
     mirrored_lake: IngestedLake, run_cli
 ):
     lake_root = mirrored_lake.lake.root_dir
     lake = LakeStore(lake_root)
-    original_core_state = lake.load_core_state()
+    original_core_state = lake.load_layer_state("core")
     assert original_core_state is not None
     custom_core_state = original_core_state.model_copy(update={"code_sha256": "a" * 64})
-    lake.save_core_state(custom_core_state)
+    lake.save_layer_state("core", custom_core_state)
 
     report_path = lake.manifest_dir / "quality_report.json"
     stale_report = {**json.loads(report_path.read_text(encoding="utf-8")), "run_id": "core_stale_previous_run"}
@@ -510,8 +505,8 @@ def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_an
             untracked_path.unlink()
 
     for target_path in (
-        lake.set_aside_file_path("expected_fantasy_points_week", "ep_weekly_2025.parquet"),
-        lake.clean_file_path("expected_fantasy_points_week", "ep_weekly_2025.parquet"),
+        lake.set_aside_file_path("stats_player_week", "stats_player_week_2025.parquet"),
+        lake.clean_file_path("stats_player_week", "stats_player_week_2025.parquet"),
     ):
         orig = target_path.read_bytes()
         target_path.write_bytes(b"corrupt")
@@ -529,10 +524,10 @@ def test_create_snapshot_validates_ingest_and_freshness_records_core_code_sha_an
             }
         }
     )
-    lake.save_core_state(stale_core_state)
+    lake.save_layer_state("core", stale_core_state)
     with pytest.raises(ValueError):
         create_snapshot(lake, name="stale_core")
-    lake.save_core_state(custom_core_state)
+    lake.save_layer_state("core", custom_core_state)
 
     created = create_snapshot(lake, name="checked_snap", note="snapshot_note")
     assert created.code_sha256 == "a" * 64
@@ -561,6 +556,7 @@ def _can_hardlink(folder: Path) -> bool:
     return True
 
 
+@pytest.mark.slow
 def test_snapshot_hardlinks_same_volume_and_falls_back_on_oserror(mirrored_lake: IngestedLake, tmp_path: Path):
     lake = LakeStore(mirrored_lake.lake.root_dir)
     src_game = lake.core_dir / "game.parquet"
@@ -592,6 +588,7 @@ def test_snapshot_hardlinks_same_volume_and_falls_back_on_oserror(mirrored_lake:
     assert fallback_game.read_bytes() == src_game.read_bytes()
 
 
+@pytest.mark.slow
 def test_create_snapshot_and_verify_deep_bypass_sha256_cache_on_silent_corruption(mirrored_lake: IngestedLake, run_cli):
     lake_root, catalog_path = mirrored_lake.lake.root_dir, mirrored_lake.catalog_path
     lake = LakeStore(lake_root)
@@ -618,9 +615,10 @@ def test_create_snapshot_and_verify_deep_bypass_sha256_cache_on_silent_corruptio
     assert run_cli(lake_root, "verify", "--catalog", str(catalog_path), "--deep")[0] == 0
 
 
+@pytest.mark.slow
 def test_create_snapshot_checks_all_projection_extra_inputs_including_dfs_weather(mirrored_lake: IngestedLake):
     lake = LakeStore(mirrored_lake.lake.root_dir)
-    core_state = lake.load_core_state()
+    core_state = lake.load_layer_state("core")
     assert core_state is not None
 
     lake.gold_features_dir.mkdir(parents=True, exist_ok=True)
@@ -628,7 +626,8 @@ def test_create_snapshot_checks_all_projection_extra_inputs_including_dfs_weathe
     pl.DataFrame({"game_id": [GAME_1]}).write_parquet(feat_path)
     feat_rel = lake.relative_posix_path(feat_path)
     feat_sha = compute_file_sha256(feat_path)
-    lake.save_features_state(
+    lake.save_layer_state(
+        "features",
         FeaturesState(
             run_id="feat_probe",
             built_at="2026-01-01T00:00:00Z",
@@ -636,7 +635,7 @@ def test_create_snapshot_checks_all_projection_extra_inputs_including_dfs_weathe
             core_inputs=core_state.tables["game"].files,
             draftkings_sha256="a" * 64,
             tables={"team_game_features": CoreTableRecord(rows=1, files={feat_rel: feat_sha})},
-        )
+        ),
     )
 
     lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
@@ -648,7 +647,8 @@ def test_create_snapshot_checks_all_projection_extra_inputs_including_dfs_weathe
     weather_rel = lake.relative_posix_path(weather_path)
     roster_sha = compute_file_sha256(roster_path)
     weather_sha = compute_file_sha256(weather_path)
-    lake.save_dfs_silver_state(
+    lake.save_layer_state(
+        "dfs_silver",
         DfsSilverState(
             run_id="dfs_probe_1",
             built_at="2026-01-01T00:00:00Z",
@@ -658,7 +658,7 @@ def test_create_snapshot_checks_all_projection_extra_inputs_including_dfs_weathe
                 "dfs_pregame_roster": CoreTableRecord(rows=1, files={roster_rel: roster_sha}),
                 "dfs_weather": CoreTableRecord(rows=1, files={weather_rel: weather_sha}),
             },
-        )
+        ),
     )
 
     lake.gold_projections_dir.mkdir(parents=True, exist_ok=True)
@@ -675,27 +675,28 @@ def test_create_snapshot_checks_all_projection_extra_inputs_including_dfs_weathe
         model_id="m",
         projection_run_id="p",
         tables={"player_game_projections": CoreTableRecord(rows=1, files={proj_rel: proj_sha})},
-        extra_inputs={roster_rel: roster_sha, weather_rel: weather_sha},
+        extra_inputs={roster_rel: roster_sha},
     )
-    lake.save_projections_state(proj_state)
+    lake.save_layer_state("projections", proj_state)
 
     created = create_snapshot(lake, name="with_dfs_extras")
     assert created.snapshot_id == "with_dfs_extras" and verify_snapshot(lake, "with_dfs_extras").valid
 
-    pl.DataFrame({"game_id": [GAME_1], "v": [2]}).write_parquet(weather_path)
-    weather_sha_updated = compute_file_sha256(weather_path)
-    lake.save_dfs_silver_state(
+    pl.DataFrame({"game_id": [GAME_1], "v": [2]}).write_parquet(roster_path)
+    roster_sha_updated = compute_file_sha256(roster_path)
+    lake.save_layer_state(
+        "dfs_silver",
         DfsSilverState(
             run_id="dfs_probe_2",
             built_at="2026-01-01T00:01:00Z",
             bronze_stat_api_inputs={},
             silver_nfl_inputs={},
             tables={
-                "dfs_pregame_roster": CoreTableRecord(rows=1, files={roster_rel: roster_sha}),
-                "dfs_weather": CoreTableRecord(rows=1, files={weather_rel: weather_sha_updated}),
+                "dfs_pregame_roster": CoreTableRecord(rows=1, files={roster_rel: roster_sha_updated}),
+                "dfs_weather": CoreTableRecord(rows=1, files={weather_rel: weather_sha}),
             },
-        )
+        ),
     )
     with pytest.raises(ValueError):
-        create_snapshot(lake, name="stale_weather")
-    assert not (lake.snapshots_dir / "stale_weather").exists()
+        create_snapshot(lake, name="stale_roster")
+    assert not (lake.snapshots_dir / "stale_roster").exists()

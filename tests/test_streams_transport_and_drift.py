@@ -42,6 +42,7 @@ from nfl_lake.bronze.streams.drift import (
 )
 from nfl_lake.bronze.streams.sources.base import is_cooldown_error
 from nfl_lake.bronze.streams.transport import (
+    DlqWriteRecord,
     HttpResponseRecord,
     HttpTransport,
     InMemoryTransportStateStore,
@@ -49,6 +50,16 @@ from nfl_lake.bronze.streams.transport import (
     parse_retry_after,
     truncate_utf8_snippet,
 )
+
+
+class _RecordingStore(InMemoryTransportStateStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.dlq_entries: list[DlqWriteRecord] = []
+
+    def record_dlq(self, entry: DlqWriteRecord) -> None:
+        self.dlq_entries.append(entry)
+        super().record_dlq(entry)
 
 
 def gzip_bytes(raw: bytes) -> bytes:
@@ -146,21 +157,11 @@ def test_repo_streams_and_watchlist_catalogs_validate_and_resolve_urls(tmp_path:
     streams = load_streams_catalog()
     watchlist = load_watchlist_catalog()
 
-    assert set(streams.sources) == {"bovada", "kalshi", "polymarket"}
+    assert set(streams.sources) == {"bovada", "polymarket"}
     assert watchlist.sport == "nfl"
-    assert watchlist.kalshi.series_prefixes == ("KXNFL",)
-    assert watchlist.kalshi.exclude_prefixes == ("KXMVE",)
-    assert watchlist.polymarket.books_batch_size == 200
-    assert watchlist.polymarket.depth_yes_token_only is True
     assert watchlist.polymarket.enable_prices_history_backfill is False
-    assert watchlist.kalshi.max_depth_markets == 50
-
-    kalshi = streams.get_source("kalshi")
-    orderbook_url = kalshi.resolve_endpoint_url("orderbook", path_params={"ticker": "KXNFL/A B"})
-    assert orderbook_url == "https://api.elections.kalshi.com/trade-api/v2/markets/KXNFL%2FA%20B/orderbook"
 
     polymarket = streams.get_source("polymarket")
-    assert polymarket.base_url_for_endpoint("books") == "https://clob.polymarket.com"
     assert polymarket.base_url_for_endpoint("prices_history") == "https://data-api.polymarket.com"
     assert (
         polymarket.resolve_endpoint_url("prices_history", query_params={"token_id": "t1", "start": 100, "end": 200})
@@ -188,7 +189,7 @@ def test_streams_and_watchlist_catalogs_reject_extra_fields_and_invalid_bounds(t
         load_streams_catalog(bad_streams)
 
     watchlist_data = load_watchlist_catalog().model_dump(mode="json")
-    watchlist_data["kalshi"]["unexpected_field"] = True
+    watchlist_data["polymarket"]["unexpected_field"] = True
     bad_watchlist = tmp_path / "bad_watchlist.yml"
     bad_watchlist.write_text(yaml.safe_dump(watchlist_data), encoding="utf-8")
     with pytest.raises(ValidationError):
@@ -258,7 +259,7 @@ def test_wire_byte_tracking_gzip_streaming_and_max_response_bytes_enforcement() 
     bomb_gzip = gzip_bytes(bomb_raw)
     assert len(bomb_gzip) < 1024 < len(bomb_raw)
 
-    store = InMemoryTransportStateStore()
+    store = _RecordingStore()
     bomb_open_url, _ = make_opener(lambda idx, req: FakeHttpResponse(bomb_gzip, headers={"Content-Encoding": "gzip"}))
     tight_transport = make_transport(tight_catalog, bomb_open_url, clock, state_store=store)
     with pytest.raises(TransportError) as exc_info:
@@ -332,7 +333,7 @@ def test_conditional_get_304_heartbeat_and_post_suppresses_if_none_match() -> No
 def test_cloudflare_403_triggers_source_wide_cooldown_without_retry_and_isolates_other_sources() -> None:
     catalog = make_test_streams_catalog(cloudflare_403_cooldown_seconds=1800, max_retries=3)
     clock = FakeClock()
-    store = InMemoryTransportStateStore()
+    store = _RecordingStore()
 
     def handler(attempt: int, request: Any) -> Any:
         if "alpha.example.test" in request.full_url:
@@ -477,7 +478,7 @@ def test_429_retry_after_and_5xx_exponential_backoff_and_non_retry_4xx() -> None
     assert net_clock.sleeps == [1.0, 2.0]
 
     for status_code in (400, 401, 404, 410):
-        err_store = InMemoryTransportStateStore()
+        err_store = _RecordingStore()
         err_clock = FakeClock()
         err_open, err_reqs = make_opener(
             lambda idx, req, code=status_code: (_ for _ in ()).throw(make_http_error(req.full_url, code, b"bad"))
@@ -512,7 +513,7 @@ def test_dlq_truncation_is_utf8_safe_and_bounded_to_2kb() -> None:
 
     catalog = make_test_streams_catalog(max_retries=0, dlq_snippet_bytes=2048)
     clock = FakeClock()
-    store = InMemoryTransportStateStore()
+    store = _RecordingStore()
     bad_json = b"{" + b'"x":"' + ("\U0001f3c8" * 900).encode("utf-8")
     open_url, _ = make_opener(lambda idx, req: FakeHttpResponse(bad_json))
     transport = make_transport(catalog, open_url, clock, state_store=store)
@@ -532,7 +533,7 @@ def test_dlq_truncation_is_utf8_safe_and_bounded_to_2kb() -> None:
     assert len(trailing_incomplete.encode("utf-8")) <= 2048
     assert trailing_incomplete == "a" * 2047
 
-    err_store = InMemoryTransportStateStore()
+    err_store = _RecordingStore()
     err_open, _ = make_opener(
         lambda idx, req: (_ for _ in ()).throw(make_http_error(req.full_url, 400, b"\xff" * 2048))
     )

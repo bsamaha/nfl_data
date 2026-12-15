@@ -1,6 +1,6 @@
-# Source contracts for the nflverse and ffverse files this lake ingests.
+# Source contracts for the nflverse files this lake ingests.
 # Keys and season ranges come from docs/SOURCE_INVENTORY.md; ingest enforces each key on every run.
-# Ingested datasets are exposed as `bronze_nflverse.<dataset>` and `bronze_nflverse_set_aside.<dataset>` views (alongside `silver`, `gold`, and `bronze_markets`) in `connect_lake`, `query`, and `profile`; consumer snapshots (`snapshot create`) pin their checksums in `snapshot.json` while copying `silver/` and `gold/`.
+# Ingested datasets are exposed as `bronze_nflverse.<dataset>` and `bronze_nflverse_set_aside.<dataset>` views (alongside `silver`, `gold`, and `bronze_markets`) in `connect_lake` and `query`; consumer snapshots (`snapshot create`) pin their checksums in `snapshot.json` while copying `silver/` and `gold/`.
 # Unknown settings are refused when the catalog loads.
 #
 # Per dataset:
@@ -118,13 +118,6 @@ datasets:
     file_pattern: ngs_receiving.parquet
     key: [season, season_type, week, player_gsis_id]
 
-  # Published only after the postseason, so the season in progress has no file.
-  pbp_participation:
-    release: pbp_participation
-    file_pattern: "pbp_participation_{season}.parquet"
-    min_season: 2016
-    key: [nflverse_game_id, play_id]
-
   ftn_charting:
     release: ftn_charting
     file_pattern: "ftn_charting_{season}.parquet"
@@ -154,15 +147,3 @@ datasets:
     file_pattern: "advstats_week_def_{season}.parquet"
     min_season: 2018
     key: [game_id, pfr_player_id]
-
-  # Expected fantasy points per player per game, from ffverse's model over play-by-play. Rows with no player, which
-  # carry plays credited to no one, are set aside: 6.2% of rows from 2016 on, at most 7.2% in a season (2023).
-  # Before 2016 one player id belongs to two players in two 2013 games, so the key would not hold.
-  expected_fantasy_points_week:
-    repo: ffverse/ffopportunity
-    release: latest-data
-    file_pattern: "ep_weekly_{season}.parquet"
-    min_season: 2016
-    key: [game_id, player_id]
-    set_aside_null_keys: true
-    max_set_aside_share: 0.10

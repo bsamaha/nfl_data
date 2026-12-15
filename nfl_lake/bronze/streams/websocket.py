@@ -17,14 +17,15 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from operator import itemgetter
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
 import websockets.asyncio.client
 import websockets.exceptions
 
-from nfl_lake.bronze.streams.config import WebSocketConfig, ensure_utc
+from nfl_lake.bronze.streams.config import WebSocketConfig
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.bronze.streams.transport import DlqWriteRecord, truncate_utf8_snippet
+from nfl_lake.platform.clock import ensure_utc
 from nfl_lake.platform.store import LakeLocked, LakeStore, utc_now
 
 logger = logging.getLogger("nfl_lake")
@@ -174,7 +175,6 @@ class CoalescedBatch:
     flushed_at_utc: datetime
     payload_bytes: bytes
     item_count: int
-    max_probability_delta: float
     events: tuple[dict[str, Any], ...]
 
 
@@ -226,7 +226,6 @@ class TickCoalescer:
         self._last_bbo: dict[str, tuple[float | None, float | None]] = {}
         self._last_flush_mono: dict[str, float] = {}
         self._pending_asset_ids: set[str] = set()
-        self._max_probability_delta = 0.0
         self._cached_iso: tuple[datetime, str] | None = None
 
     def set_allowed_asset_ids(self, asset_ids: AbstractSet[str] | None) -> None:
@@ -248,9 +247,6 @@ class TickCoalescer:
     @property
     def pending_count(self) -> int:
         return len(self._coalesced) + len(self._discrete)
-
-    def last_emitted_probability(self, asset_id: str) -> float | None:
-        return self._last_emitted_probability.get(asset_id)
 
     def seconds_until_due(self) -> float | None:
         if self.pending_count == 0 or self._window_start is None:
@@ -308,7 +304,6 @@ class TickCoalescer:
                 prev_mid = self._window_initial_probability.get(asset_id)
             if prev_mid is not None:
                 delta = abs(new_mid - prev_mid)
-                self._max_probability_delta = max(self._max_probability_delta, delta)
                 if self._on_probability_delta is not None:
                     self._on_probability_delta(asset_id, delta)
                 if delta + _FLOAT_COMPARISON_EPS >= self._immediate_flush_probability_delta:
@@ -378,7 +373,6 @@ class TickCoalescer:
         for _, dt, item in ordered:
             item["received_at_utc"] = format_iso(dt)
             events.append(item)
-        max_delta = self._max_probability_delta
         flush_mono = self._clock()
         for aid in self._pending_asset_ids:
             self._last_flush_mono[aid] = flush_mono
@@ -386,7 +380,6 @@ class TickCoalescer:
         self._coalesced.clear()
         self._discrete.clear()
         self._window_start = None
-        self._max_probability_delta = 0.0
         self._last_emitted_probability.update(self._pending_probabilities)
         self._pending_probabilities.clear()
         self._window_initial_probability.clear()
@@ -404,16 +397,8 @@ class TickCoalescer:
             flushed_at_utc=flushed_at,
             payload_bytes=payload_bytes,
             item_count=len(events),
-            max_probability_delta=max_delta,
             events=tuple(events),
         )
-
-
-@runtime_checkable
-class WebSocketFeed(Protocol):
-    """Async market stream feed contract ready for multiple WebSocket venues."""
-
-    async def run(self, stop_event: asyncio.Event) -> None: ...
 
 
 @dataclass(slots=True)
@@ -512,10 +497,6 @@ class PolymarketClobWebSocketFeed:
     @property
     def active_token_ids(self) -> tuple[str, ...]:
         return tuple(token for slot in self._slots.values() for token in slot.assigned_tokens)
-
-    @property
-    def active_connection_count(self) -> int:
-        return sum(1 for slot in self._slots.values() if slot.connected)
 
     def request_reconnect(self) -> None:
         """Trigger immediate socket close, backoff reset, and reconnect across active chunk connections."""

@@ -53,6 +53,7 @@ def _run_core_checks(lake: LakeStore, *check_names: str) -> dict[str, CheckOutco
     return outcomes
 
 
+@pytest.mark.slow
 def test_nonfinite_float_in_play_or_passthrough_player_game_column_fails_checks(passing_epa_lake: LakeStore):
     lake = passing_epa_lake
     baseline_outcomes = _run_core_checks(lake)
@@ -80,6 +81,7 @@ def test_nonfinite_float_in_play_or_passthrough_player_game_column_fails_checks(
     assert outcomes["core_no_nonfinite_floats_in_player_game"].failure_count == 1
 
 
+@pytest.mark.slow
 def test_play_pass_through_gating_check_catches_invalid_non_null_values(passing_epa_lake: LakeStore):
     lake = passing_epa_lake
     assert (
@@ -95,34 +97,24 @@ def test_play_pass_through_gating_check_catches_invalid_non_null_values(passing_
         pl.lit(99, dtype=plays.schema["play_id"]).alias("play_id"),
         pl.lit("kickoff").alias("play_type"),
         pl.lit(0.0).alias("qb_dropback"),
-        pl.lit(1, dtype=plays.schema["offense_rb_count"]).alias("offense_rb_count"),
-        pl.lit(None, dtype=plays.schema["was_pressure"]).alias("was_pressure"),
-        pl.lit(None, dtype=plays.schema["ftn_read_thrown"]).alias("ftn_read_thrown"),
-        pl.lit(None, dtype=plays.schema["time_to_throw"]).alias("time_to_throw"),
+        pl.lit("1", dtype=plays.schema["ftn_read_thrown"]).alias("ftn_read_thrown"),
     )
     pl.concat([plays, bad_kickoff]).with_columns(
         pl.when((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 2))
-        .then(pl.lit(True))
-        .otherwise(pl.col("was_pressure"))
-        .alias("was_pressure"),
-        pl.when((pl.col("game_id") == GAME_2) & (pl.col("play_id") == 2))
-        .then(pl.lit(0.0))
-        .otherwise(pl.col("qb_dropback"))
-        .alias("qb_dropback"),
-        pl.when((pl.col("game_id") == GAME_2) & (pl.col("play_id") == 2))
-        .then(pl.lit(2.1))
-        .otherwise(pl.col("time_to_throw"))
-        .alias("time_to_throw"),
+        .then(pl.lit("CHECK_DOWN"))
+        .otherwise(pl.col("ftn_read_thrown"))
+        .alias("ftn_read_thrown"),
     ).write_parquet(play_path)
 
     assert (
         _run_core_checks(lake, "core_play_pass_through_gating_valid")[
             "core_play_pass_through_gating_valid"
         ].failure_count
-        == 3
+        == 2
     )
 
 
+@pytest.mark.slow
 def test_play_ftn_coverage_since_2023_flags_missing_play_types_in_charted_games(passing_epa_lake: LakeStore):
     lake = passing_epa_lake
     play_path = lake.core_dir / "play" / "play_2025.parquet"
@@ -175,47 +167,7 @@ def test_play_ftn_coverage_since_2023_flags_missing_play_types_in_charted_games(
     )
 
 
-def test_play_participation_coverage_protects_populated_seasons_and_allows_absent_2026(passing_epa_lake: LakeStore):
-    lake = passing_epa_lake
-    play_2025_path = lake.core_dir / "play" / "play_2025.parquet"
-    base_plays = pl.read_parquet(play_2025_path)
-    template = base_plays.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 1))
-    plays_2025 = pl.concat([template] * 1000).with_columns(
-        pl.Series("play_id", list(range(1, 1001)), dtype=base_plays.schema["play_id"])
-    )
-    plays_2025.write_parquet(play_2025_path)
-
-    plays_2025.with_columns(
-        pl.lit(2026, dtype=base_plays.schema["season"]).alias("season"),
-        *[
-            pl.lit(None, dtype=base_plays.schema[col]).alias(col)
-            for col in (
-                "offense_personnel",
-                "defense_personnel",
-                "offense_formation",
-                "defenders_in_box",
-                "offense_players",
-                "defense_players",
-            )
-        ],
-    ).write_parquet(lake.core_dir / "play" / "play_2026.parquet")
-    assert (
-        _run_core_checks(lake, "core_play_participation_coverage")["core_play_participation_coverage"].failure_count
-        == 0
-    )
-
-    plays_2025.with_columns(
-        pl.when(pl.col("play_id") <= 30)
-        .then(pl.lit(None, dtype=base_plays.schema["offense_formation"]))
-        .otherwise(pl.col("offense_formation"))
-        .alias("offense_formation")
-    ).write_parquet(play_2025_path)
-    assert (
-        _run_core_checks(lake, "core_play_participation_coverage")["core_play_participation_coverage"].failure_count
-        == 1
-    )
-
-
+@pytest.mark.slow
 def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignment(passing_epa_lake: LakeStore):
     lake = passing_epa_lake
     pg_path = lake.core_dir / "player_game.parquet"
@@ -354,6 +306,7 @@ def test_player_game_pass_through_coverage_enforces_era_floors_and_snap_alignmen
     )
 
 
+@pytest.mark.slow
 def test_play_tackle_with_assist_consistent_runs_unconditionally(passing_epa_lake: LakeStore):
     lake = passing_epa_lake
     assert (
@@ -416,18 +369,12 @@ def test_play_tackle_with_assist_consistent_runs_unconditionally(passing_epa_lak
     assert report.outcomes[0].query_error is not None
 
 
+@pytest.mark.slow
 def test_mixed_schema_play_files_check_nonfinite_floats_and_tackle_consistency(passing_epa_lake: LakeStore):
     lake = passing_epa_lake
     play_2025_path = lake.core_dir / "play" / "play_2025.parquet"
     base_plays = pl.read_parquet(play_2025_path)
-    personnel_count_columns = (
-        "offense_rb_count",
-        "offense_te_count",
-        "offense_wr_count",
-        "defense_dl_count",
-        "defense_lb_count",
-        "defense_db_count",
-    )
+    ftn_count_columns = ("ftn_n_offense_backfield", "ftn_n_defense_box", "ftn_n_blitzers", "ftn_n_pass_rushers")
 
     base_plays.filter((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 1)).with_columns(
         pl.lit(2015, dtype=base_plays.schema["season"]).alias("season"),
@@ -435,11 +382,11 @@ def test_mixed_schema_play_files_check_nonfinite_floats_and_tackle_consistency(p
         pl.lit(10.0, dtype=base_plays.schema["order_sequence"]).alias("order_sequence"),
         pl.lit(14.0, dtype=base_plays.schema["total_home_score"]).alias("total_home_score"),
         pl.lit(21.0, dtype=base_plays.schema["total_away_score"]).alias("total_away_score"),
-        *[pl.col(col).cast(pl.Int32).alias(col) for col in personnel_count_columns],
+        *[pl.col(col).cast(pl.Int32).alias(col) for col in ftn_count_columns],
     ).write_parquet(lake.core_dir / "play" / "play_2015.parquet")
 
     base_plays.with_columns(
-        *[pl.col(col).cast(pl.Float64).alias(col) for col in personnel_count_columns],
+        *[pl.col(col).cast(pl.Float64).alias(col) for col in ftn_count_columns],
         pl.when((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 1))
         .then(pl.lit(1.0))
         .when((pl.col("game_id") == GAME_2) & (pl.col("play_id") == 2))
@@ -454,8 +401,8 @@ def test_mixed_schema_play_files_check_nonfinite_floats_and_tackle_consistency(p
         .alias("tackle_with_assist_1_player_id"),
         pl.when((pl.col("game_id") == GAME_1) & (pl.col("play_id") == 1))
         .then(pl.lit(float("nan")))
-        .otherwise(pl.col("time_to_throw"))
-        .alias("time_to_throw"),
+        .otherwise(pl.col("epa"))
+        .alias("epa"),
     ).write_parquet(play_2025_path)
 
     outcomes = _run_core_checks(lake, "core_no_nonfinite_floats_in_play", "core_play_tackle_with_assist_consistent")

@@ -30,7 +30,6 @@ class DatasetSpec(_StrictModel):
     release: str
     file_pattern: str
     key: tuple[str, ...] = Field(min_length=1)
-    repo: str | None = None
     min_season: int | None = None
     max_season: int | None = None
     raw_history: Literal["none", "all"] = "none"
@@ -42,8 +41,6 @@ class DatasetSpec(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_spec_consistency(self) -> DatasetSpec:
-        if self.repo is not None:
-            _check_repo_name(self.repo)
         if not _RELEASE_PATTERN.fullmatch(self.release) or self.release in (".", ".."):
             raise ValueError("release must be a single release tag with no path separators or whitespace")
         if (
@@ -99,23 +96,7 @@ class Catalog(_StrictModel):
         ]
         if invalid_names:
             raise ValueError(f"dataset names must be lower_snake_case: {invalid_names}")
-        repo_by_release: dict[str, str] = {}
-        for dataset_spec in self.datasets.values():
-            repo = dataset_spec.repo or self.default_repo
-            if repo_by_release.setdefault(dataset_spec.release, repo) != repo:
-                raise ValueError(
-                    f"release {dataset_spec.release!r} is named in two repositories, "
-                    f"{repo_by_release[dataset_spec.release]} and {repo}"
-                )
         return self
-
-    def repositories(self) -> list[str]:
-        """Every GitHub repository the catalog reads, default_repo first."""
-        repos = [self.default_repo]
-        for dataset_spec in self.datasets.values():
-            if dataset_spec.repo and dataset_spec.repo not in repos:
-                repos.append(dataset_spec.repo)
-        return repos
 
     def _require_known(self, dataset_names: list[str]) -> None:
         unknown_names = [dataset_name for dataset_name in dataset_names if dataset_name not in self.datasets]

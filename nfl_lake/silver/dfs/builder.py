@@ -12,10 +12,15 @@ from pathlib import Path
 import polars as pl
 
 from nfl_lake.platform import layer, store
-from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
+from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr, polars_parse_utc_expr
+from nfl_lake.platform.entities import (
+    EntityResolver,
+    normalize_player_name,
+    normalize_team_code,
+    normalize_team_column,
+)
 from nfl_lake.platform.sql import (
     ExecutionBudget,
-    open_utc_duckdb,
     resolve_execution_budget,
     resolve_max_threads,
     use_execution_budget,
@@ -23,12 +28,8 @@ from nfl_lake.platform.sql import (
 from nfl_lake.silver.dfs import state as dfs_state
 from nfl_lake.silver.dfs.checks import run_silver_dfs_checks
 from nfl_lake.silver.dfs.lineups import validate_lineup_parquet_schema
-from nfl_lake.silver.dfs.rake_analysis import RAKE_SUMMARY_SCHEMA, compute_2026_fill_and_rake_summary
-from nfl_lake.silver.markets.entities import normalize_player_name, normalize_team_code
 
 _CONTEST_LINEUPS_PARQUET_RE = re.compile(r"^season=\d{4}_(classic|showdown)\.parquet$")
-_RAKE_TABLE = "dfs_contest_rake_summary_2026"
-_CORE_TABLES = tuple(n for n in dfs_state.SILVER_DFS_TABLE_NAMES if n != _RAKE_TABLE)
 _QUANTILES = ("p05", "p10", "p15", "p25", "p50", "p75", "p85", "p90", "p95")
 _LOCK_FIELDS = ("projection", "floor", "ceiling", "projected_ownership")
 _DT: dict[str, pl.DataType] = {"s": pl.String, "i": pl.Int32, "l": pl.Int64, "u": pl.UInt32} | {
@@ -45,7 +46,6 @@ dfs_contest|contest_id:s operator_contest_id:s slate_id:s season:i contest_name:
 dfs_contest_payout|contest_id:s slate_id:s season:i min_position:i max_position:i payout_usd:f payout_kind:s quantity:i description:s
 dfs_actual_ownership|contest_id:s slate_id:s season:i slate_player_id:s operator_player_id:s gsis_id:s player_name:s team:s position:s slot:s salary:i lineups:i lineups_used:i entry_count:i actual_ownership:f total_ownership:f
 dfs_vendor_projection|slate_id:s slate_player_id:s operator_player_export_id:s stat_api_player_id:l gsis_id:s player_name:s position:s team:s game_id:s slate_game_id:l salary:i slate_start_time_utc:t kickoff_utc:t final_pre_kickoff_projection:f final_pre_kickoff_floor:f final_pre_kickoff_ceiling:f final_pre_kickoff_projected_ownership:f at_slate_lock_projection:f at_slate_lock_floor:f at_slate_lock_ceiling:f at_slate_lock_projected_ownership:f at_slate_lock_source_timestamp_utc:t last_update_time_utc:t has_update_history:b at_slate_lock_fallback_used:b std_dev:f baseline_fantasy_pts:f {" ".join(f"quantile_{q}:f" for q in _QUANTILES)}
-dfs_contest_projected_ownership_recomputed|slate_id:s group_or_contest_key:s stat_api_player_id:l gsis_id:s player_name:s position:s team:s as_of_utc:t model_name:s computed_after_slate:b projected_ownership:f captain_ownership:f flex_ownership:f
 dfs_pregame_roster|slate_id:s game_id:s season:i week:i stat_api_player_id:l gsis_id:s team:s active_status:s injury_status:s is_starter:b depth_position:s depth_order:i kickoff_utc:t slate_start_time_utc:t known_at_main_lock:b
 dfs_props_consensus|prop_id:l season:i game_id:s stat_api_game_id:l stat_api_player_id:l gsis_id:s operator_id:l category:s market_key:s outcome_type:s line_value:f over_odds:i under_odds:i yes_odds:i book_count:i is_opening:b line_kind:s captured_at_utc:t
 dfs_game_line|line_id:l season:i game_id:s source:s operator_id:l is_opening:b line_kind:s spread:f total_line:f moneyline_home:i moneyline_away:i implied_home_score:f implied_away_score:f captured_at_utc:t
@@ -73,7 +73,6 @@ def _st(fields: str, **extra: pl.DataType) -> pl.Struct:
 
 
 _SCHEMAS = {a: _sc(b) for ln in _SCHEMA_LINES.strip().splitlines() for a, b in (ln.split("|"),)}
-_SCHEMAS[_RAKE_TABLE] = RAKE_SUMMARY_SCHEMA
 _BRONZE_SPECS = {p[0]: tuple(p[1:]) for ln in _BRONZE_LINES.strip().splitlines() for p in (ln.split("|"),)}
 _HVAL = _st(" ".join(_LOCK_FIELDS))
 _PS_FIELDS = (
@@ -94,15 +93,6 @@ def _fin(name: str, df: pl.DataFrame) -> pl.DataFrame:
     if df.is_empty():
         return pl.DataFrame(schema=sc)
     return df.select([pl.col(k).cast(dt) for k, dt in sc.items()]).sort(list(dfs_state.SILVER_DFS_TABLE_KEYS[name]))
-
-
-def _utc(expr: pl.Expr) -> pl.Expr:
-    return (
-        expr.cast(pl.String)
-        .str.strip_chars()
-        .replace("", None)
-        .str.to_datetime("%+", time_unit="us", time_zone="UTC", strict=False)
-    )
 
 
 def _as_of_nullable(ts_col: str, ko_col: str, *, strict: bool = False, negate: bool = False) -> pl.Expr:
@@ -178,12 +168,6 @@ def _read_pq(paths: Sequence[Path], col_spec: str, ren: str = "", casts: str = "
     return out
 
 
-def _norm_team(df: pl.DataFrame, col: str = "team") -> pl.DataFrame:
-    m = {r: code for r in df[col].drop_nulls().unique().to_list() if (code := normalize_team_code(str(r)))}
-    expr = pl.col(col).cast(pl.String).replace_strict(m, default=None, return_dtype=pl.String).alias(col)
-    return df.with_columns(expr)
-
-
 def _scan_bronze_stat_api(lake: store.LakeStore) -> tuple[dict[str, str], dict[str, tuple[str, int]]]:
     stat_dir = dfs_state.bronze_stat_api_dir(lake)
     paths = [p for p in sorted(stat_dir.rglob("*")) if p.is_file()] if stat_dir.is_dir() else []
@@ -193,7 +177,7 @@ def _scan_bronze_stat_api(lake: store.LakeStore) -> tuple[dict[str, str], dict[s
     if lu_dir.is_dir() and any(p.name.endswith(".csv.zst") for p in paths if p.is_relative_to(lu_dir)):
         raise dfs_state.DfsSilverBuildFailed(
             "legacy .csv.zst contest lineup files found under bronze/stat_api/dfs/contest_lineups_dk; "
-            "run migrate-storage first"
+            "convert them to Parquet first"
         )
 
     def _scan_lineup_file(path: Path) -> list[tuple[str, int]]:
@@ -310,29 +294,20 @@ def _build_player_resolver(stat_dir: Path, silver_nfl_dir: Path) -> tuple[pl.Dat
 
 
 def _build_game_lookup(stat_dir: Path, silver_nfl_dir: Path) -> pl.DataFrame:
-    by_pair: dict[tuple[int, frozenset[str]], list[tuple]] = defaultdict(list)
-    if (sg_path := silver_nfl_dir / "game.parquet").is_file():
-        cols = ["game_id", "season", "week", "away_team", "home_team", "kickoff_utc"]
-        s_df = pl.read_parquet(sg_path, columns=cols).with_columns(_utc(pl.col("kickoff_utc")).alias("kickoff_utc"))
-        for gid, s, w, away, home, ko in s_df.iter_rows():
-            ca, ch = normalize_team_code(away), normalize_team_code(home)
-            if gid and s is not None and w is not None and ca and ch:
-                by_pair[(int(s), frozenset({ca, ch}))].append((str(gid), int(w), ca, ch, ko))
+    resolver = EntityResolver.from_silver_nfl_dir(silver_nfl_dir)
     g_paths = sorted((stat_dir / "nfl" / "games").glob("*.parquet"))
     g_df = _read_pq(g_paths, "id season_id week away_team home_team game_time")
     if not g_df.is_empty():
-        g_df = g_df.with_columns(_utc(pl.col("game_time")).alias("game_time"))
+        g_df = g_df.with_columns(polars_parse_utc_expr(pl.col("game_time")).alias("game_time"))
     game_map: dict[int, tuple] = {}
     for sg, sid, wk, ar, hr, ko in g_df.iter_rows():
         if sg is None or sid is None:
             continue
         s_i, w_i = int(sid), int(wk) if wk is not None else 0
         ca, ch = normalize_team_code(ar) or str(ar or ""), normalize_team_code(hr) or str(hr or "")
-        cands = by_pair.get((s_i, frozenset({ca, ch})), [])
-        close = [(d, x) for x in cands if ko and x[4] and (d := abs((x[4] - ko).total_seconds())) <= 172800]
-        m = min(close, key=lambda x: x[0])[1] if close else next((x for x in cands if x[1] == w_i), None)
+        m = resolver.resolve_game(ca, ch, ko, season=s_i, week=w_i)
         fb = (f"{s_i}_{w_i:02d}_{ca}_{ch}", s_i, w_i, ca, ch, ko)
-        game_map[int(sg)] = (m[0], s_i, m[1], m[2], m[3], m[4] or ko) if m else fb
+        game_map[int(sg)] = (m.game_id, s_i, m.week, m.away_team, m.home_team, m.kickoff_utc or ko) if m else fb
     sc = _sc("stat_gid:l canon_gid:s g_season:i g_week:i g_away:s g_home:s g_kickoff_utc:t")
     return pl.DataFrame([(sg, *v) for sg, v in game_map.items()], schema=sc, orient="row")
 
@@ -355,63 +330,29 @@ def _load_json_dir(folder: Path, schema: pl.Schema, req: bytes | None = None) ->
     return pl.concat(frames) if frames else pl.DataFrame(schema=schema)
 
 
-def _build_recomputed(stat_dir: Path, sm_st: pl.DataFrame, resolve_gsis: Callable) -> tuple[pl.DataFrame, ...]:
-    c, tbl = pl.col, "dfs_contest_projected_ownership_recomputed"
-
-    def _empty(name: str) -> pl.DataFrame:
-        return pl.DataFrame(schema=_SCHEMAS[name])
-
+def _extract_ownership_timestamps(stat_dir: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
+    c = pl.col
     own_raw = _load_json_dir(stat_dir / "dfs" / "projected_ownership_dk_2026", _OWN_SCHEMA)
     if own_raw.is_empty():
-        e_lk, e_kk = (
+        return (
             pl.DataFrame(schema=_sc("slate_id:s own_lock_ts:t")),
             pl.DataFrame(schema=_sc("slate_id:s stat_gid:l own_kick_ts:t")),
         )
-        return e_lk, e_kk, _empty(tbl)
-    own_sl = (
-        own_raw.unnest("slate").rename({"id": "slate_id", "model": "model_name"}).filter(c("slate_id").is_not_null())
+    own_sl = own_raw.unnest("slate").rename({"id": "slate_id"}).filter(c("slate_id").is_not_null())
+    own_u = own_sl.with_columns(polars_parse_utc_expr(c("start_time")).alias("own_lock_ts")).unique(
+        subset=["slate_id"], keep="last"
     )
-    own_sl = own_sl.with_columns(_utc(c("start_time")).alias("own_lock_ts"), _utc(c("as_of")).alias("as_of_utc"))
-    own_u = own_sl.unique(subset=["slate_id"], keep="last")
     own_lock = own_u.select("slate_id", "own_lock_ts")
     ok = own_u.select("slate_id", "games").explode("games").filter(c("games").is_not_null()).unnest("games")
-    ok = ok.select("slate_id", _snum(c("game_id"), pl.Int64).alias("stat_gid"), _utc(c("kickoff")).alias("own_kick_ts"))
+    ok = ok.select(
+        "slate_id",
+        _snum(c("game_id"), pl.Int64).alias("stat_gid"),
+        polars_parse_utc_expr(c("kickoff")).alias("own_kick_ts"),
+    )
     own_kick = ok.filter(c("stat_gid").is_not_null() & c("own_kick_ts").is_not_null()).unique(
         ["slate_id", "stat_gid"], keep="last"
     )
-    op = _lj(own_sl, sm_st, "slate_id")
-    op = op.with_columns(pl.coalesce("own_lock_ts", "slate_start_time_utc").alias("_effective_lock_ts"))
-    op = op.with_columns(
-        _as_of_nullable("as_of_utc", "_effective_lock_ts", negate=True).alias("computed_after_slate")
-    ).drop("_effective_lock_ts")
-    op = op.select("slate_id", "as_of_utc", "model_name", "computed_after_slate", "players").explode("players")
-    op = op.filter(c("players").is_not_null()).unnest("players").rename({"name": "player_name"})
-    op = op.with_columns(_snum(c("player_id"), pl.Int64).alias("stat_api_player_id")).filter(
-        c("stat_api_player_id").is_not_null()
-    )
-    if op.is_empty():
-        return own_lock, own_kick, _empty(tbl)
-    op = resolve_gsis(_norm_team(op))
-    skip = {"group_or_contest_key", "projected_ownership", "captain_ownership", "flex_ownership"}
-    base = tuple(k for k in _SCHEMAS[tbl] if k not in skip)
-    nf, pk = (
-        pl.lit(None, dtype=pl.Float64),
-        _div100(_snum(c("peak_total_pct"), pl.Float64)).alias("projected_ownership"),
-    )
-    s_lvl = op.select(
-        *base,
-        pl.lit("slate").alias("group_or_contest_key"),
-        pk,
-        nf.alias("captain_ownership"),
-        nf.alias("flex_ownership"),
-    )
-    gm = (("total_pct", "projected_ownership"), ("captain_pct", "captain_ownership"), ("flex_pct", "flex_ownership"))
-    g_e = [_div100(_snum(c(s), pl.Float64)).alias(d) for s, d in gm]
-    g_lvl = op.select(*base, "by_group").explode("by_group").filter(c("by_group").is_not_null()).unnest("by_group")
-    g_lvl = g_lvl.select(*base, c("key").fill_null("").alias("group_or_contest_key"), *g_e).filter(
-        c("group_or_contest_key") != ""
-    )
-    return own_lock, own_kick, _fin(tbl, pl.concat([s_lvl, g_lvl]))
+    return own_lock, own_kick
 
 
 def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
@@ -439,9 +380,9 @@ def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
     p_e = [
         c("operator_player_export_id").replace("", None).alias("_rexp"),
         c("gsis").str.strip_chars().replace("", None).alias("_rgsis"),
-        _utc(c("last_update_time")).alias("last_update_time_utc"),
+        polars_parse_utc_expr(c("last_update_time")).alias("last_update_time_utc"),
     ]
-    vp = _norm_team(vp).rename({"name": "player_name"}).with_columns(*p_e, *n_e, *q_e)
+    vp = normalize_team_column(vp).rename({"name": "player_name"}).with_columns(*p_e, *n_e, *q_e)
     vp = _lj(_lj(vp, own_lock, "slate_id"), sm_st, "slate_id")
     vp = vp.with_columns(pl.coalesce("own_lock_ts", "slate_start_time_utc").alias("slate_start_time_utc"))
     vp = _lj(vp, sg_df, "slate_game_id").with_columns(pl.coalesce("_rgid", "stat_gid").alias("_egid"))
@@ -463,7 +404,7 @@ def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
     h_cols = ("_rid", "slate_start_time_utc", fast.alias("_fast"), "update_history")
     h_in = vp.filter(c("update_history").list.len() > 0).select(*h_cols)
     hist = h_in.explode("update_history").filter(c("update_history").is_not_null()).unnest("update_history")
-    hist = hist.with_columns(_utc(c("timestamp")).alias("_hts")).filter(c("_hts").is_not_null())
+    hist = hist.with_columns(polars_parse_utc_expr(c("timestamp")).alias("_hts")).filter(c("_hts").is_not_null())
     r_sc = _sc("_rid:u _rt:t _rfb:b " + " ".join(f"_r_{f}:f" for f in _LOCK_FIELDS))
     if hist.is_empty():
         has_h = pl.DataFrame(schema=_sc("_rid:u has_update_history:b"))
@@ -505,7 +446,7 @@ def _build_vendor_projections(stat_dir: Path, ctx: tuple) -> pl.DataFrame:
 def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[str, int]]) -> dict[str, pl.DataFrame]:
     stat_dir, c = dfs_state.bronze_stat_api_dir(lake), pl.col
     if not stat_dir.is_dir():
-        return {name: pl.DataFrame(schema=_SCHEMAS[name]) for name in _CORE_TABLES}
+        return {name: pl.DataFrame(schema=_SCHEMAS[name]) for name in dfs_state.SILVER_DFS_TABLE_KEYS}
     team_df, pid_df, resolve_gsis = _build_player_resolver(stat_dir, lake.silver_nfl_dir)
     game_df = _build_game_lookup(stat_dir, lake.silver_nfl_dir)
     out: dict[str, pl.DataFrame] = {}
@@ -549,7 +490,7 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
         sl = _lj(sl, sg_agg, "slate_id").with_columns(
             fmt,
             c("name").cast(pl.String).fill_null("").alias("slate_name"),
-            _utc(c("start_time")).alias("start_time_utc"),
+            polars_parse_utc_expr(c("start_time")).alias("start_time_utc"),
             pl.coalesce("_gs", _season_from_str(c("slate_date"))).alias("season"),
             c("game_ids").fill_null(pl.lit([], dtype=pl.List(pl.String))),
             c("is_main").fill_null(False),
@@ -612,7 +553,7 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
             ent.fill_null(0).cast(pl.Int32),
             mx.fill_null(0).cast(pl.Int32),
             *bools,
-            _utc(c("start_time")).alias("start_time_utc"),
+            polars_parse_utc_expr(c("start_time")).alias("start_time_utc"),
         )
         cf = _lj(_lj(cf, slate_meta, "slate_id"), lu_df, "contest_id")
         fmt_fb = pl.when(_has("showdown")).then(pl.lit("showdown")).otherwise(pl.lit("classic"))
@@ -638,13 +579,12 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
 
     if not (own := rd("dfs_actual_ownership")).is_empty():
         sl_e = [c("slate_id").cast(pl.String).replace("", None), c("slot").cast(pl.String).fill_null("CLASSIC")]
-        own = _lj(_norm_team(own.with_columns(sl_e)), sp_gsis, ["slate_id", "slate_player_id"])
+        own = _lj(normalize_team_column(own.with_columns(sl_e)), sp_gsis, ["slate_id", "slate_player_id"])
         own = resolve_gsis(own, "_pid", ext_col="operator_player_id", pre_col="sp_gsis", pre_over_dst=True)
     out["dfs_actual_ownership"] = _fin("dfs_actual_ownership", own)
 
     sm_st = slate_meta.select("slate_id", "slate_start_time_utc")
-    own_lock, own_kick, recomp = _build_recomputed(stat_dir, sm_st, resolve_gsis)
-    out["dfs_contest_projected_ownership_recomputed"] = recomp
+    own_lock, own_kick = _extract_ownership_timestamps(stat_dir)
     vp_ctx = (sm_st, sg_df, game_df, sp_lookup, own_lock, own_kick, resolve_gsis)
     out["dfs_vendor_projection"] = _build_vendor_projections(stat_dir, vp_ctx)
 
@@ -661,14 +601,18 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
     out["dfs_pregame_roster"] = _fin("dfs_pregame_roster", ros)
 
     if not (pr := rd("dfs_props_consensus")).is_empty():
-        pr = pr.with_columns(c("is_opening").fill_null(False), _utc(c("captured_at")).alias("captured_at_utc"))
+        pr = pr.with_columns(
+            c("is_opening").fill_null(False), polars_parse_utc_expr(c("captured_at")).alias("captured_at_utc")
+        )
         pr = _lj(pr, gsel("canon_gid", "g_kickoff_utc"), "stat_api_game_id", "stat_gid")
         pr = _lj(pr, pid_df, "stat_api_player_id").rename({"_gsis_pid": "gsis_id"})
         pr = pr.with_columns(_gid("stat_api_game_id"), _line_kind_expr())
     out["dfs_props_consensus"] = _fin("dfs_props_consensus", pr)
 
     if not (ln := rd("dfs_game_line")).is_empty():
-        ln = ln.with_columns(c("is_opening").fill_null(False), _utc(c("captured_at")).alias("captured_at_utc"))
+        ln = ln.with_columns(
+            c("is_opening").fill_null(False), polars_parse_utc_expr(c("captured_at")).alias("captured_at_utc")
+        )
         ln = _lj(ln, gsel("canon_gid", "g_kickoff_utc"), "_sg", "stat_gid")
         ln = ln.with_columns(_gid("_sg"), _line_kind_expr())
     out["dfs_game_line"] = _fin("dfs_game_line", ln)
@@ -682,7 +626,7 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
             _gid("_sg"),
             rk,
             _div100(_snum(c("precipitation_probability"), pl.Float64)).alias("precipitation_probability"),
-            _utc(c("recorded_at")).alias("recorded_at_utc"),
+            polars_parse_utc_expr(c("recorded_at")).alias("recorded_at_utc"),
         )
     out["dfs_weather"] = _fin("dfs_weather", we)
     return out
@@ -690,45 +634,18 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
 
 def build_silver_dfs_tables(
     lake: store.LakeStore, *, dry_run: bool = False, budget: ExecutionBudget | None = None
-) -> dfs_state.DfsSilverBuildSummary:
+) -> layer.LayerBuildSummary:
     """Build, validate, diff, and atomically publish `data/silver/dfs/` tables."""
     resolved_budget = resolve_execution_budget(budget)
     spec = dfs_state.SILVER_DFS_LAYER_SPEC
 
-    def _stage(staged_dir: Path) -> layer.StagedLayerTables:
+    def _build_frames_and_state() -> tuple[dict[str, pl.DataFrame], Callable[..., store.DfsSilverState], None]:
         bronze_inputs, lineups_by_cid = _scan_bronze_stat_api(lake)
         silver_nfl_inputs = dfs_state.collect_silver_nfl_inputs(lake)
         frames = _build_core_tables(lake, lineups_by_cid)
-        output_dir = spec.output_dir(lake)
-        table_rows: dict[str, int] = {}
-        staged_paths: list[tuple[str, Path, str, int]] = []
 
-        def _stage_frame(name: str, frame: pl.DataFrame) -> None:
-            out_p = staged_dir / f"{name}.parquet"
-            frame.write_parquet(out_p, compression="zstd")
-            rel = lake.relative_posix_path(output_dir / f"{name}.parquet")
-            table_rows[name] = frame.height
-            staged_paths.append((name, out_p, rel, frame.height))
-
-        for name in _CORE_TABLES:
-            _stage_frame(name, frames[name])
-        con = open_utc_duckdb()
-        try:
-            layer.register_layer_views(con, spec, staged_dir, dfs_state.DfsSilverBuildFailed, table_names=_CORE_TABLES)
-            _stage_frame(_RAKE_TABLE, compute_2026_fill_and_rake_summary(con))
-        finally:
-            con.close()
-
-        digests = store.hash_files_sha256([item[1] for item in staged_paths], bypass_cache=True)
-        table_records = {
-            name: store.CoreTableRecord(rows=rows, files={rel: digests[out_p]})
-            for name, out_p, rel, rows in staged_paths
-        }
-
-        def _make_state(
-            run_id: str, built_at: str, tables: dict[str, store.CoreTableRecord]
-        ) -> dfs_state.DfsSilverState:
-            return dfs_state.DfsSilverState(
+        def _make_state(run_id: str, built_at: str, tables: dict[str, store.CoreTableRecord]) -> store.DfsSilverState:
+            return store.DfsSilverState(
                 run_id=run_id,
                 built_at=built_at,
                 bronze_stat_api_inputs=bronze_inputs,
@@ -737,12 +654,7 @@ def build_silver_dfs_tables(
                 code_sha256=dfs_state.hash_silver_dfs_code(),
             )
 
-        return layer.StagedLayerTables(
-            table_rows=table_rows,
-            table_records=table_records,
-            make_state=_make_state,
-            known_file_rows={out_p: rows for _, out_p, _, rows in staged_paths},
-        )
+        return frames, _make_state, None
 
     with use_execution_budget(resolved_budget):
         return layer.publish_frame_layer(
@@ -750,8 +662,8 @@ def build_silver_dfs_tables(
             spec,
             run_id_prefix="dfs",
             error_type=dfs_state.DfsSilverBuildFailed,
-            summary_type=dfs_state.DfsSilverBuildSummary,
-            stage_to_dir=_stage,
+            summary_type=layer.LayerBuildSummary,
+            build_frames_and_state=_build_frames_and_state,
             run_checks_fn=lambda con: run_silver_dfs_checks(con, lake, include_bronze_reconciliation=True),
             dry_run=dry_run,
         )

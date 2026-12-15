@@ -16,9 +16,11 @@ import polars as pl
 from nfl_lake.platform.changes import TableChange, compare_table
 from nfl_lake.platform.sql import json_scalar, open_utc_duckdb, sql_path
 from nfl_lake.platform.store import (
+    LAYER_DESCRIPTORS,
     CheckResultRecord,
     CoreTableRecord,
     LakeStore,
+    LayerDescriptor,
     QualityReport,
     TableChangeRecord,
     TableQualityRecord,
@@ -50,16 +52,8 @@ class LayerSpec:
     """Static configuration for damage, rebuild, verification, and atomic publish across all derived layers."""
 
     layer_key: str
-    layer_name: str
-    state_filename: str
-    report_filename: str
-    build_command: str
     table_heading: str
     table_keys: Mapping[str, tuple[str, ...]]
-    load_state_fn: Callable[[LakeStore], Any]
-    save_state_fn: Callable[[LakeStore, Any], None]
-    load_report_fn: Callable[[LakeStore], QualityReport | None]
-    save_report_fn: Callable[[LakeStore, QualityReport], None]
     code_sha256_fn: Callable[[], str]
     input_specs: tuple[LayerInputSpec, ...] = ()
     partitioned_tables: Mapping[str, str] = field(default_factory=dict)
@@ -73,8 +67,28 @@ class LayerSpec:
     code_mismatch_subject: str = "nfl_lake code"
 
     @property
+    def _desc(self) -> LayerDescriptor:
+        return LAYER_DESCRIPTORS[self.layer_key]
+
+    @property
+    def layer_name(self) -> str:
+        return self._desc.layer_path
+
+    @property
+    def state_filename(self) -> str:
+        return self._desc.state_filename
+
+    @property
+    def report_filename(self) -> str:
+        return self._desc.report_filename
+
+    @property
+    def build_command(self) -> str:
+        return self._desc.build_command
+
+    @property
     def lock_resource(self) -> str:
-        return self.layer_name.replace("/", "_")
+        return self._desc.lock_resource
 
     @property
     def table_names(self) -> tuple[str, ...]:
@@ -84,7 +98,19 @@ class LayerSpec:
         return lake.root_dir / self.layer_name
 
     def backup_dir(self, lake: LakeStore) -> Path:
-        return lake.root_dir / f"_{self.lock_resource}_backup"
+        return lake.root_dir / self._desc.backup_name
+
+    def load_state(self, lake: LakeStore) -> Any:
+        return lake.load_layer_state(self.layer_key)
+
+    def save_state(self, lake: LakeStore, state: Any) -> None:
+        lake.save_layer_state(self.layer_key, state)
+
+    def load_report(self, lake: LakeStore) -> QualityReport | None:
+        return lake.load_layer_report(self.layer_key)
+
+    def save_report(self, lake: LakeStore, quality_report: QualityReport) -> None:
+        lake.save_layer_report(self.layer_key, quality_report)
 
 
 @dataclass(frozen=True)
@@ -101,7 +127,7 @@ class StagedLayerTables:
 
 @dataclass(frozen=True)
 class LayerBuildSummary:
-    """Result summary shared by Silver Markets, Silver DFS, and Gold Market Signals builds."""
+    """Result summary shared across all Silver and Gold derived layer builds."""
 
     run_id: str
     published: bool
@@ -210,7 +236,7 @@ def find_layer_damage(
     if not output_dir.exists() and backup_dir.exists():
         return f"an interrupted {spec.layer_name} swap needs recovery"
     try:
-        state = spec.load_state_fn(lake)
+        state = spec.load_state(lake)
     except ValueError:
         return f"manifest/{spec.state_filename} is damaged"
     if state is None:
@@ -293,7 +319,7 @@ def layer_needs_rebuild(
         damage := find_layer_damage(lake, spec, after_recovery=after_recovery, verify_hashes=verify_hashes)
     ) is not None:
         return damage
-    state = spec.load_state_fn(lake)
+    state = spec.load_state(lake)
     if state is None:
         if (
             spec.only_if_primary_inputs_exist
@@ -328,7 +354,7 @@ def verify_layer_tables(
 ) -> tuple[int, list[str]]:
     """Verify published layer files, row counts, code/input freshness, and DuckDB checks against state."""
     with use_sha256_cache(lake.root_dir, bypass_cache=deep, read_only=True):
-        output_dir, state = spec.output_dir(lake), spec.load_state_fn(lake)
+        output_dir, state = spec.output_dir(lake), spec.load_state(lake)
         if state is None:
             if not snapshot and output_dir.exists() and any(output_dir.rglob("*.parquet")):
                 return 0, [
@@ -510,8 +536,8 @@ def publish_staged_layer(
         staged_dir=staged_dir,
         published_dir=spec.output_dir(lake),
         backup_dir=spec.backup_dir(lake),
-        save_state=lambda: spec.save_state_fn(lake, state),
-        save_quality_report=lambda: spec.save_report_fn(lake, quality_report),
+        save_state=lambda: spec.save_state(lake, state),
+        save_quality_report=lambda: spec.save_report(lake, quality_report),
         build_error_type=error_type,
         layer_name=spec.layer_name,
         state_filename=spec.state_filename,
@@ -610,7 +636,7 @@ def publish_frame_layer[SummaryT: LayerBuildSummary](
     ):
         recovery_note = None if dry_run else recover_interrupted_layer_publish(lake, spec.layer_key)
         try:
-            prior_state = spec.load_state_fn(lake)
+            prior_state = spec.load_state(lake)
         except ValueError:
             prior_state = None
         shutil.rmtree(staged_dir, ignore_errors=True)

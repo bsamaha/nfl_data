@@ -14,13 +14,11 @@ from nfl_lake.platform.store import LakeStore
 from nfl_lake.platform.vocabulary import (
     DEFAULT_VOCABULARY_PATH,
     VocabularyContract,
-    analyze_schema_tokens,
     audit_lake_vocabulary,
     audit_python_models,
     audit_schemas,
     extract_python_model_fields,
     format_audit_report,
-    format_token_report,
     load_vocabulary,
     main,
 )
@@ -530,42 +528,11 @@ def test_python_ast_model_audit_and_live_package(tmp_path: Path):
     ]
 
 
-def test_token_discovery_surfaces_short_rare_pairs_and_excludes_pass_through():
-    vocab = load_vocabulary(DEFAULT_VOCABULARY_PATH)
-    schemas = {
-        ("silver", "play"): {"sentinelxyz_metric": "DOUBLE", "play_id": "INTEGER"},
-        ("silver", "player_game"): {"rushing_yards": "INTEGER", "touchdown": "INTEGER"},
-        ("gold", "player_game_features"): {
-            "exp_points_l8": "DOUBLE",
-            "expected_points_l8": "DOUBLE",
-            "touchdowns_l8": "DOUBLE",
-            "dk_tag_metric": "DOUBLE",
-            "target_share_l8": "DOUBLE",
-            "targat_share_l8": "DOUBLE",
-        },
-    }
-    report = analyze_schema_tokens(schemas, vocab)
-    assert report.tables_analyzed == 2
-    assert {item.token for item in report.short_tokens} >= {"dk", "exp"}
-    assert "sentinelxyz" not in {item.token for item in report.rare_tokens}
-    assert any(p.first == "touchdown" and p.second == "touchdowns" for p in report.singular_plural_pairs)
-    assert any(p.first == "exp" and p.second == "expected" for p in report.prefix_pairs)
-    assert any(p.first == "targat" and p.second == "target" for p in report.near_synonyms)
-    assert any(item.token == "dk" for item in report.cross_layer_only_tokens)
-
-    with_pass_through = analyze_schema_tokens(schemas, vocab, include_pass_through=True)
-    assert with_pass_through.tables_analyzed == 3
-    assert any(item.token == "sentinelxyz" for item in with_pass_through.rare_tokens)
-
-    assert "sentinelxyz" not in format_token_report(report)
-    parsed = json.loads(format_token_report(report, as_json=True))
-    assert parsed["tables_analyzed"] == 2 and parsed["distinct_tokens"] == report.distinct_tokens
-
-
+@pytest.mark.slow
 def test_cli_and_lake_audit_on_core_tables(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     lake = LakeStore(tmp_path / "lake")
     populate_valid_clean_lake(lake, cast_int32=True, include_player_status=True)
-    assert build_silver_nfl_tables(lake).report.passed
+    assert build_silver_nfl_tables(lake).check_report.passed
 
     report = audit_lake_vocabulary(lake.root_dir, schemas=("silver",))
     assert report.passed and report.tables_audited == 9 and report.unexpected == () and report.stale_baseline == ()
@@ -583,8 +550,6 @@ def test_cli_and_lake_audit_on_core_tables(tmp_path: Path, capsys: pytest.Captur
         payload = json.loads(capsys.readouterr().out)
         assert payload["passed"] is True and len(payload[key]) == expected_len
 
-    assert main(["--root", str(lake.root_dir), "--schemas", "silver", "--tokens", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["tables_analyzed"] == 8
     assert main(["--root", str(tmp_path / "missing_lake")]) == 1
     capsys.readouterr()
 

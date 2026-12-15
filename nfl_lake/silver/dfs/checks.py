@@ -13,7 +13,6 @@ import duckdb
 
 from nfl_lake.platform.sql import resolve_max_threads, sql_path
 from nfl_lake.platform.store import LakeStore
-from nfl_lake.silver.dfs.rake_analysis import compute_2026_room_fee_rake_summary
 from nfl_lake.silver.dfs.state import SILVER_DFS_TABLE_KEYS, bronze_stat_api_dir
 from nfl_lake.silver.nfl.checks import CheckOutcome, CheckReport, CheckSeverity, DataCheck, run_checks
 
@@ -22,9 +21,6 @@ _SAL_SCOPE = "FROM silver_dfs.dfs_salary WHERE position != 'DST' AND salary >= 4
 _LOCK_DIFF = (
     "at_slate_lock_projection IS NOT NULL AND final_pre_kickoff_projection IS NOT NULL "
     "AND abs(at_slate_lock_projection - final_pre_kickoff_projection) > 1e-6"
-)
-_RATE_BOUNDS = " OR ".join(
-    f"{c} < 0.0 OR {c} > 1.0" for c in ("filled_rate", "mean_fill_ratio", "share_under_5pct_rake", "share_true_overlay")
 )
 _MAX_TOTAL_OWNERSHIP_WITH_ROUNDING = 1.001
 
@@ -87,13 +83,6 @@ _SQL_CHECKS: tuple[DataCheck, ...] = (
         "AND regexp_matches(lower(column_name), '^(realized_|actual_|fantasy_pts)')",
     ),
     _sql_check(
-        "dfs_contest_rake_summary_2026_valid_rates",
-        "Every dfs_contest_rake_summary_2026 row has positive count and valid rates in [0, 1].",
-        "SELECT format, room_label, fee_bucket, seat_bucket, slate_type, start_window, contest_count, filled_rate, "
-        "mean_fill_ratio, share_under_5pct_rake, share_true_overlay FROM silver_dfs.dfs_contest_rake_summary_2026 "
-        f"WHERE contest_count <= 0 OR {_RATE_BOUNDS} OR mean_overlay_usd < 0.0",
-    ),
-    _sql_check(
         "dfs_weather_precipitation_probability_range",
         "Every non-null dfs_weather.precipitation_probability is finite and normalized in [0, 1].",
         "SELECT game_id, weather_id, precipitation_probability FROM silver_dfs.dfs_weather "
@@ -105,15 +94,6 @@ _SQL_CHECKS: tuple[DataCheck, ...] = (
         "SELECT contest_id, slate_player_id, slot, actual_ownership, total_ownership "
         f"FROM silver_dfs.dfs_actual_ownership WHERE {_out_of_range_sql('actual_ownership')} "
         f"OR {_out_of_range_sql('total_ownership', max_val=_MAX_TOTAL_OWNERSHIP_WITH_ROUNDING)}",
-    ),
-    _sql_check(
-        "dfs_contest_projected_ownership_recomputed_range",
-        "Non-null recomputed projected_ownership, captain_ownership, and flex_ownership are finite and in [0, 1].",
-        "SELECT slate_id, group_or_contest_key, stat_api_player_id, projected_ownership, "
-        "captain_ownership, flex_ownership FROM silver_dfs.dfs_contest_projected_ownership_recomputed "
-        f"WHERE {_out_of_range_sql('projected_ownership')} "
-        f"OR {_out_of_range_sql('captain_ownership')} "
-        f"OR {_out_of_range_sql('flex_ownership')}",
     ),
     _sql_check(
         "dfs_vendor_projection_ownership_range",
@@ -263,15 +243,4 @@ def run_silver_dfs_checks(
                 mismatches[:5],
             )
         )
-    summary_df = compute_2026_room_fee_rake_summary(connection)
-    outcomes.append(
-        CheckOutcome(
-            "dfs_2026_room_fee_rake_summary",
-            "warn",
-            "2026 guaranteed completed contest room x fee-bucket fill and effective-rake summary.",
-            0,
-            list(summary_df.columns),
-            [tuple(r) for r in summary_df.iter_rows()],
-        )
-    )
     return CheckReport(outcomes=outcomes)

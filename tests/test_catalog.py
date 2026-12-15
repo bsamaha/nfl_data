@@ -82,7 +82,6 @@ def test_repo_streams_watchlist_and_vocabulary_include_ws_and_tiered_cadence():
 
     assert streams.defaults.cadence.tier1_window_hours == 4.0
     assert streams.defaults.cadence.tier1_bovada_interval_seconds == 180
-    assert streams.defaults.cadence.tier1_kalshi_interval_seconds == 300
     assert streams.defaults.cadence.tier1_polymarket_gamma_interval_seconds == 1800
     assert streams.defaults.cadence.tier2_window_days == 7
     assert streams.defaults.cadence.tier2_polymarket_gamma_interval_seconds == 7200
@@ -95,7 +94,7 @@ def test_repo_streams_watchlist_and_vocabulary_include_ws_and_tiered_cadence():
 
     polymarket = streams.get_source("polymarket")
     assert polymarket.enabled is True
-    assert streams.get_source("kalshi").enabled is False
+    assert "kalshi" not in streams.sources
     assert polymarket.endpoints["ws_market"].method == "WS"
     assert polymarket.endpoints["ws_market"].base_url_key == "clob_ws"
     assert polymarket.resolve_endpoint_url("ws_market") == "wss://ws-subscriptions-clob.polymarket.com/ws/market"

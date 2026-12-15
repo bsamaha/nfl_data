@@ -6,6 +6,7 @@ check needs, unless the league shows a case the check gets wrong.
 
 from __future__ import annotations
 
+import pytest
 from conftest import LeagueBuild
 
 from nfl_lake.silver.nfl.checks import CheckReport
@@ -15,13 +16,15 @@ def failing_or_warning(report: CheckReport) -> list[str]:
     return [outcome.name for outcome in report.errors + report.warnings]
 
 
+@pytest.mark.slow
 def test_build_core_publishes_the_league_with_no_error_or_warning(league_build: LeagueBuild):
     assert league_build.core.published
-    assert league_build.core.report.outcomes
-    assert failing_or_warning(league_build.core.report) == []
+    assert league_build.core.check_report.outcomes
+    assert failing_or_warning(league_build.core.check_report) == []
 
 
+@pytest.mark.slow
 def test_build_features_publishes_the_league_with_no_error_or_warning(league_build: LeagueBuild):
     assert league_build.features.published
-    assert league_build.features.report.outcomes
-    assert failing_or_warning(league_build.features.report) == []
+    assert league_build.features.check_report.outcomes
+    assert failing_or_warning(league_build.features.check_report) == []
