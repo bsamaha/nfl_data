@@ -1744,7 +1744,8 @@ def test_parse_polymarket_ws_batch_handles_events_and_guards(tmp_path: Path) -> 
     assert pc_flat_q["implied_probability"] == 0.45
 
     assert trade_q["implied_probability"] == 0.58
-    assert trade_q["bid_price"] is None and trade_q["ask_price"] is None
+    assert trade_q["bid_price"] == 0.52 and trade_q["ask_price"] == 0.56
+    assert trade_q["bid_ask_spread"] == pytest.approx(0.04)
     assert trade_q["is_pre_kickoff"] is False
 
     single_quotes = parsers.parse_polymarket_ws_batch(
@@ -1963,3 +1964,283 @@ def test_build_silver_markets_include_open_hour_reads_uncompacted_spool(tmp_path
     assert with_open.height == rows_compacted_only + 1
     assert any(r["source_name"] == "kalshi" and r["bid_price"] == 0.79 for r in with_open.to_dicts())
     assert sp2.get_status_summary().uncompacted_observations == 1
+
+
+def test_ws_last_trade_bbo_carryforward_and_lagging_timestamp_fallback(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake, include_kc_la=False)
+    resolver = entities.EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+    ev_ts = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)
+    poly_ev = polymarket_event(
+        "0xsp1",
+        "Spread: Bills (-8.5)",
+        "spreads",
+        '["0.52", "0.48"]',
+        '["tok_yes", "tok_no"]',
+        0.51,
+        0.53,
+        5000.0,
+        line=-8.5,
+    )
+    _, token_index = parsers.parse_polymarket_events(poly_ev, captured_at_utc=ev_ts, resolver=resolver)
+
+    rec_dt = datetime(2026, 12, 6, 18, 2, 0, tzinfo=UTC)
+    lag_301_ms = str(int((rec_dt - timedelta(seconds=301)).timestamp() * 1000))
+    lag_300_ms = str(int((rec_dt - timedelta(seconds=300)).timestamp() * 1000))
+    envelope = {
+        "events": [
+            {
+                "event_type": "last_trade_price",
+                "asset_id": "tok_no",
+                "price": "0.47",
+                "timestamp": lag_300_ms,
+                "received_at_utc": rec_dt.isoformat(),
+            },
+            {
+                "event_type": "best_bid_ask",
+                "asset_id": "tok_yes",
+                "best_bid": "0.53",
+                "best_ask": "0.55",
+                "timestamp": lag_301_ms,
+                "received_at_utc": rec_dt.isoformat(),
+            },
+            {
+                "event_type": "last_trade_price",
+                "asset_id": "tok_yes",
+                "price": "0.54",
+                "timestamp": lag_300_ms,
+                "received_at_utc": rec_dt.isoformat(),
+            },
+        ]
+    }
+    quotes = parsers.parse_polymarket_ws_batch(envelope, fallback_captured_at_utc=rec_dt, token_index=token_index)
+    assert len(quotes) == 3
+    no_trade_q, bbo_lag_q, yes_trade_q = quotes
+
+    assert no_trade_q["bid_price"] is None and no_trade_q["ask_price"] is None and no_trade_q["bid_ask_spread"] is None
+    assert no_trade_q["captured_at_utc"] == rec_dt - timedelta(seconds=300)
+
+    assert bbo_lag_q["captured_at_utc"] == rec_dt
+    assert bbo_lag_q["is_pre_kickoff"] is False
+
+    assert yes_trade_q["captured_at_utc"] == rec_dt - timedelta(seconds=300)
+    assert yes_trade_q["bid_price"] == 0.53 and yes_trade_q["ask_price"] == 0.55
+    assert yes_trade_q["bid_ask_spread"] == pytest.approx(0.02)
+
+
+def test_bovada_rush_attempts_alt_spread_devig_and_team_total_is_alt(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    seed_silver_nfl(lake, include_kc_la=False)
+    resolver = entities.EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+    ts = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)
+
+    payload = [
+        {
+            "events": [
+                bovada_event(
+                    "bov_buf_ne",
+                    "Buffalo Bills @ New England Patriots",
+                    BUF_NE_KICKOFF,
+                    "Buffalo Bills",
+                    "New England Patriots",
+                    [
+                        (
+                            "Alternate Lines",
+                            bovada_market(
+                                "m_alt_sp",
+                                "Point Spread",
+                                [
+                                    ("o_a_neg", "Buffalo Bills", "-110", "A", "-3.5"),
+                                    ("o_h_pos", "New England Patriots", "-110", "H", "3.5"),
+                                    ("o_a_pos", "Buffalo Bills", "+180", "A", "3.5"),
+                                    ("o_h_neg", "New England Patriots", "-220", "H", "-3.5"),
+                                ],
+                            ),
+                        ),
+                        (
+                            "Team Props",
+                            bovada_ou("m_tt_main", "Total Points - Buffalo Bills", "24.5", "-110", "-110"),
+                        ),
+                        (
+                            "Team Props",
+                            bovada_market(
+                                "m_tt_alt",
+                                "Total Points - Buffalo Bills",
+                                [
+                                    ("tt_20_o", "Over", "-180", "O", "20.5"),
+                                    ("tt_20_u", "Under", "+145", "U", "20.5"),
+                                    ("tt_27_o", "Over", "+140", "O", "27.5"),
+                                    ("tt_27_u", "Under", "-175", "U", "27.5"),
+                                ],
+                            ),
+                        ),
+                        (
+                            "Rushing Props",
+                            bovada_ou("m_ra_tot", "Total Rush Attempts - Josh Allen (BUF)", "6.5", "-115", "-115"),
+                        ),
+                        (
+                            "Rushing Props",
+                            bovada_market(
+                                "m_ra_alt",
+                                "Alternate Rush Attempts - Josh Allen (BUF)",
+                                [("ra_8", "8+ Rush Attempts", "+150", "O")],
+                            ),
+                        ),
+                    ],
+                )
+            ]
+        }
+    ]
+
+    quotes = parsers.parse_bovada_coupon(payload, captured_at_utc=ts, resolver=resolver)
+    alt_spreads = [r for r in quotes if r["source_market_id"] == "m_alt_sp"]
+    assert len(alt_spreads) == 4
+    assert all(r["vig_free_probability"] is not None for r in alt_spreads)
+    by_sel = {r["selection_key"]: r for r in alt_spreads}
+    assert by_sel["away:-3.5"]["vig_free_probability"] + by_sel["home:3.5"]["vig_free_probability"] == pytest.approx(
+        1.0
+    )
+    assert by_sel["away:3.5"]["vig_free_probability"] + by_sel["home:-3.5"]["vig_free_probability"] == pytest.approx(
+        1.0
+    )
+
+    tt_main = [r for r in quotes if r["source_market_id"] == "m_tt_main"]
+    assert len(tt_main) == 2 and all(r["prop_stat"] == "team_total" and not r["is_alternate"] for r in tt_main)
+    tt_alt = [r for r in quotes if r["source_market_id"] == "m_tt_alt"]
+    assert len(tt_alt) == 4 and all(r["prop_stat"] == "team_total" and r["is_alternate"] for r in tt_alt)
+    assert all(r["vig_free_probability"] is not None for r in tt_alt)
+
+    ra_main = [r for r in quotes if r["source_market_id"] == "m_ra_tot"]
+    assert len(ra_main) == 2 and all(r["prop_stat"] == "rushing_attempts" and not r["is_alternate"] for r in ra_main)
+    ra_alt = [r for r in quotes if r["source_market_id"] == "m_ra_alt"]
+    assert len(ra_alt) == 1 and ra_alt[0]["prop_stat"] == "rushing_attempts" and ra_alt[0]["is_alternate"]
+    assert ra_alt[0]["line_value"] == 7.5 and ra_alt[0]["gsis_id"] == "00-0034857"
+
+
+def test_market_entity_suffixes_hyphen_traded_priority_and_poly_placeholders(tmp_path: Path) -> None:
+    lake = store.LakeStore(tmp_path)
+    lake.silver_nfl_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        [("2026_13_BUF_NE", 2026, 13, "BUF", "NE", None, None, BUF_NE_KICKOFF)],
+        schema={
+            "game_id": pl.String,
+            "season": pl.Int32,
+            "week": pl.Int32,
+            "away_team": pl.String,
+            "home_team": pl.String,
+            "away_score": pl.Int32,
+            "home_score": pl.Int32,
+            "kickoff_utc": pl.Datetime("us", "UTC"),
+        },
+        orient="row",
+    ).write_parquet(lake.silver_nfl_dir / "game.parquet")
+
+    players = [
+        ("00-0038543", "Jaxon Smith-Njigba", "Jaxon", "Jaxon", "Smith-Njigba", "BUF", 2026),
+        ("00-0039167", "Traded Receiver", "Traded", "Traded", "Receiver", "BUF", 2026),
+        ("00-0039001", "Ray-Ray McCloud", "Ray-Ray", "Ray-Ray", "McCloud", "NE", 2026),
+    ]
+    pl.DataFrame(
+        players,
+        schema=["gsis_id", "full_name", "football_name", "first_name", "last_name", "latest_team", "last_season"],
+        orient="row",
+    ).write_parquet(lake.silver_nfl_dir / "player.parquet")
+    pl.DataFrame(
+        [
+            (2026, 13, "BUF", "00-0038543", "Jaxon Smith-Njigba"),
+            (2026, 12, "KC", "00-0039167", "Traded Receiver"),
+            (2026, 13, "BUF", "00-0039167", "Traded Receiver"),
+            (2026, 13, "NE", "00-0039001", "Ray-Ray McCloud"),
+        ],
+        schema=["season", "week", "team", "gsis_id", "full_name"],
+        orient="row",
+    ).write_parquet(lake.silver_nfl_dir / "player_week_availability.parquet")
+
+    resolver = entities.EntityResolver.from_silver_nfl_dir(lake.silver_nfl_dir)
+    game = resolver.resolve_game("BUF", "NE", BUF_NE_KICKOFF)
+    assert game is not None
+
+    assert entities.normalize_player_name("Jaxon Smith-Njigba WR") == "jaxon smith njigba"
+    assert entities.extract_player_and_team("Traded Receiver WR (KC)") == ("Traded Receiver", "KC")
+    assert resolver.resolve_player("Jaxon Smith-Njigba WR", team="BUF", game=game)[:2] == ("00-0038543", "BUF")
+    assert resolver.resolve_player("Jaxon Smith", team="BUF", game=game)[:2] == ("00-0038543", "BUF")
+    assert resolver.resolve_player("Jaxon Njigba", team="BUF", game=game)[:2] == ("00-0038543", "BUF")
+    assert resolver.resolve_player("Jaxon SmithNjigba", team="BUF", game=game)[:2] == ("00-0038543", "BUF")
+    assert resolver.resolve_player("Ray McCloud RB", team="NE", game=game)[:2] == ("00-0039001", "NE")
+
+    assert resolver.resolve_player("Traded Receiver", team="KC", game=game) == (
+        "00-0039167",
+        "BUF",
+        "matched_team_week",
+    )
+
+    for placeholder in ("Other", "Player A", "Player B"):
+        assert resolver.resolve_player(placeholder, game=game) == (None, None, "unresolved")
+
+    ts = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)
+    poly_payload = [
+        {
+            "id": "poly_ev_ph",
+            "slug": "nfl-buf-ne-2026-12-06",
+            "title": "Bills vs Patriots",
+            "startTime": "2026-12-06T18:00:00Z",
+            "markets": [
+                {
+                    "conditionId": "c_real",
+                    "question": "Will Jaxon Smith-Njigba WR score a touchdown?",
+                    "groupItemTitle": "Jaxon Smith-Njigba WR",
+                    "sportsMarketType": "anytime_touchdowns",
+                    "outcomes": '["Yes", "No"]',
+                    "outcomePrices": '["0.40", "0.60"]',
+                    "clobTokenIds": '["t_real_y", "t_real_n"]',
+                    "bestBid": 0.39,
+                    "bestAsk": 0.41,
+                    "volumeNum": 500.0,
+                    "closed": False,
+                },
+                {
+                    "conditionId": "c_other",
+                    "question": "Will Other score the first touchdown?",
+                    "groupItemTitle": "Other",
+                    "sportsMarketType": "first_touchdowns",
+                    "outcomes": '["Yes", "No"]',
+                    "outcomePrices": '["0.10", "0.90"]',
+                    "clobTokenIds": '["t_oth_y", "t_oth_n"]',
+                    "bestBid": 0.09,
+                    "bestAsk": 0.11,
+                    "volumeNum": 100.0,
+                    "closed": False,
+                },
+                {
+                    "conditionId": "c_pa",
+                    "question": "Player A: Anytime Touchdown",
+                    "groupItemTitle": "Player A",
+                    "sportsMarketType": "anytime_touchdowns",
+                    "outcomes": '["Yes", "No"]',
+                    "outcomePrices": '["0.05", "0.95"]',
+                    "clobTokenIds": '["t_pa_y", "t_pa_n"]',
+                    "bestBid": 0.04,
+                    "bestAsk": 0.06,
+                    "volumeNum": 10.0,
+                    "closed": False,
+                },
+                {
+                    "conditionId": "c_pb",
+                    "question": "Will Player B score a touchdown?",
+                    "groupItemTitle": "Player B",
+                    "sportsMarketType": "anytime_touchdowns",
+                    "outcomes": '["Yes", "No"]',
+                    "outcomePrices": '["0.05", "0.95"]',
+                    "clobTokenIds": '["t_pb_y", "t_pb_n"]',
+                    "bestBid": 0.04,
+                    "bestAsk": 0.06,
+                    "volumeNum": 10.0,
+                    "closed": False,
+                },
+            ],
+        }
+    ]
+    p_quotes, p_idx = parsers.parse_polymarket_events(poly_payload, captured_at_utc=ts, resolver=resolver)
+    assert {r["source_market_id"] for r in p_quotes} == {"c_real"}
+    assert p_quotes[0]["gsis_id"] == "00-0038543"
+    assert set(p_idx) == {"t_real_y", "t_real_n"}

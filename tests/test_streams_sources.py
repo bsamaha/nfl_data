@@ -12,9 +12,10 @@ from typing import Any
 import pytest
 import yaml
 from conftest import FakeClock, FakeHttpResponse, json_response, make_http_error
+from pydantic import ValidationError
 
 from nfl_lake.bronze.streams.cadence import VolatilityBurstTracker
-from nfl_lake.bronze.streams.config import load_streams_catalog, load_watchlist_catalog
+from nfl_lake.bronze.streams.config import PolymarketWatchlistConfig, load_streams_catalog, load_watchlist_catalog
 from nfl_lake.bronze.streams.runner import (
     BackfillRunSummary,
     CaptureRunSummary,
@@ -1308,3 +1309,74 @@ def test_shared_schema_scope_prevents_false_drift_across_heterogeneous_polymarke
     assert "$[*].featuredOrder" in merged_baseline
     assert "$[*].seriesSlug" in merged_baseline
     assert "$[*].concurrentOnly" in merged_baseline
+
+
+def test_polymarket_ws_retention_cuts_off_15m_post_kickoff(lake: LakeStore) -> None:
+    watchlist = load_watchlist_catalog()
+    assert watchlist.polymarket.ws_post_kickoff_minutes == 15
+    with pytest.raises(ValidationError):
+        PolymarketWatchlistConfig(ws_post_kickoff_minutes=16)
+
+    now = datetime(2026, 12, 6, 18, 20, 0, tzinfo=UTC)
+    clock = FakeClock(now)
+    router = InMemoryMarketRouter()
+    router.polymarket_open_events = [
+        {
+            "id": "pm_live_10m",
+            "slug": "nfl-buf-ne-2026-12-06",
+            "startTime": (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "active": True,
+            "closed": False,
+            "markets": [
+                {
+                    "conditionId": "c_10m",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "clobTokenIds": ["tok_10m"],
+                }
+            ],
+        },
+        {
+            "id": "pm_stale_16m",
+            "slug": "nfl-kc-la-2026-12-06",
+            "startTime": (now - timedelta(minutes=16)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "active": True,
+            "closed": False,
+            "markets": [
+                {
+                    "conditionId": "c_16m",
+                    "active": True,
+                    "closed": False,
+                    "enableOrderBook": True,
+                    "clobTokenIds": ["tok_16m"],
+                }
+            ],
+        },
+    ]
+
+    streams = load_streams_catalog(catalog_with_every_source_on(lake))
+    with StreamSpool(lake) as spool:
+        transport = HttpTransport(
+            streams,
+            state_store=spool,
+            open_url=router.open_url,
+            clock=clock.monotonic,
+            utc_clock=clock.utc_now,
+            sleep_fn=clock.sleep,
+        )
+        ctx = StreamRunContext(
+            lake=lake,
+            streams_catalog=streams,
+            watchlist=watchlist,
+            spool=spool,
+            transport=transport,
+            utc_clock=clock.utc_now,
+            cycle_id="cyc_ws_15m",
+            daemon_mode=True,
+        )
+        assert PolymarketSource().run_jobs(ctx, ["snapshot"]).cycle_status == "ok"
+        assert load_polymarket_ws_token_ids(spool, now_utc=now) == ("tok_10m",)
+        assert load_polymarket_ws_token_ids(spool, post_kickoff_minutes=5, now_utc=now) == ()
+        with pytest.raises(ValueError):
+            load_polymarket_ws_token_ids(spool, post_kickoff_minutes=16, now_utc=now)

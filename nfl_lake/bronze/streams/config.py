@@ -262,6 +262,7 @@ class PolymarketWatchlistConfig(_StrictModel):
     prices_history_fidelity: int = Field(60, ge=1)
     backfill_lookback_days: int = Field(7, ge=1)
     ws_lookahead_days: int = Field(7, ge=1)
+    ws_post_kickoff_minutes: int = Field(15, ge=0, le=15)
     gamma_rest_tier1_interval_seconds: int = Field(1800, ge=60)
     gamma_rest_tier2_interval_seconds: int = Field(7200, ge=60)
 

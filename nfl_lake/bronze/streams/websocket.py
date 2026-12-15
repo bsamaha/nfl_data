@@ -225,6 +225,7 @@ class TickCoalescer:
         self._pending_probabilities: dict[str, float] = {}
         self._last_bbo: dict[str, tuple[float | None, float | None]] = {}
         self._last_flush_mono: dict[str, float] = {}
+        self._last_global_flush_mono: float | None = None
         self._pending_asset_ids: set[str] = set()
         self._cached_iso: tuple[datetime, str] | None = None
 
@@ -310,7 +311,12 @@ class TickCoalescer:
                     spread = _extract_event_spread(item)
                     last_flush = self._last_flush_mono.get(asset_id)
                     now_mono = self._clock()
-                    cooldown_ok = (
+                    global_cooldown = max(1.0, self._immediate_flush_cooldown_seconds)
+                    global_ok = (
+                        self._last_global_flush_mono is None
+                        or (now_mono - self._last_global_flush_mono) + _FLOAT_COMPARISON_EPS >= global_cooldown
+                    )
+                    cooldown_ok = global_ok and (
                         last_flush is None
                         or (now_mono - last_flush) + _FLOAT_COMPARISON_EPS >= self._immediate_flush_cooldown_seconds
                     )
@@ -374,6 +380,7 @@ class TickCoalescer:
             item["received_at_utc"] = format_iso(dt)
             events.append(item)
         flush_mono = self._clock()
+        self._last_global_flush_mono = flush_mono
         for aid in self._pending_asset_ids:
             self._last_flush_mono[aid] = flush_mono
 

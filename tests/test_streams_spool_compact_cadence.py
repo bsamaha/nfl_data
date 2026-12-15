@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import multiprocessing
+import os
 import sqlite3
 from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
@@ -1053,3 +1054,98 @@ def test_volatility_burst_tracker_probability_line_deltas_and_expiry() -> None:
     assert tracker.observe_probability_delta("polymarket", "tok_1", 0.015, now_monotonic=mono + 10.0)
     assert tracker.is_burst_active("polymarket", now_monotonic=mono + 20.0)
     assert tracker.active_burst_count(now_monotonic=mono + 20.0) == 2
+
+
+def test_spool_deferred_snapshot_isolation_and_vacuum_skip_rules(lake: LakeStore) -> None:
+    closed_ts = datetime(2026, 12, 6, 14, 15, 0, tzinfo=UTC)
+    later_ts = datetime(2026, 12, 6, 15, 15, 0, tzinfo=UTC)
+    spool = StreamSpool(lake)
+    try:
+        spool_observation(
+            spool,
+            "cyc_1",
+            "polymarket",
+            "ws_market",
+            b'{"events":[{"event_type":"book","asset_id":"tok1"}]}',
+            closed_ts,
+            job="stream",
+            url="wss://ws.example.test",
+            request_key="ws_market:1",
+        )
+        big_padding = os.urandom(32768)
+        spool_observation(
+            spool,
+            "cyc_pad",
+            "polymarket",
+            "ws_market",
+            big_padding,
+            closed_ts,
+            job="stream",
+            url="wss://ws.example.test",
+            request_key="ws_market:pad",
+        )
+
+        writer_conn = sqlite3.connect(lake.markets_spool_db_path, timeout=5.0, isolation_level=None)
+        try:
+            writer_conn.execute("BEGIN IMMEDIATE")
+            writer_conn.execute(
+                """INSERT INTO spooled_observations (
+                    observation_id, cycle_id, source_name, endpoint_name, job_name, request_url, request_key,
+                    captured_at_utc, utc_hour, http_status, not_modified, payload_sha256, previous_sha256,
+                    wire_bytes, raw_byte_length, elapsed_ms, completeness_status, completeness_detail,
+                    item_count, schema_fingerprint, etag, last_modified, compacted
+                ) VALUES ('obs_uncommitted', 'cyc_u', 'bovada', 'coupon', 'snapshot', 'u', 'k', ?, ?, 200, 0, 'sha_u', NULL, 1, 1, 1.0, 'complete', NULL, 1, NULL, NULL, NULL, 0)""",
+                ("2026-12-06T14:20:00.000000Z", "2026-12-06T14"),
+            )
+            snapshot_batch = spool.load_uncompacted_batch("2026-12-06T14", include_open_hour=True)
+            assert len(snapshot_batch.observations) == 2
+            assert all(o.observation_id != "obs_uncommitted" for o in snapshot_batch.observations)
+            writer_conn.execute("ROLLBACK")
+        finally:
+            writer_conn.close()
+
+        compact_market_spool(lake, include_open_hour=True, now_utc=closed_ts)
+        conn_check = sqlite3.connect(lake.markets_spool_db_path)
+        try:
+            assert conn_check.execute("PRAGMA freelist_count").fetchone()[0] > 0
+        finally:
+            conn_check.close()
+
+        spool_observation(
+            spool,
+            "cyc_2",
+            "polymarket",
+            "ws_market",
+            b"y" * 65536,
+            later_ts,
+            job="stream",
+            url="wss://ws.example.test",
+            request_key="ws_market:2",
+        )
+        with lake.acquire_lock("collector"):
+            compact_market_spool(lake, include_open_hour=False, now_utc=later_ts + timedelta(hours=1))
+            conn_check = sqlite3.connect(lake.markets_spool_db_path)
+            try:
+                assert conn_check.execute("PRAGMA freelist_count").fetchone()[0] > 0
+            finally:
+                conn_check.close()
+
+        spool_observation(
+            spool,
+            "cyc_3",
+            "polymarket",
+            "ws_market",
+            os.urandom(32768),
+            later_ts + timedelta(hours=2),
+            job="stream",
+            url="wss://ws.example.test",
+            request_key="ws_market:3",
+        )
+        compact_market_spool(lake, include_open_hour=False, now_utc=later_ts + timedelta(hours=3))
+        conn_check = sqlite3.connect(lake.markets_spool_db_path)
+        try:
+            assert conn_check.execute("PRAGMA freelist_count").fetchone()[0] == 0
+        finally:
+            conn_check.close()
+    finally:
+        spool.close()

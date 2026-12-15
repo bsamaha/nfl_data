@@ -2,22 +2,83 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 import polars as pl
 
-from nfl_lake.bronze.streams.config import load_streams_catalog
 from nfl_lake.platform import layer, store
-from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr
+from nfl_lake.platform.clock import PerGameKickoffCutoff, as_of_polars_expr, ensure_utc, parse_strict_utc
 from nfl_lake.platform.sql import split_names
 from nfl_lake.silver.markets import checks
 
 _TABLE_KEYS = {"market_slate_signals": ("game_id", "entity_scope", "entity_key", "prop_stat")}
 _MAX_LIQUID_EXCHANGE_SPREAD = 0.08
+_KALSHI_RETIREMENT_CUTOFF_UTC = parse_strict_utc("2026-12-12T14:31:34Z")
+
+
+@dataclass(frozen=True, slots=True)
+class ConsensusSourcePolicy:
+    """Date-scoped capture-window and staleness policy for one market consensus source."""
+
+    source_name: str
+    enabled_from_utc: datetime | None = None
+    enabled_until_utc: datetime | None = None
+    max_source_lag_hours: float | None = 24.0
+
+
+DEFAULT_CONSENSUS_SOURCE_POLICIES: tuple[ConsensusSourcePolicy, ...] = (
+    ConsensusSourcePolicy("bovada", max_source_lag_hours=24.0),
+    ConsensusSourcePolicy("kalshi", enabled_until_utc=_KALSHI_RETIREMENT_CUTOFF_UTC, max_source_lag_hours=24.0),
+    ConsensusSourcePolicy("polymarket", max_source_lag_hours=24.0),
+)
+
+
+def _format_policy_utc(value: datetime | None) -> str | None:
+    return ensure_utc(value).strftime("%Y-%m-%dT%H:%M:%SZ") if value is not None else None
+
+
+def hash_source_policy(policies: Sequence[ConsensusSourcePolicy] = DEFAULT_CONSENSUS_SOURCE_POLICIES) -> str:
+    """Compute canonical SHA-256 digest of date-scoped consensus source policies."""
+    canonical = [
+        {
+            "source_name": policy.source_name,
+            "enabled_from_utc": _format_policy_utc(policy.enabled_from_utc),
+            "enabled_until_utc": _format_policy_utc(policy.enabled_until_utc),
+            "max_source_lag_hours": policy.max_source_lag_hours,
+        }
+        for policy in sorted(policies, key=lambda item: item.source_name)
+    ]
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _source_eligible_for_consensus(
+    policy: ConsensusSourcePolicy | None,
+    capture_ts: datetime | None,
+    decision_ts: datetime,
+) -> bool:
+    if policy is None or capture_ts is None:
+        return False
+    cap = ensure_utc(capture_ts)
+    dec = ensure_utc(decision_ts)
+    if policy.enabled_from_utc is not None and cap < ensure_utc(policy.enabled_from_utc):
+        return False
+    if policy.enabled_until_utc is not None and cap >= ensure_utc(policy.enabled_until_utc):
+        return False
+    if policy.max_source_lag_hours is not None:
+        lag = dec - cap
+        if lag < timedelta(0) or lag > timedelta(hours=policy.max_source_lag_hours):
+            return False
+    return True
+
+
 _BINARY_PROP_STATS = frozenset(
     {"anytime_td", "two_plus_tds", "three_plus_tds", "four_plus_tds", "first_td", "last_td", "team_first_td"}
 )
@@ -94,12 +155,12 @@ def _pick_bovada_snapshot(
 
 def _pick_exchange_quote(
     rows: list[dict[str, Any]], source: str, ref_line: float | None, match_line: bool
-) -> tuple[float | None, float | None, float | None]:
+) -> tuple[float | None, float | None, float | None, datetime | None]:
     cands = [r for r in rows if r["source_name"] == source]
     if match_line and ref_line is not None:
         cands = [r for r in cands if r.get("line_value") is not None and abs(float(r["line_value"]) - ref_line) <= 0.51]
     if not cands:
-        return None, None, None
+        return None, None, None, None
 
     def _rank(row: dict[str, Any]) -> tuple[int, float, float, float]:
         sp = float(raw_sp) if (raw_sp := row.get("bid_ask_spread")) is not None else None
@@ -112,7 +173,13 @@ def _pick_exchange_quote(
 
     best = min(cands, key=_rank)
     sp, vol = best.get("bid_ask_spread"), best.get("volume_usd")
-    return _effective_prob(best), (float(sp) if sp is not None else None), (float(vol) if vol is not None else None)
+    cap_ts = best.get("last_seen_at_utc") or best.get("captured_at_utc")
+    return (
+        _effective_prob(best),
+        (float(sp) if sp is not None else None),
+        (float(vol) if vol is not None else None),
+        ensure_utc(cap_ts) if cap_ts is not None else None,
+    )
 
 
 def _non_empty(col: str) -> pl.Expr:
@@ -126,15 +193,13 @@ def _when_chain(pairs: Sequence[tuple[pl.Expr, pl.Expr]], default: pl.Expr, alia
     return expr.otherwise(default).alias(alias)
 
 
-def _enabled_consensus_sources(streams_catalog_path: Path | None = None) -> frozenset[str]:
-    catalog = load_streams_catalog(streams_catalog_path)
-    return frozenset(src for src, cfg in catalog.sources.items() if cfg.enabled)
-
-
-def _build_signals_frame(lake: store.LakeStore, *, streams_catalog_path: Path | None = None) -> pl.DataFrame:
+def _build_signals_frame(
+    lake: store.LakeStore, *, source_policies: Sequence[ConsensusSourcePolicy] | None = None
+) -> pl.DataFrame:
     if not (quote_files := checks.resolve_table_parquet_files(lake.silver_markets_dir, "market_quote")):
         return pl.DataFrame(schema=_SIGNALS_SCHEMA)
-    enabled_sources = _enabled_consensus_sources(streams_catalog_path)
+    effective_policies = DEFAULT_CONSENSUS_SOURCE_POLICIES if source_policies is None else source_policies
+    policy_map = {policy.source_name: policy for policy in effective_policies}
 
     lf = pl.scan_parquet(quote_files)
     schema_names = set(lf.collect_schema().names())
@@ -204,13 +269,13 @@ def _build_signals_frame(lake: store.LakeStore, *, streams_catalog_path: Path | 
     )
     exch_elig = (pl.col("source_name") != "bovada") & ~pl.col("_alt") & exch_side_ok & has_prob
     elig_lf = bucketed.filter((pl.col("source_name") == "bovada") | exch_elig)
-    group_cols = [*bucket_cols, "source_name", "_alt"]
+    group_cols = [*bucket_cols, "source_name", "_alt", "line_value"]
     ts_bounds_lf = elig_lf.group_by(group_cols).agg(
         open_ts.min().alias("_min_ts"),
         last_ts.max().alias("_max_ts"),
     )
     boundary_lf = (
-        elig_lf.join(ts_bounds_lf, on=group_cols, how="inner")
+        elig_lf.join(ts_bounds_lf, on=group_cols, how="inner", nulls_equal=True)
         .filter(
             ((pl.col("source_name") == "bovada") & ((open_ts == pl.col("_min_ts")) | (last_ts == pl.col("_max_ts"))))
             | ((pl.col("source_name") != "bovada") & (last_ts == pl.col("_max_ts")))
@@ -254,8 +319,10 @@ def _build_signals_frame(lake: store.LakeStore, *, streams_catalog_path: Path | 
             lat_line, lat_prob, lat_raw_prob, over_odds, under_odds = _pick_bovada_snapshot(
                 [r for r in bov_target if r["last_seen_at_utc"] == t1], pri, opp
             )
+            bov_ts = ensure_utc(t1)
         else:
             open_line = lat_line = open_prob = lat_prob = open_raw_prob = lat_raw_prob = over_odds = under_odds = None
+            bov_ts = None
 
         alt_ts = max((r["last_seen_at_utc"] for r in bov_alt), default=None)
         alts = [
@@ -268,26 +335,31 @@ def _build_signals_frame(lake: store.LakeStore, *, streams_catalog_path: Path | 
         top_alt = max(alts, key=lambda r: float(r["line_value"]), default=None)
 
         match_line = prop not in {"moneyline", *_BINARY_PROP_STATS}
-        kal_p, kal_sp, kal_v = _pick_exchange_quote(rows, "kalshi", lat_line, match_line)
+        kal_p, kal_sp, kal_v, kal_ts = _pick_exchange_quote(rows, "kalshi", lat_line, match_line)
         if prop == "spread" and kal_p is None and lat_line is not None and lat_line > 0.0:
             opp_teams = [t for t in spread_teams_by_game.get(game_id, ()) if t != entity_key]
             if len(opp_teams) == 1:
                 opp_rows = rows_by_key.get((game_id, "team", opp_teams[0], "spread"), [])
-                opp_p, opp_sp, opp_v = _pick_exchange_quote(opp_rows, "kalshi", -lat_line, True)
+                opp_p, opp_sp, opp_v, opp_ts = _pick_exchange_quote(opp_rows, "kalshi", -lat_line, True)
                 if opp_p is not None:
-                    kal_p, kal_sp, kal_v = 1.0 - opp_p, opp_sp, opp_v
-        poly_p, poly_sp, poly_v = _pick_exchange_quote(rows, "polymarket", lat_line, match_line)
+                    kal_p, kal_sp, kal_v, kal_ts = 1.0 - opp_p, opp_sp, opp_v, opp_ts
+        poly_p, poly_sp, poly_v, poly_ts = _pick_exchange_quote(rows, "polymarket", lat_line, match_line)
         if all(v is None for v in (lat_prob, lat_raw_prob, lat_line, kal_p, poly_p)):
             continue
 
+        decision_ts = checks.ensure_utc(meta["latest_ts"])
         contrib = [
             p
-            for src, p in (
-                ("bovada", lat_prob),
-                ("kalshi", kal_p if kal_sp is not None and kal_sp <= _MAX_LIQUID_EXCHANGE_SPREAD else None),
-                ("polymarket", poly_p if poly_sp is not None and poly_sp <= _MAX_LIQUID_EXCHANGE_SPREAD else None),
+            for src, p, src_ts in (
+                ("bovada", lat_prob, bov_ts),
+                ("kalshi", kal_p if kal_sp is not None and kal_sp <= _MAX_LIQUID_EXCHANGE_SPREAD else None, kal_ts),
+                (
+                    "polymarket",
+                    poly_p if poly_sp is not None and poly_sp <= _MAX_LIQUID_EXCHANGE_SPREAD else None,
+                    poly_ts,
+                ),
             )
-            if p is not None and src in enabled_sources
+            if p is not None and _source_eligible_for_consensus(policy_map.get(src), src_ts, decision_ts)
         ]
         top_imp = top_alt.get("implied_probability") if top_alt else None
         line_steam = (lat_line - open_line) if (lat_line is not None and open_line is not None) else None
@@ -376,6 +448,10 @@ MARKET_SIGNALS_LAYER_SPEC = layer.LayerSpec(
     table_heading="market signals table",
     table_keys=_TABLE_KEYS,
     code_sha256_fn=store.hash_gold_market_signals_code,
+    was_built_by_this_code_fn=lambda state: (
+        state.code_sha256 == store.hash_gold_market_signals_code()
+        and state.source_policy_sha256 == hash_source_policy()
+    ),
     input_specs=(
         layer.LayerInputSpec(
             name="silver/markets",
@@ -392,16 +468,21 @@ MARKET_SIGNALS_LAYER_SPEC = layer.LayerSpec(
 
 
 def build_market_signals_tables(
-    lake: store.LakeStore, *, dry_run: bool = False, streams_catalog_path: Path | None = None
+    lake: store.LakeStore,
+    *,
+    dry_run: bool = False,
+    source_policies: Sequence[ConsensusSourcePolicy] | None = None,
 ) -> layer.LayerBuildSummary:
     """Build, validate, diff, and atomically publish `data/gold/market_signals/`."""
+    effective_policies = DEFAULT_CONSENSUS_SOURCE_POLICIES if source_policies is None else tuple(source_policies)
+    policy_sha = hash_source_policy(effective_policies)
 
     def _build() -> tuple[dict[str, pl.DataFrame], Callable[..., Any], None]:
         if not (silver_inputs := _collect_silver_markets_inputs(lake)):
             raise MarketSignalsBuildFailed(
                 "silver/markets/ has no published market tables; run `silver build markets` first"
             )
-        frames = {"market_slate_signals": _build_signals_frame(lake, streams_catalog_path=streams_catalog_path)}
+        frames = {"market_slate_signals": _build_signals_frame(lake, source_policies=effective_policies)}
 
         def _make_state(run_id: str, built_at: str, tables: dict[str, Any]) -> store.MarketSignalsState:
             return store.MarketSignalsState(
@@ -410,6 +491,7 @@ def build_market_signals_tables(
                 markets_silver_inputs=silver_inputs,
                 tables=tables,
                 code_sha256=store.hash_gold_market_signals_code(),
+                source_policy_sha256=policy_sha,
             )
 
         return frames, _make_state, None

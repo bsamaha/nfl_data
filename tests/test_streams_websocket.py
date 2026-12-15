@@ -749,3 +749,44 @@ def test_ws_feed_shutdown_and_cancel_mid_spool_write_do_not_duplicate_batch(tmp_
         assert len(batch.observations) == 1
     finally:
         spool_check.close()
+
+
+def test_tick_coalescer_enforces_global_immediate_flush_cooldown_across_assets() -> None:
+    clock = StepClock()
+    coalescer = TickCoalescer(
+        flush_interval_seconds=5.0,
+        immediate_flush_probability_delta=0.05,
+        immediate_flush_max_spread=0.10,
+        immediate_flush_cooldown_seconds=0.1,
+        clock=clock.monotonic,
+        utc_clock=clock.utc_now,
+    )
+
+    assert (
+        coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok1", "best_bid": "0.49", "best_ask": "0.51"})
+        is None
+    )
+    assert (
+        coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok2", "best_bid": "0.49", "best_ask": "0.51"})
+        is None
+    )
+    clock.advance(0.5)
+    first_flush = coalescer.ingest(
+        {"event_type": "best_bid_ask", "asset_id": "tok1", "best_bid": "0.55", "best_ask": "0.57"}
+    )
+    assert first_flush is not None
+    assert first_flush.item_count == 2
+
+    clock.advance(0.4)
+    assert (
+        coalescer.ingest({"event_type": "best_bid_ask", "asset_id": "tok2", "best_bid": "0.56", "best_ask": "0.58"})
+        is None
+    )
+    assert coalescer.pending_count == 1
+
+    clock.advance(0.6)
+    second_flush = coalescer.ingest(
+        {"event_type": "best_bid_ask", "asset_id": "tok2", "best_bid": "0.58", "best_ask": "0.60"}
+    )
+    assert second_flush is not None
+    assert second_flush.item_count == 1

@@ -18,9 +18,9 @@ import polars as pl
 from nfl_lake.bronze.streams.spool import StreamSpool
 from nfl_lake.platform import layer, store
 from nfl_lake.platform.clock import ensure_utc
-from nfl_lake.platform.entities import EntityResolver
 from nfl_lake.platform.sql import open_utc_duckdb, sql_path
 from nfl_lake.silver.markets import checks, parsers
+from nfl_lake.silver.markets.entities import EntityResolver
 
 _PARTITION_PREFIXES: dict[str, str] = {"market_quote": "quote"}
 _TABLE_KEYS: dict[str, tuple[str, ...]] = {
