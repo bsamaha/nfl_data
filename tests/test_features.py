@@ -12,7 +12,7 @@ import shutil
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
@@ -3530,8 +3530,8 @@ def test_weather_intake_trajectory_anatomy_starter_outs_and_qb_gap(multiweek_lak
     assert kc_wk2["wind_speed_mph"] == pytest.approx(12.0)
     assert kc_wk2["wind_gust_mph"] == pytest.approx(19.0)
     assert kc_wk2["precipitation_probability"] == pytest.approx(0.25)
-    assert nyj_wk2["temperature_fahrenheit"] != pytest.approx(91.0)
-    assert nyj_wk2["wind_speed_mph"] != pytest.approx(2.0)
+    assert nyj_wk2["temperature_fahrenheit"] == pytest.approx(91.0)
+    assert nyj_wk2["wind_speed_mph"] == pytest.approx(2.0)
     assert kc_wk4["ol_starters_out_or_doubtful_count"] == 1
     assert kc_wk4["opponent_edge_or_dl_starters_out_count"] == 1
     assert kc_wk4["opponent_cb_starters_out_count"] == 1
@@ -3726,3 +3726,131 @@ def test_cross_season_carryover_and_same_team_flag_in_week_one(league_build: Lea
         & (pl.col("gsis_id") != prior_wr["gsis_id"])
     )
     assert (w1_team["team_vacated_target_share_l4"] > 0).all()
+
+
+@pytest.mark.slow
+def test_dfs_weather_2026_strictly_rejects_at_kickoff_and_prekickoff_at_ko(multiweek_lake: LakeStore) -> None:
+    game_path = multiweek_lake.core_dir / "game.parquet"
+    game_df = pl.read_parquet(game_path).filter(~pl.col("game_id").is_in(["2025_04_KC_MIA", "2025_19_BUF_KC"]))
+    extra_2026_w1 = game_df.filter(pl.col("game_id").is_in(["2025_01_KC_BUF", "2025_02_MIA_NYJ"])).with_columns(
+        pl.when(pl.col("game_id") == "2025_01_KC_BUF")
+        .then(pl.lit("2026_01_KC_BUF"))
+        .otherwise(pl.lit("2026_01_MIA_NYJ"))
+        .alias("game_id"),
+        pl.lit(2026).cast(game_df.schema["season"]).alias("season"),
+        pl.lit(1).cast(game_df.schema["week"]).alias("week"),
+        pl.lit(date(2026, 9, 13)).cast(game_df.schema["gameday"]).alias("gameday"),
+        pl.lit("13:00").alias("gametime"),
+        pl.lit(datetime(2026, 9, 13, 17, 0, tzinfo=UTC)).cast(game_df.schema["kickoff_utc"]).alias("kickoff_utc"),
+        pl.lit(None, dtype=game_df.schema["home_score"]).alias("home_score"),
+        pl.lit(None, dtype=game_df.schema["away_score"]).alias("away_score"),
+        pl.lit(None, dtype=game_df.schema["temp"]).alias("temp"),
+        pl.lit(None, dtype=game_df.schema["wind"]).alias("wind"),
+    )
+    updated_games = pl.concat([game_df, extra_2026_w1])
+    updated_games.write_parquet(game_path)
+
+    pwa_path = multiweek_lake.core_dir / "player_week_availability.parquet"
+    pwa_df = pl.read_parquet(pwa_path)
+    extra_pwa = pwa_df.filter((pl.col("season") == 2025) & (pl.col("week") == 2)).with_columns(
+        pl.lit(2026).cast(pwa_df.schema["season"]).alias("season"),
+        pl.lit(1).cast(pwa_df.schema["week"]).alias("week"),
+    )
+    updated_pwa = pl.concat([pwa_df, extra_pwa])
+    updated_pwa.write_parquet(pwa_path)
+
+    dc_path = multiweek_lake.core_dir / "game_depth_chart.parquet"
+    dc_df = pl.read_parquet(dc_path)
+    extra_dc = dc_df.filter(pl.col("game_id").is_in(["2025_02_BUF_KC", "2025_02_MIA_NYJ"])).with_columns(
+        pl.when(pl.col("game_id") == "2025_02_BUF_KC")
+        .then(pl.lit("2026_01_KC_BUF"))
+        .otherwise(pl.lit("2026_01_MIA_NYJ"))
+        .alias("game_id"),
+        pl.lit(2026).cast(dc_df.schema["season"]).alias("season"),
+        pl.lit(1).cast(dc_df.schema["week"]).alias("week"),
+    )
+    updated_dc = pl.concat([dc_df, extra_dc])
+    updated_dc.write_parquet(dc_path)
+
+    core_state = multiweek_lake.load_layer_state("core")
+    assert core_state is not None
+    multiweek_lake.save_layer_state(
+        "core",
+        core_state.model_copy(
+            update={
+                "tables": {
+                    **core_state.tables,
+                    "game": core_state.tables["game"].model_copy(
+                        update={
+                            "rows": updated_games.height,
+                            "files": {multiweek_lake.relative_posix_path(game_path): compute_file_sha256(game_path)},
+                        }
+                    ),
+                    "player_week_availability": core_state.tables["player_week_availability"].model_copy(
+                        update={
+                            "rows": updated_pwa.height,
+                            "files": {multiweek_lake.relative_posix_path(pwa_path): compute_file_sha256(pwa_path)},
+                        }
+                    ),
+                    "game_depth_chart": core_state.tables["game_depth_chart"].model_copy(
+                        update={
+                            "rows": updated_dc.height,
+                            "files": {multiweek_lake.relative_posix_path(dc_path): compute_file_sha256(dc_path)},
+                        }
+                    ),
+                }
+            }
+        ),
+    )
+
+    multiweek_lake.silver_dfs_dir.mkdir(parents=True, exist_ok=True)
+    dfs_weather_path = multiweek_lake.silver_dfs_dir / "dfs_weather.parquet"
+    pl.DataFrame(
+        {
+            "game_id": ["2025_02_MIA_NYJ", "2025_03_KC_BUF", "2026_01_KC_BUF", "2026_01_MIA_NYJ"],
+            "minutes_from_start": [0, 0, 0, -30],
+            "reading_kind": ["at_kickoff", "at_kickoff", "at_kickoff", "pre_kickoff"],
+            "recorded_at_utc": [
+                datetime(2025, 9, 14, 17, 0, tzinfo=UTC),
+                datetime(2025, 9, 21, 17, 15, tzinfo=UTC),
+                datetime(2026, 9, 13, 17, 0, tzinfo=UTC),
+                datetime(2026, 9, 13, 17, 0, tzinfo=UTC),
+            ],
+            "temperature": [91.0, 92.0, 93.0, 94.0],
+            "wind_speed": [2.0, 3.0, 4.0, 5.0],
+            "wind_gust": [3.0, 4.0, 5.0, 6.0],
+            "precipitation_probability": [0.0, 0.0, 0.0, 0.0],
+            "is_dome": [False, False, False, False],
+        }
+    ).write_parquet(dfs_weather_path)
+
+    assert build_feature_tables(multiweek_lake).published
+    team_features = read_features(multiweek_lake, "team_game_features")
+    by_gt = {(r["game_id"], r["team"]): r for r in team_features.iter_rows(named=True)}
+
+    assert by_gt[("2025_02_MIA_NYJ", "NYJ")]["temperature_fahrenheit"] == pytest.approx(91.0)
+    assert by_gt[("2025_03_KC_BUF", "BUF")]["temperature_fahrenheit"] != pytest.approx(92.0)
+    assert by_gt[("2026_01_KC_BUF", "BUF")]["temperature_fahrenheit"] != pytest.approx(93.0)
+    assert by_gt[("2026_01_MIA_NYJ", "NYJ")]["temperature_fahrenheit"] != pytest.approx(94.0)
+
+    pl.DataFrame(
+        {
+            "game_id": ["2026_01_KC_BUF"],
+            "minutes_from_start": [-30],
+            "reading_kind": ["pre_kickoff"],
+            "recorded_at_utc": [datetime(2026, 9, 13, 16, 30, tzinfo=UTC)],
+            "temperature": [62.0],
+            "wind_speed": [11.0],
+            "wind_gust": [17.0],
+            "precipitation_probability": [0.35],
+            "is_dome": [False],
+        }
+    ).write_parquet(dfs_weather_path)
+
+    assert build_feature_tables(multiweek_lake).published
+    team_features_after = read_features(multiweek_lake, "team_game_features")
+    buf_2026 = team_features_after.filter((pl.col("game_id") == "2026_01_KC_BUF") & (pl.col("team") == "BUF")).row(
+        0, named=True
+    )
+    assert buf_2026["temperature_fahrenheit"] == pytest.approx(62.0)
+    assert buf_2026["wind_speed_mph"] == pytest.approx(11.0)

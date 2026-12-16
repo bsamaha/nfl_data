@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -750,3 +752,134 @@ def test_scheduled_job_streams_output_live_before_exit(tmp_path):
         sentinel.write_text("go\n", encoding="utf-8")
         if proc.poll() is None:
             proc.kill()
+
+
+@pytest.mark.slow
+def test_promote_non_elevated_skips_task_cmdlets_and_warns_once(tmp_path):
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        pytest.skip("requires non-elevated process")
+    repo, release, _, master_commit = _repo_with_release_one_commit_behind_master(tmp_path)
+    checks_file = tmp_path / "checks.txt"
+    checks_file.write_text("exit 0\n", encoding="utf-8")
+    calls_log = tmp_path / "task_calls.log"
+    promote_script = SCRIPTS_DIR / "promote_release.ps1"
+    ps_script = f"""
+$ErrorActionPreference = 'Continue'
+$logPath = '{calls_log}'
+foreach ($fn in @('Get-ScheduledTask', 'Disable-ScheduledTask', 'Stop-ScheduledTask', 'Enable-ScheduledTask', 'Start-ScheduledTask')) {{
+    Set-Item -Path "function:global:$fn" -Value ({{ Add-Content -LiteralPath $logPath -Value $MyInvocation.MyCommand.Name }}.GetNewClosure())
+}}
+& '{promote_script}' `
+    -RepoRoot '{repo}' `
+    -LakeRoot '{tmp_path / "lake"}' `
+    -ScratchRoot '{tmp_path / "scratch"}' `
+    -ChecksFile '{checks_file}' `
+    -AfterPromote 'exit 0' `
+    -TaskNamePattern 'NFLData_*'
+exit $LASTEXITCODE
+"""
+    proc = subprocess.run(
+        [*PS_BASE, "-Command", ps_script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+        env=_environment_without_git_variables(),
+    )
+    combined = proc.stdout + "\n" + proc.stderr
+    assert proc.returncode == 0, combined
+    assert not calls_log.exists()
+    warning_lines = [line for line in combined.splitlines() if line.startswith("WARNING:")]
+    assert len(warning_lines) == 1, combined
+    normalized_output = " ".join(combined.split())
+    assert "NFLData_*" in normalized_output
+    assert "NFLData_StreamCollector" in normalized_output
+    assert "CimException" not in combined
+    assert re.search(r"Access\s+is\s+denied", combined, re.IGNORECASE) is None
+    assert _git(release, "rev-parse", "HEAD") == master_commit
+
+
+@pytest.mark.slow
+def test_scheduled_job_stream_collector_watchdog_handles_active_and_non_collector_locks(tmp_path):
+    lake_dir = tmp_path / "lake"
+    lake = LakeStore(lake_dir)
+    wrapper = SCRIPTS_DIR / "run_scheduled_job.ps1"
+    heartbeat_payload = {
+        "pid": os.getpid(),
+        "state": "running",
+        "started_at_utc": "2026-12-16T10:00:00Z",
+        "updated_at_utc": "2026-12-16T10:01:00Z",
+        "sources": ["bovada", "polymarket"],
+        "ws_connected": True,
+        "last_error": None,
+    }
+    lake.logs_dir.mkdir(parents=True, exist_ok=True)
+    lake.collector_heartbeat_path.write_text(json.dumps(heartbeat_payload), encoding="utf-8")
+
+    env = _environment_without_git_variables()
+    env["PYTHONPATH"] = str(REPO_ROOT)
+
+    with lake.acquire_lock("collector"):
+        collector_cmd = f'& "{sys.executable}" -m nfl_lake bronze stream --once; exit $LASTEXITCODE'
+        watchdog_proc = subprocess.run(
+            [
+                *PS_BASE,
+                "-File",
+                str(wrapper),
+                "-JobName",
+                "NFLData_StreamCollector",
+                "-RepoRoot",
+                str(REPO_ROOT),
+                "-LakeRoot",
+                str(lake_dir),
+                "-InlineScript",
+                collector_cmd,
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+            env=env,
+        )
+        assert watchdog_proc.returncode == 0, watchdog_proc.stdout + watchdog_proc.stderr
+        assert "state=already_running" in watchdog_proc.stdout
+        assert lake.is_lock_held("collector")
+        assert json.loads(lake.collector_heartbeat_path.read_text(encoding="utf-8")) == heartbeat_payload
+
+    status_data = json.loads((lake.logs_dir / "job_status.json").read_text(encoding="utf-8-sig"))
+    assert status_data["NFLData_StreamCollector"]["exit_code"] == 0
+    assert status_data["NFLData_StreamCollector"]["succeeded"] is True
+
+    env_with_watchdog = dict(env)
+    env_with_watchdog["NFL_LAKE_STREAM_WATCHDOG"] = "1"
+    with lake.acquire_lock("compact"):
+        compact_cmd = f'& "{sys.executable}" -m nfl_lake bronze compact; exit $LASTEXITCODE'
+        compact_proc = subprocess.run(
+            [
+                *PS_BASE,
+                "-File",
+                str(wrapper),
+                "-JobName",
+                "NFLData_BronzeCompact",
+                "-RepoRoot",
+                str(REPO_ROOT),
+                "-LakeRoot",
+                str(lake_dir),
+                "-InlineScript",
+                compact_cmd,
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+            env=env_with_watchdog,
+        )
+        assert compact_proc.returncode == 1, compact_proc.stdout + compact_proc.stderr
+        assert "ALERT:" in compact_proc.stderr
+
+    status_after_compact = json.loads((lake.logs_dir / "job_status.json").read_text(encoding="utf-8-sig"))
+    assert status_after_compact["NFLData_BronzeCompact"]["exit_code"] == 1
+    assert status_after_compact["NFLData_BronzeCompact"]["succeeded"] is False

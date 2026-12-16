@@ -1739,12 +1739,19 @@ def create_snapshot(
                     f"cannot create snapshot: {layer_lbl} is behind {up_lbl} ({', '.join(stale)}); run {cmd} first"
                 )
 
-        def _collect_rel_extra_cur(extra_rels: Sequence[str]) -> dict[str, str]:
-            return {
-                rel: compute_file_sha256(p, lake_root=lake.root_dir, bypass_cache=True)
-                for rel in extra_rels
-                if (p := lake.root_dir / rel).is_file()
-            }
+        def _collect_projections_extra_cur() -> dict[str, str]:
+            paths: list[Path] = []
+            for rel in ("silver/dfs/dfs_pregame_roster.parquet", "silver/dfs/dfs_slate.parquet"):
+                candidate = lake.root_dir / rel
+                if candidate.is_file():
+                    paths.append(candidate)
+            inactives_dir = lake.bronze_dir / "intake" / "gameday_inactives"
+            if inactives_dir.is_dir():
+                paths.extend(p for p in sorted(inactives_dir.rglob("*.parquet")) if p.is_file())
+            if not paths:
+                return {}
+            digests = hash_files_sha256(paths, lake_root=lake.root_dir, bypass_cache=True)
+            return {lake.relative_posix_path(p): digests[p] for p in paths}
 
         def _collect_features_extra_cur() -> dict[str, str]:
             paths: list[Path] = []
@@ -1795,7 +1802,7 @@ def create_snapshot(
             _check_extra_stale(
                 projections_state,
                 list_changed_features_inputs(lake, projections_state),
-                _collect_rel_extra_cur(("silver/dfs/dfs_pregame_roster.parquet", "silver/dfs/dfs_slate.parquet")),
+                _collect_projections_extra_cur(),
                 "gold/projections/",
                 "gold/features/",
                 "gold build projections",

@@ -94,6 +94,9 @@ canonical_keys:
   projection_as_of_utc:
     data_type: TIMESTAMP WITH TIME ZONE
     description: UTC point-in-time cutoff at which projections were generated (before kickoff_utc).
+  before_inactives_as_of_utc:
+    data_type: TIMESTAMP WITH TIME ZONE
+    description: UTC point-in-time cutoff of pre-inactives projections (clamped at or before slate lock and kickoff_utc).
   slate_id:
     data_type: VARCHAR
     description: DraftKings slate / draft-group identifier (one game set, contest format, and salary table).

@@ -689,7 +689,7 @@ class StreamDaemonSummary:
     """Summary returned when `StreamCollectorDaemon.run` completes or exits."""
 
     run_id: str
-    state: Literal["stopped", "error", "dry_run"]
+    state: Literal["stopped", "error", "dry_run", "already_running"]
     started_at_utc: datetime
     finished_at_utc: datetime
     sources: tuple[str, ...]
@@ -766,6 +766,20 @@ def _next_clv_anchor_delay_seconds(
     return nearest_delay
 
 
+def _has_live_collector_pid(lake: LakeStore) -> bool:
+    lock_path = lake.lock_path("collector")
+    if not lock_path.is_file():
+        return False
+    try:
+        lock_info = json.loads(lock_path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return False
+    pid = lock_info.get("pid") if isinstance(lock_info, dict) else None
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    return lake.is_lock_held("collector")
+
+
 class StreamCollectorDaemon:
     """Persistent hybrid `asyncio` Bronze market collector combining Polymarket WS and tiered REST polling."""
 
@@ -790,6 +804,7 @@ class StreamCollectorDaemon:
         plugins: Mapping[str, StreamSource] | None = None,
         sync_sleep_fn: Callable[[float], None] = time.sleep,
         lock_retry_seconds: float = 5.0,
+        exit_zero_if_locked: bool = False,
     ) -> None:
         for field_name, val in (
             ("max_seconds", max_seconds),
@@ -819,6 +834,7 @@ class StreamCollectorDaemon:
         self._dry_run = dry_run
         self._plugins = plugins
         self._lock_retry_seconds = float(lock_retry_seconds)
+        self._exit_zero_if_locked = bool(exit_zero_if_locked)
 
         self._source_locks: dict[str, threading.Lock] = {name: threading.Lock() for name in ("bovada", "polymarket")}
         self._active_worker_futures: set[asyncio.Future[Any]] = set()
@@ -1337,7 +1353,7 @@ class StreamCollectorDaemon:
 
     def _build_summary(
         self,
-        state: Literal["stopped", "error", "dry_run"],
+        state: Literal["stopped", "error", "dry_run", "already_running"],
         started_at_utc: datetime,
         finished_at_utc: datetime,
         sources: tuple[str, ...],
@@ -1408,7 +1424,24 @@ class StreamCollectorDaemon:
             if volatility_tracker.observe_probability_delta("polymarket", asset_id, delta):
                 wake_event.set()
 
-        with self._lake.acquire_lock("collector"):
+        lock_stack = contextlib.ExitStack()
+        try:
+            lock_stack.enter_context(self._lake.acquire_lock("collector"))
+        except LakeLocked as lock_error:
+            if self._exit_zero_if_locked and _has_live_collector_pid(self._lake):
+                logger.info("collector already running (%s); exiting cleanly", lock_error)
+                self._state = "already_running"
+                finished_at_utc = ensure_utc(self._utc_clock())
+                return self._build_summary(
+                    "already_running",
+                    started_at_utc,
+                    finished_at_utc,
+                    active_sources,
+                    ws_enabled,
+                )
+            raise
+
+        with lock_stack:
             spool = StreamSpool(self._lake)
             transport = _build_http_transport(
                 streams_catalog,

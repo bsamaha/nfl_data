@@ -1202,3 +1202,30 @@ def test_verify_deep_allows_retired_nflverse_datasets_and_rejects_corrupt_or_unk
 def test_silver_build_nfl_allow_recent_lag_flag(cli):
     assert command_refused(cli("silver", "build", "nfl", "--allow-recent-lag", "--dry-run"), exit_code=1)
     assert command_refused(cli("silver", "build", "nfl", "--unknown-lag-flag"), exit_code=2)
+
+
+def test_bronze_stream_lock_contention_interactive_vs_watchdog(cli, lake, monkeypatch):
+    with lake.acquire_lock("collector"):
+        interactive = cli("bronze", "stream", "--once")
+        assert command_refused(interactive, exit_code=1)
+        assert lake.is_lock_held("collector")
+
+        flagged = cli("bronze", "stream", "--once", "--exit-zero-if-locked")
+        assert command_succeeded(flagged), flagged.output
+        assert "state=already_running" in flagged.stdout
+        assert lake.is_lock_held("collector")
+
+        monkeypatch.setenv("NFL_LAKE_STREAM_WATCHDOG", "1")
+        env_watchdog = cli("bronze", "stream", "--once")
+        assert command_succeeded(env_watchdog), env_watchdog.output
+        assert "state=already_running" in env_watchdog.stdout
+        assert lake.is_lock_held("collector")
+
+    lake.lock_path("collector").write_text("{}", encoding="utf-8")
+    corrupt_lock = cli("bronze", "stream", "--once", "--exit-zero-if-locked")
+    assert command_refused(corrupt_lock, exit_code=1)
+    lake.lock_path("collector").unlink()
+
+    with lake.acquire_lock("nflverse"):
+        non_collector = cli("bronze", "ingest")
+        assert command_refused(non_collector, exit_code=1)

@@ -188,9 +188,21 @@ if ($failedCheck -ne "") {
     exit 1
 }
 
+function Test-IsAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+$isAdministrator = Test-IsAdministrator
 $pausedTasks = @()
 if (-not [string]::IsNullOrWhiteSpace($TaskNamePattern)) {
-    $pausedTasks = @(Get-ScheduledTask -TaskName $TaskNamePattern -ErrorAction SilentlyContinue | Where-Object { $_.State -ne "Disabled" })
+    if ($isAdministrator) {
+        $pausedTasks = @(Get-ScheduledTask -TaskName $TaskNamePattern -ErrorAction SilentlyContinue | Where-Object { $_.State -ne "Disabled" })
+    } else {
+        $persistentText = if ($PersistentTaskNames.Count -gt 0) { $PersistentTaskNames -join ", " } else { "none" }
+        Write-Warning "Not running as Administrator; skipped pausing/restarting scheduled tasks matching '$TaskNamePattern' (persistent tasks left running/enabled: $persistentText)."
+    }
 }
 $promoted = $false
 $afterExit = 0

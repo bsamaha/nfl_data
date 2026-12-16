@@ -104,12 +104,25 @@ def _as_of_nullable(ts_col: str, ko_col: str, *, strict: bool = False, negate: b
     )
 
 
-def _line_kind_expr() -> pl.Expr:
-    post = _as_of_nullable("captured_at_utc", "g_kickoff_utc", strict=True, negate=True)
+def _line_kind_expr(*, has_source: bool = False) -> pl.Expr:
+    post_strict = _as_of_nullable("captured_at_utc", "g_kickoff_utc", strict=True, negate=True)
+    if not has_source:
+        return _when(
+            (
+                (post_strict.is_null(), pl.lit("unknown")),
+                (post_strict, pl.lit("post_kickoff")),
+                (pl.col("is_opening"), pl.lit("opening")),
+            ),
+            pl.lit("pregame"),
+        ).alias("line_kind")
+    post_after = _as_of_nullable("captured_at_utc", "g_kickoff_utc", strict=False, negate=True)
+    is_closing = pl.col("source").cast(pl.String).str.strip_chars().str.to_lowercase().fill_null("") == "closing"
     return _when(
         (
-            (post.is_null(), pl.lit("unknown")),
-            (post, pl.lit("post_kickoff")),
+            (post_after.is_null(), pl.lit("unknown")),
+            (post_after, pl.lit("post_kickoff")),
+            (is_closing, pl.lit("closing")),
+            (post_strict, pl.lit("post_kickoff")),
             (pl.col("is_opening"), pl.lit("opening")),
         ),
         pl.lit("pregame"),
@@ -582,6 +595,143 @@ def _compute_contest_score_integrity(
     return pl.concat(per_file) if per_file else pl.DataFrame(schema=out_schema)
 
 
+def _derive_actual_ownership_from_lineups(
+    lake: store.LakeStore,
+    contests: pl.DataFrame,
+    existing_own: pl.DataFrame,
+    dfs_salary: pl.DataFrame,
+) -> pl.DataFrame:
+    if contests.is_empty() or dfs_salary.is_empty():
+        return pl.DataFrame(schema=_SCHEMAS["dfs_actual_ownership"])
+    c = pl.col
+    existing_cids = (
+        set(existing_own["contest_id"].drop_nulls().cast(pl.String).unique().to_list())
+        if not existing_own.is_empty()
+        else set()
+    )
+    missing = contests.filter(
+        c("has_lineups").fill_null(False)
+        & c("lineup_file_relative_path").is_not_null()
+        & (c("entry_count") > 0)
+        & ~c("contest_id").is_in(existing_cids)
+    ).select("contest_id", "slate_id", "season", "entry_count", "lineup_file_relative_path")
+    if missing.is_empty():
+        return pl.DataFrame(schema=_SCHEMAS["dfs_actual_ownership"])
+
+    sal_base = (
+        dfs_salary.filter(c("operator_player_export_id").is_not_null() & (c("operator_player_export_id") != ""))
+        .with_columns((c("position") == "CPT").alias("_is_cpt"))
+        .sort(["slate_id", "operator_player_export_id", "_is_cpt", "slate_player_id"])
+    )
+    sal_by_slot = sal_base.unique(subset=["slate_id", "operator_player_export_id", "_is_cpt"], keep="first").select(
+        "slate_id",
+        "operator_player_export_id",
+        "_is_cpt",
+        "slate_player_id",
+        "operator_player_id",
+        "gsis_id",
+        "player_name",
+        "team",
+        "position",
+        "salary",
+    )
+    sal_fallback = sal_base.unique(subset=["slate_id", "operator_player_export_id"], keep="first").select(
+        "slate_id",
+        "operator_player_export_id",
+        c("slate_player_id").alias("_fb_slate_player_id"),
+        c("operator_player_id").alias("_fb_operator_player_id"),
+        c("gsis_id").alias("_fb_gsis_id"),
+        c("player_name").alias("_fb_player_name"),
+        c("team").alias("_fb_team"),
+        c("position").alias("_fb_position"),
+        c("salary").alias("_fb_salary"),
+    )
+
+    parts: list[pl.DataFrame] = []
+    for (rel_path,), group in missing.group_by(["lineup_file_relative_path"], maintain_order=True):
+        lu_path = lake.root_dir / str(rel_path)
+        if not lu_path.is_file():
+            continue
+        fmt, slots = validate_lineup_parquet_schema(pl.read_parquet_schema(lu_path))
+        cids = set(group["contest_id"].to_list())
+        lu_df = (
+            pl.scan_parquet(lu_path)
+            .select(["contest_id", *slots])
+            .with_columns(c("contest_id").cast(pl.String), *(c(s).cast(pl.Int64) for s in slots))
+            .filter(c("contest_id").is_in(cids))
+            .collect()
+        )
+        if lu_df.is_empty():
+            continue
+        slot_expr = (
+            pl.when(c("_slot_col") == "CPT").then(pl.lit("CPT")).otherwise(pl.lit("FLEX"))
+            if fmt == "showdown"
+            else pl.lit("CLASSIC")
+        ).alias("slot")
+        unpivoted = (
+            lu_df.unpivot(index=["contest_id"], on=list(slots), variable_name="_slot_col", value_name="_exp_int")
+            .filter(c("_exp_int").is_not_null() & (c("_exp_int") > 0))
+            .with_columns(
+                c("_exp_int").cast(pl.String).alias("operator_player_export_id"),
+                slot_expr,
+            )
+            .with_columns((c("slot") == "CPT").alias("_is_cpt"))
+            .join(group.select("contest_id", "slate_id", "season", "entry_count"), on="contest_id", how="inner")
+            .join(sal_by_slot, on=["slate_id", "operator_player_export_id", "_is_cpt"], how="left")
+            .join(sal_fallback, on=["slate_id", "operator_player_export_id"], how="left")
+            .with_columns(
+                pl.coalesce("slate_player_id", "_fb_slate_player_id").alias("slate_player_id"),
+                pl.coalesce("operator_player_id", "_fb_operator_player_id").alias("operator_player_id"),
+                pl.coalesce("gsis_id", "_fb_gsis_id").alias("gsis_id"),
+                pl.coalesce("player_name", "_fb_player_name").alias("player_name"),
+                pl.coalesce("team", "_fb_team").alias("team"),
+                pl.coalesce("position", "_fb_position").alias("position"),
+                pl.coalesce("salary", "_fb_salary").alias("salary"),
+            )
+            .filter(c("slate_player_id").is_not_null())
+        )
+        if unpivoted.is_empty():
+            continue
+        group_cols = [
+            "contest_id",
+            "slate_id",
+            "season",
+            "slate_player_id",
+            "operator_player_id",
+            "gsis_id",
+            "player_name",
+            "team",
+            "position",
+            "slot",
+            "salary",
+            "entry_count",
+        ]
+        agg = (
+            unpivoted.group_by(group_cols)
+            .agg(pl.len().cast(pl.Int32).alias("lineups"))
+            .with_columns(
+                c("lineups").alias("lineups_used"),
+                (c("lineups").cast(pl.Float64) / c("entry_count").cast(pl.Float64)).alias("actual_ownership"),
+            )
+            .with_columns(
+                pl.coalesce(
+                    c("operator_player_id").cast(pl.String).replace("", None),
+                    c("gsis_id").cast(pl.String).replace("", None),
+                    pl.concat_str([c("player_name").fill_null(""), c("team").fill_null("")], separator="|"),
+                ).alias("_pkey")
+            )
+            .with_columns(
+                pl.when(c("slot") == "CLASSIC")
+                .then(c("actual_ownership"))
+                .otherwise(c("actual_ownership").sum().over(["contest_id", "_pkey"]))
+                .alias("total_ownership")
+            )
+            .drop("_pkey")
+        )
+        parts.append(_fin("dfs_actual_ownership", agg))
+    return pl.concat(parts) if parts else pl.DataFrame(schema=_SCHEMAS["dfs_actual_ownership"])
+
+
 def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[str, int]]) -> dict[str, pl.DataFrame]:
     stat_dir, c = dfs_state.bronze_stat_api_dir(lake), pl.col
     if not stat_dir.is_dir():
@@ -769,7 +919,11 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
         sl_e = [c("slate_id").cast(pl.String).replace("", None), c("slot").cast(pl.String).fill_null("CLASSIC")]
         own = _lj(normalize_team_column(own.with_columns(sl_e)), sp_gsis, ["slate_id", "slate_player_id"])
         own = resolve_gsis(own, "_pid", ext_col="operator_player_id", pre_col="sp_gsis", pre_over_dst=True)
-    out["dfs_actual_ownership"] = _fin("dfs_actual_ownership", own)
+    own_fin = _fin("dfs_actual_ownership", own)
+    derived_own = _derive_actual_ownership_from_lineups(lake, out["dfs_contest"], own_fin, out["dfs_salary"])
+    out["dfs_actual_ownership"] = (
+        _fin("dfs_actual_ownership", pl.concat([own_fin, derived_own])) if not derived_own.is_empty() else own_fin
+    )
 
     sm_st = slate_meta.select("slate_id", "slate_start_time_utc")
     own_lock, own_kick = _extract_ownership_timestamps(stat_dir)
@@ -802,7 +956,7 @@ def _build_core_tables(lake: store.LakeStore, lineups_by_cid: dict[str, tuple[st
             c("is_opening").fill_null(False), polars_parse_utc_expr(c("captured_at")).alias("captured_at_utc")
         )
         ln = _lj(ln, gsel("canon_gid", "g_kickoff_utc"), "_sg", "stat_gid")
-        ln = ln.with_columns(_gid("_sg"), _line_kind_expr())
+        ln = ln.with_columns(_gid("_sg"), _line_kind_expr(has_source=True))
     out["dfs_game_line"] = _fin("dfs_game_line", ln)
 
     if not (we := rd("dfs_weather")).is_empty():

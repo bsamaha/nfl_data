@@ -13,6 +13,7 @@ import duckdb
 
 from nfl_lake.platform.sql import resolve_max_threads, sql_path
 from nfl_lake.platform.store import LakeStore
+from nfl_lake.silver.dfs.lineups import CLASSIC_SLOTS, SHOWDOWN_SLOTS
 from nfl_lake.silver.dfs.state import SILVER_DFS_TABLE_KEYS, bronze_stat_api_dir
 from nfl_lake.silver.nfl.checks import CheckOutcome, CheckReport, CheckSeverity, DataCheck, run_checks
 
@@ -143,7 +144,7 @@ _SQL_CHECKS: tuple[DataCheck, ...] = (
     ),
 )
 
-_BRONZE_RECON_SPECS: tuple[tuple[str, str, str, str], ...] = (
+_BRONZE_RECON_SPECS: tuple[tuple[str, str, str, str | tuple[str, ...]], ...] = (
     ("contest_payouts", "dfs_contest_payout", "count(*)", "dfs/contest_payouts_dk/*.parquet"),
     ("contests", "dfs_contest", "count(*)", "dfs/contests_dk/*.parquet"),
     ("game_lines", "dfs_game_line", "count(*)", "nfl/game_lines/*.parquet"),
@@ -153,7 +154,12 @@ _BRONZE_RECON_SPECS: tuple[tuple[str, str, str, str], ...] = (
         "count(DISTINCT contest_id)",
         "dfs/contest_lineups_dk/*.parquet",
     ),
-    ("ownership_contests", "dfs_actual_ownership", "count(DISTINCT contest_id)", "dfs/contest_ownership_dk/*.parquet"),
+    (
+        "ownership_contests",
+        "dfs_actual_ownership",
+        "count(DISTINCT contest_id)",
+        ("dfs/contest_ownership_dk/*.parquet", "dfs/contest_lineups_dk/*.parquet"),
+    ),
     ("projected_slates", "dfs_vendor_projection", "count(DISTINCT slate_id)", "dfs/projections_dk_2026"),
     ("prop_rows", "dfs_props_consensus", "count(*)", "nfl/game_player_props/*.parquet"),
     ("slates", "dfs_slate", "count(*)", "dfs/slates_dk.parquet"),
@@ -218,7 +224,43 @@ def _count_available_projection_slates(proj_dir: Path) -> int:
         return sum(pool.map(_is_available_projection_slate, paths))
 
 
-def _bronze_count(con: duckdb.DuckDBPyConnection, stat_dir: Path, source: str, expr: str) -> int:
+def _bronze_ownership_contests_count(con: duckdb.DuckDBPyConnection, stat_dir: Path, sources: tuple[str, ...]) -> int:
+    own_sql = read_good_parquets_sql(con, sorted(stat_dir.glob(sources[0])))
+    lu_paths = good_parquet_paths(con, sorted(stat_dir.glob(sources[1])))
+    parts: list[str] = []
+    if own_sql is not None:
+        parts.append(
+            f"SELECT DISTINCT CAST(contest_id AS VARCHAR) AS contest_id FROM {own_sql} WHERE contest_id IS NOT NULL"
+        )
+    all_slots = (*CLASSIC_SLOTS, *SHOWDOWN_SLOTS)
+    for lu_path in lu_paths:
+        cols = {
+            str(row[0]) for row in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{sql_path(lu_path)}')").fetchall()
+        }
+        slots = [slot for slot in all_slots if slot in cols]
+        if not slots or "contest_id" not in cols:
+            continue
+        slot_list = ", ".join(f'CAST(lu."{slot}" AS BIGINT)' for slot in slots)
+        parts.append(
+            "SELECT DISTINCT u.contest_id FROM ("
+            f"SELECT CAST(lu.contest_id AS VARCHAR) AS contest_id, UNNEST([{slot_list}]) AS exp_id "
+            f"FROM read_parquet('{sql_path(lu_path)}') lu WHERE lu.contest_id IS NOT NULL"
+            ") u "
+            "INNER JOIN silver_dfs.dfs_contest cf ON cf.contest_id = u.contest_id "
+            "INNER JOIN silver_dfs.dfs_salary sal "
+            "ON sal.slate_id = cf.slate_id AND sal.operator_player_export_id = CAST(u.exp_id AS VARCHAR) "
+            "WHERE u.exp_id IS NOT NULL AND u.exp_id > 0 "
+            "AND cf.has_lineups = true AND cf.entry_count > 0 "
+            "AND sal.slate_player_id IS NOT NULL"
+        )
+    if not parts:
+        return 0
+    return _scalar_int(con, f"SELECT count(DISTINCT contest_id) FROM ({' UNION '.join(parts)})")
+
+
+def _bronze_count(con: duckdb.DuckDBPyConnection, stat_dir: Path, source: str | tuple[str, ...], expr: str) -> int:
+    if isinstance(source, tuple):
+        return _bronze_ownership_contests_count(con, stat_dir, source)
     if source.endswith(".parquet"):
         read_sql = read_good_parquets_sql(con, sorted(stat_dir.glob(source)))
         return _scalar_int(con, f"SELECT {expr} FROM {read_sql}") if read_sql else 0

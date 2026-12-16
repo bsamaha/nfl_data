@@ -379,6 +379,7 @@ def _cmd_bronze_backfill(args: argparse.Namespace) -> None:
 
 
 def _cmd_bronze_stream(args: argparse.Namespace) -> None:
+    watchdog_env = os.getenv("NFL_LAKE_STREAM_WATCHDOG", "").strip().lower() in {"1", "true", "yes"}
     daemon = stream_runner.StreamCollectorDaemon(
         _open_lake(),
         streams_catalog_path=args.streams_catalog,
@@ -387,6 +388,7 @@ def _cmd_bronze_stream(args: argparse.Namespace) -> None:
         once=args.once,
         max_seconds=args.max_seconds,
         dry_run=args.dry_run,
+        exit_zero_if_locked=bool(args.exit_zero_if_locked or watchdog_env),
     )
     summary = asyncio.run(daemon.run())
     sources_text = ",".join(summary.sources) or "none"
@@ -1293,6 +1295,11 @@ def _build_parser() -> argparse.ArgumentParser:
     bronze_stream.add_argument("--once", action="store_true", help="Run one REST pass across active sources and exit.")
     bronze_stream.add_argument(
         "--max-seconds", type=_parse_positive_float, default=None, help="Stop cleanly after N seconds."
+    )
+    bronze_stream.add_argument(
+        "--exit-zero-if-locked",
+        action="store_true",
+        help="Exit 0 when another live collector daemon already holds the collector lock.",
     )
     intake_subs = add_group(
         bronze_subs,

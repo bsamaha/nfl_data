@@ -258,6 +258,8 @@ $CheckoutRef = Get-GitCheckoutRef -WorkingDir $ResolvedRepoRoot
 
 $hadPrevLakeEnv = Test-Path Env:NFL_LAKE_ROOT
 $prevLakeEnv = $env:NFL_LAKE_ROOT
+$hadPrevWatchdogEnv = Test-Path Env:NFL_LAKE_STREAM_WATCHDOG
+$prevWatchdogEnv = $env:NFL_LAKE_STREAM_WATCHDOG
 $rawExitCode = 1
 $logWriter = New-Object System.IO.StreamWriter($LogFilePath, $true, (New-Object System.Text.UTF8Encoding($false)))
 $logWriter.AutoFlush = $true
@@ -265,6 +267,11 @@ $logWriter.AutoFlush = $true
 Push-Location -LiteralPath $ResolvedRepoRoot
 try {
     $env:NFL_LAKE_ROOT = $ResolvedLakeRoot
+    if ($JobName -eq "NFLData_StreamCollector") {
+        $env:NFL_LAKE_STREAM_WATCHDOG = "1"
+    } else {
+        Remove-Item Env:NFL_LAKE_STREAM_WATCHDOG -ErrorAction SilentlyContinue
+    }
     $logWriter.WriteLine("=== [$StartedAtUtc] START $JobName (ref=$CheckoutRef, lake=$ResolvedLakeRoot) ===")
     try {
         if (-not [string]::IsNullOrWhiteSpace($Command)) {
@@ -295,6 +302,7 @@ try {
     $logWriter.Dispose()
     Pop-Location
     if ($hadPrevLakeEnv) { $env:NFL_LAKE_ROOT = $prevLakeEnv } else { Remove-Item Env:NFL_LAKE_ROOT -ErrorAction SilentlyContinue }
+    if ($hadPrevWatchdogEnv) { $env:NFL_LAKE_STREAM_WATCHDOG = $prevWatchdogEnv } else { Remove-Item Env:NFL_LAKE_STREAM_WATCHDOG -ErrorAction SilentlyContinue }
 }
 
 $Succeeded = ($ResolvedAllowedExitCodes -contains $rawExitCode)

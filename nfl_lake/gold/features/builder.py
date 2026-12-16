@@ -519,7 +519,9 @@ def _select_nws_period(periods: Sequence[Mapping[str, Any]], kickoff_utc: dateti
 
 
 def _load_dfs_prekickoff_weather_by_game(
-    lake_root: Path | None, game_kickoffs: Mapping[str, datetime]
+    lake_root: Path | None,
+    game_kickoffs: Mapping[str, datetime],
+    game_seasons: Mapping[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     if lake_root is None or not game_kickoffs:
         return {}
@@ -534,35 +536,54 @@ def _load_dfs_prekickoff_weather_by_game(
         for c in ("temperature", "wind_speed", "wind_gust", "precipitation_probability", "is_dome", "weather_id")
         if c in schema
     ]
-    ko_df = pl.DataFrame(
-        {"game_id": list(game_kickoffs), "_kickoff_utc": list(game_kickoffs.values())},
-        schema={"game_id": pl.String, "_kickoff_utc": pl.Datetime("us", "UTC")},
-    )
+    game_ids = list(game_kickoffs)
+    ko_data: dict[str, Any] = {
+        "game_id": game_ids,
+        "_kickoff_utc": list(game_kickoffs.values()),
+    }
+    ko_schema: dict[str, pl.DataType] = {"game_id": pl.String, "_kickoff_utc": pl.Datetime("us", "UTC")}
+    if game_seasons is not None:
+        ko_data["_season"] = [int(game_seasons[gid]) for gid in game_ids]
+        ko_schema["_season"] = pl.Int32
+    ko_df = pl.DataFrame(ko_data, schema=ko_schema)
+    read_cols = ["game_id", "minutes_from_start", "reading_kind", "recorded_at_utc", *opt_cols]
+    if game_seasons is None and "season" in schema:
+        read_cols.append("season")
     w_df = (
-        pl.read_parquet(
-            weather_path, columns=["game_id", "minutes_from_start", "reading_kind", "recorded_at_utc", *opt_cols]
-        )
-        .filter(
-            pl.col("game_id").is_not_null()
-            & pl.col("recorded_at_utc").is_not_null()
-            & (pl.col("minutes_from_start") < 0)
-            & (pl.col("reading_kind") == "pre_kickoff")
-        )
+        pl.read_parquet(weather_path, columns=read_cols)
+        .filter(pl.col("game_id").is_not_null() & pl.col("recorded_at_utc").is_not_null())
         .join(ko_df, on="game_id", how="inner")
-        .filter(
-            as_of_polars_expr(
-                PerGameKickoffCutoff(strict=True), timestamp_col="recorded_at_utc", kickoff_col="_kickoff_utc"
-            )
+    )
+    if game_seasons is None:
+        season_expr = (
+            pl.col("season").cast(pl.Int32) if "season" in schema else pl.col("_kickoff_utc").dt.year().cast(pl.Int32)
+        )
+        w_df = w_df.with_columns(season_expr.alias("_season"))
+    is_pre = (
+        (pl.col("reading_kind") == "pre_kickoff")
+        & (pl.col("minutes_from_start") < 0)
+        & as_of_polars_expr(
+            PerGameKickoffCutoff(strict=True), timestamp_col="recorded_at_utc", kickoff_col="_kickoff_utc"
         )
     )
+    is_hist_at_kickoff = (
+        (pl.col("_season") < 2026)
+        & (pl.col("reading_kind") == "at_kickoff")
+        & (pl.col("minutes_from_start") == 0)
+        & as_of_polars_expr(
+            PerGameKickoffCutoff(strict=False), timestamp_col="recorded_at_utc", kickoff_col="_kickoff_utc"
+        )
+    )
+    w_df = w_df.filter(is_pre | is_hist_at_kickoff)
     if "is_dome" in schema:
         w_df = w_df.filter(~pl.col("is_dome").fill_null(False))
     if w_df.is_empty():
         return {}
-    sort_cols = ["game_id", "recorded_at_utc", "minutes_from_start"] + (
+    w_df = w_df.with_columns((pl.col("reading_kind") == "pre_kickoff").alias("_is_pre"))
+    sort_cols = ["game_id", "_is_pre", "recorded_at_utc", "minutes_from_start"] + (
         ["weather_id"] if "weather_id" in schema else []
     )
-    sort_desc = [False, True, True] + ([True] if "weather_id" in schema else [])
+    sort_desc = [False, True, True, True] + ([True] if "weather_id" in schema else [])
     aggs: list[pl.Expr] = [
         pl.col("is_dome").fill_null(False).first().alias("is_dome")
         if "is_dome" in schema
@@ -595,7 +616,8 @@ def _register_game_weather_table(connection: duckdb.DuckDBPyConnection, lake_roo
         str(game_id): (kickoff_utc.astimezone(UTC) if kickoff_utc.tzinfo else kickoff_utc.replace(tzinfo=UTC))
         for game_id, _, _, _, kickoff_utc, _ in games
     }
-    dfs_weather = _load_dfs_prekickoff_weather_by_game(lake_root, game_kickoffs)
+    game_seasons = {str(game_id): int(season) for game_id, season, _, _, _, _ in games}
+    dfs_weather = _load_dfs_prekickoff_weather_by_game(lake_root, game_kickoffs, game_seasons)
 
     rows: list[tuple[str, bool, float, float, float, float]] = []
     for game_id, season, week, home_team, kickoff_utc, roof_type in games:

@@ -993,3 +993,184 @@ def test_dfs_slate_quarantine_columns_cross_week_in_game_and_preseason(tmp_path:
     ).write_parquet(sl_p)
     assert "dfs_slate_quarantine_columns_valid" in _run_published_checks(lake)[0]
     sl_p.write_bytes(sl_orig)
+
+
+def test_dfs_game_line_closing_classification_at_kickoff_and_post_kickoff(tmp_path: Path) -> None:
+    lake = LakeStore(tmp_path / "lake")
+    _seed_silver_nfl(lake)
+    _seed_bronze_stat_api(lake)
+    stat = lake.bronze_dir / "stat_api"
+    ln_rows = [
+        (10, 2026, 5001, "pregame", 6, True, -3.5, 45.5, -180, 155, 21.0, 24.5, "2026-09-10T12:00:00Z"),
+        (11, 2026, 5001, "pregame", 6, False, -3.0, 46.0, -165, 145, 21.5, 24.5, "2026-09-13T16:30:00Z"),
+        (12, 2026, 5001, "pregame", 6, False, -3.0, 46.0, -165, 145, 21.5, 24.5, "2026-09-13T17:00:00Z"),
+        (13, 2026, 5001, "Closing", 6, False, -3.5, 46.5, -175, 150, 21.5, 25.0, "2026-09-13T16:59:00Z"),
+        (14, 2026, 5002, "closing", 6, False, -6.5, 49.5, -280, 230, 28.0, 21.5, "2026-09-13T20:25:00Z"),
+        (15, 2026, 5002, "closing", 6, False, -7.0, 50.0, -300, 245, 28.5, 21.5, "2026-09-13T20:26:00Z"),
+    ]
+    _write_pq(stat / "nfl/game_lines/season=2026.parquet", ln_rows, _COLS["line"])
+    summary = build_silver_dfs_tables(lake)
+    assert summary.published and summary.check_report.passed
+
+    lines = pl.read_parquet(lake.silver_dfs_dir / "dfs_game_line.parquet").sort("line_id")
+    by_id = {int(r["line_id"]): r["line_kind"] for r in lines.iter_rows(named=True)}
+    assert by_id == {
+        10: "opening",
+        11: "pregame",
+        12: "post_kickoff",
+        13: "closing",
+        14: "closing",
+        15: "post_kickoff",
+    }
+
+
+def test_dfs_actual_ownership_derived_from_contest_lineups_classic_and_showdown(tmp_path: Path) -> None:
+    lake = LakeStore(tmp_path / "lake")
+    _seed_silver_nfl(lake)
+    _seed_bronze_stat_api(lake)
+    stat = lake.bronze_dir / "stat_api"
+    t_early, t_late = "2026-09-13T17:00:00+00:00", "2026-09-13T20:25:00+00:00"
+
+    cf_rows = [
+        (20001, 30001, 9001, "Existing Own Classic", 2000, 40000, 2, 23, 1, 10, 4000)
+        + (True, False, t_early, "Completed", "Completed", True, False),
+        (20010, 30010, 9001, "NFL $5 20-Max", 500, 5000, 4, 20, 20, 2, 2000)
+        + (True, False, t_early, "Completed", "Completed", True, False),
+        (20011, 30011, 9001, "NFL $20 Double Up NoOwn", 2000, 4000, 4, 10, 1, 2, 2000)
+        + (True, False, t_early, "Completed", "Completed", True, False),
+        (20012, 30012, 9002, "NFL Showdown NoOwn", 500, 2000, 4, 20, 1, 1, 1000)
+        + (True, False, t_late, "Completed", "Completed", True, False),
+    ]
+    _write_pq(stat / "dfs/contests_dk/season=2026.parquet", cf_rows, _COLS["cf"])
+
+    own_rows = [
+        (20001, 7001, "8001", 101, "Player 1", "BUF", "QB", None) + (5100, 1, 2, 2, 0.5, 0.5, 9001, 2026),
+    ]
+    _write_pq(stat / "dfs/contest_ownership_dk/season=2026.parquet", own_rows, _COLS["own"], {"slot": pl.String})
+
+    classic_rows = [
+        ("20001", "9001", 140.5, 40.0, 1, "alice", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 8008, 8099),
+        ("20001", "9001", 120.0, 0.0, 2, "bob", 8004, 8002, 8005, 8003, 8006, 8009, 8012, 8011, 8099),
+        ("20010", "9001", 140.0, 10.0, 1, "u1", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 8008, 8099),
+        ("20010", "9001", 135.0, 0.0, 2, "u2", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 8011, 8099),
+        ("20010", "9001", 130.0, 0.0, 3, "u3", 8004, 8002, 8005, 8003, 8006, 8009, 8012, 8008, 8099),
+        ("20010", "9001", 125.0, 0.0, 4, "u4", 8004, 8002, 8005, 8003, 8006, 8009, 8012, 8011, 8099),
+        ("20011", "9001", 140.0, 20.0, 1, "c1", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 8008, 8099),
+        ("20011", "9001", 135.0, 20.0, 2, "c2", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 8008, 8099),
+        ("20011", "9001", 130.0, 0.0, 3, "c3", 8004, 8002, 8005, 8003, 8006, 8009, 8012, 8011, 8099),
+        ("20011", "9001", 0.0, 0.0, 4, "c4", -1, -1, -1, -1, -1, -1, -1, -1, -1),
+    ]
+    pl.DataFrame(classic_rows, schema=contest_lineup_parquet_schema("classic"), orient="row").write_parquet(
+        stat / "dfs/contest_lineups_dk/season=2026_classic.parquet"
+    )
+
+    sd_rows = [
+        ("20012", "9002", 99.5, 10.0, 1, "s1", 8101, 8103, 8104, 8105, 8106, 8107),
+        ("20012", "9002", 95.0, 0.0, 2, "s2", 8101, 8103, 8104, 8105, 8106, 8107),
+        ("20012", "9002", 90.0, 0.0, 3, "s3", 8103, 8102, 8104, 8105, 8106, 8107),
+        ("20012", "9002", 85.0, 0.0, 4, "s4", 8104, 8102, 8103, 8105, 8106, 8107),
+    ]
+    pl.DataFrame(sd_rows, schema=contest_lineup_parquet_schema("showdown"), orient="row").write_parquet(
+        stat / "dfs/contest_lineups_dk/season=2026_showdown.parquet"
+    )
+
+    summary = build_silver_dfs_tables(lake)
+    assert summary.published and summary.check_report.passed
+
+    own = pl.read_parquet(lake.silver_dfs_dir / "dfs_actual_ownership.parquet")
+    assert own.filter(pl.col("contest_id") == "20001").height == 1
+
+    c_20max = own.filter(pl.col("contest_id") == "20010")
+    assert set(c_20max["slot"].to_list()) == {"CLASSIC"}
+    assert c_20max["actual_ownership"].sum() == pytest.approx(9.0)
+    qb1 = c_20max.filter(pl.col("slate_player_id") == "7001").row(0, named=True)
+    assert qb1["lineups"] == 2 and qb1["lineups_used"] == 2 and qb1["entry_count"] == 4
+    assert qb1["actual_ownership"] == pytest.approx(0.5)
+    assert qb1["total_ownership"] == pytest.approx(0.5)
+
+    c_cash = own.filter(pl.col("contest_id") == "20011")
+    assert c_cash["actual_ownership"].sum() == pytest.approx(9.0 * 3.0 / 4.0)
+
+    c_sd = own.filter(pl.col("contest_id") == "20012")
+    assert c_sd.filter(pl.col("slot") == "CPT")["actual_ownership"].sum() == pytest.approx(1.0)
+    assert c_sd.filter(pl.col("slot") == "FLEX")["actual_ownership"].sum() == pytest.approx(5.0)
+    assert c_sd["actual_ownership"].sum() == pytest.approx(6.0)
+    p7_cpt = c_sd.filter((pl.col("slate_player_id") == "7101") & (pl.col("slot") == "CPT")).row(0, named=True)
+    p7_flex = c_sd.filter((pl.col("slate_player_id") == "7102") & (pl.col("slot") == "FLEX")).row(0, named=True)
+    assert p7_cpt["actual_ownership"] == pytest.approx(0.5)
+    assert p7_flex["actual_ownership"] == pytest.approx(0.5)
+    assert p7_cpt["total_ownership"] == pytest.approx(1.0)
+    assert p7_flex["total_ownership"] == pytest.approx(1.0)
+
+
+def test_dfs_actual_ownership_reconciliation_ignores_unmatched_partial_salary_slate(tmp_path: Path) -> None:
+    lake = LakeStore(tmp_path / "lake")
+    _seed_silver_nfl(lake)
+    _seed_bronze_stat_api(lake)
+    stat = lake.bronze_dir / "stat_api"
+    t_early = "2026-09-13T17:00:00+00:00"
+
+    cf_rows = [
+        (20001, 30001, 9001, "Existing Own Classic", 2000, 40000, 2, 23, 1, 10, 4000)
+        + (True, False, t_early, "Completed", "Completed", True, False),
+        (20020, 30020, 9001, "Unmatched Export IDs Classic", 500, 1000, 2, 20, 1, 1, 1000)
+        + (True, False, t_early, "Completed", "Completed", True, False),
+    ]
+    _write_pq(stat / "dfs/contests_dk/season=2026.parquet", cf_rows, _COLS["cf"])
+    own_rows = [
+        (20001, 7001, "8001", 101, "Player 1", "BUF", "QB", None) + (5100, 1, 2, 2, 0.5, 0.5, 9001, 2026),
+    ]
+    _write_pq(stat / "dfs/contest_ownership_dk/season=2026.parquet", own_rows, _COLS["own"], {"slot": pl.String})
+
+    classic_rows = [
+        ("20001", "9001", 140.5, 40.0, 1, "alice", 8001, 8002, 8005, 8003, 8006, 8009, 8012, 8008, 8099),
+        ("20001", "9001", 120.0, 0.0, 2, "bob", 8004, 8002, 8005, 8003, 8006, 8009, 8012, 8011, 8099),
+        ("20020", "9001", 100.0, 10.0, 1, "u1", 99001, 99002, 99003, 99004, 99005, 99006, 99007, 99008, 99009),
+        ("20020", "9001", 90.0, 0.0, 2, "u2", 99001, 99002, 99003, 99004, 99005, 99006, 99007, 99008, 99009),
+    ]
+    pl.DataFrame(classic_rows, schema=contest_lineup_parquet_schema("classic"), orient="row").write_parquet(
+        stat / "dfs/contest_lineups_dk/season=2026_classic.parquet"
+    )
+    (stat / "dfs/contest_lineups_dk/season=2026_showdown.parquet").unlink()
+
+    summary = build_silver_dfs_tables(lake)
+    assert summary.published and summary.check_report.passed
+    own = pl.read_parquet(lake.silver_dfs_dir / "dfs_actual_ownership.parquet")
+    assert set(own["contest_id"].unique().to_list()) == {"20001"}
+
+
+def test_dfs_weather_historical_at_kickoff_reading_kind(tmp_path: Path) -> None:
+    lake = LakeStore(tmp_path / "lake")
+    _seed_silver_nfl(lake)
+    _seed_bronze_stat_api(lake)
+    stat = lake.bronze_dir / "stat_api"
+
+    games = [
+        ("2024_01_BUF_NE", 2024, 1, "BUF", "NE", 24, 17, datetime(2024, 9, 8, 17, 0, tzinfo=UTC)),
+        ("2026_01_BUF_NE", 2026, 1, "BUF", "NE", 24, 17, datetime(2026, 9, 13, 17, 0, tzinfo=UTC)),
+        ("2026_01_KC_LV", 2026, 1, "KC", "LV", 31, 20, datetime(2026, 9, 13, 20, 25, tzinfo=UTC)),
+    ]
+    _write_pq(
+        lake.silver_nfl_dir / "game.parquet",
+        games,
+        "game_id season week away_team home_team away_score home_score kickoff_utc",
+        {"season": pl.Int32, "week": pl.Int32, "away_score": pl.Int32, "home_score": pl.Int32},
+    )
+    g_2024 = [(4001, 2024, 1, "BUF", "NE", "2024-09-08T17:00:00+00:00", "regular_season")]
+    _write_pq(
+        stat / "nfl/games/season=2024.parquet", g_2024, "id season_id week away_team home_team game_time season_type"
+    )
+    w_2024 = [
+        (1, 4001, -30, 62, 6.0, 9.0, 0.0, 15.0, False, "Open", "CLEAR", "2024-09-08T16:30:00Z"),
+        (2, 4001, 0, 65, 7.0, 10.0, 0.0, 20.0, False, "Open", "CLEAR", "2024-09-08T17:00:00Z"),
+        (3, 4001, 30, 67, 8.0, 11.0, 0.0, 25.0, False, "Open", "CLEAR", "2024-09-08T17:30:00Z"),
+    ]
+    _write_pq(stat / "nfl/game_weathers/season=2024.parquet", w_2024, _COLS["wthr"])
+
+    summary = build_silver_dfs_tables(lake)
+    assert summary.published and summary.check_report.passed
+    w_df = (
+        pl.read_parquet(lake.silver_dfs_dir / "dfs_weather.parquet").filter(pl.col("season") == 2024).sort("weather_id")
+    )
+    assert w_df["reading_kind"].to_list() == ["pre_kickoff", "at_kickoff", "post_kickoff"]
+    assert w_df["minutes_from_start"].to_list() == [-30, 0, 30]
