@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import duckdb
+import numpy as np
 import polars as pl
 
 from nfl_lake.platform import layer
@@ -96,6 +97,7 @@ _TEAM_GAMES_SQL = " UNION ALL ".join(
                CAST(g.{own}_rest - g.{other}_rest AS INTEGER) AS rest_days_advantage,
                CASE WHEN g.{own}_rest IS NOT NULL THEN g.{own}_rest <= 5 END AS is_short_week,
                CASE WHEN g.{own}_rest IS NOT NULL THEN g.{own}_rest >= 13 END AS is_post_bye,
+               g.{own}_coach AS head_coach,
                CASE WHEN g.home_score IS NOT NULL THEN g.{own}_qb_id END AS played_actual_qb_id
         FROM core.game g WHERE g.season >= {_LOOKBACK_MIN_SEASON}"""
     for own, other, is_home in (("home", "away", "true"), ("away", "home", "false"))
@@ -229,6 +231,11 @@ _TEAM_WINDOWED_STATS = (
     _W("def_ftn_blitz_rate", "def_ftn_blitz_plays", _L8, per="def_ftn_blitz_dropbacks"),
     _W("def_ftn_box_defenders", "def_ftn_box_sum", _L8, per="def_ftn_box_plays"),
     _W("def_pfr_pressure_rate", "def_pfr_pressures_forced", _L8, per="def_pfr_pressure_dropbacks"),
+    _W("def_pfr_missed_tackle_rate", "def_pfr_missed_tackles", _L8, per="def_pfr_tackle_attempts"),
+    _W("off_ftn_play_action_rate", "off_ftn_play_action_plays", _L8, per="off_ftn_play_action_dropbacks"),
+    _W("off_ftn_motion_rate", "off_ftn_motion_plays", _L8, per="off_ftn_motion_scrimmage_plays"),
+    _W("off_ftn_no_huddle_rate", "off_ftn_no_huddle_plays", _L8, per="off_ftn_no_huddle_scrimmage_plays"),
+    _W("off_ftn_qb_fault_sack_rate", "off_ftn_qb_fault_sacks", _L8, per="off_ftn_qb_fault_sack_dropbacks"),
     _W("def_qb_draftkings_points_allowed_per_game", "def_qb_draftkings_points_allowed", _L8S),
     _W("def_rb_draftkings_points_allowed_per_game", "def_rb_draftkings_points_allowed", _L8S),
     _W("def_rb_rushing_yards_allowed_per_game", "def_rb_rushing_yards_allowed", _L8S),
@@ -287,21 +294,32 @@ _PLAYER_WINDOWED_STATS = (
     _W("ftn_screen_target_rate", "ftn_screen_targets", _L8, per="ftn_screen_charted_targets"),
     _W("ftn_qb_interception_worthy_rate", "ftn_interception_worthy_passes", _L8, per="ftn_charted_passes"),
     _W("ftn_qb_sneaks_per_game", "ftn_qb_sneaks", _L8),
+    _W("ftn_catchable_target_rate", "ftn_catchable_targets", _L8, per="ftn_catchable_charted_targets"),
+    _W("ftn_contested_target_rate", "ftn_contested_targets", _L8, per="ftn_contested_charted_targets"),
+    _W("ftn_play_action_pass_rate", "ftn_play_action_passes", _L8, per="ftn_play_action_charted_passes"),
+    _W("ftn_qb_fault_sack_rate", "ftn_qb_fault_sacks", _L8, per="ftn_qb_fault_sack_dropbacks"),
     _W("pbp_opportunity_points", "pbp_opportunity_points", ("l3", "l8", "ewma")),
     _W("pbp_expected_tds", "pbp_expected_tds", _L8),
     _W("pbp_expected_receptions", "pbp_expected_receptions", _L8),
     _W("draftkings_points_over_pbp_opportunity", "draftkings_points_over_pbp_opportunity", _L8),
     _W("prior_games_with_ngs_passing", "ngs_passing_aggressiveness", _L8, aggregate="count"),
     _W("ngs_passing_aggressiveness", "ngs_passing_aggressiveness", _L8),
+    _W("ngs_passing_time_to_throw_seconds", "ngs_passing_time_to_throw_seconds", _L8),
     _W("prior_games_with_ngs_rushing", "ngs_rushing_yards_over_expected_per_carry", _L8, aggregate="count"),
     _W("ngs_rushing_yards_over_expected_per_carry", "ngs_rushing_yards_over_expected_per_carry", _L8),
+    _W("ngs_rushing_expected_yards", "ngs_rushing_expected_yards", _L8),
+    _W("ngs_rushing_eight_box_rate", "ngs_rushing_eight_box_rate", _L8),
     _W("prior_games_with_ngs_receiving", "ngs_receiving_separation_yards", _L8, aggregate="count"),
     _W("ngs_receiving_separation_yards", "ngs_receiving_separation_yards", _L8),
+    _W("ngs_receiving_cushion_yards", "ngs_receiving_cushion_yards", _L8),
+    _W("ngs_receiving_expected_yards_after_catch", "ngs_receiving_expected_yards_after_catch", _L8),
     _W("ngs_yards_after_catch_over_expected", "ngs_yards_after_catch_over_expected", _L8),
     _W("prior_games_with_pfr_passing", "pfr_passing_pressure_rate", _L8, aggregate="count"),
     _W("pfr_passing_pressure_rate", "pfr_passing_pressure_rate", _L8),
+    _W("pfr_passing_bad_throw_rate", "pfr_passing_bad_throw_rate", _L8),
     _W("prior_games_with_pfr_rushing", "pfr_rushing_yards_after_contact_per_carry", _L8, aggregate="count"),
     _W("pfr_rushing_yards_after_contact_per_carry", "pfr_rushing_yards_after_contact_per_carry", _L8),
+    _W("pfr_rushing_yards_before_contact_per_carry", "pfr_rushing_yards_before_contact_per_carry", _L8),
     _W("prior_games_with_pfr_receiving", "pfr_receiving_drop_rate", _L8, aggregate="count"),
     _W("pfr_receiving_drop_rate", "pfr_receiving_drop_rate", _L8),
     _W("draftkings_offense_points", "draftkings_offense_points", _L138SE),
@@ -784,16 +802,251 @@ def features_was_built_by_this_code(features_state: FeaturesState) -> bool:
     )
 
 
+def _solve_causal_ridge_sos(
+    off_idx: np.ndarray,
+    def_idx: np.ndarray,
+    is_home: np.ndarray,
+    y: np.ndarray,
+    weights: np.ndarray,
+    n_teams: int,
+    *,
+    lam_team: float = 5.0,
+    lam_hfa: float = 10.0,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    w_sum = float(np.sum(weights))
+    mu = float(np.dot(weights, y) / w_sum)
+    r = y - mu
+    h = is_home - 0.5
+    dim = 2 * n_teams + 1
+    mat = np.zeros((dim, dim), dtype=np.float64)
+    rhs = np.zeros(dim, dtype=np.float64)
+    off_pos = off_idx
+    def_pos = n_teams + def_idx
+    hfa_pos = 2 * n_teams
+
+    np.add.at(mat, (off_pos, off_pos), weights)
+    np.add.at(mat, (def_pos, def_pos), weights)
+    np.add.at(mat, (off_pos, def_pos), weights)
+    np.add.at(mat, (def_pos, off_pos), weights)
+    wh = weights * h
+    np.add.at(mat, (off_pos, hfa_pos), wh)
+    np.add.at(mat, (hfa_pos, off_pos), wh)
+    np.add.at(mat, (def_pos, hfa_pos), wh)
+    np.add.at(mat, (hfa_pos, def_pos), wh)
+    mat[hfa_pos, hfa_pos] += float(np.dot(weights, h * h)) + lam_hfa
+    diag_idx = np.arange(2 * n_teams, dtype=np.intp)
+    mat[diag_idx, diag_idx] += lam_team
+
+    wr = weights * r
+    np.add.at(rhs, off_pos, wr)
+    np.add.at(rhs, def_pos, wr)
+    rhs[hfa_pos] = float(np.dot(wh, r))
+
+    theta = np.linalg.solve(mat, rhs)
+    return mu, theta[:n_teams], theta[n_teams : 2 * n_teams]
+
+
+def _register_causal_sos_ratings_table(connection: duckdb.DuckDBPyConnection) -> None:
+    sched_rows = connection.sql(
+        f"""
+        SELECT game_id, CAST(season AS INTEGER) AS season, CAST(week AS INTEGER) AS week,
+               kickoff_utc, home_team, away_team
+        FROM core.game
+        WHERE season >= {_LOOKBACK_MIN_SEASON}
+        ORDER BY season, week, kickoff_utc, game_id
+        """
+    ).fetchall()
+    played_rows = connection.sql(
+        f"""
+        WITH team_games AS ({_TEAM_GAMES_SQL}),
+        play_off AS (
+            SELECT pl.game_id, pl.posteam AS team,
+                   avg(pl.epa ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS off_epa,
+                   sum(pl.qb_epa ORDER BY pl.play_id) FILTER (WHERE {_QB_DROPBACK_SQL})
+                       / NULLIF(CAST(count(*) FILTER (WHERE {_QB_DROPBACK_SQL}) AS DOUBLE), 0.0) AS off_pass_epa,
+                   CAST(count(*) FILTER (WHERE pl.play_type = 'pass' AND pl.wp BETWEEN 0.20 AND 0.80 AND CAST(pl.qtr AS INTEGER) <= 3) AS DOUBLE)
+                       / NULLIF(CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.wp BETWEEN 0.20 AND 0.80 AND CAST(pl.qtr AS INTEGER) <= 3) AS DOUBLE), 0.0) AS neutral_pass_rate,
+                   CAST(count(*) FILTER (WHERE {_QB_DROPBACK_SQL}) AS DOUBLE)
+                       / NULLIF(CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS DOUBLE), 0.0) AS all_pass_rate
+            FROM core.play pl
+            WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.posteam IS NOT NULL AND {_NOT_A_TWO_POINT_TRY_SQL}
+            GROUP BY pl.game_id, pl.posteam
+        )
+        SELECT tg.season, tg.week, tg.kickoff_utc, tg.game_id, tg.team, tg.opponent,
+               CASE WHEN tg.is_designated_home THEN 1.0 ELSE 0.0 END AS is_home,
+               po.off_epa,
+               po.off_pass_epa,
+               CAST(coalesce(opp_ts.points_allowed_excluding_offense, ts.points_scored) AS DOUBLE) AS off_points,
+               coalesce(po.neutral_pass_rate, po.all_pass_rate) AS off_pass_rate,
+               CAST(coalesce(ts.sacks_suffered, 0) AS DOUBLE)
+                   / NULLIF(CAST(coalesce(ts.attempts, 0) + coalesce(ts.sacks_suffered, 0) AS DOUBLE), 0.0) AS off_sack_rate
+        FROM team_games tg
+        JOIN core.team_game ts ON ts.game_id = tg.game_id AND ts.team = tg.team
+        LEFT JOIN core.team_game opp_ts ON opp_ts.game_id = tg.game_id AND opp_ts.team = tg.opponent
+        LEFT JOIN play_off po ON po.game_id = tg.game_id AND po.team = tg.team
+        WHERE tg.is_played
+        ORDER BY tg.kickoff_utc, tg.game_id, tg.team
+        """
+    ).fetchall()
+
+    week_games: dict[tuple[int, int], list[tuple[str, str, str, datetime]]] = {}
+    for game_id, season, week, kickoff_utc, home_team, away_team in sched_rows:
+        ko = kickoff_utc.astimezone(UTC) if kickoff_utc.tzinfo else kickoff_utc.replace(tzinfo=UTC)
+        week_games.setdefault((int(season), int(week)), []).append((str(game_id), str(home_team), str(away_team), ko))
+
+    n_played = len(played_rows)
+    p_season = np.array([int(r[0]) for r in played_rows], dtype=np.int32)
+    p_week = np.array([int(r[1]) for r in played_rows], dtype=np.int32)
+    p_ko_ts = np.array(
+        [(r[2].astimezone(UTC) if r[2].tzinfo else r[2].replace(tzinfo=UTC)).timestamp() for r in played_rows],
+        dtype=np.float64,
+    )
+    p_team = [str(r[4]) for r in played_rows]
+    p_opp = [str(r[5]) for r in played_rows]
+    p_home = np.array([float(r[6]) for r in played_rows], dtype=np.float64)
+    p_metrics = {
+        "epa": np.array([np.nan if r[7] is None else float(r[7]) for r in played_rows], dtype=np.float64),
+        "pass_epa": np.array([np.nan if r[8] is None else float(r[8]) for r in played_rows], dtype=np.float64),
+        "points": np.array([np.nan if r[9] is None else float(r[9]) for r in played_rows], dtype=np.float64),
+        "pass_rate": np.array([np.nan if r[10] is None else float(r[10]) for r in played_rows], dtype=np.float64),
+        "sack_rate": np.array([np.nan if r[11] is None else float(r[11]) for r in played_rows], dtype=np.float64),
+    }
+
+    def _val(
+        solved_map: dict[str, tuple[float, dict[str, float], dict[str, float]] | None],
+        m_key: str,
+        tm: str,
+        *,
+        side: str,
+        clip: tuple[float, float] | None = None,
+    ) -> float | None:
+        entry = solved_map[m_key]
+        if entry is None:
+            return None
+        mu, off_d, def_d = entry
+        raw = mu + (off_d.get(tm, 0.0) if side == "off" else def_d.get(tm, 0.0))
+        if clip is not None:
+            raw = min(clip[1], max(clip[0], raw))
+        return float(raw)
+
+    def _delta(
+        solved_map: dict[str, tuple[float, dict[str, float], dict[str, float]] | None],
+        m_key: str,
+        tm: str,
+        *,
+        side: str,
+    ) -> float | None:
+        entry = solved_map[m_key]
+        if entry is None:
+            return None
+        _, off_d, def_d = entry
+        return float(off_d.get(tm, 0.0) if side == "off" else def_d.get(tm, 0.0))
+
+    out_rows: list[tuple[Any, ...]] = []
+    for (season, week), games_in_week in sorted(week_games.items()):
+        week_first_ts = min(item[3].timestamp() for item in games_in_week)
+        if n_played > 0:
+            base_causal = ((p_season < season) | ((p_season == season) & (p_week < week))) & (p_ko_ts < week_first_ts)
+            avail_seasons = np.unique(p_season[base_causal])
+            if len(avail_seasons) > 0:
+                prior_seasons = avail_seasons[avail_seasons < season]
+                min_keep_season = int(prior_seasons[-2]) if len(prior_seasons) >= 2 else int(avail_seasons[0])
+                prior_idx = np.flatnonzero(base_causal & (p_season >= min_keep_season))
+            else:
+                prior_idx = np.empty(0, dtype=np.intp)
+        else:
+            prior_idx = np.empty(0, dtype=np.intp)
+
+        solved: dict[str, tuple[float, dict[str, float], dict[str, float]] | None] = {}
+        if len(prior_idx) >= 2:
+            teams_prior = sorted({p_team[i] for i in prior_idx} | {p_opp[i] for i in prior_idx})
+            t_map = {tm: idx for idx, tm in enumerate(teams_prior)}
+            n_tm = len(teams_prior)
+            off_i = np.array([t_map[p_team[i]] for i in prior_idx], dtype=np.intp)
+            def_i = np.array([t_map[p_opp[i]] for i in prior_idx], dtype=np.intp)
+            h_sub = p_home[prior_idx]
+            s_gap = (season - p_season[prior_idx]).astype(np.float64)
+            w_gap = np.maximum(1.0, 18.0 * s_gap + (week - p_week[prior_idx]).astype(np.float64))
+            base_w = np.power(0.5, w_gap / 10.0) * np.power(0.55, s_gap)
+            for m_key, m_arr in p_metrics.items():
+                y_sub = m_arr[prior_idx]
+                fin = np.isfinite(y_sub)
+                if int(np.sum(fin)) < 2:
+                    solved[m_key] = None
+                    continue
+                mu, off_e, def_e = _solve_causal_ridge_sos(
+                    off_i[fin], def_i[fin], h_sub[fin], y_sub[fin], base_w[fin], n_tm
+                )
+                solved[m_key] = (
+                    mu,
+                    {tm: float(off_e[idx]) for tm, idx in t_map.items()},
+                    {tm: float(def_e[idx]) for tm, idx in t_map.items()},
+                )
+        else:
+            for m_key in p_metrics:
+                solved[m_key] = None
+
+        for game_id, home_team, away_team, _ in games_in_week:
+            for tm in (home_team, away_team):
+                out_rows.append(
+                    (
+                        game_id,
+                        tm,
+                        _val(solved, "epa", tm, side="off"),
+                        _val(solved, "epa", tm, side="def"),
+                        _val(solved, "pass_epa", tm, side="off"),
+                        _val(solved, "pass_epa", tm, side="def"),
+                        _delta(solved, "pass_epa", tm, side="def"),
+                        _val(solved, "points", tm, side="off", clip=(0.0, 60.0)),
+                        _val(solved, "points", tm, side="def", clip=(0.0, 60.0)),
+                        _val(solved, "pass_rate", tm, side="off", clip=(0.0, 1.0)),
+                        _val(solved, "sack_rate", tm, side="off", clip=(0.0, 1.0)),
+                        _val(solved, "sack_rate", tm, side="def", clip=(0.0, 1.0)),
+                    )
+                )
+
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE causal_sos_ratings (
+            game_id VARCHAR,
+            team VARCHAR,
+            schedule_adjusted_offense_epa_per_play_ewma DOUBLE,
+            schedule_adjusted_defense_epa_per_play_allowed_ewma DOUBLE,
+            schedule_adjusted_offense_pass_epa_per_dropback_ewma DOUBLE,
+            schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma DOUBLE,
+            def_pass_epa_delta DOUBLE,
+            schedule_adjusted_offense_points_ewma DOUBLE,
+            schedule_adjusted_defense_points_allowed_ewma DOUBLE,
+            schedule_adjusted_offense_pass_rate_ewma DOUBLE,
+            schedule_adjusted_offense_sack_rate_ewma DOUBLE,
+            schedule_adjusted_defense_sack_rate_forced_ewma DOUBLE
+        )
+        """
+    )
+    if out_rows:
+        connection.executemany(
+            "INSERT INTO causal_sos_ratings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            out_rows,
+        )
+
+
 def _build_team_game_features_table(
     connection: duckdb.DuckDBPyConnection, core_dir: Path, staged_features_dir: Path
 ) -> int:
     _register_core_views(connection, core_dir)
     _register_game_weather_table(connection, _resolve_lake_root(core_dir))
+    _register_causal_sos_ratings_table(connection)
     register_draftkings_macros(connection)
     play_cols = set(connection.sql("SELECT * FROM core.play LIMIT 0").columns)
+    pg_cols = set(connection.sql("SELECT * FROM core.player_game LIMIT 0").columns)
     pwa_cols = set(connection.sql("SELECT * FROM core.player_week_availability LIMIT 0").columns)
     has_tempo = {"game_seconds_remaining", "fixed_drive"}.issubset(play_cols)
     has_qb_hit = "qb_hit" in play_cols
+    has_ftn_pa = "ftn_is_play_action" in play_cols
+    has_ftn_motion = "ftn_is_motion" in play_cols
+    has_ftn_nh = "ftn_is_no_huddle" in play_cols
+    has_ftn_qfs = "ftn_is_qb_fault_sack" in play_cols
+    has_pfr_mt = {"pfr_def_missed_tackles", "pfr_def_tackles_combined"}.issubset(pg_cols)
     has_gameday = {"gameday_status", "gameday_status_captured_utc"}.issubset(pwa_cols)
     gameday_inactive_cond = (
         "(coalesce(av.gameday_status, '') = 'INACTIVE' AND av.gameday_status_captured_utc IS NOT NULL "
@@ -817,6 +1070,44 @@ def _build_team_game_features_table(
         if has_qb_hit
         else "CAST(NULL AS DOUBLE) AS off_qb_hits_suffered"
     )
+    off_ftn_pa_select = (
+        f"CASE WHEN count(*) FILTER (WHERE {_QB_DROPBACK_SQL} AND pl.ftn_is_play_action IS NOT NULL) > 0 "
+        f"THEN CAST(count(*) FILTER (WHERE {_QB_DROPBACK_SQL} AND pl.ftn_is_play_action) AS DOUBLE) END AS off_ftn_play_action_plays, "
+        f"CAST(count(*) FILTER (WHERE {_QB_DROPBACK_SQL} AND pl.ftn_is_play_action IS NOT NULL) AS DOUBLE) AS off_ftn_play_action_dropbacks"
+        if has_ftn_pa
+        else "CAST(NULL AS DOUBLE) AS off_ftn_play_action_plays, 0.0 AS off_ftn_play_action_dropbacks"
+    )
+    off_ftn_mot_select = (
+        "CASE WHEN count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.ftn_is_motion IS NOT NULL) > 0 "
+        "THEN CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.ftn_is_motion) AS DOUBLE) END AS off_ftn_motion_plays, "
+        "CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.ftn_is_motion IS NOT NULL) AS DOUBLE) AS off_ftn_motion_scrimmage_plays"
+        if has_ftn_motion
+        else "CAST(NULL AS DOUBLE) AS off_ftn_motion_plays, 0.0 AS off_ftn_motion_scrimmage_plays"
+    )
+    off_ftn_nh_select = (
+        "CASE WHEN count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.ftn_is_no_huddle IS NOT NULL) > 0 "
+        "THEN CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.ftn_is_no_huddle) AS DOUBLE) END AS off_ftn_no_huddle_plays, "
+        "CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.ftn_is_no_huddle IS NOT NULL) AS DOUBLE) AS off_ftn_no_huddle_scrimmage_plays"
+        if has_ftn_nh
+        else "CAST(NULL AS DOUBLE) AS off_ftn_no_huddle_plays, 0.0 AS off_ftn_no_huddle_scrimmage_plays"
+    )
+    off_ftn_qfs_select = (
+        f"CASE WHEN count(*) FILTER (WHERE {_QB_DROPBACK_SQL} AND pl.ftn_is_qb_fault_sack IS NOT NULL) > 0 "
+        f"THEN CAST(count(*) FILTER (WHERE {_QB_DROPBACK_SQL} AND pl.ftn_is_qb_fault_sack) AS DOUBLE) END AS off_ftn_qb_fault_sacks, "
+        f"CAST(count(*) FILTER (WHERE {_QB_DROPBACK_SQL} AND pl.ftn_is_qb_fault_sack IS NOT NULL) AS DOUBLE) AS off_ftn_qb_fault_sack_dropbacks"
+        if has_ftn_qfs
+        else "CAST(NULL AS DOUBLE) AS off_ftn_qb_fault_sacks, 0.0 AS off_ftn_qb_fault_sack_dropbacks"
+    )
+    def_pfr_mt_select = (
+        "CASE WHEN count(pg.pfr_def_missed_tackles) FILTER (WHERE pg.pfr_def_tackles_combined IS NOT NULL) > 0 "
+        "THEN sum(CAST(greatest(coalesce(pg.pfr_def_missed_tackles, 0), 0) AS DOUBLE) ORDER BY pg.gsis_id) "
+        "FILTER (WHERE pg.pfr_def_missed_tackles IS NOT NULL AND pg.pfr_def_tackles_combined IS NOT NULL) END AS def_pfr_missed_tackles, "
+        "CASE WHEN count(pg.pfr_def_missed_tackles) FILTER (WHERE pg.pfr_def_tackles_combined IS NOT NULL) > 0 "
+        "THEN sum(CAST(greatest(coalesce(pg.pfr_def_tackles_combined, 0), 0) + greatest(coalesce(pg.pfr_def_missed_tackles, 0), 0) AS DOUBLE) ORDER BY pg.gsis_id) "
+        "FILTER (WHERE pg.pfr_def_missed_tackles IS NOT NULL AND pg.pfr_def_tackles_combined IS NOT NULL) END AS def_pfr_tackle_attempts"
+        if has_pfr_mt
+        else "CAST(NULL AS DOUBLE) AS def_pfr_missed_tackles, CAST(NULL AS DOUBLE) AS def_pfr_tackle_attempts"
+    )
     qb_cand = _depth_chart_listing_is_candidate_sql(listing="listing", season="listing.season", week="listing.week")
     allowed_names = split_names(
         "qb_draftkings_points_allowed rb_draftkings_points_allowed rb_rushing_yards_allowed rb_targets_allowed "
@@ -831,15 +1122,22 @@ def _build_team_game_features_table(
             "off_turnovers_per_game_l8 off_points_per_game_l8 off_epa_per_play_l8 "
             "off_pass_epa_per_dropback_l8 off_rush_epa_per_carry_l8 "
             "is_projected_qb_change projected_qb_pass_epa_per_dropback_l8 "
+            "projected_qb_schedule_adjusted_pass_epa_per_dropback_l8 "
             "projected_qb_sack_rate_l8 projected_qb_interception_rate_l8 "
-            "ol_starters_out_or_doubtful_count "
+            "ol_starters_out_or_doubtful_count is_same_head_coach_as_prior_season "
+            "schedule_adjusted_offense_epa_per_play_ewma schedule_adjusted_defense_epa_per_play_allowed_ewma "
+            "schedule_adjusted_offense_pass_epa_per_dropback_ewma schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma "
+            "schedule_adjusted_offense_points_ewma schedule_adjusted_defense_points_allowed_ewma "
+            "schedule_adjusted_offense_pass_rate_ewma schedule_adjusted_offense_sack_rate_ewma "
+            "schedule_adjusted_defense_sack_rate_forced_ewma "
+            "off_ftn_play_action_rate_l8 off_ftn_qb_fault_sack_rate_l8 "
             "def_draftkings_dst_points_per_game_l8 def_points_allowed_excluding_offense_per_game_l8 "
             "def_sacks_per_game_l8 def_sack_rate_forced_l8 def_interceptions_per_game_l8 "
             "def_fumble_recoveries_per_game_l8 def_takeaways_per_game_l8 def_epa_per_play_allowed_l8 "
             "def_pass_epa_allowed_per_dropback_l8 def_rush_epa_allowed_per_carry_l8 "
             "def_redzone_td_rate_allowed_l8 def_pass_rate_over_expected_faced_l8 "
             "def_pfr_linebacker_safety_yards_allowed_l8 def_ftn_blitz_rate_l8 "
-            "def_ftn_box_defenders_l8 def_pfr_pressure_rate_l8"
+            "def_ftn_box_defenders_l8 def_pfr_pressure_rate_l8 def_pfr_missed_tackle_rate_l8"
         )
     )
     dst_real = ", ".join(
@@ -901,21 +1199,30 @@ def _build_team_game_features_table(
             SELECT pg.gsis_id, sched.kickoff_utc, pg.game_id, coalesce(passer.dropbacks, 0.0) AS dropbacks,
                    CAST(coalesce(pg.attempts, 0) AS DOUBLE) AS attempts, CAST(coalesce(pg.sacks_suffered, 0) AS DOUBLE) AS sacks_suffered,
                    CAST(coalesce(pg.passing_interceptions, 0) AS DOUBLE) AS interceptions, passer.qb_epa AS passing_epa,
+                   CASE WHEN passer.qb_epa IS NOT NULL THEN passer.qb_epa - coalesce(passer.dropbacks, 0.0) * coalesce(opp_sos.def_pass_epa_delta, 0.0) END AS sos_adjusted_passing_epa,
                    CAST(coalesce(pg.rushing_yards, 0) AS DOUBLE) AS rushing_yards,
                    (sched.played_actual_qb_id = pg.gsis_id) AS was_starter
             FROM core.player_game pg JOIN team_games sched ON sched.game_id = pg.game_id AND sched.team = pg.team
             LEFT JOIN dropbacks_by_passer passer ON passer.game_id = pg.game_id AND passer.gsis_id = pg.gsis_id
+            LEFT JOIN causal_sos_ratings opp_sos ON opp_sos.game_id = pg.game_id AND opp_sos.team = sched.opponent
             WHERE sched.is_played AND (pg.roster_position = 'QB' OR coalesce(pg.attempts, 0) > 0)
         ),
         qb_rolling AS (
             SELECT gsis_id, kickoff_utc, CAST(sum(CASE WHEN was_starter THEN 1 ELSE 0 END) OVER w16 AS INTEGER) AS prior_starts_l16,
                    sum(passing_epa) OVER w8 / NULLIF(sum(CASE WHEN passing_epa IS NOT NULL THEN dropbacks ELSE 0 END) OVER w8, 0) AS pass_epa_per_dropback_l8,
+                   sum(sos_adjusted_passing_epa) OVER w8 / NULLIF(sum(CASE WHEN sos_adjusted_passing_epa IS NOT NULL THEN dropbacks ELSE 0 END) OVER w8, 0) AS schedule_adjusted_pass_epa_per_dropback_l8,
                    avg(rushing_yards) OVER w8 AS rush_yards_per_game_l8,
                    sum(sacks_suffered) OVER w8 / NULLIF(sum(attempts + sacks_suffered) OVER w8, 0) AS sack_rate_l8,
                    sum(interceptions) OVER w8 / NULLIF(sum(attempts) OVER w8, 0) AS interception_rate_l8
             FROM qb_played_history
             WINDOW w8 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 7 PRECEDING AND CURRENT ROW),
                    w16 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 15 PRECEDING AND CURRENT ROW)
+        ),
+        team_last_coach_by_season AS (
+            SELECT team, season, arg_max(head_coach, (kickoff_utc, game_id)) AS last_head_coach
+            FROM team_games
+            WHERE is_played AND head_coach IS NOT NULL
+            GROUP BY team, season
         ),
         play_with_tempo AS (
             SELECT pl.*, {tempo_expr} AS seconds_elapsed
@@ -937,7 +1244,11 @@ def _build_team_game_features_table(
                    CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20) AS DOUBLE) AS redzone_plays,
                    CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 5) AS DOUBLE) AS goalline_plays,
                    CAST(count(*) FILTER (WHERE pl.play_type IN ('pass', 'run') AND pl.yardline_100 <= 20 AND coalesce(CAST(pl.touchdown AS INTEGER), 0) = 1) AS DOUBLE) AS redzone_tds,
-                   avg(pl.epa ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play
+                   avg(pl.epa ORDER BY pl.play_id) FILTER (WHERE pl.play_type IN ('pass', 'run')) AS epa_per_play,
+                   {off_ftn_pa_select},
+                   {off_ftn_mot_select},
+                   {off_ftn_nh_select},
+                   {off_ftn_qfs_select}
             FROM play_with_tempo pl
             GROUP BY pl.game_id, pl.posteam
         ),
@@ -960,7 +1271,8 @@ def _build_team_game_features_table(
                               OR pg.snap_count_position IN ('LB', 'ILB', 'OLB', 'MLB', 'S', 'FS', 'SS')
                               OR av.roster_depth_chart_position IN ('LB', 'ILB', 'OLB', 'MLB', 'S', 'FS', 'SS')
                        ), 0.0
-                   ) END AS def_pfr_linebacker_safety_yards_allowed
+                   ) END AS def_pfr_linebacker_safety_yards_allowed,
+                   {def_pfr_mt_select}
             FROM core.player_game pg
             LEFT JOIN core.player_week_availability av
               ON av.season = pg.season AND av.week = pg.week AND av.team = pg.team AND av.gsis_id = pg.gsis_id
@@ -1015,6 +1327,11 @@ def _build_team_game_features_table(
                    CAST(coalesce(opp_s.carries, 0) AS DOUBLE) AS opp_carries_faced, opp_op.redzone_tds AS def_redzone_tds_allowed, opp_op.redzone_plays AS def_redzone_plays_faced,
                    opp_op.pass_over_expected AS def_pass_over_expected_faced, opp_op.pass_expected_plays AS def_pass_expected_plays_faced,
                    dpfr.def_pfr_linebacker_safety_yards_allowed,
+                   dpfr.def_pfr_missed_tackles, dpfr.def_pfr_tackle_attempts,
+                   op.off_ftn_play_action_plays, op.off_ftn_play_action_dropbacks,
+                   op.off_ftn_motion_plays, op.off_ftn_motion_scrimmage_plays,
+                   op.off_ftn_no_huddle_plays, op.off_ftn_no_huddle_scrimmage_plays,
+                   op.off_ftn_qb_fault_sacks, op.off_ftn_qb_fault_sack_dropbacks,
                    dftn.def_ftn_blitz_plays, dftn.def_ftn_blitz_dropbacks, dftn.def_ftn_box_sum, dftn.def_ftn_box_plays,
                    dpres.def_pfr_pressures_forced,
                    CASE WHEN dpres.def_pfr_pressures_forced IS NOT NULL
@@ -1057,20 +1374,33 @@ def _build_team_game_features_table(
                    CASE WHEN pqb.projected_starting_qb_id IS NOT NULL AND rw.last_played_qb_id IS NOT NULL THEN pqb.projected_starting_qb_id != rw.last_played_qb_id END AS is_projected_qb_change,
                    coalesce(qh.prior_starts_l16, 0) AS projected_qb_prior_starts_l16,
                    qh.pass_epa_per_dropback_l8 AS projected_qb_pass_epa_per_dropback_l8,
+                   qh.schedule_adjusted_pass_epa_per_dropback_l8 AS projected_qb_schedule_adjusted_pass_epa_per_dropback_l8,
                    qh.rush_yards_per_game_l8 AS projected_qb_rush_yards_per_game_l8,
                    qh.sack_rate_l8 AS projected_qb_sack_rate_l8,
                    qh.interception_rate_l8 AS projected_qb_interception_rate_l8,
                    rw.team_regular_qb_pass_epa_per_dropback_l16,
                    (qh.pass_epa_per_dropback_l8 - rw.team_regular_qb_pass_epa_per_dropback_l16) AS team_projected_qb_epa_gap,
+                   coalesce(sched.head_coach IS NOT NULL AND prev_coach.last_head_coach = sched.head_coach, false) AS is_same_head_coach_as_prior_season,
+                   sos.schedule_adjusted_offense_epa_per_play_ewma,
+                   sos.schedule_adjusted_defense_epa_per_play_allowed_ewma,
+                   sos.schedule_adjusted_offense_pass_epa_per_dropback_ewma,
+                   sos.schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma,
+                   sos.schedule_adjusted_offense_points_ewma,
+                   sos.schedule_adjusted_defense_points_allowed_ewma,
+                   sos.schedule_adjusted_offense_pass_rate_ewma,
+                   sos.schedule_adjusted_offense_sack_rate_ewma,
+                   sos.schedule_adjusted_defense_sack_rate_forced_ewma,
                    coalesce(sout.ol_starters_out_or_doubtful_count, 0) AS ol_starters_out_or_doubtful_count,
                    coalesce(rw.off_prior_games_l3, 0) AS off_prior_games_l3, coalesce(rw.off_prior_games_l8, 0) AS off_prior_games_l8,
                    coalesce(sw.off_prior_games_season, 0) AS off_prior_games_season,
                    {_window_columns(_TEAM_WINDOWED_STATS, rolling="rw", season="sw")}
             FROM team_games sched
             LEFT JOIN prekickoff_game_weather pw ON pw.game_id = sched.game_id
+            LEFT JOIN causal_sos_ratings sos ON sos.game_id = sched.game_id AND sos.team = sched.team
             LEFT JOIN projected_qb_by_game pqb ON pqb.game_id = sched.game_id AND pqb.team = sched.team
             LEFT JOIN starter_out_counts_by_team sout ON sout.game_id = sched.game_id AND sout.team = sched.team
             LEFT JOIN team_week_injury_reports tir ON tir.season = sched.season AND tir.week = sched.week AND tir.team = sched.team
+            ASOF LEFT JOIN team_last_coach_by_season prev_coach ON prev_coach.team = sched.team AND prev_coach.season < sched.season
             ASOF LEFT JOIN team_rolling_cross rw ON rw.team = sched.team AND rw.kickoff_utc < sched.kickoff_utc
             ASOF LEFT JOIN team_rolling_season sw ON sw.team = sched.team AND sw.season = sched.season AND sw.kickoff_utc < sched.kickoff_utc
             ASOF LEFT JOIN qb_rolling qh ON qh.gsis_id = pqb.projected_starting_qb_id AND qh.kickoff_utc < sched.kickoff_utc
@@ -1108,12 +1438,71 @@ def _build_player_game_features_table(
     rules = load_draftkings_rules()
     register_draftkings_macros(connection)
     play_cols = set(connection.sql("SELECT * FROM core.play LIMIT 0").columns)
+    pg_cols = set(connection.sql("SELECT * FROM core.player_game LIMIT 0").columns)
     player_cols = set(connection.sql("SELECT * FROM core.player LIMIT 0").columns)
     pwa_cols = set(connection.sql("SELECT * FROM core.player_week_availability LIMIT 0").columns)
     has_air_yards = "air_yards" in play_cols
     has_complete_pass = "complete_pass" in play_cols
     has_receiving_yards = "receiving_yards" in play_cols
+    has_ftn_catch = "ftn_is_catchable_ball" in play_cols
+    has_ftn_cont = "ftn_is_contested_ball" in play_cols
+    has_ftn_pa = "ftn_is_play_action" in play_cols
+    has_ftn_qfs = "ftn_is_qb_fault_sack" in play_cols
     has_gameday = {"gameday_status", "gameday_status_captured_utc"}.issubset(pwa_cols)
+    ftn_pass_pa_expr = (
+        "CAST(count(*) FILTER (WHERE pl.ftn_is_play_action) AS DOUBLE) AS pap, "
+        "CAST(count(*) FILTER (WHERE pl.ftn_is_play_action IS NOT NULL) AS DOUBLE) AS pach"
+        if has_ftn_pa
+        else "0.0 AS pap, 0.0 AS pach"
+    )
+    ftn_rec_catch_expr = (
+        "CAST(count(*) FILTER (WHERE pl.ftn_is_catchable_ball) AS DOUBLE), "
+        "CAST(count(*) FILTER (WHERE pl.ftn_is_catchable_ball IS NOT NULL) AS DOUBLE)"
+        if has_ftn_catch
+        else "0.0, 0.0"
+    )
+    ftn_rec_cont_expr = (
+        "CAST(count(*) FILTER (WHERE pl.ftn_is_contested_ball) AS DOUBLE), "
+        "CAST(count(*) FILTER (WHERE pl.ftn_is_contested_ball IS NOT NULL) AS DOUBLE)"
+        if has_ftn_cont
+        else "0.0, 0.0"
+    )
+    ftn_qfs_cte = (
+        f"SELECT pl.game_id, pl.passer_id AS gsis_id, "
+        f"CASE WHEN count(*) FILTER (WHERE pl.ftn_is_qb_fault_sack IS NOT NULL) > 0 "
+        f"THEN CAST(count(*) FILTER (WHERE pl.ftn_is_qb_fault_sack) AS DOUBLE) END AS ftn_qb_fault_sacks, "
+        f"CAST(count(*) FILTER (WHERE pl.ftn_is_qb_fault_sack IS NOT NULL) AS DOUBLE) AS ftn_qb_fault_sack_dropbacks "
+        f"FROM core.play pl WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND pl.passer_id IS NOT NULL "
+        f"AND {_QB_DROPBACK_SQL} AND {_NOT_A_TWO_POINT_TRY_SQL} GROUP BY pl.game_id, pl.passer_id"
+        if has_ftn_qfs
+        else "SELECT CAST(NULL AS VARCHAR) AS game_id, CAST(NULL AS VARCHAR) AS gsis_id, "
+        "CAST(NULL AS DOUBLE) AS ftn_qb_fault_sacks, 0.0 AS ftn_qb_fault_sack_dropbacks WHERE false"
+    )
+    pg_extra_adv_select = ", ".join(
+        [
+            "pg.ngs_pass_avg_time_to_throw AS ngs_passing_time_to_throw_seconds"
+            if "ngs_pass_avg_time_to_throw" in pg_cols
+            else "CAST(NULL AS DOUBLE) AS ngs_passing_time_to_throw_seconds",
+            "pg.ngs_rush_expected_yards AS ngs_rushing_expected_yards"
+            if "ngs_rush_expected_yards" in pg_cols
+            else "CAST(NULL AS DOUBLE) AS ngs_rushing_expected_yards",
+            "CASE WHEN pg.ngs_rush_pct_8_box IS NOT NULL THEN least(1.0, greatest(0.0, CAST(pg.ngs_rush_pct_8_box AS DOUBLE))) END AS ngs_rushing_eight_box_rate"
+            if "ngs_rush_pct_8_box" in pg_cols
+            else "CAST(NULL AS DOUBLE) AS ngs_rushing_eight_box_rate",
+            "pg.ngs_rec_avg_cushion AS ngs_receiving_cushion_yards"
+            if "ngs_rec_avg_cushion" in pg_cols
+            else "CAST(NULL AS DOUBLE) AS ngs_receiving_cushion_yards",
+            "pg.ngs_rec_avg_expected_yac AS ngs_receiving_expected_yards_after_catch"
+            if "ngs_rec_avg_expected_yac" in pg_cols
+            else "CAST(NULL AS DOUBLE) AS ngs_receiving_expected_yards_after_catch",
+            "CASE WHEN pg.pfr_pass_bad_throw_pct IS NOT NULL THEN least(1.0, greatest(0.0, CAST(pg.pfr_pass_bad_throw_pct AS DOUBLE))) END AS pfr_passing_bad_throw_rate"
+            if "pfr_pass_bad_throw_pct" in pg_cols
+            else "CAST(NULL AS DOUBLE) AS pfr_passing_bad_throw_rate",
+            "pg.pfr_rush_yards_before_contact_avg AS pfr_rushing_yards_before_contact_per_carry"
+            if "pfr_rush_yards_before_contact_avg" in pg_cols
+            else "CAST(NULL AS DOUBLE) AS pfr_rushing_yards_before_contact_per_carry",
+        ]
+    )
     endzone_cond = (
         "pl.yardline_100 <= 10 OR (pl.air_yards IS NOT NULL AND pl.yardline_100 - pl.air_yards <= 0)"
         if has_air_yards
@@ -1234,8 +1623,10 @@ def _build_player_game_features_table(
         for c in split_names(
             "is_designated_home is_neutral_site is_division_game roof_type surface team_rest_days rest_days_advantage "
             "is_dome temperature_fahrenheit wind_speed_mph wind_gust_mph precipitation_probability "
-            "is_projected_qb_change projected_qb_pass_epa_per_dropback_l8 team_regular_qb_pass_epa_per_dropback_l16 "
-            "team_projected_qb_epa_gap ol_starters_out_or_doubtful_count opponent_edge_or_dl_starters_out_count "
+            "is_projected_qb_change projected_qb_pass_epa_per_dropback_l8 "
+            "projected_qb_schedule_adjusted_pass_epa_per_dropback_l8 team_regular_qb_pass_epa_per_dropback_l16 "
+            "team_projected_qb_epa_gap is_same_head_coach_as_prior_season "
+            "ol_starters_out_or_doubtful_count opponent_edge_or_dl_starters_out_count "
             "opponent_cb_starters_out_count combined_neutral_seconds_per_play_l8"
         )
     )
@@ -1243,7 +1634,11 @@ def _build_player_game_features_table(
         f"tr.{c} AS team_{c}"
         for c in split_names(
             "off_plays_per_game_l8 off_neutral_pass_rate_l8 off_neutral_seconds_per_play_l8 "
-            "off_pass_rate_over_expected_l8 off_goalline_plays_per_game_l8 off_pass_epa_per_dropback_l8"
+            "off_pass_rate_over_expected_l8 off_goalline_plays_per_game_l8 off_pass_epa_per_dropback_l8 "
+            "off_ftn_play_action_rate_l8 off_ftn_motion_rate_l8 off_ftn_no_huddle_rate_l8 "
+            "schedule_adjusted_offense_epa_per_play_ewma schedule_adjusted_offense_pass_epa_per_dropback_ewma "
+            "schedule_adjusted_offense_points_ewma schedule_adjusted_offense_pass_rate_ewma "
+            "schedule_adjusted_offense_sack_rate_ewma"
         )
     )
     orow_opp = ", ".join(
@@ -1252,7 +1647,10 @@ def _build_player_game_features_table(
             "def_epa_per_play_allowed_l8 def_pass_epa_allowed_per_dropback_l8 def_rush_epa_allowed_per_carry_l8 "
             "def_sack_rate_forced_l8 def_pass_rate_over_expected_faced_l8 "
             "def_pfr_linebacker_safety_yards_allowed_l8 def_ftn_blitz_rate_l8 "
-            "def_ftn_box_defenders_l8 def_pfr_pressure_rate_l8"
+            "def_ftn_box_defenders_l8 def_pfr_pressure_rate_l8 def_pfr_missed_tackle_rate_l8 "
+            "schedule_adjusted_defense_epa_per_play_allowed_ewma "
+            "schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma "
+            "schedule_adjusted_defense_points_allowed_ewma schedule_adjusted_defense_sack_rate_forced_ewma"
         )
     )
     query = f"""
@@ -1384,7 +1782,10 @@ def _build_player_game_features_table(
                    sum(frt) AS ftn_first_read_targets, sum(chkt) AS ftn_checkdown_targets, sum(rdt) AS ftn_read_targets,
                    sum(scrt) AS ftn_screen_targets, sum(scrd) AS ftn_screen_charted_targets,
                    sum(intw) AS ftn_interception_worthy_passes, sum(chp) AS ftn_charted_passes,
-                   sum(snk) AS ftn_qb_sneaks
+                   sum(snk) AS ftn_qb_sneaks,
+                   sum(pap) AS ftn_play_action_passes, sum(pach) AS ftn_play_action_charted_passes,
+                   sum(ctch) AS ftn_catchable_targets, sum(ctchd) AS ftn_catchable_charted_targets,
+                   sum(cntst) AS ftn_contested_targets, sum(cntstd) AS ftn_contested_charted_targets
             FROM (
                 SELECT 1 AS arm_ord, pl.game_id, pl.passer_player_id AS gsis_id,
                        CAST(count(*) FILTER (WHERE pl.yardline_100 <= 20) AS DOUBLE) AS rzp,
@@ -1394,7 +1795,9 @@ def _build_player_game_features_table(
                        0.0 AS frt, 0.0 AS chkt, 0.0 AS rdt, 0.0 AS scrt, 0.0 AS scrd,
                        CAST(count(*) FILTER (WHERE pl.ftn_is_interception_worthy) AS DOUBLE) AS intw,
                        CAST(count(*) FILTER (WHERE pl.ftn_is_interception_worthy IS NOT NULL) AS DOUBLE) AS chp,
-                       0.0 AS snk
+                       0.0 AS snk,
+                       {ftn_pass_pa_expr},
+                       0.0 AS ctch, 0.0 AS ctchd, 0.0 AS cntst, 0.0 AS cntstd
                 FROM core.play pl WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND {_PASS_OPPORTUNITY_SQL} AND pl.passer_player_id IS NOT NULL GROUP BY pl.game_id, pl.passer_player_id
                 UNION ALL
                 SELECT 2, pl.game_id, pl.rusher_player_id,
@@ -1404,7 +1807,8 @@ def _build_player_game_features_table(
                        0.0, 0.0, 0.0,
                        CAST(NULL AS DOUBLE), 0.0,
                        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                       CAST(count(*) FILTER (WHERE pl.ftn_is_qb_sneak) AS DOUBLE)
+                       CAST(count(*) FILTER (WHERE pl.ftn_is_qb_sneak) AS DOUBLE),
+                       0.0, 0.0, 0.0, 0.0, 0.0, 0.0
                 FROM core.play pl WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND {_NOT_A_TWO_POINT_TRY_SQL} AND pl.rusher_player_id IS NOT NULL AND (({_RUSH_OPPORTUNITY_SQL}) OR coalesce(pl.ftn_is_qb_sneak, false)) GROUP BY pl.game_id, pl.rusher_player_id
                 UNION ALL
                 SELECT 3, pl.game_id, pl.receiver_player_id,
@@ -1418,10 +1822,14 @@ def _build_player_game_features_table(
                        CAST(count(*) FILTER (WHERE pl.ftn_read_thrown IS NOT NULL) AS DOUBLE),
                        CAST(count(*) FILTER (WHERE pl.ftn_is_screen_pass) AS DOUBLE),
                        CAST(count(*) FILTER (WHERE pl.ftn_is_screen_pass IS NOT NULL) AS DOUBLE),
-                       0.0, 0.0, 0.0
+                       0.0, 0.0, 0.0,
+                       0.0, 0.0,
+                       {ftn_rec_catch_expr},
+                       {ftn_rec_cont_expr}
                 FROM core.play pl WHERE pl.season >= {_LOOKBACK_MIN_SEASON} AND {_PASS_OPPORTUNITY_SQL} AND pl.receiver_player_id IS NOT NULL GROUP BY pl.game_id, pl.receiver_player_id
             ) GROUP BY game_id, gsis_id
         ),
+        ftn_qb_fault_sack_by_passer AS ({ftn_qfs_cte}),
         redzone_team_plays AS (
             SELECT pl.game_id, pl.posteam AS team,
                    CAST(count(*) FILTER (WHERE pl.yardline_100 <= 20 AND (({_PASS_OPPORTUNITY_SQL}) OR ({_RUSH_OPPORTUNITY_SQL}))) AS DOUBLE) AS team_redzone_opportunities,
@@ -1445,6 +1853,14 @@ def _build_player_game_features_table(
                    CASE WHEN coalesce(rzp.ftn_charted_passes, 0.0) > 0.0 THEN rzp.ftn_interception_worthy_passes END AS ftn_interception_worthy_passes,
                    coalesce(rzp.ftn_charted_passes, 0.0) AS ftn_charted_passes,
                    CASE WHEN coalesce(rzt.team_has_ftn, false) THEN coalesce(rzp.ftn_qb_sneaks, 0.0) END AS ftn_qb_sneaks,
+                   CASE WHEN coalesce(rzp.ftn_catchable_charted_targets, 0.0) > 0.0 THEN rzp.ftn_catchable_targets END AS ftn_catchable_targets,
+                   coalesce(rzp.ftn_catchable_charted_targets, 0.0) AS ftn_catchable_charted_targets,
+                   CASE WHEN coalesce(rzp.ftn_contested_charted_targets, 0.0) > 0.0 THEN rzp.ftn_contested_targets END AS ftn_contested_targets,
+                   coalesce(rzp.ftn_contested_charted_targets, 0.0) AS ftn_contested_charted_targets,
+                   CASE WHEN coalesce(rzp.ftn_play_action_charted_passes, 0.0) > 0.0 THEN rzp.ftn_play_action_passes END AS ftn_play_action_passes,
+                   coalesce(rzp.ftn_play_action_charted_passes, 0.0) AS ftn_play_action_charted_passes,
+                   qfs.ftn_qb_fault_sacks,
+                   coalesce(qfs.ftn_qb_fault_sack_dropbacks, 0.0) AS ftn_qb_fault_sack_dropbacks,
                    coalesce(pbpopp.pbp_opportunity_points, 0.0) AS pbp_opportunity_points,
                    coalesce(pbpopp.pbp_expected_tds, 0.0) AS pbp_expected_tds,
                    coalesce(pbpopp.pbp_expected_receptions, 0.0) AS pbp_expected_receptions,
@@ -1458,7 +1874,7 @@ def _build_player_game_features_table(
                    pg.ngs_pass_aggressiveness AS ngs_passing_aggressiveness, pg.ngs_rush_ryoe_per_att AS ngs_rushing_yards_over_expected_per_carry,
                    pg.ngs_rec_avg_separation AS ngs_receiving_separation_yards, pg.ngs_rec_avg_yac_above_expectation AS ngs_yards_after_catch_over_expected,
                    pg.pfr_pass_times_pressured_pct AS pfr_passing_pressure_rate, pg.pfr_rush_yards_after_contact_avg AS pfr_rushing_yards_after_contact_per_carry,
-                   pg.pfr_rec_drop_pct AS pfr_receiving_drop_rate, dk_offense_points_row(pg) AS draftkings_offense_points,
+                   pg.pfr_rec_drop_pct AS pfr_receiving_drop_rate, {pg_extra_adv_select}, dk_offense_points_row(pg) AS draftkings_offense_points,
                    CASE WHEN coalesce(pg.passing_yards, 0) >= {rules.offense.passing_300_yards_bonus.threshold} THEN 1.0 ELSE 0.0 END AS hit_300_passing_yards,
                    CASE WHEN coalesce(pg.rushing_yards, 0) >= {rules.offense.rushing_100_yards_bonus.threshold} THEN 1.0 ELSE 0.0 END AS hit_100_rushing_yards,
                    CASE WHEN coalesce(pg.receiving_yards, 0) >= {rules.offense.receiving_100_yards_bonus.threshold} THEN 1.0 ELSE 0.0 END AS hit_100_receiving_yards
@@ -1468,10 +1884,31 @@ def _build_player_game_features_table(
             LEFT JOIN core.team_game team_s ON team_s.game_id = pg.game_id AND team_s.team = pg.team
             LEFT JOIN pbp_opportunity_by_player_game pbpopp ON pbpopp.game_id = pg.game_id AND pbpopp.gsis_id = pg.gsis_id
             LEFT JOIN redzone_player_plays rzp ON rzp.game_id = pg.game_id AND rzp.gsis_id = pg.gsis_id
+            LEFT JOIN ftn_qb_fault_sack_by_passer qfs ON qfs.game_id = pg.game_id AND qfs.gsis_id = pg.gsis_id
             LEFT JOIN redzone_team_plays rzt ON rzt.game_id = pg.game_id AND rzt.team = pg.team
             LEFT JOIN dropbacks_by_passer passer ON passer.game_id = pg.game_id AND passer.gsis_id = pg.gsis_id
             LEFT JOIN depth_chart_skill_players lst ON lst.game_id = pg.game_id AND lst.team = pg.team AND lst.gsis_id = pg.gsis_id
             WHERE tg.is_played AND ({_OFFENSIVE_GAME_SQL})
+        ),
+        player_st_played_stats AS (
+            SELECT pg.gsis_id, pg.game_id, tg.kickoff_utc,
+                   row_number() OVER (PARTITION BY pg.gsis_id ORDER BY tg.kickoff_utc, pg.game_id) AS player_game_seq,
+                   least(1.0, greatest(0.0, CAST(coalesce(pg.st_pct, 0.0) AS DOUBLE))) AS special_teams_snap_share
+            FROM core.player_game pg
+            JOIN team_games tg ON tg.game_id = pg.game_id AND tg.team = pg.team
+            WHERE tg.is_played AND (
+                {_OFFENSIVE_GAME_SQL}
+                OR coalesce(pg.st_snaps, 0) > 0
+                OR coalesce(pg.defense_snaps, 0) > 0
+            )
+        ),
+        player_st_rolling AS (
+            SELECT gsis_id, kickoff_utc,
+                   avg(special_teams_snap_share) OVER w8 AS special_teams_snap_share_l8,
+                   {_recent_games_weighted_average_sql("special_teams_snap_share")} AS special_teams_snap_share_ewma
+            FROM player_st_played_stats
+            WINDOW w8 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 7 PRECEDING AND CURRENT ROW),
+                   w16 AS (PARTITION BY gsis_id ORDER BY kickoff_utc, game_id ROWS BETWEEN 15 PRECEDING AND CURRENT ROW)
         ),
         player_last_team_by_season AS (
             SELECT gsis_id, season, arg_max(team, (kickoff_utc, game_id)) AS last_team
@@ -1510,8 +1947,8 @@ def _build_player_game_features_table(
                    CAST(row_number() OVER available_position_order AS INTEGER) AS available_position_order_rank,
                    CAST(count(*) FILTER (WHERE coalesce(c.report_status, '') IN ('Out', 'Doubtful')) OVER (position_order ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) > 0 AS BOOLEAN) AS higher_ranked_teammate_out_or_doubtful
             FROM candidates_one_per_game c
-            WINDOW position_order AS (PARTITION BY c.game_id, c.team, c.classic_position ORDER BY coalesce(c.slot_depth_rank, 99), c.is_listed_fullback, c.prior_offense_snap_share_l8 DESC NULLS LAST, c.gsis_id),
-                   available_position_order AS (PARTITION BY c.game_id, c.team, c.classic_position ORDER BY CASE WHEN c.is_available THEN 0 ELSE 1 END, coalesce(c.slot_depth_rank, 99), c.is_listed_fullback, c.prior_offense_snap_share_l8 DESC NULLS LAST, c.gsis_id)
+            WINDOW position_order AS (PARTITION BY c.game_id, c.team, c.classic_position ORDER BY (c.slot_depth_rank IS NULL), c.is_listed_fullback, coalesce(c.slot_depth_rank, 99), c.prior_offense_snap_share_l8 DESC NULLS LAST, c.gsis_id),
+                   available_position_order AS (PARTITION BY c.game_id, c.team, c.classic_position ORDER BY CASE WHEN c.is_available THEN 0 ELSE 1 END, (c.slot_depth_rank IS NULL), c.is_listed_fullback, coalesce(c.slot_depth_rank, 99), c.prior_offense_snap_share_l8 DESC NULLS LAST, c.gsis_id)
         ),
         candidates AS (
             SELECT c.*,
@@ -1601,7 +2038,7 @@ def _build_player_game_features_table(
                coalesce(ofr.last_missed_with_injury, false) AS missed_previous_game_with_injury,
                CAST(ofr.games_since_last_injury_absence AS INTEGER) AS games_since_last_injury_absence,
                c.team_active_offense_candidates, c.position_active_candidates,
-               c.depth_source_kind, c.position_order_rank,
+               c.depth_source_kind, c.position_order_rank, c.is_listed_fullback,
                c.slot_depth_rank IS NOT NULL AND c.position_order_rank <= {_listed_starters_at_position_sql("c.classic_position")} AS is_listed_starter,
                c.available_position_order_rank, c.is_available_listed_starter,
                c.is_available_listed_starter AND coalesce(prev_st.is_available_listed_starter, true) = false AS is_newly_promoted_starter,
@@ -1616,6 +2053,7 @@ def _build_player_game_features_table(
                     ELSE 0.0 END AS renormalized_vacated_carry_share_gain,
                coalesce(rw.prior_offense_games_l3, 0) AS prior_offense_games_l3, coalesce(rw.prior_offense_games_l8, 0) AS prior_offense_games_l8,
                coalesce(sw.prior_offense_games_season, 0) AS prior_offense_games_season, ofr.prior_candidate_played_offense_rate_l8,
+               str.special_teams_snap_share_l8, str.special_teams_snap_share_ewma,
                {_window_columns(_PLAYER_WINDOWED_STATS, rolling="rw", season="sw")},
                {tr_copy}, {tr_team}, {orow_opp},
                CASE c.classic_position WHEN 'QB' THEN orow.def_qb_draftkings_points_allowed_per_game_l8 WHEN 'RB' THEN orow.def_rb_draftkings_points_allowed_per_game_l8
@@ -1635,6 +2073,7 @@ def _build_player_game_features_table(
         LEFT JOIN read_parquet('{team_features_path}') tr ON tr.game_id = c.game_id AND tr.team = c.team
         LEFT JOIN read_parquet('{team_features_path}') orow ON orow.game_id = c.game_id AND orow.team = c.opponent
         ASOF LEFT JOIN player_rolling_cross rw ON rw.gsis_id = c.gsis_id AND rw.kickoff_utc < c.kickoff_utc
+        ASOF LEFT JOIN player_st_rolling str ON str.gsis_id = c.gsis_id AND str.kickoff_utc < c.kickoff_utc
         ASOF LEFT JOIN player_rolling_season sw ON sw.gsis_id = c.gsis_id AND sw.season = c.season AND sw.kickoff_utc < c.kickoff_utc
         ASOF LEFT JOIN candidate_offense_rolling ofr ON ofr.gsis_id = c.gsis_id AND ofr.kickoff_utc < c.kickoff_utc
         ASOF LEFT JOIN available_starter_history prev_st ON prev_st.gsis_id = c.gsis_id AND prev_st.kickoff_utc < c.kickoff_utc

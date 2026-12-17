@@ -261,11 +261,22 @@ Terms the meanings use:
 | `is_projected_qb_change` | - | `projected_starting_qb_id` is not the quarterback who started the team's previous game, which for its first game of a season is its last game of the season before: a playoff game for a playoff team, else a last regular-season game in which a team out of the playoffs may rest its starter. So it is true far more often on first games than on later games, as the starter does change more often then (`docs/DATA_VERIFICATION.md` Section 3.4); empty when either is unknown |
 | `projected_qb_prior_starts` | l16 | Starts in the projected quarterback's last 16 games as a quarterback, his games in `player_game` with a `roster_position` of `QB` or a pass thrown; 0 without a projected quarterback |
 | `projected_qb_pass_epa_per_dropback` | l8 | His passing EPA over his dropbacks, in his last 8 games as a quarterback |
+| `projected_qb_schedule_adjusted_pass_epa_per_dropback` | l8 | His schedule-adjusted passing EPA over his dropbacks in his last 8 games as a quarterback, subtracting each prior opponent's pre-game causal defensive passing EPA delta |
 | `projected_qb_rush_yards_per_game` | l8 | His rushing yards a game, in his last 8 games as a quarterback |
 | `projected_qb_sack_rate` | l8 | His sack rate (`player_game`), in those games |
 | `projected_qb_interception_rate` | l8 | His interceptions over his pass attempts, in those games |
 | `team_regular_qb_pass_epa_per_dropback` | l16 | The team's overall passing EPA over dropbacks across its last 16 played games before kickoff |
 | `team_projected_qb_epa_gap` | - | `projected_qb_pass_epa_per_dropback_l8` minus `team_regular_qb_pass_epa_per_dropback_l16` |
+| `is_same_head_coach_as_prior_season` | - | True when the team's head coach matches its last played game of its most recent prior season |
+| `schedule_adjusted_offense_epa_per_play` | ewma | Causal walk-forward ridge schedule-adjusted offensive EPA per play from prior completed games with cross-season decay |
+| `schedule_adjusted_defense_epa_per_play_allowed` | ewma | Causal walk-forward ridge schedule-adjusted defensive EPA per play allowed from prior completed games with cross-season decay |
+| `schedule_adjusted_offense_pass_epa_per_dropback` | ewma | Causal walk-forward ridge schedule-adjusted offensive passing EPA per dropback from prior completed games with cross-season decay |
+| `schedule_adjusted_defense_pass_epa_allowed_per_dropback` | ewma | Causal walk-forward ridge schedule-adjusted defensive passing EPA allowed per dropback from prior completed games with cross-season decay |
+| `schedule_adjusted_offense_points` | ewma | Causal walk-forward ridge schedule-adjusted offensive points per game from prior completed games with cross-season decay |
+| `schedule_adjusted_defense_points_allowed` | ewma | Causal walk-forward ridge schedule-adjusted defensive points allowed per game from prior completed games with cross-season decay |
+| `schedule_adjusted_offense_pass_rate` | ewma | Causal walk-forward ridge schedule-adjusted neutral offensive pass rate from prior completed games with cross-season decay |
+| `schedule_adjusted_offense_sack_rate` | ewma | Causal walk-forward ridge schedule-adjusted offensive sack rate suffered from prior completed games with cross-season decay |
+| `schedule_adjusted_defense_sack_rate_forced` | ewma | Causal walk-forward ridge schedule-adjusted defensive sack rate forced from prior completed games with cross-season decay |
 | `ol_starters_out_or_doubtful_count` | - | Count of listed `depth_rank = 1` offensive line starters ruled `Out`, `Doubtful`, or pre-kickoff `INACTIVE` |
 | `off_prior_games` | l3 l8 season | The games the team's windows hold: up to 3, up to 8, and its played games of the season |
 | `off_plays_per_game` | l3 l8 season | Plays a game |
@@ -301,6 +312,11 @@ Terms the meanings use:
 | `def_ftn_blitz_rate` | l8 | Share of FTN-charted dropbacks on which the defense sent five or more pass rushers (2022+) |
 | `def_ftn_box_defenders` | l8 | Average FTN-charted defenders in the box on scrimmage plays faced by the defense (2022+) |
 | `def_pfr_pressure_rate` | l8 | Pro Football Reference defensive pressures forced over opposing dropbacks (2018+) |
+| `def_pfr_missed_tackle_rate` | l8 | Pro Football Reference defensive missed tackles over combined tackles plus missed tackles (2018+) |
+| `off_ftn_play_action_rate` | l8 | Share of FTN-charted dropbacks using play action (2022+) |
+| `off_ftn_motion_rate` | l8 | Share of FTN-charted scrimmage plays using pre-snap motion (2022+) |
+| `off_ftn_no_huddle_rate` | l8 | Share of FTN-charted scrimmage plays run no-huddle (2022+) |
+| `off_ftn_qb_fault_sack_rate` | l8 | Share of FTN-charted dropbacks ending in a quarterback-fault sack (2022+) |
 | `def_qb_draftkings_points_allowed_per_game` | l8 season | DraftKings points of the opposing quarterbacks a game. In every `def_qb_`, `def_rb_`, `def_wr_` and `def_te_` row, an opposing player is classed by his `roster_position`, or by his `snap_count_position` where that is empty, as in 2015 |
 | `def_rb_draftkings_points_allowed_per_game` | l8 season | DraftKings points of the opposing running backs a game |
 | `def_rb_rushing_yards_allowed_per_game` | l8 season | Rushing yards of the opposing running backs a game |
@@ -322,9 +338,22 @@ Terms the meanings use:
 | `opponent_off_rush_epa_per_carry` | l8 | The opponent's `off_rush_epa_per_carry_l8` |
 | `opponent_is_projected_qb_change` | - | The opponent's `is_projected_qb_change` |
 | `opponent_projected_qb_pass_epa_per_dropback` | l8 | The opponent's `projected_qb_pass_epa_per_dropback_l8` |
+| `opponent_projected_qb_schedule_adjusted_pass_epa_per_dropback` | l8 | The opponent's `projected_qb_schedule_adjusted_pass_epa_per_dropback_l8` |
 | `opponent_projected_qb_sack_rate` | l8 | The opponent's `projected_qb_sack_rate_l8` |
 | `opponent_projected_qb_interception_rate` | l8 | The opponent's `projected_qb_interception_rate_l8` |
 | `opponent_ol_starters_out_or_doubtful_count` | - | The opponent's `ol_starters_out_or_doubtful_count` |
+| `opponent_is_same_head_coach_as_prior_season` | - | The opponent's `is_same_head_coach_as_prior_season` |
+| `opponent_schedule_adjusted_offense_epa_per_play` | ewma | The opponent's `schedule_adjusted_offense_epa_per_play_ewma` |
+| `opponent_schedule_adjusted_defense_epa_per_play_allowed` | ewma | The opponent's `schedule_adjusted_defense_epa_per_play_allowed_ewma` |
+| `opponent_schedule_adjusted_offense_pass_epa_per_dropback` | ewma | The opponent's `schedule_adjusted_offense_pass_epa_per_dropback_ewma` |
+| `opponent_schedule_adjusted_defense_pass_epa_allowed_per_dropback` | ewma | The opponent's `schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma` |
+| `opponent_schedule_adjusted_offense_points` | ewma | The opponent's `schedule_adjusted_offense_points_ewma` |
+| `opponent_schedule_adjusted_defense_points_allowed` | ewma | The opponent's `schedule_adjusted_defense_points_allowed_ewma` |
+| `opponent_schedule_adjusted_offense_pass_rate` | ewma | The opponent's `schedule_adjusted_offense_pass_rate_ewma` |
+| `opponent_schedule_adjusted_offense_sack_rate` | ewma | The opponent's `schedule_adjusted_offense_sack_rate_ewma` |
+| `opponent_schedule_adjusted_defense_sack_rate_forced` | ewma | The opponent's `schedule_adjusted_defense_sack_rate_forced_ewma` |
+| `opponent_off_ftn_play_action_rate` | l8 | The opponent's `off_ftn_play_action_rate_l8` |
+| `opponent_off_ftn_qb_fault_sack_rate` | l8 | The opponent's `off_ftn_qb_fault_sack_rate_l8` |
 | `opponent_def_draftkings_dst_points_per_game` | l8 | The opponent's `def_draftkings_dst_points_per_game_l8` |
 | `opponent_def_points_allowed_excluding_offense_per_game` | l8 | The opponent's `def_points_allowed_excluding_offense_per_game_l8` |
 | `opponent_def_sacks_per_game` | l8 | The opponent's `def_sacks_per_game_l8` |
@@ -341,6 +370,7 @@ Terms the meanings use:
 | `opponent_def_ftn_blitz_rate` | l8 | The opponent's `def_ftn_blitz_rate_l8` |
 | `opponent_def_ftn_box_defenders` | l8 | The opponent's `def_ftn_box_defenders_l8` |
 | `opponent_def_pfr_pressure_rate` | l8 | The opponent's `def_pfr_pressure_rate_l8` |
+| `opponent_def_pfr_missed_tackle_rate` | l8 | The opponent's `def_pfr_missed_tackle_rate_l8` |
 | `opponent_edge_or_dl_starters_out_count` | - | Count of the opponent's listed `depth_rank = 1` edge and defensive line starters ruled `Out`, `Doubtful`, or pre-kickoff `INACTIVE` |
 | `opponent_cb_starters_out_count` | - | Count of the opponent's listed `depth_rank = 1` cornerback starters ruled `Out`, `Doubtful`, or pre-kickoff `INACTIVE` |
 | `combined_neutral_seconds_per_play` | l8 | Mean of `off_neutral_seconds_per_play_l8` and `opponent_off_neutral_seconds_per_play_l8` |
@@ -396,7 +426,8 @@ Terms the meanings use:
 | `team_active_offense_candidates` | - | Count of available skill candidates on his team in that game |
 | `position_active_candidates` | - | Count of available skill candidates at his `classic_position` on his team in that game |
 | `depth_source_kind` | - | The chart that lists him: `weekly` (2016 to 2024) or `snapshot` (2025 on); empty when the game's offensive chart lists him at no skill slot |
-| `position_order_rank` | - | His place among the team's candidates at his `classic_position`: by his best depth rank at a skill slot on that chart (1 for the first; those it does not list last), then a listed fullback after the others, then by `offense_snap_share_l8` (highest first, none last), then by `gsis_id` |
+| `position_order_rank` | - | His place among the team's candidates at his `classic_position`: listed candidates before unlisted ones, non-fullbacks before listed fullbacks among listed candidates, then by his best depth rank at a skill slot on that chart (1 for the first), then by `offense_snap_share_l8` (highest first, none last), then by `gsis_id` |
+| `is_listed_fullback` | - | True when his `roster_position` is `FB` or his offensive depth chart lists him only at `FB` |
 | `is_listed_starter` | - | The chart lists him, and he is first at his `classic_position` by `position_order_rank`, or among the first three at `WR`: at most one quarterback, running back and tight end and three receivers a team-game, in both kinds of chart, and fewer where the chart lists fewer candidates at a position, as on 44 of the 4,952 played team-games with a weekly chart and on none with a snapshot (measured on a build from the core layer of 26 Nov 2026). A starter ruled `Out` or `Doubtful` still counts, and `higher_ranked_teammate_out_or_doubtful` is then true for the players behind him |
 | `available_position_order_rank` | - | His `position_order_rank` recomputed among available candidates (on the active roster and not ruled `Out` or `Doubtful`), putting unavailable candidates after available ones |
 | `is_available_listed_starter` | - | He is available and sits within the team's starting slots at his `classic_position` by `available_position_order_rank` (top 1 for QB/RB/TE, top 3 for WR) |
@@ -415,6 +446,7 @@ Terms the meanings use:
 | `renormalized_vacated_carry_share_gain` | - | Expected carry-share gain when same-position teammates are absent, reallocating vacated carries proportionally to available teammates' prior `team_carry_share_l8` |
 | `prior_offense_games` | l3 l8 season | The offensive games his windows hold: up to 3, up to 8, and his offensive games of the season |
 | `prior_candidate_played_offense_rate` | l8 | Of his last 8 played games as a candidate in this table, the share that were offensive games for him, with an offensive snap, a pass attempt, a sack, a carry or a target |
+| `special_teams_snap_share` | l8 ewma | His share of his team's special teams snaps (`player_game.st_pct`, 0 for a played game without a snap count) over his last 8 played games and exponentially weighted |
 | `offense_snaps` | l1 l3 l8 season ewma | Offensive snaps a game (`player_game.offense_snaps`, 0 for a game without a snap count) |
 | `offense_snap_share` | l1 l3 l8 season ewma | His share of his team's offensive snaps a game (`player_game.offense_pct`, 0 for a game without a snap count) |
 | `pass_attempts` | l1 l3 l8 season ewma | Pass attempts a game |
@@ -457,21 +489,32 @@ Terms the meanings use:
 | `ftn_screen_target_rate` | l8 | Share of his FTN-charted targets thrown as screens (2022+) |
 | `ftn_qb_interception_worthy_rate` | l8 | Share of his FTN-charted pass attempts flagged as interception-worthy (2022+) |
 | `ftn_qb_sneaks_per_game` | l8 | FTN-charted quarterback sneaks a game (2022+) |
+| `ftn_catchable_target_rate` | l8 | Share of his FTN-charted targets judged catchable (2022+) |
+| `ftn_contested_target_rate` | l8 | Share of his FTN-charted targets judged contested (2022+) |
+| `ftn_play_action_pass_rate` | l8 | Share of his FTN-charted pass attempts using play action (2022+) |
+| `ftn_qb_fault_sack_rate` | l8 | Share of his FTN-charted dropbacks ending in a quarterback-fault sack (2022+) |
 | `pbp_opportunity_points` | l3 l8 ewma | Causal play-by-play expected DraftKings points from carries, targets, air yards, and end-zone/red-zone looks across games kicking off before the game |
 | `pbp_expected_tds` | l8 | Causal play-by-play expected rushing and receiving touchdowns a game |
 | `pbp_expected_receptions` | l8 | Causal play-by-play expected receptions a game |
 | `draftkings_points_over_pbp_opportunity` | l8 | Realized DraftKings offense points minus `pbp_opportunity_points`, a game |
 | `prior_games_with_ngs_passing` | l8 | Of his last 8 offensive games, how many have Next Gen Stats' passing aggressiveness: the games `ngs_passing_aggressiveness_l8` averages |
 | `ngs_passing_aggressiveness` | l8 | Next Gen Stats' share of his passes thrown into tight coverage, a game |
+| `ngs_passing_time_to_throw_seconds` | l8 | Next Gen Stats' average seconds from snap to throw, a game |
 | `prior_games_with_ngs_rushing` | l8 | Of his last 8 offensive games, how many have Next Gen Stats' rushing yards over expected, which start in 2018: the games `ngs_rushing_yards_over_expected_per_carry_l8` averages |
 | `ngs_rushing_yards_over_expected_per_carry` | l8 | Next Gen Stats' rushing yards over expected per carry, a game |
+| `ngs_rushing_expected_yards` | l8 | Next Gen Stats' expected rushing yards per game (2018+) |
+| `ngs_rushing_eight_box_rate` | l8 | Next Gen Stats' share of carries faced against eight or more box defenders (2018+) |
 | `prior_games_with_ngs_receiving` | l8 | Of his last 8 offensive games, how many have Next Gen Stats' receiving separation: the games `ngs_receiving_separation_yards_l8` averages |
 | `ngs_receiving_separation_yards` | l8 | Next Gen Stats' average yards between him and the nearest defender at the catch or incompletion, a game |
+| `ngs_receiving_cushion_yards` | l8 | Next Gen Stats' average yards of defender cushion at the snap, a game |
+| `ngs_receiving_expected_yards_after_catch` | l8 | Next Gen Stats' average expected yards after the catch, a game |
 | `ngs_yards_after_catch_over_expected` | l8 | Next Gen Stats' average yards after the catch over expected, a game. It can rest on fewer games than `prior_games_with_ngs_receiving_l8` counts, as a few Next Gen Stats receiving games have a separation but no yards after the catch over expected |
 | `prior_games_with_pfr_passing` | l8 | Of his last 8 offensive games, how many have Pro Football Reference's pressure rate, which starts in 2018: the games `pfr_passing_pressure_rate_l8` averages |
 | `pfr_passing_pressure_rate` | l8 | Pro Football Reference's times pressured over its dropbacks (pass attempts, spikes included, sacks and scrambles), a game |
+| `pfr_passing_bad_throw_rate` | l8 | Pro Football Reference's bad throws per pass attempt, a game (2018+) |
 | `prior_games_with_pfr_rushing` | l8 | Of his last 8 offensive games, how many have Pro Football Reference's yards after contact per carry, which start in 2018: the games `pfr_rushing_yards_after_contact_per_carry_l8` averages |
 | `pfr_rushing_yards_after_contact_per_carry` | l8 | Pro Football Reference's yards after contact per carry, a game |
+| `pfr_rushing_yards_before_contact_per_carry` | l8 | Pro Football Reference's yards before contact per carry, a game (2018+) |
 | `prior_games_with_pfr_receiving` | l8 | Of his last 8 offensive games, how many have Pro Football Reference's drop rate, which starts in 2018: the games `pfr_receiving_drop_rate_l8` averages |
 | `pfr_receiving_drop_rate` | l8 | Pro Football Reference's drops per target, a game |
 | `draftkings_offense_points` | l1 l3 l8 season ewma | DraftKings Classic offense points a game |
@@ -494,8 +537,10 @@ Terms the meanings use:
 | `precipitation_probability` | - | His team's, as in `team_game_features` |
 | `is_projected_qb_change` | - | His team's, as in `team_game_features` |
 | `projected_qb_pass_epa_per_dropback` | l8 | His team's, as in `team_game_features` |
+| `projected_qb_schedule_adjusted_pass_epa_per_dropback` | l8 | His team's, as in `team_game_features` |
 | `team_regular_qb_pass_epa_per_dropback` | l16 | His team's, as in `team_game_features` |
 | `team_projected_qb_epa_gap` | - | His team's, as in `team_game_features` |
+| `is_same_head_coach_as_prior_season` | - | His team's, as in `team_game_features` |
 | `ol_starters_out_or_doubtful_count` | - | His team's, as in `team_game_features` |
 | `opponent_edge_or_dl_starters_out_count` | - | His team's, as in `team_game_features` |
 | `opponent_cb_starters_out_count` | - | His team's, as in `team_game_features` |
@@ -506,6 +551,14 @@ Terms the meanings use:
 | `team_off_pass_rate_over_expected` | l8 | His team's `off_pass_rate_over_expected_l8` |
 | `team_off_goalline_plays_per_game` | l8 | His team's `off_goalline_plays_per_game_l8` |
 | `team_off_pass_epa_per_dropback` | l8 | His team's `off_pass_epa_per_dropback_l8` |
+| `team_off_ftn_play_action_rate` | l8 | His team's `off_ftn_play_action_rate_l8` |
+| `team_off_ftn_motion_rate` | l8 | His team's `off_ftn_motion_rate_l8` |
+| `team_off_ftn_no_huddle_rate` | l8 | His team's `off_ftn_no_huddle_rate_l8` |
+| `team_schedule_adjusted_offense_epa_per_play` | ewma | His team's `schedule_adjusted_offense_epa_per_play_ewma` |
+| `team_schedule_adjusted_offense_pass_epa_per_dropback` | ewma | His team's `schedule_adjusted_offense_pass_epa_per_dropback_ewma` |
+| `team_schedule_adjusted_offense_points` | ewma | His team's `schedule_adjusted_offense_points_ewma` |
+| `team_schedule_adjusted_offense_pass_rate` | ewma | His team's `schedule_adjusted_offense_pass_rate_ewma` |
+| `team_schedule_adjusted_offense_sack_rate` | ewma | His team's `schedule_adjusted_offense_sack_rate_ewma` |
 | `opponent_def_epa_per_play_allowed` | l8 | The opponent's `def_epa_per_play_allowed_l8` |
 | `opponent_def_pass_epa_allowed_per_dropback` | l8 | The opponent's `def_pass_epa_allowed_per_dropback_l8` |
 | `opponent_def_rush_epa_allowed_per_carry` | l8 | The opponent's `def_rush_epa_allowed_per_carry_l8` |
@@ -515,6 +568,11 @@ Terms the meanings use:
 | `opponent_def_ftn_blitz_rate` | l8 | The opponent's `def_ftn_blitz_rate_l8` |
 | `opponent_def_ftn_box_defenders` | l8 | The opponent's `def_ftn_box_defenders_l8` |
 | `opponent_def_pfr_pressure_rate` | l8 | The opponent's `def_pfr_pressure_rate_l8` |
+| `opponent_def_pfr_missed_tackle_rate` | l8 | The opponent's `def_pfr_missed_tackle_rate_l8` |
+| `opponent_schedule_adjusted_defense_epa_per_play_allowed` | ewma | The opponent's `schedule_adjusted_defense_epa_per_play_allowed_ewma` |
+| `opponent_schedule_adjusted_defense_pass_epa_allowed_per_dropback` | ewma | The opponent's `schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma` |
+| `opponent_schedule_adjusted_defense_points_allowed` | ewma | The opponent's `schedule_adjusted_defense_points_allowed_ewma` |
+| `opponent_schedule_adjusted_defense_sack_rate_forced` | ewma | The opponent's `schedule_adjusted_defense_sack_rate_forced_ewma` |
 | `opponent_def_same_position_draftkings_points_allowed_per_game` | l8 | The opponent's DraftKings points allowed a game at his `classic_position`: its `def_qb_draftkings_points_allowed_per_game_l8` for a quarterback, and so on |
 | `opponent_def_same_position_targets_allowed_per_game` | l8 | The opponent's targets allowed a game at his `classic_position`: its `def_rb_targets_allowed_per_game_l8` for a running back, `def_wr_targets_allowed_per_game_l8` for a receiver and `def_te_targets_allowed_per_game_l8` for a tight end; empty for a quarterback, whose matchup `opponent_def_pass_epa_allowed_per_dropback_l8` gives |
 | `opponent_def_rb_rushing_yards_allowed_per_game` | l8 | The opponent's `def_rb_rushing_yards_allowed_per_game_l8`, at every position |

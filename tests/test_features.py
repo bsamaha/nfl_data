@@ -3854,3 +3854,218 @@ def test_dfs_weather_2026_strictly_rejects_at_kickoff_and_prekickoff_at_ko(multi
     )
     assert buf_2026["temperature_fahrenheit"] == pytest.approx(62.0)
     assert buf_2026["wind_speed_mph"] == pytest.approx(11.0)
+
+
+def test_fullback_rank_ordering_and_special_teams_snap_shares_causal(multiweek_lake: LakeStore):
+    pwa_path = multiweek_lake.core_dir / "player_week_availability.parquet"
+    dc_path = multiweek_lake.core_dir / "game_depth_chart.parquet"
+    pg_path = multiweek_lake.core_dir / "player_game.parquet"
+
+    pwa_df = pl.read_parquet(pwa_path)
+    fb_pwa = pwa_df.filter((pl.col("team") == "KC") & (pl.col("gsis_id") == "00-KCRB2")).with_columns(
+        pl.lit("00-KCFB1").alias("gsis_id"),
+        pl.lit("FB").alias("roster_position"),
+        pl.lit("FB").alias("roster_depth_chart_position"),
+    )
+    updated_pwa = pl.concat([pwa_df, fb_pwa])
+    updated_pwa.write_parquet(pwa_path)
+
+    dc_df = pl.read_parquet(dc_path)
+    fb_dc = dc_df.filter((pl.col("team") == "KC") & (pl.col("gsis_id") == "00-KCRB1")).with_columns(
+        pl.lit("00-KCFB1").alias("gsis_id"),
+        pl.lit("KC FB1").alias("full_name"),
+        pl.lit("FB").alias("depth_position"),
+        pl.lit(1).cast(dc_df.schema["depth_rank"]).alias("depth_rank"),
+    )
+    updated_dc = pl.concat([dc_df, fb_dc])
+    updated_dc.write_parquet(dc_path)
+
+    pg_df = pl.read_parquet(pg_path)
+    st_template = pg_df.filter(
+        (pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("gsis_id") == "00-KCRB1")
+    ).with_columns(
+        pl.lit("00-KCRB2").alias("gsis_id"),
+        pl.lit("KC RB2").alias("full_name"),
+        pl.lit(0).cast(pg_df.schema["offense_snaps"]).alias("offense_snaps"),
+        pl.lit(0.0).cast(pg_df.schema["offense_pct"]).alias("offense_pct"),
+        pl.lit(22).cast(pg_df.schema["st_snaps"]).alias("st_snaps"),
+        pl.lit(0.85).cast(pg_df.schema["st_pct"]).alias("st_pct"),
+        pl.lit(0).cast(pg_df.schema["carries"]).alias("carries"),
+        pl.lit(0).cast(pg_df.schema["rushing_yards"]).alias("rushing_yards"),
+        pl.lit(0).cast(pg_df.schema["rushing_tds"]).alias("rushing_tds"),
+        pl.lit(0).cast(pg_df.schema["receptions"]).alias("receptions"),
+        pl.lit(0).cast(pg_df.schema["targets"]).alias("targets"),
+        pl.lit(0).cast(pg_df.schema["receiving_yards"]).alias("receiving_yards"),
+    )
+    updated_pg = pl.concat([pg_df, st_template])
+    updated_pg.write_parquet(pg_path)
+
+    core_state = multiweek_lake.load_layer_state("core")
+    assert core_state is not None
+    multiweek_lake.save_layer_state(
+        "core",
+        core_state.model_copy(
+            update={
+                "tables": {
+                    **core_state.tables,
+                    "player_week_availability": core_state.tables["player_week_availability"].model_copy(
+                        update={
+                            "rows": updated_pwa.height,
+                            "files": {multiweek_lake.relative_posix_path(pwa_path): compute_file_sha256(pwa_path)},
+                        }
+                    ),
+                    "game_depth_chart": core_state.tables["game_depth_chart"].model_copy(
+                        update={
+                            "rows": updated_dc.height,
+                            "files": {multiweek_lake.relative_posix_path(dc_path): compute_file_sha256(dc_path)},
+                        }
+                    ),
+                    "player_game": core_state.tables["player_game"].model_copy(
+                        update={
+                            "rows": updated_pg.height,
+                            "files": {multiweek_lake.relative_posix_path(pg_path): compute_file_sha256(pg_path)},
+                        }
+                    ),
+                }
+            }
+        ),
+    )
+
+    summary = build_feature_tables(multiweek_lake)
+    assert summary.published and summary.check_report.passed
+
+    tf = read_features(multiweek_lake, "team_game_features")
+    assert tf.filter(pl.col("week") == 1)["schedule_adjusted_offense_points_ewma"].is_null().all()
+    assert tf.filter(pl.col("week") >= 2)["schedule_adjusted_offense_points_ewma"].is_not_null().all()
+
+    pf = read_features(multiweek_lake, "player_game_features")
+    wk1_kc_rbs = pf.filter(
+        (pl.col("game_id") == "2025_01_KC_BUF") & (pl.col("team") == "KC") & (pl.col("classic_position") == "RB")
+    )
+    by_id = {row["gsis_id"]: row for row in wk1_kc_rbs.iter_rows(named=True)}
+    assert by_id["00-KCRB1"]["position_order_rank"] == 1
+    assert by_id["00-KCRB1"]["is_listed_fullback"] is False
+    assert by_id["00-KCRB2"]["position_order_rank"] == 2
+    assert by_id["00-KCRB2"]["is_listed_fullback"] is False
+    assert by_id["00-KCFB1"]["position_order_rank"] == 3
+    assert by_id["00-KCFB1"]["is_listed_fullback"] is True
+
+    assert by_id["00-KCRB2"]["special_teams_snap_share_l8"] is None
+    assert by_id["00-KCRB2"]["special_teams_snap_share_ewma"] is None
+
+    wk2_rb2 = pf.filter((pl.col("game_id") == "2025_02_BUF_KC") & (pl.col("gsis_id") == "00-KCRB2")).row(0, named=True)
+    assert wk2_rb2["special_teams_snap_share_l8"] == pytest.approx(0.85)
+    assert wk2_rb2["special_teams_snap_share_ewma"] == pytest.approx(0.85)
+
+
+def test_causal_sos_coaching_continuity_and_null_preserving_advanced_lookbacks(
+    league_build: LeagueBuild, tmp_path: Path
+):
+    lake = league_build.copy_to(tmp_path).lake
+    tf = read_features(lake, "team_game_features")
+    pf = read_features(lake, "player_game_features")
+
+    expected_team_cols = (
+        "is_same_head_coach_as_prior_season",
+        "opponent_is_same_head_coach_as_prior_season",
+        "schedule_adjusted_offense_epa_per_play_ewma",
+        "schedule_adjusted_defense_epa_per_play_allowed_ewma",
+        "schedule_adjusted_offense_points_ewma",
+        "schedule_adjusted_defense_points_allowed_ewma",
+        "schedule_adjusted_offense_pass_rate_ewma",
+        "schedule_adjusted_offense_sack_rate_ewma",
+        "schedule_adjusted_defense_sack_rate_forced_ewma",
+        "projected_qb_schedule_adjusted_pass_epa_per_dropback_l8",
+        "def_pfr_missed_tackle_rate_l8",
+        "off_ftn_play_action_rate_l8",
+        "off_ftn_motion_rate_l8",
+        "off_ftn_no_huddle_rate_l8",
+        "off_ftn_qb_fault_sack_rate_l8",
+    )
+    expected_player_cols = (
+        "is_listed_fullback",
+        "special_teams_snap_share_l8",
+        "special_teams_snap_share_ewma",
+        "is_same_head_coach_as_prior_season",
+        "projected_qb_schedule_adjusted_pass_epa_per_dropback_l8",
+        "ngs_passing_time_to_throw_seconds_l8",
+        "ngs_rushing_expected_yards_l8",
+        "ngs_rushing_eight_box_rate_l8",
+        "ngs_receiving_cushion_yards_l8",
+        "ngs_receiving_expected_yards_after_catch_l8",
+        "pfr_passing_bad_throw_rate_l8",
+        "pfr_rushing_yards_before_contact_per_carry_l8",
+        "ftn_catchable_target_rate_l8",
+        "ftn_contested_target_rate_l8",
+        "ftn_play_action_pass_rate_l8",
+        "ftn_qb_fault_sack_rate_l8",
+    )
+    for col in expected_team_cols:
+        assert col in tf.columns
+    for col in expected_player_cols:
+        assert col in pf.columns
+
+    min_season = int(tf["season"].min())
+    later = tf.filter((pl.col("season") > min_season) & (pl.col("week") >= 2) & pl.col("is_played"))
+    assert later["schedule_adjusted_offense_points_ewma"].is_not_null().all()
+    assert later["schedule_adjusted_defense_points_allowed_ewma"].is_not_null().all()
+
+    earlier_sos_before = tf.filter(pl.col("season") == min_season).select(
+        ["game_id", "team", "schedule_adjusted_offense_points_ewma", "schedule_adjusted_defense_points_allowed_ewma"]
+    )
+
+    pg_path = lake.core_dir / "player_game.parquet"
+    pg_df = pl.read_parquet(pg_path)
+    null_updated_pg = pg_df.with_columns(
+        pl.lit(None, dtype=pg_df.schema["ngs_rush_pct_8_box"]).alias("ngs_rush_pct_8_box"),
+        pl.lit(None, dtype=pg_df.schema["pfr_pass_bad_throw_pct"]).alias("pfr_pass_bad_throw_pct"),
+    )
+    null_updated_pg.write_parquet(pg_path)
+
+    game_path = lake.core_dir / "game.parquet"
+    game_df = pl.read_parquet(game_path)
+    max_played_season = int(game_df.filter(pl.col("home_score").is_not_null())["season"].max())
+    mutated_games = game_df.with_columns(
+        pl.when((pl.col("season") == max_played_season) & pl.col("home_score").is_not_null())
+        .then(pl.col("home_score") + 28)
+        .otherwise(pl.col("home_score"))
+        .alias("home_score")
+    )
+    mutated_games.write_parquet(game_path)
+
+    core_state = lake.load_layer_state("core")
+    assert core_state is not None
+    lake.save_layer_state(
+        "core",
+        core_state.model_copy(
+            update={
+                "tables": {
+                    **core_state.tables,
+                    "game": core_state.tables["game"].model_copy(
+                        update={
+                            "rows": mutated_games.height,
+                            "files": {lake.relative_posix_path(game_path): compute_file_sha256(game_path)},
+                        }
+                    ),
+                    "player_game": core_state.tables["player_game"].model_copy(
+                        update={
+                            "rows": null_updated_pg.height,
+                            "files": {lake.relative_posix_path(pg_path): compute_file_sha256(pg_path)},
+                        }
+                    ),
+                }
+            }
+        ),
+    )
+    assert build_feature_tables(lake).published
+    tf_after = read_features(lake, "team_game_features")
+    earlier_sos_after = tf_after.filter(pl.col("season") == min_season).select(
+        ["game_id", "team", "schedule_adjusted_offense_points_ewma", "schedule_adjusted_defense_points_allowed_ewma"]
+    )
+    assert earlier_sos_after.equals(earlier_sos_before)
+    pf_after = read_features(lake, "player_game_features")
+    assert pf_after["ngs_rushing_eight_box_rate_l8"].is_null().all()
+    assert pf_after["pfr_passing_bad_throw_rate_l8"].is_null().all()
+
+    vocab = audit_lake_vocabulary(lake.root_dir, schemas=("gold",))
+    assert vocab.passed and vocab.findings == ()

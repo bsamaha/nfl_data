@@ -28,6 +28,7 @@ from nfl_lake.gold.projections.builder import (
     PROJECTIONS_LAYER_SPEC,
     ProjectionsBuildFailed,
     build_projection_tables,
+    build_research_projections,
     run_walk_forward_projection_model,
     verify_projection_tables,
 )
@@ -3171,3 +3172,209 @@ def test_m1b_before_inactives_injury_drag_and_ambiguous_qb_counterfactual_isolat
         assert flag_t[f"projected_before_inactives_{col_suffix}"] == pytest.approx(
             base_t[f"projected_{col_suffix}"], abs=1e-9
         )
+
+
+def test_healthy_qb1_pass_share_floor_and_backup_qb_carry_gating(baseline_projections_lake: LakeStore):
+    pp = pl.read_parquet(baseline_projections_lake.projections_dir / "player_game_projections.parquet")
+    pf = pl.read_parquet(baseline_projections_lake.features_dir / "player_game_features.parquet")
+    joined = pp.join(
+        pf.select(["game_id", "gsis_id", "is_projected_starting_qb", "position_order_rank"]),
+        on=["game_id", "gsis_id"],
+        how="inner",
+    )
+
+    healthy_qb1 = joined.filter(
+        (pl.col("classic_position") == "QB")
+        & pl.col("is_projected_starting_qb")
+        & (pl.col("projected_plays_offense_probability") >= 0.95)
+    )
+    assert healthy_qb1.height > 0
+    assert float(healthy_qb1["projected_pass_attempts_share"].min()) >= 0.995 - 1e-9
+
+    qb_team_pass_sums = (
+        joined.filter(pl.col("classic_position") == "QB")
+        .group_by(["game_id", "team"])
+        .agg(
+            pl.col("projected_plays_offense_probability").sum().alias("p_sum"),
+            (pl.col("projected_plays_offense_probability") * pl.col("projected_pass_attempts_share")).sum().alias("s"),
+        )
+        .filter(pl.col("p_sum") > 0.0)
+    )
+    assert float((qb_team_pass_sums["s"] - 1.0).abs().max()) < 1e-6
+
+    healthy_qb_teams = healthy_qb1.select(["game_id", "team"]).unique()
+    backup_qbs = joined.join(healthy_qb_teams, on=["game_id", "team"], how="semi").filter(
+        (pl.col("classic_position") == "QB")
+        & (~pl.col("is_projected_starting_qb"))
+        & (pl.col("projected_plays_offense_probability") > 0.0)
+    )
+    rb1s = joined.join(healthy_qb_teams, on=["game_id", "team"], how="semi").filter(
+        (pl.col("classic_position") == "RB") & (pl.col("position_order_rank") == 1)
+    )
+    if backup_qbs.height > 0 and rb1s.height > 0:
+        assert float(backup_qbs["projected_carry_share_if_active"].mean()) < float(
+            rb1s["projected_carry_share_if_active"].mean()
+        )
+        assert float(backup_qbs["projected_carry_share_if_active"].mean()) < 0.05
+
+
+@pytest.mark.slow
+def test_offseason_ewma_decay_changes_early_season_projections(baseline_projections_lake: LakeStore, tmp_path: Path):
+    pf = pl.read_parquet(baseline_projections_lake.features_dir / "player_game_features.parquet")
+    max_s = int(pf["season"].max())
+    out_lo = tmp_path / "decay_lo"
+    out_hi = tmp_path / "decay_hi"
+
+    meta_lo = build_research_projections(
+        baseline_projections_lake,
+        config=ProjectionResearchConfig(offseason_ewma_decay=0.40),
+        output_dir=out_lo,
+        max_season=max_s,
+        max_week=2,
+        max_workers=2,
+    )
+    meta_hi = build_research_projections(
+        baseline_projections_lake,
+        config=ProjectionResearchConfig(offseason_ewma_decay=0.85),
+        output_dir=out_hi,
+        max_season=max_s,
+        max_week=2,
+        max_workers=2,
+    )
+    assert meta_lo["fit_cache_key"] != meta_hi["fit_cache_key"]
+    pp_lo = pl.read_parquet(out_lo / "player_game_projections.parquet").filter(pl.col("week") <= 2)
+    pp_hi = pl.read_parquet(out_hi / "player_game_projections.parquet").filter(pl.col("week") <= 2)
+    max_diff = float(
+        (pp_lo["projected_draftkings_offense_points"] - pp_hi["projected_draftkings_offense_points"]).abs().max()
+    )
+    assert max_diff > 1e-4
+
+
+@pytest.mark.slow
+def test_project_research_cli_read_only_holdout_seal_and_fit_cache_parity(
+    baseline_projections_lake: LakeStore,
+    tmp_path: Path,
+    run_cli,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    before_sums = relative_checksums_under(baseline_projections_lake.root_dir)
+    monkeypatch.setenv("DFS_ENGINE_FORBID_HOLDOUT", "1")
+
+    holdout_out = tmp_path / "out_holdout"
+    holdout_res: CliResult = run_cli(
+        baseline_projections_lake.root_dir,
+        "gold",
+        "project-research",
+        "--output-dir",
+        str(holdout_out),
+        "--max-season",
+        "2026",
+        "--max-week",
+        "13",
+    )
+    assert holdout_res.exit_code == 1
+    assert not (holdout_out / "player_game_projections.parquet").exists()
+
+    cache_dir = tmp_path / "fit_cache"
+    cfg_default = tmp_path / "cfg_default.json"
+    cfg_swept = tmp_path / "cfg_swept.json"
+    cfg_default.write_text(json.dumps({}), encoding="utf-8")
+    cfg_swept.write_text(
+        json.dumps(
+            {
+                "share_softmax_temp": 1.20,
+                "bench_tail_share_floor": 0.010,
+                "qb_out_epa_scale": 0.85,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_cold_default = tmp_path / "out_cold_default"
+    res_cold_def: CliResult = run_cli(
+        baseline_projections_lake.root_dir,
+        "gold",
+        "project-research",
+        "--config-json",
+        str(cfg_default),
+        "--output-dir",
+        str(out_cold_default),
+        "--max-season",
+        "2026",
+        "--max-week",
+        "12",
+        "--fit-cache-dir",
+        str(cache_dir),
+        "--max-workers",
+        "2",
+    )
+    assert res_cold_def.exit_code == 0
+    lines_def = [ln for ln in res_cold_def.stdout.splitlines() if ln.strip()]
+    assert len(lines_def) == 1
+    meta_def = json.loads(lines_def[0])
+    assert meta_def["fit_cache_hit"] is False
+    assert (out_cold_default / "research_meta.json").is_file()
+
+    out_warm_swept = tmp_path / "out_warm_swept"
+    res_warm: CliResult = run_cli(
+        baseline_projections_lake.root_dir,
+        "gold",
+        "project-research",
+        "--config-json",
+        str(cfg_swept),
+        "--output-dir",
+        str(out_warm_swept),
+        "--max-season",
+        "2026",
+        "--max-week",
+        "12",
+        "--fit-cache-dir",
+        str(cache_dir),
+        "--max-workers",
+        "2",
+    )
+    assert res_warm.exit_code == 0
+    meta_warm = json.loads(res_warm.stdout.strip())
+    assert meta_warm["fit_cache_hit"] is True
+    assert meta_warm["fit_cache_key"] == meta_def["fit_cache_key"]
+    assert meta_warm["stage2_seconds"] < 2.0
+
+    out_cold_swept = tmp_path / "out_cold_swept"
+    res_cold_sw: CliResult = run_cli(
+        baseline_projections_lake.root_dir,
+        "gold",
+        "project-research",
+        "--config-json",
+        str(cfg_swept),
+        "--output-dir",
+        str(out_cold_swept),
+        "--max-season",
+        "2026",
+        "--max-week",
+        "12",
+        "--max-workers",
+        "2",
+    )
+    assert res_cold_sw.exit_code == 0
+    meta_cold_sw = json.loads(res_cold_sw.stdout.strip())
+    assert meta_cold_sw["fit_cache_hit"] is False
+    assert meta_cold_sw["projection_run_id"] == meta_warm["projection_run_id"]
+
+    for tbl in PROJECTION_TABLE_NAMES:
+        warm_df = pl.read_parquet(out_warm_swept / f"{tbl}.parquet")
+        cold_df = pl.read_parquet(out_cold_swept / f"{tbl}.parquet")
+        pl_testing.assert_frame_equal(warm_df, cold_df, check_exact=True)
+        assert (
+            warm_df.filter((pl.col("season") > 2026) | ((pl.col("season") == 2026) & (pl.col("week") > 12))).height == 0
+        )
+
+    pp_def = pl.read_parquet(out_cold_default / "player_game_projections.parquet")
+    pp_warm = pl.read_parquet(out_warm_swept / "player_game_projections.parquet")
+    assert (
+        float(
+            (pp_def["projected_draftkings_offense_points"] - pp_warm["projected_draftkings_offense_points"]).abs().max()
+        )
+        > 1e-3
+    )
+
+    assert relative_checksums_under(baseline_projections_lake.root_dir) == before_sums

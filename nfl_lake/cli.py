@@ -32,6 +32,7 @@ from .gold.features import builder as gold_features
 from .gold.market_signals import builder as market_signals_builder
 from .gold.projections import builder as gold_projections
 from .gold.projections import comparison as vendor_comparison
+from .gold.projections.config import ProjectionResearchConfig
 from .platform import clock, layer, store
 from .platform import query as lake_query
 from .platform.changes import format_table_change
@@ -897,6 +898,27 @@ def _cmd_gold_compare_vendor(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_gold_project_research(args: argparse.Namespace) -> None:
+    if args.max_week is not None and args.max_week < 1:
+        raise ValueError("--max-week must be >= 1")
+    config = (
+        ProjectionResearchConfig.model_validate_json(args.config_json.read_text(encoding="utf-8"))
+        if args.config_json is not None
+        else ProjectionResearchConfig()
+    )
+    lake = store.LakeStore(os.getenv("NFL_LAKE_ROOT") or "data", read_only=True)
+    meta = gold_projections.build_research_projections(
+        lake,
+        config=config,
+        output_dir=args.output_dir,
+        max_season=args.max_season,
+        max_week=args.max_week,
+        fit_cache_dir=args.fit_cache_dir,
+        max_workers=args.max_workers,
+    )
+    print(json.dumps(meta, sort_keys=True, separators=(",", ":")))
+
+
 def _cmd_markets_refresh(args: argparse.Namespace) -> None:
     lake, sources = _open_lake(), args.sources or ["bovada"]
     if args.dry_run:
@@ -1393,6 +1415,32 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Score the skill projection made without game-day roster flags.",
     )
     compare_vendor.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    project_research = add_command(
+        gold_subs,
+        "project-research",
+        _cmd_gold_project_research,
+        "Run read-only two-stage research projections to an external output directory.",
+    )
+    project_research.add_argument(
+        "--config-json", type=Path, default=None, help="Path to a ProjectionResearchConfig JSON file."
+    )
+    project_research.add_argument(
+        "--output-dir", type=Path, required=True, help="Directory to write research projection Parquets and metadata."
+    )
+    project_research.add_argument("--max-season", type=int, default=2026, help="Maximum NFL season to include.")
+    project_research.add_argument(
+        "--max-week", type=int, default=12, help="Maximum week within --max-season to include."
+    )
+    project_research.add_argument(
+        "--fit-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to cache base-learner fit arrays across post-fit sweeps.",
+    )
+    project_research.add_argument(
+        "--max-workers", type=_parse_workers, default=None, help="Parallel worker threads (1-16)."
+    )
 
     markets_subs = add_group(subparsers, "markets", "markets_command", "Run end-to-end NFL market refresh workflows.")
     add_command(

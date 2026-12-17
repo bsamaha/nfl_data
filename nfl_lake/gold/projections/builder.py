@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import json
 import logging
 import math
 import os
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -15,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_blas_var, "1")
@@ -66,6 +69,7 @@ from nfl_lake.platform.store import (
     list_changed_extra_inputs,
     list_changed_features_inputs,
     recover_interrupted_layer_publish,
+    replace_with_retry,
     utc_now,
 )
 from nfl_lake.silver.nfl.checks import CheckOutcome, CheckSeverity, DataCheck, parquet_column_types
@@ -112,8 +116,10 @@ _QUANTILE_LEVELS = (0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
 _QUANTILE_SUFFIXES = ("p10", "p25", "p50", "p75", "p90", "p95")
 _STRUCTURAL_ZERO_LOGIT = -20.0
 _BERNOULLI_EXACT_MAX_UNCERTAIN = 12
-_BERNOULLI_QMC_DRAWS = 4096
+_BERNOULLI_QMC_DRAWS = 1024
 _BERNOULLI_MASK_CACHE: dict[int, np.ndarray] = {}
+_BERNOULLI_QMC_CACHE: dict[int, np.ndarray] = {}
+_BERNOULLI_CACHE_LOCK = threading.Lock()
 
 _FORBIDDEN_LEAKAGE_COLUMNS = frozenset(
     split_names(
@@ -131,8 +137,16 @@ _TEAM_FEATURE_COLUMNS = tuple(
             "is_division_game roof_type surface team_rest_days opponent_rest_days rest_days_advantage "
             "is_short_week is_post_bye injury_report_has_game_statuses projected_starting_qb_id "
             "is_projected_qb_change projected_qb_prior_starts_l16 projected_qb_pass_epa_per_dropback_l8 "
+            "projected_qb_schedule_adjusted_pass_epa_per_dropback_l8 "
             "projected_qb_rush_yards_per_game_l8 projected_qb_sack_rate_l8 projected_qb_interception_rate_l8 "
             "team_regular_qb_pass_epa_per_dropback_l16 team_projected_qb_epa_gap "
+            "is_same_head_coach_as_prior_season "
+            "schedule_adjusted_offense_epa_per_play_ewma schedule_adjusted_defense_epa_per_play_allowed_ewma "
+            "schedule_adjusted_offense_pass_epa_per_dropback_ewma "
+            "schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma "
+            "schedule_adjusted_offense_points_ewma schedule_adjusted_defense_points_allowed_ewma "
+            "schedule_adjusted_offense_pass_rate_ewma schedule_adjusted_offense_sack_rate_ewma "
+            "schedule_adjusted_defense_sack_rate_forced_ewma "
             "ol_starters_out_or_doubtful_count opponent_edge_or_dl_starters_out_count opponent_cb_starters_out_count "
             "is_dome temperature_fahrenheit wind_speed_mph wind_gust_mph precipitation_probability "
             "off_prior_games_l3 off_prior_games_l8 off_prior_games_season "
@@ -140,38 +154,59 @@ _TEAM_FEATURE_COLUMNS = tuple(
             "off_neutral_pass_rate_l3 off_neutral_pass_rate_l8 off_neutral_pass_rate_season "
             "off_neutral_seconds_per_play_l8 off_pass_rate_over_expected_l3 off_pass_rate_over_expected_l8 "
             "off_pass_rate_over_expected_season off_dropbacks_per_game_l3 off_dropbacks_per_game_l8 "
-            "off_carries_per_game_l3 off_carries_per_game_l8 off_redzone_plays_per_game_l8 "
-            "off_goalline_plays_per_game_l8 off_epa_per_play_l3 off_epa_per_play_l8 off_epa_per_play_season "
+            "off_dropbacks_per_game_season off_carries_per_game_l3 off_carries_per_game_l8 "
+            "off_carries_per_game_season off_redzone_plays_per_game_l3 off_redzone_plays_per_game_l8 "
+            "off_redzone_plays_per_game_season off_goalline_plays_per_game_l3 off_goalline_plays_per_game_l8 "
+            "off_goalline_plays_per_game_season off_epa_per_play_l3 off_epa_per_play_l8 off_epa_per_play_season "
             "off_pass_epa_per_dropback_l3 off_pass_epa_per_dropback_l8 off_pass_epa_per_dropback_season "
             "off_rush_epa_per_carry_l3 off_rush_epa_per_carry_l8 off_rush_epa_per_carry_season "
             "off_points_per_game_l3 off_points_per_game_l8 off_points_per_game_season "
-            "off_sack_rate_suffered_l3 off_sack_rate_suffered_l8 off_qb_hit_rate_l8 "
-            "off_interception_rate_thrown_l3 off_interception_rate_thrown_l8 off_turnovers_per_game_l8 "
+            "off_sack_rate_suffered_l3 off_sack_rate_suffered_l8 off_sack_rate_suffered_season off_qb_hit_rate_l8 "
+            "off_interception_rate_thrown_l3 off_interception_rate_thrown_l8 off_interception_rate_thrown_season "
+            "off_turnovers_per_game_l3 off_turnovers_per_game_l8 off_turnovers_per_game_season "
+            "off_ftn_play_action_rate_l8 off_ftn_motion_rate_l8 off_ftn_no_huddle_rate_l8 "
+            "off_ftn_qb_fault_sack_rate_l8 "
             "def_draftkings_dst_points_per_game_l3 def_draftkings_dst_points_per_game_l8 "
             "def_draftkings_dst_points_per_game_season def_points_allowed_excluding_offense_per_game_l3 "
             "def_points_allowed_excluding_offense_per_game_l8 def_points_allowed_excluding_offense_per_game_season "
             "def_sacks_per_game_l3 def_sacks_per_game_l8 def_sacks_per_game_season "
-            "def_sack_rate_forced_l3 def_sack_rate_forced_l8 def_interceptions_per_game_l8 "
-            "def_fumble_recoveries_per_game_l8 def_takeaways_per_game_l8 def_td_and_safety_events_per_game_l16 "
-            "def_epa_per_play_allowed_l3 def_epa_per_play_allowed_l8 def_pass_epa_allowed_per_dropback_l8 "
-            "def_rush_epa_allowed_per_carry_l8 def_redzone_td_rate_allowed_l8 "
-            "def_pass_rate_over_expected_faced_l8 def_ftn_blitz_rate_l8 def_ftn_box_defenders_l8 "
-            "def_pfr_pressure_rate_l8 combined_neutral_seconds_per_play_l8 "
+            "def_sack_rate_forced_l3 def_sack_rate_forced_l8 def_sack_rate_forced_season "
+            "def_interceptions_per_game_l3 def_interceptions_per_game_l8 def_interceptions_per_game_season "
+            "def_fumble_recoveries_per_game_l3 def_fumble_recoveries_per_game_l8 def_fumble_recoveries_per_game_season "
+            "def_takeaways_per_game_l3 def_takeaways_per_game_l8 def_takeaways_per_game_season "
+            "def_td_and_safety_events_per_game_l16 "
+            "def_epa_per_play_allowed_l3 def_epa_per_play_allowed_l8 def_epa_per_play_allowed_season "
+            "def_pass_epa_allowed_per_dropback_l3 def_pass_epa_allowed_per_dropback_l8 "
+            "def_pass_epa_allowed_per_dropback_season def_rush_epa_allowed_per_carry_l3 "
+            "def_rush_epa_allowed_per_carry_l8 def_rush_epa_allowed_per_carry_season "
+            "def_redzone_td_rate_allowed_l3 def_redzone_td_rate_allowed_l8 def_redzone_td_rate_allowed_season "
+            "def_pass_rate_over_expected_faced_l8 def_pfr_linebacker_safety_yards_allowed_l8 "
+            "def_ftn_blitz_rate_l8 def_ftn_box_defenders_l8 def_pfr_pressure_rate_l8 "
+            "def_pfr_missed_tackle_rate_l8 combined_neutral_seconds_per_play_l8 "
             "opponent_off_plays_per_game_l8 opponent_off_neutral_seconds_per_play_l8 "
             "opponent_off_dropbacks_per_game_l8 opponent_off_sack_rate_suffered_l8 opponent_off_qb_hit_rate_l8 "
             "opponent_off_interception_rate_thrown_l8 opponent_off_turnovers_per_game_l8 "
             "opponent_off_points_per_game_l8 opponent_off_epa_per_play_l8 "
             "opponent_off_pass_epa_per_dropback_l8 opponent_off_rush_epa_per_carry_l8 "
             "opponent_is_projected_qb_change opponent_projected_qb_pass_epa_per_dropback_l8 "
+            "opponent_projected_qb_schedule_adjusted_pass_epa_per_dropback_l8 "
             "opponent_projected_qb_sack_rate_l8 opponent_projected_qb_interception_rate_l8 "
-            "opponent_ol_starters_out_or_doubtful_count "
+            "opponent_ol_starters_out_or_doubtful_count opponent_is_same_head_coach_as_prior_season "
+            "opponent_schedule_adjusted_offense_epa_per_play_ewma "
+            "opponent_schedule_adjusted_defense_epa_per_play_allowed_ewma "
+            "opponent_schedule_adjusted_offense_pass_epa_per_dropback_ewma "
+            "opponent_schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma "
+            "opponent_schedule_adjusted_offense_points_ewma opponent_schedule_adjusted_defense_points_allowed_ewma "
+            "opponent_schedule_adjusted_offense_pass_rate_ewma opponent_schedule_adjusted_offense_sack_rate_ewma "
+            "opponent_schedule_adjusted_defense_sack_rate_forced_ewma "
+            "opponent_off_ftn_play_action_rate_l8 opponent_off_ftn_qb_fault_sack_rate_l8 "
             "opponent_def_draftkings_dst_points_per_game_l8 opponent_def_points_allowed_excluding_offense_per_game_l8 "
             "opponent_def_sacks_per_game_l8 opponent_def_sack_rate_forced_l8 opponent_def_interceptions_per_game_l8 "
             "opponent_def_fumble_recoveries_per_game_l8 opponent_def_takeaways_per_game_l8 opponent_def_epa_per_play_allowed_l8 "
             "opponent_def_pass_epa_allowed_per_dropback_l8 opponent_def_rush_epa_allowed_per_carry_l8 "
             "opponent_def_redzone_td_rate_allowed_l8 opponent_def_pass_rate_over_expected_faced_l8 "
             "opponent_def_pfr_linebacker_safety_yards_allowed_l8 opponent_def_ftn_blitz_rate_l8 "
-            "opponent_def_ftn_box_defenders_l8 opponent_def_pfr_pressure_rate_l8 "
+            "opponent_def_ftn_box_defenders_l8 opponent_def_pfr_pressure_rate_l8 opponent_def_pfr_missed_tackle_rate_l8 "
             "realized_dst_sacks realized_dst_interceptions realized_dst_fumble_recoveries realized_dst_safeties "
             "realized_dst_touchdowns realized_dst_blocked_kicks realized_dst_two_point_returns "
             "realized_points_allowed_excluding_offense realized_draftkings_dst_points "
@@ -190,66 +225,117 @@ _PLAYER_FEATURE_COLUMNS = tuple(
             "wednesday_practice_status thursday_practice_status friday_practice_status practice_trajectory_score "
             "played_on_injury_report_last_week missed_previous_game_with_injury games_since_last_injury_absence "
             "team_active_offense_candidates position_active_candidates "
-            "depth_source_kind position_order_rank is_listed_starter available_position_order_rank "
+            "depth_source_kind position_order_rank is_listed_fullback is_listed_starter available_position_order_rank "
             "is_available_listed_starter is_newly_promoted_starter is_projected_starting_qb "
             "higher_ranked_teammate_out_or_doubtful consecutive_team_games_missed is_same_team_as_prior_season "
             "prior_offense_games_l3 prior_offense_games_l8 prior_offense_games_season "
-            "prior_candidate_played_offense_rate_l8 offense_snaps_ewma offense_snap_share_l1 "
-            "offense_snap_share_l3 offense_snap_share_l8 offense_snap_share_ewma "
+            "prior_candidate_played_offense_rate_l8 special_teams_snap_share_l8 special_teams_snap_share_ewma "
+            "offense_snaps_l1 offense_snaps_l3 offense_snaps_l8 offense_snaps_season offense_snaps_ewma "
+            "offense_snap_share_l1 offense_snap_share_l3 offense_snap_share_l8 offense_snap_share_season "
+            "offense_snap_share_ewma "
             "team_vacated_target_share_l4 team_vacated_air_yards_share_l4 team_vacated_carry_share_l4 "
             "same_position_vacated_snap_share_l4 same_position_returning_carry_share "
             "same_position_returning_snap_share same_position_returning_target_share "
             "renormalized_vacated_carry_share_gain "
-            "pass_attempts_l8 pass_attempts_ewma completions_l8 completions_ewma completion_rate_l8 "
-            "passing_yards_l8 passing_yards_ewma yards_per_attempt_l8 passing_tds_l8 passing_tds_ewma "
-            "passing_interceptions_l8 passing_interceptions_ewma passing_epa_per_dropback_l8 "
-            "completion_rate_over_expected_l8 carries_l8 carries_ewma team_carry_share_l3 "
-            "team_carry_share_l8 team_carry_share_ewma rushing_yards_l8 rushing_yards_ewma yards_per_carry_l8 "
-            "rushing_tds_l8 rushing_tds_ewma rushing_epa_per_carry_l8 targets_l8 targets_ewma "
-            "receiving_target_share_l3 receiving_target_share_l8 receiving_target_share_ewma "
-            "receptions_l8 receptions_ewma catch_rate_l8 receiving_yards_l8 receiving_yards_ewma "
-            "yards_per_target_l8 receiving_tds_l8 receiving_tds_ewma receiving_epa_per_target_l8 "
-            "air_yards_share_l3 air_yards_share_l8 air_yards_share_ewma "
-            "weighted_opportunity_rating_l8 weighted_opportunity_rating_ewma "
+            "pass_attempts_l1 pass_attempts_l3 pass_attempts_l8 pass_attempts_season pass_attempts_ewma "
+            "completions_l1 completions_l3 completions_l8 completions_season completions_ewma completion_rate_l8 "
+            "passing_yards_l1 passing_yards_l3 passing_yards_l8 passing_yards_season passing_yards_ewma "
+            "yards_per_attempt_l8 passing_tds_l1 passing_tds_l3 passing_tds_l8 passing_tds_season passing_tds_ewma "
+            "passing_interceptions_l1 passing_interceptions_l3 passing_interceptions_l8 passing_interceptions_season "
+            "passing_interceptions_ewma passing_air_yards_l1 passing_air_yards_l3 passing_air_yards_l8 "
+            "passing_air_yards_season passing_air_yards_ewma passing_epa_per_dropback_l8 "
+            "completion_rate_over_expected_l8 carries_l1 carries_l3 carries_l8 carries_season carries_ewma "
+            "team_carry_share_l1 team_carry_share_l3 team_carry_share_l8 team_carry_share_season team_carry_share_ewma "
+            "rushing_yards_l1 rushing_yards_l3 rushing_yards_l8 rushing_yards_season rushing_yards_ewma "
+            "yards_per_carry_l8 rushing_tds_l1 rushing_tds_l3 rushing_tds_l8 rushing_tds_season rushing_tds_ewma "
+            "rushing_epa_per_carry_l8 targets_l1 targets_l3 targets_l8 targets_season targets_ewma "
+            "receiving_target_share_l1 receiving_target_share_l3 receiving_target_share_l8 "
+            "receiving_target_share_season receiving_target_share_ewma "
+            "receptions_l1 receptions_l3 receptions_l8 receptions_season receptions_ewma catch_rate_l8 "
+            "receiving_yards_l1 receiving_yards_l3 receiving_yards_l8 receiving_yards_season receiving_yards_ewma "
+            "yards_per_target_l8 receiving_tds_l1 receiving_tds_l3 receiving_tds_l8 receiving_tds_season "
+            "receiving_tds_ewma receiving_epa_per_target_l8 "
+            "air_yards_share_l1 air_yards_share_l3 air_yards_share_l8 air_yards_share_season air_yards_share_ewma "
+            "weighted_opportunity_rating_l1 weighted_opportunity_rating_l3 weighted_opportunity_rating_l8 "
+            "weighted_opportunity_rating_season weighted_opportunity_rating_ewma "
             "redzone_pass_attempts_l8 inside_10_pass_attempts_l8 redzone_carries_l8 goalline_carries_l8 "
             "redzone_targets_l8 inside_10_targets_l8 endzone_target_share_l8 average_depth_of_target_l8 "
             "team_redzone_opportunity_share_l8 ftn_first_read_target_share_l8 ftn_checkdown_target_rate_l8 "
             "ftn_screen_target_rate_l8 ftn_qb_interception_worthy_rate_l8 ftn_qb_sneaks_per_game_l8 "
-            "prior_games_with_ngs_passing_l8 ngs_passing_aggressiveness_l8 "
+            "ftn_catchable_target_rate_l8 ftn_contested_target_rate_l8 ftn_play_action_pass_rate_l8 "
+            "ftn_qb_fault_sack_rate_l8 "
+            "prior_games_with_ngs_passing_l8 ngs_passing_aggressiveness_l8 ngs_passing_time_to_throw_seconds_l8 "
             "prior_games_with_ngs_rushing_l8 ngs_rushing_yards_over_expected_per_carry_l8 "
-            "prior_games_with_ngs_receiving_l8 ngs_receiving_separation_yards_l8 "
-            "ngs_yards_after_catch_over_expected_l8 "
-            "prior_games_with_pfr_passing_l8 pfr_passing_pressure_rate_l8 "
+            "ngs_rushing_expected_yards_l8 ngs_rushing_eight_box_rate_l8 "
+            "prior_games_with_ngs_receiving_l8 ngs_receiving_separation_yards_l8 ngs_receiving_cushion_yards_l8 "
+            "ngs_receiving_expected_yards_after_catch_l8 ngs_yards_after_catch_over_expected_l8 "
+            "prior_games_with_pfr_passing_l8 pfr_passing_pressure_rate_l8 pfr_passing_bad_throw_rate_l8 "
             "prior_games_with_pfr_rushing_l8 pfr_rushing_yards_after_contact_per_carry_l8 "
+            "pfr_rushing_yards_before_contact_per_carry_l8 "
             "prior_games_with_pfr_receiving_l8 pfr_receiving_drop_rate_l8 "
             "pbp_opportunity_points_l3 pbp_opportunity_points_l8 pbp_opportunity_points_ewma "
             "pbp_expected_tds_l8 pbp_expected_receptions_l8 draftkings_points_over_pbp_opportunity_l8 "
-            "draftkings_offense_points_l3 draftkings_offense_points_l8 draftkings_offense_points_season "
-            "draftkings_offense_points_ewma draftkings_offense_points_standard_deviation_l8 "
-            "draftkings_offense_points_max_l8 hit_300_passing_yards_rate_l16 "
-            "hit_100_rushing_yards_rate_l16 hit_100_receiving_yards_rate_l16 "
-            "is_designated_home is_neutral_site is_division_game roof_type team_rest_days rest_days_advantage "
+            "draftkings_offense_points_l1 draftkings_offense_points_l3 draftkings_offense_points_l8 "
+            "draftkings_offense_points_season draftkings_offense_points_ewma "
+            "draftkings_offense_points_standard_deviation_l8 draftkings_offense_points_max_l8 "
+            "hit_300_passing_yards_rate_l16 hit_100_rushing_yards_rate_l16 hit_100_receiving_yards_rate_l16 "
+            "is_designated_home is_neutral_site is_division_game roof_type surface team_rest_days rest_days_advantage "
             "is_dome temperature_fahrenheit wind_speed_mph wind_gust_mph precipitation_probability "
             "is_projected_qb_change projected_qb_pass_epa_per_dropback_l8 "
-            "team_regular_qb_pass_epa_per_dropback_l16 team_projected_qb_epa_gap "
+            "projected_qb_schedule_adjusted_pass_epa_per_dropback_l8 "
+            "team_regular_qb_pass_epa_per_dropback_l16 team_projected_qb_epa_gap is_same_head_coach_as_prior_season "
             "ol_starters_out_or_doubtful_count opponent_edge_or_dl_starters_out_count "
             "opponent_cb_starters_out_count combined_neutral_seconds_per_play_l8 "
             "team_off_plays_per_game_l8 team_off_neutral_pass_rate_l8 team_off_pass_rate_over_expected_l8 "
             "team_off_pass_epa_per_dropback_l8 team_off_goalline_plays_per_game_l8 "
-            "team_off_neutral_seconds_per_play_l8 opponent_def_epa_per_play_allowed_l8 "
-            "opponent_def_pass_epa_allowed_per_dropback_l8 opponent_def_rush_epa_allowed_per_carry_l8 "
-            "opponent_def_sack_rate_forced_l8 opponent_def_pass_rate_over_expected_faced_l8 "
-            "opponent_def_pfr_pressure_rate_l8 opponent_def_ftn_blitz_rate_l8 opponent_def_ftn_box_defenders_l8 "
+            "team_off_neutral_seconds_per_play_l8 team_off_ftn_play_action_rate_l8 team_off_ftn_motion_rate_l8 "
+            "team_off_ftn_no_huddle_rate_l8 "
+            "team_schedule_adjusted_offense_epa_per_play_ewma "
+            "team_schedule_adjusted_offense_pass_epa_per_dropback_ewma "
+            "team_schedule_adjusted_offense_points_ewma team_schedule_adjusted_offense_pass_rate_ewma "
+            "team_schedule_adjusted_offense_sack_rate_ewma "
+            "opponent_def_epa_per_play_allowed_l8 opponent_def_pass_epa_allowed_per_dropback_l8 "
+            "opponent_def_rush_epa_allowed_per_carry_l8 opponent_def_sack_rate_forced_l8 "
+            "opponent_def_pass_rate_over_expected_faced_l8 opponent_def_pfr_pressure_rate_l8 "
+            "opponent_def_pfr_missed_tackle_rate_l8 opponent_def_ftn_blitz_rate_l8 opponent_def_ftn_box_defenders_l8 "
             "opponent_def_same_position_draftkings_points_allowed_per_game_l8 "
             "opponent_def_same_position_targets_allowed_per_game_l8 "
             "opponent_def_rb_rushing_yards_allowed_per_game_l8 "
             "opponent_def_pfr_linebacker_safety_yards_allowed_l8 "
+            "opponent_schedule_adjusted_defense_epa_per_play_allowed_ewma "
+            "opponent_schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma "
+            "opponent_schedule_adjusted_defense_points_allowed_ewma "
+            "opponent_schedule_adjusted_defense_sack_rate_forced_ewma "
             "realized_played_offense_snap realized_offense_snaps realized_offense_snap_share "
             "realized_pass_attempts realized_completions realized_passing_yards realized_passing_tds "
             "realized_passing_interceptions realized_carries realized_rushing_yards realized_rushing_tds "
             "realized_targets realized_receptions realized_receiving_yards realized_receiving_tds "
             "realized_fumbles_lost_total realized_two_point_conversions "
             "realized_return_and_offensive_fumble_recovery_tds realized_draftkings_offense_points"
+        )
+    )
+)
+
+_STAGE2_TEAM_FEATURE_COLUMNS = tuple(
+    dict.fromkeys(
+        split_names(
+            "game_id team opponent season week game_type kickoff_utc is_played is_designated_home "
+            "is_projected_qb_change def_points_allowed_excluding_offense_per_game_l8 "
+            "def_draftkings_dst_points_per_game_l8 realized_points_allowed_excluding_offense "
+            "realized_draftkings_dst_points"
+        )
+    )
+)
+
+_STAGE2_PLAYER_FEATURE_COLUMNS = tuple(
+    dict.fromkeys(
+        split_names(
+            "game_id gsis_id full_name team opponent classic_position season week game_type kickoff_utc is_played "
+            "on_active_roster report_status injury_report_has_game_statuses is_listed_fullback "
+            "prior_offense_games_l8 average_depth_of_target_l8 redzone_targets_l8 goalline_carries_l8 "
+            "draftkings_offense_points_l8 realized_played_offense_snap realized_pass_attempts "
+            "realized_passing_yards realized_carries realized_rushing_yards realized_targets "
+            "realized_receiving_yards realized_draftkings_offense_points"
         )
     )
 )
@@ -512,6 +598,8 @@ class _TargetFitSpec:
     blocks: Sequence[_WalkForwardBlock]
     eligible_train: np.ndarray
     task: str = "regression"
+    objective: str = "regression"
+    tweedie_variance_power: float = 1.35
     sample_weight: np.ndarray | None = None
     row_seasons: np.ndarray | None = None
     half_life_seasons: float | None = None
@@ -521,6 +609,10 @@ class _TargetFitSpec:
     n_estimators: int = 70
     max_depth: int = 5
     num_leaves: int = 23
+    min_child_samples_floor: int | None = None
+    reg_lambda_tree: float = 1.0
+    learning_rate: float = 0.06
+    ridge_only: bool = False
     fallback_value: float = 0.0
     clip_bounds: tuple[float | None, float | None] = (None, None)
     counterfactuals: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None
@@ -603,7 +695,53 @@ def _fit_single_block_base(
 
     mono_list = list(spec.monotone) if spec.monotone is not None else None
     mono_tuple = tuple(spec.monotone) if spec.monotone is not None else None
-    min_child = min(25, max(4, n_tr // 35))
+    if spec.task == "binary":
+        base_min_child = min(12, max(4, n_tr // 60))
+        if spec.min_child_samples_floor is not None:
+            min_child = min(max(4, n_tr // 20), max(base_min_child, spec.min_child_samples_floor))
+        else:
+            min_child = base_min_child
+        xgb_mcw = float(min(1.5, max(0.4, float(n_tr) / 2500.0)))
+    else:
+        base_min_child = min(25, max(4, n_tr // 35))
+        if spec.min_child_samples_floor is not None:
+            min_child = min(max(4, n_tr // 20), max(base_min_child, spec.min_child_samples_floor))
+            xgb_mcw = min(
+                max(2.0, float(n_tr) / 30.0),
+                max(min(10.0, max(2.0, float(n_tr) / 60.0)), 0.5 * float(spec.min_child_samples_floor)),
+            )
+        else:
+            min_child = base_min_child
+            xgb_mcw = float(min(10, max(2, n_tr // 60)))
+
+    fit_kw = {"sample_weight": w_tr_arg} if w_tr_arg is not None else {}
+
+    med = np.zeros(X_tr.shape[1], dtype=np.float64)
+    valid_cols = np.any(np.isfinite(X_tr), axis=0)
+    if np.any(valid_cols):
+        med[valid_cols] = np.nanmedian(X_tr[:, valid_cols], axis=0)
+    X_tr_imp = np.where(np.isfinite(X_tr), X_tr, med)
+    scaler = StandardScaler()
+    scl_clip = 10.0 if spec.task == "binary" else 4.0
+    X_tr_scl = np.clip(scaler.fit_transform(X_tr_imp), -scl_clip, scl_clip)
+
+    if spec.task != "binary" and spec.ridge_only:
+        glm_m = Ridge(alpha=max(5.0, spec.glm_l2_per_row * spec.glm_l2_scale * n_tr), random_state=42)
+        glm_m.fit(X_tr_scl, y_tr, **fit_kw)
+
+        def _predict_ridge(X_ev: np.ndarray) -> np.ndarray:
+            X_ev_scl = np.clip(scaler.transform(np.where(np.isfinite(X_ev), X_ev, med)), -scl_clip, scl_clip)
+            p3 = _clip_with_bounds(glm_m.predict(X_ev_scl), spec.clip_bounds)
+            return np.column_stack([p3, p3, p3]).astype(np.float64)
+
+        base_te = _predict_ridge(X_te)
+        cf_bases = {cf_name: (cf_pos, _predict_ridge(X_cf_blk)) for cf_name, (cf_pos, X_cf_blk) in cf_slices.items()}
+        return _BlockBaseFitResult(spec.key, block_idx, end, te_idx, base_te, cf_bases, cf_positions, None)
+
+    is_tweedie = spec.task != "binary" and spec.objective == "tweedie"
+    if is_tweedie and float(np.max(y_tr)) <= 1e-12:
+        const_v = float(_clip_with_bounds(np.array([0.0], dtype=np.float64), spec.clip_bounds)[0])
+        return _BlockBaseFitResult(spec.key, block_idx, end, te_idx, None, {}, cf_positions, const_v)
 
     if spec.task == "binary":
         y_bin = (y_tr > 0.5).astype(np.int32)
@@ -613,7 +751,7 @@ def _fit_single_block_base(
             return _BlockBaseFitResult(spec.key, block_idx, end, te_idx, None, {}, cf_positions, const_p)
         lgb_m = LGBMClassifier(
             n_estimators=spec.n_estimators,
-            learning_rate=0.06,
+            learning_rate=spec.learning_rate,
             num_leaves=spec.num_leaves,
             max_depth=spec.max_depth,
             min_child_samples=min_child,
@@ -621,7 +759,7 @@ def _fit_single_block_base(
             subsample_freq=1,
             colsample_bytree=0.8,
             reg_alpha=0.1,
-            reg_lambda=1.0,
+            reg_lambda=spec.reg_lambda_tree,
             monotone_constraints=mono_list,
             deterministic=True,
             force_col_wise=True,
@@ -631,13 +769,13 @@ def _fit_single_block_base(
         )
         xgb_m = XGBClassifier(
             n_estimators=spec.n_estimators,
-            learning_rate=0.06,
+            learning_rate=spec.learning_rate,
             max_depth=max(3, spec.max_depth - 1),
-            min_child_weight=min(10, max(2, n_tr // 60)),
+            min_child_weight=xgb_mcw,
             subsample=0.8,
             colsample_bytree=0.8,
             reg_alpha=0.1,
-            reg_lambda=2.0,
+            reg_lambda=max(1.0, spec.reg_lambda_tree),
             monotone_constraints=mono_tuple,
             tree_method="hist",
             eval_metric="logloss",
@@ -645,12 +783,21 @@ def _fit_single_block_base(
             seed=42,
             verbosity=0,
         )
-        glm_m = LogisticRegression(alpha=4.0 * spec.glm_l2_scale, max_iter=300, solver="lbfgs", random_state=42)
+        glm_m = LogisticRegression(
+            alpha=max(0.5, spec.glm_l2_per_row * spec.glm_l2_scale), max_iter=300, solver="lbfgs", random_state=42
+        )
         y_fit = y_bin
+        y_glm = y_bin
     else:
+        y_fit = np.maximum(y_tr, 0.0) if is_tweedie else y_tr
+        lgb_kw: dict[str, Any] = {}
+        xgb_kw: dict[str, Any] = {}
+        if is_tweedie:
+            lgb_kw = {"objective": "tweedie", "tweedie_variance_power": spec.tweedie_variance_power}
+            xgb_kw = {"objective": "reg:tweedie", "tweedie_variance_power": spec.tweedie_variance_power}
         lgb_m = LGBMRegressor(
             n_estimators=spec.n_estimators,
-            learning_rate=0.06,
+            learning_rate=spec.learning_rate,
             num_leaves=spec.num_leaves,
             max_depth=spec.max_depth,
             min_child_samples=min_child,
@@ -658,47 +805,40 @@ def _fit_single_block_base(
             subsample_freq=1,
             colsample_bytree=0.8,
             reg_alpha=0.1,
-            reg_lambda=1.0,
+            reg_lambda=spec.reg_lambda_tree,
             monotone_constraints=mono_list,
             deterministic=True,
             force_col_wise=True,
             n_jobs=1,
             random_state=42,
             verbose=-1,
+            **lgb_kw,
         )
         xgb_m = XGBRegressor(
             n_estimators=spec.n_estimators,
-            learning_rate=0.06,
+            learning_rate=spec.learning_rate,
             max_depth=max(3, spec.max_depth - 1),
-            min_child_weight=min(10, max(2, n_tr // 60)),
+            min_child_weight=xgb_mcw,
             subsample=0.8,
             colsample_bytree=0.8,
             reg_alpha=0.1,
-            reg_lambda=2.0,
+            reg_lambda=max(2.0, spec.reg_lambda_tree),
             monotone_constraints=mono_tuple,
             tree_method="hist",
             nthread=1,
             seed=42,
             verbosity=0,
+            **xgb_kw,
         )
         glm_m = Ridge(alpha=max(3.0, spec.glm_l2_per_row * spec.glm_l2_scale * n_tr), random_state=42)
-        y_fit = y_tr
+        y_glm = y_fit
 
-    fit_kw = {"sample_weight": w_tr_arg} if w_tr_arg is not None else {}
     lgb_m.fit(X_tr, y_fit, **fit_kw)
     xgb_m.fit(X_tr, y_fit, **fit_kw)
-
-    med = np.zeros(X_tr.shape[1], dtype=np.float64)
-    valid_cols = np.any(np.isfinite(X_tr), axis=0)
-    if np.any(valid_cols):
-        med[valid_cols] = np.nanmedian(X_tr[:, valid_cols], axis=0)
-    X_tr_imp = np.where(np.isfinite(X_tr), X_tr, med)
-    scaler = StandardScaler()
-    X_tr_scl = scaler.fit_transform(X_tr_imp)
-    glm_m.fit(X_tr_scl, y_fit, **fit_kw)
+    glm_m.fit(X_tr_scl, y_glm, **fit_kw)
 
     def _predict_base(X_ev: np.ndarray) -> np.ndarray:
-        X_ev_scl = np.clip(scaler.transform(np.where(np.isfinite(X_ev), X_ev, med)), -4.0, 4.0)
+        X_ev_scl = np.clip(scaler.transform(np.where(np.isfinite(X_ev), X_ev, med)), -scl_clip, scl_clip)
         if spec.task == "binary":
             p1 = lgb_m.predict_proba(X_ev)[:, 1]
             p2 = xgb_m.predict_proba(X_ev)[:, 1]
@@ -1014,7 +1154,10 @@ def _zero_inflated_gamma_quantiles(
                     if len(pos) == 0:
                         continue
                     u_emp = np.clip((q - (1.0 - p[pos])) / np.maximum(p[pos], 1e-6), 1e-4, 1.0 - 1e-4)
-                    emp_z = np.interp(u_emp * (n_pool - 1), np.arange(n_pool, dtype=np.float64), sorted_pool)
+                    idx_f = u_emp * (n_pool - 1)
+                    lo_i = idx_f.astype(np.intp)
+                    hi_i = np.minimum(lo_i + 1, n_pool - 1)
+                    emp_z = sorted_pool[lo_i] + (idx_f - lo_i) * (sorted_pool[hi_i] - sorted_pool[lo_i])
                     emp_val = np.maximum(0.0, mu[pos] + sd[pos] * emp_z)
                     out[pos, j] = (1.0 - w_emp) * out[pos, j] + w_emp * emp_val
     return np.maximum.accumulate(np.maximum(out, 0.0), axis=1)
@@ -1024,12 +1167,29 @@ def _bernoulli_masks(u: int) -> np.ndarray:
     cached = _BERNOULLI_MASK_CACHE.get(u)
     if cached is not None:
         return cached
-    n_states = 1 << u
-    bits = ((np.arange(n_states, dtype=np.int64)[:, None] >> np.arange(u, dtype=np.int64)[None, :]) & 1).astype(
-        np.float64
-    )
-    _BERNOULLI_MASK_CACHE[u] = bits
-    return bits
+    with _BERNOULLI_CACHE_LOCK:
+        cached = _BERNOULLI_MASK_CACHE.get(u)
+        if cached is not None:
+            return cached
+        n_states = 1 << u
+        bits = ((np.arange(n_states, dtype=np.int64)[:, None] >> np.arange(u, dtype=np.int64)[None, :]) & 1).astype(
+            np.float64
+        )
+        _BERNOULLI_MASK_CACHE[u] = bits
+        return bits
+
+
+def _bernoulli_qmc_draws(u: int) -> np.ndarray:
+    cached = _BERNOULLI_QMC_CACHE.get(u)
+    if cached is not None:
+        return cached
+    with _BERNOULLI_CACHE_LOCK:
+        cached = _BERNOULLI_QMC_CACHE.get(u)
+        if cached is not None:
+            return cached
+        draws = qmc.Sobol(d=u, scramble=False).random_base2(m=10)
+        _BERNOULLI_QMC_CACHE[u] = draws
+        return draws
 
 
 def _compute_bernoulli_conditional_shares(
@@ -1043,17 +1203,19 @@ def _compute_bernoulli_conditional_shares(
     """Compute exact/QMC Bernoulli conditional shares conserving `sum(p_active * s_if_active) == 1.0`."""
     n = len(logits)
     out = np.zeros(n, dtype=np.float64)
+    if n == 0:
+        return out
     inv_t = 1.0 / max(float(temp), 1e-3)
     order = np.argsort(team_group_ids, kind="mergesort")
     sorted_tg = team_group_ids[order]
     splits = np.flatnonzero(sorted_tg[1:] != sorted_tg[:-1]) + 1
     starts = np.concatenate((np.array([0], dtype=np.intp), splits))
     ends = np.concatenate((splits, np.array([n], dtype=np.intp)))
-    qmc_cache: dict[int, np.ndarray] = {}
+    valid_all = eligible_mask & (p_active > 1e-9)
 
     for st, en in zip(starts, ends, strict=True):
         idx = order[st:en]
-        cands = idx[eligible_mask[idx] & (p_active[idx] > 1e-9)]
+        cands = idx[valid_all[idx]]
         if len(cands) == 0:
             continue
         p_c = np.clip(p_active[cands], 0.0, 1.0)
@@ -1072,47 +1234,54 @@ def _compute_bernoulli_conditional_shares(
             masks = _bernoulli_masks(u)
             p_u = p_c[unc_pos]
             w_u = w_c[unc_pos]
-            state_probs = np.prod(np.where(masks > 0.5, p_u[None, :], 1.0 - p_u[None, :]), axis=1)
+            sp = np.ones(1, dtype=np.float64)
+            for pk in p_u:
+                sp = np.concatenate((sp * (1.0 - pk), sp * pk))
             denom = w_certain + masks @ w_u
-            pos_state = denom > 1e-15
             inv_denom = np.zeros_like(denom)
+            pos_state = denom > 1e-15
             inv_denom[pos_state] = 1.0 / denom[pos_state]
+            w_inv = sp * inv_denom
             if len(cert_pos) > 0:
-                e_inv_all = float(np.dot(state_probs, inv_denom))
-                raw_s[cert_pos] = w_c[cert_pos] * e_inv_all
-            for k_idx, pos_k in enumerate(unc_pos):
-                m_k = masks[:, k_idx] > 0.5
-                if p_u[k_idx] > 1e-9:
-                    e_inv_k = float(np.dot(state_probs[m_k], inv_denom[m_k])) / p_u[k_idx]
-                    raw_s[pos_k] = w_u[k_idx] * e_inv_k
+                raw_s[cert_pos] = w_c[cert_pos] * float(np.sum(w_inv))
+            e_inv_u = w_inv @ masks
+            pos_p = p_u > 1e-9
+            raw_s[unc_pos[pos_p]] = w_u[pos_p] * (e_inv_u[pos_p] / p_u[pos_p])
         else:
-            draws = qmc_cache.get(u)
-            if draws is None:
-                draws = qmc.Sobol(d=u, scramble=False).random_base2(m=12)
-                qmc_cache[u] = draws
+            draws = _bernoulli_qmc_draws(u)
             p_u = p_c[unc_pos]
             w_u = w_c[unc_pos]
             masks = (draws < p_u[None, :]).astype(np.float64)
             denom = w_certain + masks @ w_u
-            pos_state = denom > 1e-15
             inv_denom = np.zeros_like(denom)
+            pos_state = denom > 1e-15
             inv_denom[pos_state] = 1.0 / denom[pos_state]
             if len(cert_pos) > 0:
-                e_inv_all = float(np.mean(inv_denom))
-                raw_s[cert_pos] = w_c[cert_pos] * e_inv_all
-            expected_other = w_certain + float(np.dot(p_u, w_u))
-            for k_idx, pos_k in enumerate(unc_pos):
-                m_k = masks[:, k_idx] > 0.5
-                if int(np.sum(m_k)) > 0:
-                    raw_s[pos_k] = w_u[k_idx] * float(np.mean(inv_denom[m_k]))
-                else:
-                    raw_s[pos_k] = w_u[k_idx] / max(expected_other - p_u[k_idx] * w_u[k_idx] + w_u[k_idx], 1e-12)
+                raw_s[cert_pos] = w_c[cert_pos] * float(np.mean(inv_denom))
+            counts = np.sum(masks, axis=0)
+            sums = inv_denom @ masks
+            has_cnt = counts > 0.5
+            if np.any(has_cnt):
+                raw_s[unc_pos[has_cnt]] = w_u[has_cnt] * (sums[has_cnt] / counts[has_cnt])
+            if not np.all(has_cnt):
+                expected_other = w_certain + float(np.dot(p_u, w_u))
+                no_cnt = ~has_cnt
+                raw_s[unc_pos[no_cnt]] = w_u[no_cnt] / np.maximum(
+                    expected_other - p_u[no_cnt] * w_u[no_cnt] + w_u[no_cnt], 1e-12
+                )
 
-        target_mass = min(1.0, float(np.sum(p_c)))
+        p_sum = float(np.sum(p_c))
+        target_mass = min(1.0, p_sum)
         raw_s = np.maximum(raw_s, 1e-12 * w_c / max(float(np.max(w_c)), 1e-12))
-        if target_mass >= float(np.sum(p_c)) - 1e-12:
+        if target_mass >= p_sum - 1e-12:
             out[cands] = 1.0
             continue
+        cur_mass = float(np.dot(p_c, raw_s))
+        if cur_mass > 1e-15:
+            scale = target_mass / cur_mass
+            if float(np.max(raw_s)) * scale <= 1.0:
+                out[cands] = np.clip(scale * raw_s, 0.0, 1.0)
+                continue
         lo, hi = 0.0, float(1.0 / max(float(np.min(raw_s)), 1e-15)) + 2.0
         while float(np.dot(p_c, np.minimum(1.0, hi * raw_s))) < target_mass and hi < 1e12:
             hi *= 2.0
@@ -1168,6 +1337,7 @@ def _resolve_joint_qb_availability_and_pass_share(
     raw_share: np.ndarray,
     p_active: np.ndarray,
     is_proj_qb: np.ndarray,
+    eff_rank: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Jointly resolve team QB active probabilities (`sum >= 1.0` when QBs eligible) and `pass_attempts_share`."""
     n = len(raw_share)
@@ -1234,7 +1404,8 @@ def _resolve_joint_qb_availability_and_pass_share(
             share[s_idx] = 0.0
             rem_mass = 1.0
         else:
-            raw_s = float(np.clip(max(raw_share[s_idx], 0.98), 0.0, 1.0))
+            starter_floor = 0.98 + 0.015 * float(np.clip((p_s - 0.85) / 0.10, 0.0, 1.0))
+            raw_s = float(np.clip(max(raw_share[s_idx], starter_floor), 0.0, 1.0))
             min_s = max(0.0, (1.0 - float(np.sum(p_b))) / p_s)
             share_s = float(np.clip(raw_s, min_s, 1.0))
             share[s_idx] = share_s
@@ -1243,26 +1414,36 @@ def _resolve_joint_qb_availability_and_pass_share(
         if rem_mass <= 1e-12:
             share[b_idx] = 0.0
         else:
-            w_b = np.maximum(raw_share[b_idx], 1e-3)
+            rank_w = (
+                np.power(0.20, np.maximum(eff_rank[b_idx] - 2.0, 0.0))
+                if eff_rank is not None
+                else np.ones(len(b_idx), dtype=np.float64)
+            )
+            w_b = np.maximum(raw_share[b_idx], 1e-3) * rank_w * max(1.0 - p_s, 0.01)
             if rem_mass >= float(np.sum(p_b)) - 1e-12:
                 share[b_idx] = 1.0
             else:
-                lo, hi = 0.0, float(1.0 / np.min(p_b * w_b)) + 2.0
-                for _ in range(48):
-                    mid = 0.5 * (lo + hi)
-                    if float(np.dot(p_b, np.minimum(1.0, mid * w_b))) < rem_mass:
-                        lo = mid
-                    else:
-                        hi = mid
-                share[b_idx] = np.clip(np.minimum(1.0, 0.5 * (lo + hi) * w_b), 0.0, 1.0)
+                cur_b = float(np.dot(p_b, w_b))
+                scale_b = rem_mass / cur_b if cur_b > 1e-15 else 0.0
+                if cur_b > 1e-15 and float(np.max(w_b)) * scale_b <= 1.0:
+                    share[b_idx] = np.clip(scale_b * w_b, 0.0, 1.0)
+                else:
+                    lo, hi = 0.0, float(1.0 / max(float(np.min(p_b * w_b)), 1e-15)) + 2.0
+                    for _ in range(48):
+                        mid = 0.5 * (lo + hi)
+                        if float(np.dot(p_b, np.minimum(1.0, mid * w_b))) < rem_mass:
+                            lo = mid
+                        else:
+                            hi = mid
+                    share[b_idx] = np.clip(np.minimum(1.0, 0.5 * (lo + hi) * w_b), 0.0, 1.0)
     return p_eff, share
 
 
 def _as_of_series(as_of_us: np.ndarray, indices: np.ndarray) -> pl.Series:
-    return pl.Series(
-        [None if int(v) == _UNSET_TIMESTAMP_US else _EPOCH_UTC + timedelta_us(int(v)) for v in as_of_us[indices]],
-        dtype=pl.Datetime("us", "UTC"),
-    )
+    raw = as_of_us[indices]
+    if np.any(raw == _UNSET_TIMESTAMP_US):
+        return pl.Series(raw, dtype=pl.Int64).replace(_UNSET_TIMESTAMP_US, None).cast(pl.Datetime("us", "UTC"))
+    return pl.Series(raw, dtype=pl.Int64).cast(pl.Datetime("us", "UTC"))
 
 
 def timedelta_us(microseconds: int) -> object:
@@ -1513,16 +1694,35 @@ def _out_schema(spec: str) -> list[tuple[str, pl.DataType]]:
     return [(k, types[t]) for k, t in (tok.split(":") for tok in spec.split())]
 
 
-def _read_sorted_feature_frames(features_dir: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
+def _read_sorted_feature_frames(
+    features_dir: Path,
+    *,
+    stage2_only: bool = False,
+    max_season: int | None = None,
+    max_week: int | None = None,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
     p_path = features_dir / "player_game_features.parquet"
     t_path = features_dir / "team_game_features.parquet"
     p_schema = set(pl.read_parquet_schema(p_path))
     t_schema = set(pl.read_parquet_schema(t_path))
-    p_cols = [c for c in _PLAYER_FEATURE_COLUMNS if c in p_schema]
-    t_cols = [c for c in _TEAM_FEATURE_COLUMNS if c in t_schema]
+    want_p = _STAGE2_PLAYER_FEATURE_COLUMNS if stage2_only else _PLAYER_FEATURE_COLUMNS
+    want_t = _STAGE2_TEAM_FEATURE_COLUMNS if stage2_only else _TEAM_FEATURE_COLUMNS
+    p_cols = [c for c in want_p if c in p_schema]
+    t_cols = [c for c in want_t if c in t_schema]
+    pf_df = pl.read_parquet(p_path, columns=p_cols)
+    tf_df = pl.read_parquet(t_path, columns=t_cols)
+    if max_season is not None:
+        if max_week is None:
+            cutoff_expr = pl.col("season") <= int(max_season)
+        else:
+            cutoff_expr = (pl.col("season") < int(max_season)) | (
+                (pl.col("season") == int(max_season)) & (pl.col("week") <= int(max_week))
+            )
+        pf_df = pf_df.filter(cutoff_expr)
+        tf_df = tf_df.filter(cutoff_expr)
     return (
-        pl.read_parquet(p_path, columns=p_cols).sort(["kickoff_utc", "game_id", "gsis_id"]),
-        pl.read_parquet(t_path, columns=t_cols).sort(["kickoff_utc", "game_id", "team"]),
+        pf_df.sort(["kickoff_utc", "game_id", "gsis_id"]),
+        tf_df.sort(["kickoff_utc", "game_id", "team"]),
     )
 
 
@@ -1555,6 +1755,8 @@ def _assemble_skill_dk_moments(
     var_scale_pass: np.ndarray | None = None,
     var_scale_rush: np.ndarray | None = None,
     var_scale_rec: np.ndarray | None = None,
+    precomputed_s_tgt_cond: np.ndarray | None = None,
+    precomputed_s_car_cond: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     adj_tgt_logit = np.where(
         is_rec_elig & (p_active > 0.0), target_logit + np.log(np.maximum(injury_drag, 0.35)), _STRUCTURAL_ZERO_LOGIT
@@ -1563,11 +1765,19 @@ def _assemble_skill_dk_moments(
         p_active > 0.0, carry_logit + np.log(np.maximum(injury_drag, 0.35)), _STRUCTURAL_ZERO_LOGIT
     )
 
-    s_tgt_cond = _compute_bernoulli_conditional_shares(
-        team_grp, adj_tgt_logit, p_active, is_rec_elig, temp=share_softmax_temp
+    s_tgt_cond = (
+        precomputed_s_tgt_cond
+        if precomputed_s_tgt_cond is not None
+        else _compute_bernoulli_conditional_shares(
+            team_grp, adj_tgt_logit, p_active, is_rec_elig, temp=share_softmax_temp
+        )
     )
-    s_car_cond = _compute_bernoulli_conditional_shares(
-        team_grp, adj_car_logit, p_active, np.ones(len(p_active), dtype=bool), temp=share_softmax_temp
+    s_car_cond = (
+        precomputed_s_car_cond
+        if precomputed_s_car_cond is not None
+        else _compute_bernoulli_conditional_shares(
+            team_grp, adj_car_logit, p_active, np.ones(len(p_active), dtype=bool), temp=share_softmax_temp
+        )
     )
 
     team_targets = np.maximum(team_pass_att * team_targets_per_att, 0.0)
@@ -1674,29 +1884,248 @@ def _assemble_skill_dk_moments(
     }
 
 
-def _run_walk_forward_frames(
+_QB_SENSITIVE_TEAM_BOUNDS: dict[str, tuple[float, float]] = {
+    "plays": (40.0, 88.0),
+    "pass_rate": (0.25, 0.85),
+    "sack_rate": (0.01, 0.25),
+    "points": (3.0, 50.0),
+    "pass_epa": (-1.2, 1.2),
+    "rush_epa": (-1.2, 1.2),
+    "int_rate": (0.002, 0.12),
+    "pass_ypa": (3.0, 14.0),
+    "pass_td_rate": (0.002, 0.18),
+    "rush_ypc": (1.5, 9.0),
+    "rush_td_rate": (0.002, 0.16),
+    "proe": (-0.45, 0.35),
+}
+_QB_DELTA_TEAM_KEYS = ("plays", "pass_rate", "sack_rate", "points", "pass_epa", "int_rate")
+_NON_QB_TEAM_KEYS = (
+    "fumble_lost_rate",
+    "seconds_per_play",
+    "targets_per_att",
+    "dst_sacks",
+    "dst_ints",
+    "dst_fums",
+    "dst_tds",
+    "dst_saf",
+    "dst_blocked_kicks",
+    "dst_two_point_returns",
+    "dst_pa",
+)
+
+
+def _slice_cols(mat: np.ndarray, col_idx: Mapping[str, int], cols: Sequence[str]) -> np.ndarray:
+    indices = [col_idx[c] for c in cols if c in col_idx]
+    return mat[:, indices]
+
+
+def _slice_cf(
+    cf: Mapping[str, tuple[np.ndarray, np.ndarray]] | None,
+    col_idx: Mapping[str, int],
+    cols: Sequence[str],
+) -> dict[str, tuple[np.ndarray, np.ndarray]] | None:
+    if not cf:
+        return None
+    indices = [col_idx[c] for c in cols if c in col_idx]
+    return {name: (idx, x_cf[:, indices]) for name, (idx, x_cf) in cf.items()}
+
+
+def _prac_code(arr: np.ndarray) -> np.ndarray:
+    lower = np.char.lower(arr.astype(str))
+    is_dnp = np.char.find(lower, "did not participate") >= 0
+    is_lp = np.char.find(lower, "limited") >= 0
+    is_fp = np.char.find(lower, "full") >= 0
+    return np.where(is_dnp, -2.0, np.where(is_lp, -1.0, np.where(is_fp, 1.0, 0.0)))
+
+
+def _depth_prior_arrays(
+    p_pos: np.ndarray,
+    eff_rank: np.ndarray,
+    is_fb: np.ndarray,
+    draft_round: np.ndarray,
+) -> dict[str, np.ndarray]:
+    fb = is_fb > 0.5
+    draft_boost = np.where(draft_round <= 1.5, 1.15, np.where(draft_round <= 2.5, 1.08, 1.0))
+    wr_tgt = np.where(
+        eff_rank <= 1.5,
+        0.215,
+        np.where(eff_rank <= 2.5, 0.155, np.where(eff_rank <= 3.5, 0.105, np.where(eff_rank <= 4.5, 0.045, 0.018))),
+    )
+    te_tgt = np.where(eff_rank <= 1.5, 0.145, np.where(eff_rank <= 2.5, 0.055, 0.020))
+    rb_tgt = np.where(
+        fb,
+        0.022,
+        np.where(eff_rank <= 1.5, 0.112, np.where(eff_rank <= 2.5, 0.062, np.where(eff_rank <= 3.5, 0.028, 0.012))),
+    )
+    prior_tgt = np.where(
+        p_pos == "WR",
+        wr_tgt,
+        np.where(p_pos == "TE", te_tgt, np.where(p_pos == "RB", rb_tgt, 0.0)),
+    ) * np.where(eff_rank <= 3.5, draft_boost, 1.0)
+
+    rb_car = np.where(
+        fb,
+        0.022,
+        np.where(eff_rank <= 1.5, 0.55, np.where(eff_rank <= 2.5, 0.24, np.where(eff_rank <= 3.5, 0.07, 0.02))),
+    )
+    qb_car = np.where(eff_rank <= 1.5, 0.13, 0.004)
+    prior_car = np.where(p_pos == "RB", rb_car, np.where(p_pos == "QB", qb_car, 0.010))
+
+    prior_snap = np.where(
+        p_pos == "QB",
+        np.where(eff_rank <= 1.5, 0.96, 0.03),
+        np.where(
+            p_pos == "RB",
+            np.where(
+                fb,
+                0.20,
+                np.where(eff_rank <= 1.5, 0.62, np.where(eff_rank <= 2.5, 0.28, np.where(eff_rank <= 3.5, 0.10, 0.04))),
+            ),
+            np.where(
+                p_pos == "WR",
+                np.where(
+                    eff_rank <= 1.5,
+                    0.84,
+                    np.where(
+                        eff_rank <= 2.5, 0.76, np.where(eff_rank <= 3.5, 0.58, np.where(eff_rank <= 4.5, 0.24, 0.08))
+                    ),
+                ),
+                np.where(eff_rank <= 1.5, 0.72, np.where(eff_rank <= 2.5, 0.30, 0.10)),
+            ),
+        ),
+    )
+
+    prior_dk = np.where(
+        p_pos == "QB",
+        np.where(eff_rank <= 1.5, 16.5, 0.3),
+        np.where(
+            p_pos == "RB",
+            np.where(
+                fb,
+                1.4,
+                np.where(eff_rank <= 1.5, 13.0, np.where(eff_rank <= 2.5, 6.0, np.where(eff_rank <= 3.5, 2.3, 0.9))),
+            ),
+            np.where(
+                p_pos == "WR",
+                np.where(
+                    eff_rank <= 1.5,
+                    12.5,
+                    np.where(eff_rank <= 2.5, 8.6, np.where(eff_rank <= 3.5, 5.4, np.where(eff_rank <= 4.5, 2.1, 0.8))),
+                ),
+                np.where(eff_rank <= 1.5, 7.8, np.where(eff_rank <= 2.5, 2.5, 0.8)),
+            ),
+        ),
+    )
+    return {"tgt": prior_tgt, "car": prior_car, "snap": prior_snap, "dk": prior_dk}
+
+
+def _blend_offseason_usage(
+    raw_season: np.ndarray,
+    raw_ewma: np.ndarray,
+    depth_prior: np.ndarray,
+    prior_season_g: np.ndarray,
+    prior_g8: np.ndarray,
+    offseason_tc: np.ndarray,
+    decay: float,
+) -> np.ndarray:
+    n_curr = np.maximum(prior_season_g, 0.0)
+    n_prior = np.maximum(prior_g8 - n_curr, 0.0)
+    has_curr = (n_curr > 0.0) & np.isfinite(raw_season)
+    has_ewma = (prior_g8 > 0.0) & np.isfinite(raw_ewma)
+    team_mult = np.where(offseason_tc > 0.5, 0.70, 1.0)
+    w_curr = np.where(has_curr, n_curr / (n_curr + 2.5), 0.0)
+    w_hist = np.where(
+        has_ewma & (n_prior > 0.0),
+        (1.0 - w_curr) * np.power(float(decay), 1.0 + 0.25 * n_curr) * team_mult * (n_prior / (n_prior + 1.5)),
+        0.0,
+    )
+    w_depth = np.maximum(1.0 - w_curr - w_hist, 0.0)
+    curr_safe = np.where(has_curr, raw_season, depth_prior)
+    ewma_safe = np.where(has_ewma, raw_ewma, depth_prior)
+    return w_curr * curr_safe + w_hist * ewma_safe + w_depth * depth_prior
+
+
+def _compute_competition_context(
+    p_game: np.ndarray,
+    p_team: np.ndarray,
+    p_pos: np.ndarray,
+    p_gsis: np.ndarray,
+    eligible: np.ndarray,
+    p_act: np.ndarray,
+    eff_rank: np.ndarray,
+    blended_tgt: np.ndarray,
+    blended_car: np.ndarray,
+) -> dict[str, np.ndarray]:
+    n = len(p_game)
+    is_rec = np.isin(p_pos, ["RB", "WR", "TE"])
+    act_w = np.where(eligible, np.clip(p_act, 0.0, 1.0), 0.0)
+    tgt_w = np.where(is_rec, act_w * np.maximum(blended_tgt, 0.0), 0.0)
+    car_w = act_w * np.maximum(blended_car, 0.0)
+    frame = pl.DataFrame(
+        {
+            "_row": np.arange(n, dtype=np.int64),
+            "game_id": p_game,
+            "team": p_team,
+            "pos": p_pos,
+            "gsis_id": p_gsis,
+            "eff_rank": eff_rank,
+            "tgt_w": tgt_w,
+            "car_w": car_w,
+            "neg_tgt": -tgt_w,
+            "neg_car": -car_w,
+        }
+    )
+    with_sums = frame.with_columns(
+        pl.col("tgt_w").sum().over(["game_id", "team"]).alias("_team_tgt_sum"),
+        pl.col("car_w").sum().over(["game_id", "team"]).alias("_team_car_sum"),
+        pl.col("tgt_w").sum().over(["game_id", "team", "pos"]).alias("_pos_tgt_sum"),
+        pl.col("car_w").sum().over(["game_id", "team", "pos"]).alias("_pos_car_sum"),
+    )
+    ranked = (
+        with_sums.sort(["game_id", "team", "neg_tgt", "eff_rank", "gsis_id"])
+        .with_columns((pl.int_range(pl.len()).over(["game_id", "team"]) + 1).cast(pl.Float64).alias("_team_tgt_rk"))
+        .sort(["game_id", "team", "pos", "neg_tgt", "eff_rank", "gsis_id"])
+        .with_columns(
+            (pl.int_range(pl.len()).over(["game_id", "team", "pos"]) + 1).cast(pl.Float64).alias("_pos_tgt_rk")
+        )
+        .sort(["game_id", "team", "neg_car", "eff_rank", "gsis_id"])
+        .with_columns((pl.int_range(pl.len()).over(["game_id", "team"]) + 1).cast(pl.Float64).alias("_team_car_rk"))
+        .sort(["game_id", "team", "pos", "neg_car", "eff_rank", "gsis_id"])
+        .with_columns(
+            (pl.int_range(pl.len()).over(["game_id", "team", "pos"]) + 1).cast(pl.Float64).alias("_pos_car_rk")
+        )
+        .sort("_row")
+    )
+    team_tgt_sum = ranked["_team_tgt_sum"].to_numpy().astype(np.float64, copy=False)
+    team_car_sum = ranked["_team_car_sum"].to_numpy().astype(np.float64, copy=False)
+    pos_tgt_sum = ranked["_pos_tgt_sum"].to_numpy().astype(np.float64, copy=False)
+    pos_car_sum = ranked["_pos_car_sum"].to_numpy().astype(np.float64, copy=False)
+    return {
+        "team_tgt_sum": team_tgt_sum,
+        "team_car_sum": team_car_sum,
+        "pos_tgt_sum": pos_tgt_sum,
+        "pos_car_sum": pos_car_sum,
+        "rel_tgt_share": np.where(is_rec, blended_tgt / np.maximum(team_tgt_sum, 0.15), 0.0),
+        "rel_car_share": blended_car / np.maximum(team_car_sum, 0.15),
+        "pos_rel_tgt_share": np.where(is_rec, blended_tgt / np.maximum(pos_tgt_sum, 0.10), 0.0),
+        "pos_rel_car_share": blended_car / np.maximum(pos_car_sum, 0.10),
+        "team_tgt_rank": ranked["_team_tgt_rk"].to_numpy().astype(np.float64, copy=False),
+        "pos_tgt_rank": ranked["_pos_tgt_rk"].to_numpy().astype(np.float64, copy=False),
+        "team_car_rank": ranked["_team_car_rk"].to_numpy().astype(np.float64, copy=False),
+        "pos_car_rank": ranked["_pos_car_rk"].to_numpy().astype(np.float64, copy=False),
+    }
+
+
+def _run_stage1_fit(
     pf_df: pl.DataFrame,
     tf_df: pl.DataFrame,
-    staged_projections_dir: Path,
-    projection_run_id: str,
-    model_id: str = MODEL_ID,
     *,
-    live_as_of_utc: datetime | None = None,
-    pregame_roster_path: Path | None = None,
-    slate_path: Path | None = None,
-    gameday_inactives_dir: Path | None = None,
-    budget: ExecutionBudget | None = None,
-    config: ProjectionResearchConfig | None = None,
-) -> dict[str, int]:
-    cfg = ProjectionResearchConfig() if config is None else config
-    staged_projections_dir.mkdir(parents=True, exist_ok=True)
-    dk_rules = load_draftkings_rules(DEFAULT_DRAFTKINGS_PATH)
-    off_rules = dk_rules.offense
-    dst_rules = dk_rules.dst
-    max_workers = resolve_max_threads(8, budget)
-    build_as_of_dt = ensure_utc(live_as_of_utc) if live_as_of_utc is not None else utc_now()
-    build_as_of_us = int((build_as_of_dt - _EPOCH_UTC) // timedelta_us(1))
-
+    cfg: ProjectionResearchConfig,
+    build_as_of_dt: datetime,
+    pregame_roster_path: Path | None,
+    gameday_inactives_dir: Path | None,
+    max_workers: int,
+) -> dict[str, np.ndarray]:
     n_p, n_t = len(pf_df), len(tf_df)
 
     t_game = tf_df["game_id"].to_numpy()
@@ -1709,6 +2138,7 @@ def _run_walk_forward_frames(
     t_played = tf_df["is_played"].fill_null(False).to_numpy()
     t_home = _col_bool(tf_df, "is_designated_home") > 0.5
     t_roof = _col_str(tf_df, "roof_type", "")
+    t_surf = _col_str(tf_df, "surface", "")
 
     p_game = pf_df["game_id"].to_numpy()
     p_gsis = pf_df["gsis_id"].to_numpy()
@@ -1722,9 +2152,12 @@ def _run_walk_forward_frames(
     p_active = pf_df["on_active_roster"].fill_null(False).to_numpy()
     p_rep = _col_str(pf_df, "report_status", "")
     p_prac = _col_str(pf_df, "practice_status", "")
-    p_has_final_inj = pf_df["injury_report_has_game_statuses"].fill_null(False).to_numpy()
+    p_wed = _col_str(pf_df, "wednesday_practice_status", "")
+    p_thu = _col_str(pf_df, "thursday_practice_status", "")
+    p_fri = _col_str(pf_df, "friday_practice_status", "")
     p_snapped = pf_df["realized_played_offense_snap"].fill_null(False).to_numpy().astype(np.float64)
     p_is_gameday_inactive = _col_bool(pf_df, "is_gameday_inactive") > 0.5
+    p_is_fb = _col_bool(pf_df, "is_listed_fullback")
 
     gameday_inactive_eff = _load_gameday_inactives_flags(
         gameday_inactives_dir,
@@ -1734,8 +2167,6 @@ def _run_walk_forward_frames(
         p_is_gameday_inactive,
         build_as_of_dt,
     )
-    p_has_roster_flag = gameday_inactive_eff
-
     p_eligible_before = p_active & (p_rep != "Out")
     p_eligible_with = p_eligible_before & (~gameday_inactive_eff)
 
@@ -1755,17 +2186,20 @@ def _run_walk_forward_frames(
     )
 
     t_used_roster_flags = np.zeros(n_t, dtype=bool)
-    if np.any(p_has_roster_flag & valid_p_t):
-        t_used_roster_flags[p_to_t[p_has_roster_flag & valid_p_t]] = True
+    if np.any(gameday_inactive_eff & valid_p_t):
+        t_used_roster_flags[p_to_t[gameday_inactive_eff & valid_p_t]] = True
     p_used_roster_flags = valid_p_t & t_used_roster_flags[np.maximum(p_to_t, 0)]
 
     t_is_dome = (t_roof == "dome").astype(np.float64)
+    t_is_turf = (np.char.find(np.char.lower(t_surf.astype(str)), "turf") >= 0).astype(np.float64)
     t_temp = _col_float(tf_df, "temperature_fahrenheit")
     t_wind = _col_float(tf_df, "wind_speed_mph")
     t_gust = _col_float(tf_df, "wind_gust_mph")
+    t_precip = _col_float(tf_df, "precipitation_probability", 0.0)
     t_temp = np.where(t_is_dome > 0.5, 70.0, np.where(np.isfinite(t_temp), t_temp, 60.0))
     t_wind = np.where(t_is_dome > 0.5, 0.0, np.where(np.isfinite(t_wind), t_wind, 7.5))
     t_gust = np.where(t_is_dome > 0.5, 0.0, np.where(np.isfinite(t_gust), t_gust, t_wind))
+    t_precip = np.where(t_is_dome > 0.5, 0.0, np.where(np.isfinite(t_precip), np.clip(t_precip, 0.0, 1.0), 0.10))
 
     rank = _col_float(pf_df, "position_order_rank", 10.0)
     has_chart = pf_df["depth_source_kind"].is_not_null().to_numpy().astype(np.float64)
@@ -1787,16 +2221,7 @@ def _run_walk_forward_frames(
         unavail_before,
     )
     depth_with = _compute_effective_depth_features(
-        p_game,
-        p_team,
-        p_pos,
-        p_gsis,
-        rank,
-        has_chart,
-        orig_is_starter,
-        orig_is_proj_qb,
-        orig_higher_out,
-        unavail_with,
+        p_game, p_team, p_pos, p_gsis, rank, has_chart, orig_is_starter, orig_is_proj_qb, orig_higher_out, unavail_with
     )
 
     in_season_tc, offseason_tc = _compute_team_change_flags(p_gsis, p_team, p_season, p_ko_us, p_played, p_snapped)
@@ -1807,23 +2232,18 @@ def _run_walk_forward_frames(
     is_te_p = (p_pos == "TE").astype(np.float64)
     inj_cat = _col_str(pf_df, "injury_category", "none")
 
-    def _prac_code(arr: np.ndarray) -> np.ndarray:
-        return np.where(
-            arr == "Did Not Participate In Practice",
-            -2.0,
-            np.where(
-                arr == "Limited Participation in Practice",
-                -1.0,
-                np.where(arr == "Full Participation in Practice", 1.0, 0.0),
-            ),
-        )
-
     missed_games = np.minimum(_col_float(pf_df, "consecutive_team_games_missed", 0.0), 8.0)
     play_rate_l8 = _col_float(pf_df, "prior_candidate_played_offense_rate_l8", 0.5)
+    st_share_l8 = _col_float(pf_df, "special_teams_snap_share_l8", 0.0)
+    st_share_ewma = _col_float(pf_df, "special_teams_snap_share_ewma", 0.0)
+    prac_traj = _col_float(pf_df, "practice_trajectory_score", 0.0)
+    wed_code = _prac_code(p_wed)
+    thu_code = _prac_code(p_thu)
+    fri_code = _prac_code(p_fri)
     is_doubtful = (p_rep == "Doubtful").astype(np.float64)
     is_quest = (p_rep == "Questionable").astype(np.float64)
-    is_dnp = (p_prac == "Did Not Participate In Practice").astype(np.float64)
-    is_lp = (p_prac == "Limited Participation in Practice").astype(np.float64)
+    is_dnp = (_prac_code(p_prac) < -1.5).astype(np.float64)
+    is_lp = ((_prac_code(p_prac) > -1.5) & (_prac_code(p_prac) < -0.5)).astype(np.float64)
     is_rest_vet = _col_bool(pf_df, "is_resting_veteran")
     is_dnp_non_rest = is_dnp * (1.0 - is_rest_vet)
     inj_severity = is_doubtful * 2.0 + is_quest * 1.0 + is_dnp_non_rest * 1.5 + is_lp * 0.5
@@ -1833,9 +2253,34 @@ def _run_walk_forward_frames(
     played_on_inj_prev = _col_bool(pf_df, "played_on_injury_report_last_week")
     is_ir_ret = _col_bool(pf_df, "is_injured_reserve_designated_return")
     snap_ewma = _col_float(pf_df, "offense_snap_share_ewma", 0.0)
+    snap_l1_f = _col_float(pf_df, "offense_snap_share_l1", 0.0)
+    snap_l3_f = _col_float(pf_df, "offense_snap_share_l3", 0.0)
+    snap_l8_f = _col_float(pf_df, "offense_snap_share_l8", 0.0)
+    snap_seas_f = _col_float(pf_df, "offense_snap_share_season", 0.0)
+    is_st_ace = ((st_share_l8 >= 0.40) & (snap_ewma < 0.15)).astype(np.float64)
     is_snapshot = (pf_df["depth_source_kind"].fill_null("").to_numpy() == "snapshot").astype(np.float64)
 
-    def _avail_matrix(depth: dict[str, np.ndarray]) -> tuple[np.ndarray, tuple[int, ...]]:
+    real_off_snaps = _col_float(pf_df, "realized_offense_snaps", 0.0)
+    real_p_att = _col_float(pf_df, "realized_pass_attempts", 0.0)
+    real_p_cmp = _col_float(pf_df, "realized_completions", 0.0)
+    real_p_yds = _col_float(pf_df, "realized_passing_yards", 0.0)
+    real_p_td = _col_float(pf_df, "realized_passing_tds", 0.0)
+    real_p_int = _col_float(pf_df, "realized_passing_interceptions", 0.0)
+    real_car = _col_float(pf_df, "realized_carries", 0.0)
+    real_ru_yds = _col_float(pf_df, "realized_rushing_yards", 0.0)
+    real_ru_td = _col_float(pf_df, "realized_rushing_tds", 0.0)
+    real_tgt = _col_float(pf_df, "realized_targets", 0.0)
+    real_rec = _col_float(pf_df, "realized_receptions", 0.0)
+    real_re_yds = _col_float(pf_df, "realized_receiving_yards", 0.0)
+    real_re_td = _col_float(pf_df, "realized_receiving_tds", 0.0)
+    real_fum = _col_float(pf_df, "realized_fumbles_lost_total", 0.0)
+    p_meaningful_qb = ((p_snapped > 0.5) & ((real_off_snaps >= 3.0) | ((real_p_att + real_car) >= 1.0))).astype(
+        np.float64
+    )
+
+    def _avail_matrix(
+        depth: dict[str, np.ndarray], roster_flag: np.ndarray | None
+    ) -> tuple[np.ndarray, tuple[int, ...]]:
         cols_with_mono: list[tuple[np.ndarray, int]] = [
             (play_rate_l8, +1),
             (depth["is_starter"], +1),
@@ -1844,16 +2289,26 @@ def _run_walk_forward_frames(
             (missed_games, -1),
             (is_doubtful, -1),
             (missed_prev_inj, -1),
+            (st_share_l8, -1),
+            (st_share_ewma, 0),
+            (is_st_ace, -1),
+            (p_is_fb, 0),
             (is_dnp, 0),
             (is_dnp_non_rest, 0),
             (inj_severity, 0),
             (is_dnp_soft, 0),
             (is_dnp_quest, 0),
             (_prac_code(p_prac), 0),
-            (is_qb_p, 0),
-            (is_rb_p, 0),
-            (is_wr_p, 0),
-            (is_te_p, 0),
+            (wed_code, 0),
+            (thu_code, 0),
+            (fri_code, 0),
+            (prac_traj, 0),
+            (snap_l1_f, 0),
+            (snap_l3_f, 0),
+            (snap_l8_f, 0),
+            (snap_seas_f, 0),
+            (_col_float(pf_df, "offense_snaps_l1", 0.0), 0),
+            (_col_float(pf_df, "offense_snaps_ewma", 0.0), 0),
             (is_quest, 0),
             (is_lp, 0),
             (is_rest_vet, 0),
@@ -1878,24 +2333,25 @@ def _run_walk_forward_frames(
             ((_col_float(pf_df, "seasons_since_rookie", 3.0) == 0.0).astype(np.float64), 0),
             (_col_float(pf_df, "team_active_offense_candidates", 12.0), 0),
             (_col_float(pf_df, "position_active_candidates", 3.0), 0),
+            (_col_bool(pf_df, "is_same_head_coach_as_prior_season"), 0),
             (is_snapshot, 0),
             (in_season_tc, 0),
             (offseason_tc, 0),
         ]
+        if roster_flag is not None:
+            cols_with_mono.append((roster_flag.astype(np.float64), +1))
         mat = np.column_stack([c for c, _ in cols_with_mono]).astype(np.float64)
         mono = tuple(m for _, m in cols_with_mono)
         return mat, mono
 
-    X_avail_with, avail_mono = _avail_matrix(depth_with)
-    X_avail_before, _ = _avail_matrix(depth_before)
+    X_avail_before, avail_mono_before = _avail_matrix(depth_before, None)
+    X_avail_with, avail_mono_with = _avail_matrix(depth_with, p_used_roster_flags)
 
     p_target_mask = (p_season >= PROJECTION_MIN_SEASON) | (~p_played)
     t_target_mask = (t_season >= PROJECTION_MIN_SEASON) | (~t_played)
     p_blocks = _build_walk_forward_blocks(p_target_mask, p_season, p_week, p_gtype, p_played, p_ko_us)
     t_blocks = _build_walk_forward_blocks(t_target_mask, t_season, t_week, t_gtype, t_played, t_ko_us)
-
     flagged_p_idx = np.flatnonzero(p_used_roster_flags)
-    cf_avail = {"before": (flagged_p_idx, X_avail_before[flagged_p_idx])} if len(flagged_p_idx) > 0 else None
 
     realized_snap_share = _col_float(pf_df, "realized_offense_snap_share", 0.0)
     y_drag_target = np.clip(realized_snap_share / np.maximum(snap_ewma, 0.15), 0.35, 1.25)
@@ -1918,69 +2374,108 @@ def _run_walk_forward_frames(
             is_rb_p,
             is_wr_p,
             is_te_p,
+            prac_traj,
         ]
     ).astype(np.float64)
     X_drag_healthy = X_drag.copy()
     X_drag_healthy[:, :11] = 0.0
-    cf_drag: dict[str, tuple[np.ndarray, np.ndarray]] = {
-        "healthy": (np.arange(n_p, dtype=np.intp), X_drag_healthy),
-    }
+    X_drag_healthy[:, 16] = 0.0
+    cf_drag: dict[str, tuple[np.ndarray, np.ndarray]] = {"healthy": (np.arange(n_p, dtype=np.intp), X_drag_healthy)}
     if len(flagged_p_idx) > 0:
         X_drag_before = X_drag[flagged_p_idx].copy()
         X_drag_before[:, 11] = depth_before["is_starter"][flagged_p_idx]
         cf_drag["before"] = (flagged_p_idx, X_drag_before)
 
-    avail_drag_results = _run_targets_two_phase(
-        (
+    avail_specs: list[_TargetFitSpec] = []
+    avail_n_est = max(15, round(85 * cfg.tree_complexity_scale))
+    for pos in _SKILL_POSITIONS:
+        pos_mask = p_pos == pos
+        y_av = p_meaningful_qb if pos == "QB" else p_snapped
+        clip_hi = 0.996 if pos == "QB" else 0.995
+        fb_av = 0.45 if pos == "QB" else 0.72
+        avail_specs.append(
             _TargetFitSpec(
-                key="avail",
-                X=X_avail_with,
-                y=p_snapped,
+                key=f"avail_before__{pos}",
+                X=X_avail_before,
+                y=y_av,
                 ko_us=p_ko_us,
                 blocks=p_blocks,
-                eligible_train=p_played & p_eligible_with,
+                eligible_train=p_played & p_eligible_before & pos_mask,
                 task="binary",
                 row_seasons=p_season,
                 half_life_seasons=1.25 * cfg.recency_half_life_seasons,
+                glm_l2_per_row=1.5,
                 glm_l2_scale=cfg.glm_l2_scale,
-                monotone=avail_mono,
-                n_estimators=max(10, round(70 * cfg.tree_complexity_scale)),
-                max_depth=5,
-                num_leaves=23,
-                fallback_value=0.65,
-                clip_bounds=(1e-4, 0.995),
-                counterfactuals=cf_avail,
-            ),
-            _TargetFitSpec(
-                key="drag",
-                X=X_drag,
-                y=y_drag_target,
-                ko_us=p_ko_us,
-                blocks=p_blocks,
-                eligible_train=drag_train_mask,
-                task="regression",
-                row_seasons=p_season,
-                half_life_seasons=1.25 * cfg.recency_half_life_seasons,
-                glm_l2_scale=cfg.glm_l2_scale,
-                n_estimators=max(10, round(45 * cfg.tree_complexity_scale)),
+                monotone=avail_mono_before,
+                n_estimators=avail_n_est,
                 max_depth=4,
                 num_leaves=15,
-                fallback_value=1.0,
-                clip_bounds=(0.45, 1.15),
-                counterfactuals=cf_drag,
-            ),
-        ),
-        max_workers,
-    )
-    avail_res = avail_drag_results["avail"]
-    drag_res = avail_drag_results["drag"]
-    pred_p_active = np.where(p_eligible_with, avail_res.projected, 0.0)
-    before_p_active = pred_p_active.copy()
-    if len(flagged_p_idx) > 0:
-        before_p_active[flagged_p_idx] = np.where(
-            p_eligible_before[flagged_p_idx], avail_res.counterfactual_projected["before"], 0.0
+                reg_lambda_tree=1.0,
+                learning_rate=0.08,
+                fallback_value=fb_av,
+                clip_bounds=(1e-4, clip_hi),
+            )
         )
+        if len(flagged_p_idx) > 0:
+            avail_specs.append(
+                _TargetFitSpec(
+                    key=f"avail_with__{pos}",
+                    X=X_avail_with,
+                    y=y_av,
+                    ko_us=p_ko_us,
+                    blocks=p_blocks,
+                    eligible_train=p_played & p_eligible_with & pos_mask,
+                    task="binary",
+                    row_seasons=p_season,
+                    half_life_seasons=1.25 * cfg.recency_half_life_seasons,
+                    glm_l2_per_row=1.5,
+                    glm_l2_scale=cfg.glm_l2_scale,
+                    monotone=avail_mono_with,
+                    n_estimators=avail_n_est,
+                    max_depth=4,
+                    num_leaves=15,
+                    reg_lambda_tree=1.0,
+                    learning_rate=0.08,
+                    fallback_value=fb_av,
+                    clip_bounds=(1e-4, clip_hi),
+                )
+            )
+    avail_specs.append(
+        _TargetFitSpec(
+            key="drag",
+            X=X_drag,
+            y=y_drag_target,
+            ko_us=p_ko_us,
+            blocks=p_blocks,
+            eligible_train=drag_train_mask,
+            task="regression",
+            row_seasons=p_season,
+            half_life_seasons=1.25 * cfg.recency_half_life_seasons,
+            glm_l2_scale=cfg.glm_l2_scale,
+            n_estimators=max(10, round(45 * cfg.tree_complexity_scale)),
+            max_depth=4,
+            num_leaves=15,
+            fallback_value=1.0,
+            clip_bounds=(0.45, 1.15),
+            counterfactuals=cf_drag,
+        )
+    )
+    avail_drag_results = _run_targets_two_phase(avail_specs, max_workers)
+    drag_res = avail_drag_results["drag"]
+
+    before_p_active = np.zeros(n_p, dtype=np.float64)
+    pred_p_active = np.zeros(n_p, dtype=np.float64)
+    for pos in _SKILL_POSITIONS:
+        pm = p_pos == pos
+        bef_sub = avail_drag_results[f"avail_before__{pos}"].projected
+        before_p_active = np.where(pm, bef_sub, before_p_active)
+        if len(flagged_p_idx) > 0:
+            with_sub = avail_drag_results[f"avail_with__{pos}"].projected
+            pred_p_active = np.where(pm, np.where(p_used_roster_flags, with_sub, bef_sub), pred_p_active)
+        else:
+            pred_p_active = np.where(pm, bef_sub, pred_p_active)
     before_p_active = np.where(p_eligible_before, before_p_active, 0.0)
+    pred_p_active = np.where(p_eligible_with, pred_p_active, 0.0)
 
     has_injury_concern = (
         (is_quest > 0.5)
@@ -1991,27 +2486,11 @@ def _run_walk_forward_frames(
         | (~np.isin(inj_cat, ["none", "illness_rest"]))
     )
     healthy_drag_denom = np.maximum(drag_res.counterfactual_projected["healthy"], 0.85)
-    raw_drag_ratio = drag_res.projected / healthy_drag_denom
-    pred_injury_drag = np.where(has_injury_concern, np.clip(raw_drag_ratio, 0.55, 0.99), 1.0)
+    pred_injury_drag = np.where(has_injury_concern, np.clip(drag_res.projected / healthy_drag_denom, 0.55, 0.99), 1.0)
     drag_proj_before = drag_res.projected.copy()
     if len(flagged_p_idx) > 0:
         drag_proj_before[flagged_p_idx] = drag_res.counterfactual_projected["before"]
     before_injury_drag = np.where(has_injury_concern, np.clip(drag_proj_before / healthy_drag_denom, 0.55, 0.99), 1.0)
-
-    real_p_att = _col_float(pf_df, "realized_pass_attempts", 0.0)
-    real_p_cmp = _col_float(pf_df, "realized_completions", 0.0)
-    real_p_yds = _col_float(pf_df, "realized_passing_yards", 0.0)
-    real_p_td = _col_float(pf_df, "realized_passing_tds", 0.0)
-    real_p_int = _col_float(pf_df, "realized_passing_interceptions", 0.0)
-    real_car = _col_float(pf_df, "realized_carries", 0.0)
-    real_ru_yds = _col_float(pf_df, "realized_rushing_yards", 0.0)
-    real_ru_td = _col_float(pf_df, "realized_rushing_tds", 0.0)
-    real_tgt = _col_float(pf_df, "realized_targets", 0.0)
-    real_rec = _col_float(pf_df, "realized_receptions", 0.0)
-    real_re_yds = _col_float(pf_df, "realized_receiving_yards", 0.0)
-    real_re_td = _col_float(pf_df, "realized_receiving_tds", 0.0)
-    real_fum = _col_float(pf_df, "realized_fumbles_lost_total", 0.0)
-    real_p_dk = _col_float(pf_df, "realized_draftkings_offense_points", 0.0)
 
     p_agg_df = (
         pl.DataFrame(
@@ -2032,16 +2511,16 @@ def _run_walk_forward_frames(
                 "y_retd": real_re_td,
                 "y_fum": real_fum,
                 "agg_tgt_ewma": np.where(
-                    p_eligible_with, play_rate_l8 * _col_float(pf_df, "receiving_target_share_ewma", 0.0), 0.0
+                    p_eligible_with, pred_p_active * _col_float(pf_df, "receiving_target_share_ewma", 0.0), 0.0
                 ),
                 "agg_car_ewma": np.where(
-                    p_eligible_with, play_rate_l8 * _col_float(pf_df, "team_carry_share_ewma", 0.0), 0.0
+                    p_eligible_with, pred_p_active * _col_float(pf_df, "team_carry_share_ewma", 0.0), 0.0
                 ),
                 "agg_tgt_ewma_before": np.where(
-                    p_eligible_before, play_rate_l8 * _col_float(pf_df, "receiving_target_share_ewma", 0.0), 0.0
+                    p_eligible_before, before_p_active * _col_float(pf_df, "receiving_target_share_ewma", 0.0), 0.0
                 ),
                 "agg_car_ewma_before": np.where(
-                    p_eligible_before, play_rate_l8 * _col_float(pf_df, "team_carry_share_ewma", 0.0), 0.0
+                    p_eligible_before, before_p_active * _col_float(pf_df, "team_carry_share_ewma", 0.0), 0.0
                 ),
                 "qb_p_act": np.where(depth_with["is_proj_qb"] > 0.5, pred_p_active, 0.0),
                 "qb_p_act_before": np.where(depth_before["is_proj_qb"] > 0.5, before_p_active, 0.0),
@@ -2049,12 +2528,6 @@ def _run_walk_forward_frames(
                     depth_before["is_proj_qb"] > 0.5,
                     np.where(p_eligible_before, np.maximum(play_rate_l8, 0.5), 0.0),
                     0.0,
-                ),
-                "qb_starts": np.where(
-                    depth_with["is_proj_qb"] > 0.5, _col_float(pf_df, "prior_offense_games_l8", 0.0), 0.0
-                ),
-                "qb_epa": np.where(
-                    depth_with["is_proj_qb"] > 0.5, _col_float(pf_df, "passing_epa_per_dropback_l8", 0.0), 0.0
                 ),
                 "qb2_epa": np.where(
                     (is_qb_p > 0.5) & (depth_with["is_r2"] > 0.5),
@@ -2101,8 +2574,6 @@ def _run_walk_forward_frames(
             pl.col("qb_p_act").max(),
             pl.col("qb_p_act_before").max(),
             pl.col("qb_p_act_feat").max(),
-            pl.col("qb_starts").sum(),
-            pl.col("qb_epa").sum(),
             pl.col("qb2_epa").drop_nulls().first(),
             pl.col("qb2_starts").drop_nulls().first(),
             pl.col("qb2_int").drop_nulls().first(),
@@ -2137,7 +2608,6 @@ def _run_walk_forward_frames(
     y_dst_blk = _col_float(tf_df, "realized_dst_blocked_kicks", 0.0)
     y_dst_ret2 = _col_float(tf_df, "realized_dst_two_point_returns", 0.0)
     y_dst_pa = _col_float(tf_df, "realized_points_allowed_excluding_offense", 21.0)
-    y_dst_dk = _col_float(tf_df, "realized_draftkings_dst_points", 6.5)
     y_t_pass_epa = _col_float(tf_df, "realized_team_pass_epa")
     y_t_rush_epa = _col_float(tf_df, "realized_team_rush_epa")
     y_t_proe = _col_float(tf_df, "realized_team_proe")
@@ -2145,7 +2615,6 @@ def _run_walk_forward_frames(
 
     y_t_sacks_suffered = np.where(has_opp, y_dst_sacks[opp_idx_safe], 2.2)
     y_t_points_scored = np.where(has_opp, y_dst_pa[opp_idx_safe], 22.0)
-
     y_t_dropbacks = np.maximum(y_t_att + y_t_sacks_suffered, 1.0)
     y_t_plays = np.maximum(y_t_dropbacks + y_t_car, 1.0)
     y_t_pass_rate = np.clip(y_t_dropbacks / y_t_plays, 0.20, 0.90)
@@ -2154,6 +2623,7 @@ def _run_walk_forward_frames(
 
     t_qb_prior_starts = _col_float(tf_df, "projected_qb_prior_starts_l16", 8.0)
     t_qb_epa = _col_float(tf_df, "projected_qb_pass_epa_per_dropback_l8", 0.05)
+    t_qb_sos_epa = _col_float(tf_df, "projected_qb_schedule_adjusted_pass_epa_per_dropback_l8", 0.05)
     t_reg_qb_epa = _col_float(tf_df, "team_regular_qb_pass_epa_per_dropback_l16", 0.05)
     t_qb_epa_gap = _col_float(tf_df, "team_projected_qb_epa_gap", 0.0)
     t_qb_sack = _col_float(tf_df, "projected_qb_sack_rate_l8", 0.065)
@@ -2171,6 +2641,31 @@ def _run_walk_forward_frames(
                     return np.where(np.isfinite(arr), arr, l8)
         return arr
 
+    sos_off_epa = _col_float(tf_df, "schedule_adjusted_offense_epa_per_play_ewma")
+    sos_def_epa = _col_float(tf_df, "schedule_adjusted_defense_epa_per_play_allowed_ewma")
+    sos_off_pepa = _col_float(tf_df, "schedule_adjusted_offense_pass_epa_per_dropback_ewma")
+    sos_def_pepa = _col_float(tf_df, "schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma")
+    sos_off_pts = _col_float(tf_df, "schedule_adjusted_offense_points_ewma")
+    sos_def_pts = _col_float(tf_df, "schedule_adjusted_defense_points_allowed_ewma")
+    sos_off_pr = _col_float(tf_df, "schedule_adjusted_offense_pass_rate_ewma")
+    sos_off_sr = _col_float(tf_df, "schedule_adjusted_offense_sack_rate_ewma")
+    sos_def_sr = _col_float(tf_df, "schedule_adjusted_defense_sack_rate_forced_ewma")
+    opp_sos_off_epa = _col_float(tf_df, "opponent_schedule_adjusted_offense_epa_per_play_ewma")
+    opp_sos_def_epa = _col_float(tf_df, "opponent_schedule_adjusted_defense_epa_per_play_allowed_ewma")
+    opp_sos_off_pepa = _col_float(tf_df, "opponent_schedule_adjusted_offense_pass_epa_per_dropback_ewma")
+    opp_sos_def_pepa = _col_float(tf_df, "opponent_schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma")
+    opp_sos_off_pts = _col_float(tf_df, "opponent_schedule_adjusted_offense_points_ewma")
+    opp_sos_def_pts = _col_float(tf_df, "opponent_schedule_adjusted_defense_points_allowed_ewma")
+    opp_sos_off_pr = _col_float(tf_df, "opponent_schedule_adjusted_offense_pass_rate_ewma")
+    opp_sos_off_sr = _col_float(tf_df, "opponent_schedule_adjusted_offense_sack_rate_ewma")
+    opp_sos_def_sr = _col_float(tf_df, "opponent_schedule_adjusted_defense_sack_rate_forced_ewma")
+
+    sos_net_epa = sos_off_epa - opp_sos_def_epa
+    sos_opp_net_epa = opp_sos_off_epa - sos_def_epa
+    sos_game_diff = sos_net_epa - sos_opp_net_epa
+    sos_net_pts = 0.5 * (sos_off_pts + opp_sos_def_pts)
+    sos_opp_net_pts = 0.5 * (opp_sos_off_pts + sos_def_pts)
+
     t_named_cols: list[tuple[str, np.ndarray]] = [
         ("is_home", t_home.astype(np.float64)),
         ("is_neutral", _col_bool(tf_df, "is_neutral_site")),
@@ -2182,51 +2677,90 @@ def _run_walk_forward_frames(
         ("post_bye", _col_bool(tf_df, "is_post_bye")),
         ("postseason", (t_gtype != "REG").astype(np.float64)),
         ("is_dome", t_is_dome),
-        ("is_outdoors", 1.0 - t_is_dome),
+        ("is_turf", t_is_turf),
         ("temp", t_temp),
         ("cold", (t_temp <= 35.0).astype(np.float64)),
         ("wind", t_wind),
         ("windy", (t_wind >= 15.0).astype(np.float64)),
         ("gust", t_gust),
+        ("precip", t_precip),
+        ("same_hc", _col_bool(tf_df, "is_same_head_coach_as_prior_season")),
+        ("opp_same_hc", _col_bool(tf_df, "opponent_is_same_head_coach_as_prior_season")),
         ("ol_out", _col_float(tf_df, "ol_starters_out_or_doubtful_count", 0.0)),
         ("opp_dl_out", _col_float(tf_df, "opponent_edge_or_dl_starters_out_count", 0.0)),
         ("opp_cb_out", _col_float(tf_df, "opponent_cb_starters_out_count", 0.0)),
         ("opp_ol_out", _col_float(tf_df, "opponent_ol_starters_out_or_doubtful_count", 0.0)),
         ("opp_qb_chg", _col_bool(tf_df, "opponent_is_projected_qb_change")),
         ("opp_qb_epa", _col_float(tf_df, "opponent_projected_qb_pass_epa_per_dropback_l8", 0.05)),
+        ("opp_qb_sos_epa", _col_float(tf_df, "opponent_projected_qb_schedule_adjusted_pass_epa_per_dropback_l8", 0.05)),
         ("opp_qb_sack", _col_float(tf_df, "opponent_projected_qb_sack_rate_l8", 0.065)),
         ("opp_qb_int", _col_float(tf_df, "opponent_projected_qb_interception_rate_l8", 0.023)),
         ("agg_tgt_ewma", t_agg_tgt_ewma),
         ("agg_car_ewma", t_agg_car_ewma),
         ("qb_p_act_feat", t_qb_p_act_feat),
+        ("sos_off_epa", sos_off_epa),
+        ("sos_def_epa", sos_def_epa),
+        ("sos_off_pepa", sos_off_pepa),
+        ("sos_def_pepa", sos_def_pepa),
+        ("sos_off_pts", sos_off_pts),
+        ("sos_def_pts", sos_def_pts),
+        ("sos_off_pr", sos_off_pr),
+        ("sos_off_sr", sos_off_sr),
+        ("sos_def_sr", sos_def_sr),
+        ("opp_sos_off_epa", opp_sos_off_epa),
+        ("opp_sos_def_epa", opp_sos_def_epa),
+        ("opp_sos_off_pepa", opp_sos_off_pepa),
+        ("opp_sos_def_pepa", opp_sos_def_pepa),
+        ("opp_sos_off_pts", opp_sos_off_pts),
+        ("opp_sos_def_pts", opp_sos_def_pts),
+        ("opp_sos_off_pr", opp_sos_off_pr),
+        ("opp_sos_off_sr", opp_sos_off_sr),
+        ("opp_sos_def_sr", opp_sos_def_sr),
+        ("sos_net_epa", sos_net_epa),
+        ("sos_opp_net_epa", sos_opp_net_epa),
+        ("sos_game_diff", sos_game_diff),
+        ("sos_net_pts", sos_net_pts),
+        ("sos_opp_net_pts", sos_opp_net_pts),
         *(
             (c, _t_feat_arr(c))
             for c in split_names(
                 "off_plays_per_game_l3 off_plays_per_game_l8 off_plays_per_game_season "
                 "off_neutral_pass_rate_l3 off_neutral_pass_rate_l8 off_neutral_pass_rate_season "
                 "off_neutral_seconds_per_play_l8 off_pass_rate_over_expected_l3 off_pass_rate_over_expected_l8 "
-                "off_pass_rate_over_expected_season off_dropbacks_per_game_l8 off_carries_per_game_l8 "
-                "off_redzone_plays_per_game_l8 off_goalline_plays_per_game_l8 "
+                "off_pass_rate_over_expected_season off_dropbacks_per_game_l3 off_dropbacks_per_game_l8 "
+                "off_dropbacks_per_game_season off_carries_per_game_l3 off_carries_per_game_l8 "
+                "off_carries_per_game_season off_redzone_plays_per_game_l3 off_redzone_plays_per_game_l8 "
+                "off_goalline_plays_per_game_l3 off_goalline_plays_per_game_l8 "
                 "off_epa_per_play_l3 off_epa_per_play_l8 off_epa_per_play_season "
                 "off_pass_epa_per_dropback_l3 off_pass_epa_per_dropback_l8 off_pass_epa_per_dropback_season "
                 "off_rush_epa_per_carry_l3 off_rush_epa_per_carry_l8 off_rush_epa_per_carry_season "
                 "off_points_per_game_l3 off_points_per_game_l8 off_points_per_game_season "
-                "off_sack_rate_suffered_l3 off_sack_rate_suffered_l8 off_qb_hit_rate_l8 "
-                "off_interception_rate_thrown_l3 off_interception_rate_thrown_l8 off_turnovers_per_game_l8 "
-                "def_epa_per_play_allowed_l3 def_epa_per_play_allowed_l8 "
-                "def_pass_epa_allowed_per_dropback_l8 def_rush_epa_allowed_per_carry_l8 "
+                "off_sack_rate_suffered_l3 off_sack_rate_suffered_l8 off_sack_rate_suffered_season off_qb_hit_rate_l8 "
+                "off_interception_rate_thrown_l3 off_interception_rate_thrown_l8 off_interception_rate_thrown_season "
+                "off_turnovers_per_game_l3 off_turnovers_per_game_l8 off_turnovers_per_game_season "
+                "off_ftn_play_action_rate_l8 off_ftn_motion_rate_l8 off_ftn_no_huddle_rate_l8 "
+                "off_ftn_qb_fault_sack_rate_l8 "
+                "def_epa_per_play_allowed_l3 def_epa_per_play_allowed_l8 def_epa_per_play_allowed_season "
+                "def_pass_epa_allowed_per_dropback_l3 def_pass_epa_allowed_per_dropback_l8 "
+                "def_pass_epa_allowed_per_dropback_season def_rush_epa_allowed_per_carry_l3 "
+                "def_rush_epa_allowed_per_carry_l8 def_rush_epa_allowed_per_carry_season "
                 "def_points_allowed_excluding_offense_per_game_l3 def_points_allowed_excluding_offense_per_game_l8 "
                 "def_points_allowed_excluding_offense_per_game_season "
                 "def_sacks_per_game_l3 def_sacks_per_game_l8 def_sacks_per_game_season "
-                "def_sack_rate_forced_l3 def_sack_rate_forced_l8 def_interceptions_per_game_l8 "
-                "def_fumble_recoveries_per_game_l8 def_takeaways_per_game_l8 def_td_and_safety_events_per_game_l16 "
-                "def_redzone_td_rate_allowed_l8 def_pass_rate_over_expected_faced_l8 def_ftn_blitz_rate_l8 "
-                "def_ftn_box_defenders_l8 def_pfr_pressure_rate_l8 combined_neutral_seconds_per_play_l8 "
+                "def_sack_rate_forced_l3 def_sack_rate_forced_l8 def_sack_rate_forced_season "
+                "def_interceptions_per_game_l3 def_interceptions_per_game_l8 def_interceptions_per_game_season "
+                "def_fumble_recoveries_per_game_l8 def_fumble_recoveries_per_game_season "
+                "def_takeaways_per_game_l3 def_takeaways_per_game_l8 def_takeaways_per_game_season "
+                "def_td_and_safety_events_per_game_l16 "
+                "def_redzone_td_rate_allowed_l3 def_redzone_td_rate_allowed_l8 def_redzone_td_rate_allowed_season "
+                "def_pass_rate_over_expected_faced_l8 def_ftn_blitz_rate_l8 def_ftn_box_defenders_l8 "
+                "def_pfr_pressure_rate_l8 def_pfr_missed_tackle_rate_l8 combined_neutral_seconds_per_play_l8 "
                 "opponent_off_plays_per_game_l8 opponent_off_neutral_seconds_per_play_l8 "
                 "opponent_off_dropbacks_per_game_l8 opponent_off_sack_rate_suffered_l8 opponent_off_qb_hit_rate_l8 "
                 "opponent_off_interception_rate_thrown_l8 opponent_off_turnovers_per_game_l8 "
                 "opponent_off_points_per_game_l8 opponent_off_epa_per_play_l8 "
                 "opponent_off_pass_epa_per_dropback_l8 opponent_off_rush_epa_per_carry_l8 "
+                "opponent_off_ftn_play_action_rate_l8 opponent_off_ftn_qb_fault_sack_rate_l8 "
                 "opponent_def_draftkings_dst_points_per_game_l8 opponent_def_points_allowed_excluding_offense_per_game_l8 "
                 "opponent_def_sacks_per_game_l8 opponent_def_sack_rate_forced_l8 opponent_def_interceptions_per_game_l8 "
                 "opponent_def_fumble_recoveries_per_game_l8 opponent_def_takeaways_per_game_l8 "
@@ -2234,6 +2768,7 @@ def _run_walk_forward_frames(
                 "opponent_def_rush_epa_allowed_per_carry_l8 opponent_def_redzone_td_rate_allowed_l8 "
                 "opponent_def_pass_rate_over_expected_faced_l8 opponent_def_pfr_linebacker_safety_yards_allowed_l8 "
                 "opponent_def_ftn_blitz_rate_l8 opponent_def_ftn_box_defenders_l8 opponent_def_pfr_pressure_rate_l8 "
+                "opponent_def_pfr_missed_tackle_rate_l8 "
                 "def_draftkings_dst_points_per_game_l3 def_draftkings_dst_points_per_game_l8 "
                 "def_draftkings_dst_points_per_game_season"
             )
@@ -2241,6 +2776,7 @@ def _run_walk_forward_frames(
         ("qb_rush_yards", t_qb_rush_yds),
         ("qb_prior_starts", t_qb_prior_starts),
         ("qb_epa", t_qb_epa),
+        ("qb_sos_epa", t_qb_sos_epa),
         ("qb_epa_gap", t_qb_epa_gap),
         ("qb_sack", t_qb_sack),
         ("qb_int", t_qb_int),
@@ -2254,8 +2790,7 @@ def _run_walk_forward_frames(
     qb2_int_arr = t_joined["qb2_int"].to_numpy().astype(np.float64)
     qb2_rush_arr = t_joined["qb2_rush_yds"].to_numpy().astype(np.float64)
     qb1_epa_ref = np.where(np.isfinite(t_reg_qb_epa), t_reg_qb_epa, 0.05)
-    raw_qb2_epa = np.where(np.isfinite(qb2_epa_arr), qb2_epa_arr, qb1_epa_ref - 0.14)
-    fb_qb2_epa = qb1_epa_ref + cfg.qb_out_epa_scale * (raw_qb2_epa - qb1_epa_ref)
+    fb_qb2_epa = np.where(np.isfinite(qb2_epa_arr), qb2_epa_arr, qb1_epa_ref - 0.14)
     fb_qb2_starts = np.where(np.isfinite(qb2_starts_arr), qb2_starts_arr, 2.0)
     fb_qb2_sack = np.minimum(0.15, np.where(np.isfinite(t_qb_sack), t_qb_sack + 0.025, 0.090))
     fb_qb2_int = np.where(
@@ -2265,16 +2800,21 @@ def _run_walk_forward_frames(
     )
     fb_qb2_rush = np.where(np.isfinite(qb2_rush_arr), qb2_rush_arr, 6.0)
 
+    def _apply_qb_out_cols(mat: np.ndarray, idx_slice: np.ndarray | None = None) -> None:
+        sl = slice(None) if idx_slice is None else idx_slice
+        mat[:, t_col_idx["qb_rush_yards"]] = fb_qb2_rush[sl]
+        mat[:, t_col_idx["qb_prior_starts"]] = fb_qb2_starts[sl]
+        mat[:, t_col_idx["qb_epa"]] = fb_qb2_epa[sl]
+        mat[:, t_col_idx["qb_sos_epa"]] = fb_qb2_epa[sl]
+        mat[:, t_col_idx["qb_epa_gap"]] = (fb_qb2_epa - qb1_epa_ref)[sl]
+        mat[:, t_col_idx["qb_sack"]] = fb_qb2_sack[sl]
+        mat[:, t_col_idx["qb_int"]] = fb_qb2_int[sl]
+        mat[:, t_col_idx["qb_chg"]] = 1.0
+
     X_team_qb1_in = X_team.copy()
     X_team_qb1_in[:, t_col_idx["qb_chg"]] = 0.0
     X_team_qb1_out = X_team.copy()
-    X_team_qb1_out[:, t_col_idx["qb_rush_yards"]] = fb_qb2_rush
-    X_team_qb1_out[:, t_col_idx["qb_prior_starts"]] = fb_qb2_starts
-    X_team_qb1_out[:, t_col_idx["qb_epa"]] = fb_qb2_epa
-    X_team_qb1_out[:, t_col_idx["qb_epa_gap"]] = fb_qb2_epa - qb1_epa_ref
-    X_team_qb1_out[:, t_col_idx["qb_sack"]] = fb_qb2_sack
-    X_team_qb1_out[:, t_col_idx["qb_int"]] = fb_qb2_int
-    X_team_qb1_out[:, t_col_idx["qb_chg"]] = 1.0
+    _apply_qb_out_cols(X_team_qb1_out)
 
     X_team_before = X_team.copy()
     X_team_before[:, t_col_idx["agg_tgt_ewma"]] = t_agg_tgt_before
@@ -2291,146 +2831,481 @@ def _run_walk_forward_frames(
         X_team_qb1_in_before = X_team_before[flagged_t_idx].copy()
         X_team_qb1_in_before[:, t_col_idx["qb_chg"]] = 0.0
         X_team_qb1_out_before = X_team_before[flagged_t_idx].copy()
-        X_team_qb1_out_before[:, t_col_idx["qb_rush_yards"]] = fb_qb2_rush[flagged_t_idx]
-        X_team_qb1_out_before[:, t_col_idx["qb_prior_starts"]] = fb_qb2_starts[flagged_t_idx]
-        X_team_qb1_out_before[:, t_col_idx["qb_epa"]] = fb_qb2_epa[flagged_t_idx]
-        X_team_qb1_out_before[:, t_col_idx["qb_epa_gap"]] = (fb_qb2_epa - qb1_epa_ref)[flagged_t_idx]
-        X_team_qb1_out_before[:, t_col_idx["qb_sack"]] = fb_qb2_sack[flagged_t_idx]
-        X_team_qb1_out_before[:, t_col_idx["qb_int"]] = fb_qb2_int[flagged_t_idx]
-        X_team_qb1_out_before[:, t_col_idx["qb_chg"]] = 1.0
+        _apply_qb_out_cols(X_team_qb1_out_before, flagged_t_idx)
         cf_team_all["before"] = (flagged_t_idx, X_team_before[flagged_t_idx])
         cf_team_all["qb1_in_before"] = (flagged_t_idx, X_team_qb1_in_before)
         cf_team_all["qb1_out_before"] = (flagged_t_idx, X_team_qb1_out_before)
     cf_team_before = {"before": (flagged_t_idx, X_team_before[flagged_t_idx])} if len(flagged_t_idx) > 0 else None
 
+    t_common = split_names(
+        "is_home is_neutral is_div rest opp_rest rest_adv short_wk post_bye postseason "
+        "is_dome is_turf temp cold wind windy gust precip same_hc opp_same_hc"
+    )
+    t_qb_own = split_names(
+        "qb_rush_yards qb_prior_starts qb_epa qb_sos_epa qb_epa_gap qb_sack qb_int qb_chg ol_out qb_p_act_feat"
+    )
+    t_qb_opp = split_names("opp_qb_chg opp_qb_epa opp_qb_sos_epa opp_qb_sack opp_qb_int opp_ol_out")
+    t_sos_all = split_names(
+        "sos_off_epa sos_def_epa sos_off_pepa sos_def_pepa sos_off_pts sos_def_pts sos_off_pr sos_off_sr sos_def_sr "
+        "opp_sos_off_epa opp_sos_def_epa opp_sos_off_pepa opp_sos_def_pepa opp_sos_off_pts opp_sos_def_pts "
+        "opp_sos_off_pr opp_sos_off_sr opp_sos_def_sr sos_net_epa sos_opp_net_epa sos_game_diff sos_net_pts sos_opp_net_pts"
+    )
+    t_cols_pace = tuple(
+        dict.fromkeys(
+            [
+                *t_common,
+                *t_qb_own,
+                *split_names(
+                    "sos_off_epa sos_off_pts sos_off_pr opp_sos_off_epa opp_sos_def_epa sos_game_diff "
+                    "off_plays_per_game_l3 off_plays_per_game_l8 off_plays_per_game_season "
+                    "off_neutral_seconds_per_play_l8 combined_neutral_seconds_per_play_l8 "
+                    "off_neutral_pass_rate_l3 off_neutral_pass_rate_l8 off_neutral_pass_rate_season "
+                    "off_pass_rate_over_expected_l3 off_pass_rate_over_expected_l8 off_pass_rate_over_expected_season "
+                    "off_dropbacks_per_game_l3 off_dropbacks_per_game_l8 off_dropbacks_per_game_season "
+                    "off_carries_per_game_l3 off_carries_per_game_l8 off_carries_per_game_season "
+                    "off_ftn_no_huddle_rate_l8 off_ftn_motion_rate_l8 opponent_off_plays_per_game_l8 "
+                    "opponent_off_neutral_seconds_per_play_l8 agg_tgt_ewma agg_car_ewma"
+                ),
+            ]
+        )
+    )
+    t_cols_off = tuple(
+        dict.fromkeys(
+            [
+                *t_common,
+                *t_qb_own,
+                *t_sos_all,
+                *split_names(
+                    "opp_dl_out opp_cb_out agg_tgt_ewma agg_car_ewma "
+                    "off_points_per_game_l3 off_points_per_game_l8 off_points_per_game_season "
+                    "off_epa_per_play_l3 off_epa_per_play_l8 off_epa_per_play_season "
+                    "off_pass_epa_per_dropback_l3 off_pass_epa_per_dropback_l8 off_pass_epa_per_dropback_season "
+                    "off_rush_epa_per_carry_l3 off_rush_epa_per_carry_l8 off_rush_epa_per_carry_season "
+                    "off_neutral_pass_rate_l3 off_neutral_pass_rate_l8 off_neutral_pass_rate_season "
+                    "off_pass_rate_over_expected_l3 off_pass_rate_over_expected_l8 off_pass_rate_over_expected_season "
+                    "off_redzone_plays_per_game_l3 off_redzone_plays_per_game_l8 "
+                    "off_goalline_plays_per_game_l3 off_goalline_plays_per_game_l8 "
+                    "off_ftn_play_action_rate_l8 off_ftn_motion_rate_l8 "
+                    "opponent_def_epa_per_play_allowed_l8 opponent_def_pass_epa_allowed_per_dropback_l8 "
+                    "opponent_def_rush_epa_allowed_per_carry_l8 opponent_def_points_allowed_excluding_offense_per_game_l8 "
+                    "opponent_def_redzone_td_rate_allowed_l8 opponent_def_pass_rate_over_expected_faced_l8 "
+                    "opponent_def_pfr_pressure_rate_l8 opponent_def_ftn_blitz_rate_l8 "
+                    "opponent_def_ftn_box_defenders_l8 opponent_def_pfr_missed_tackle_rate_l8"
+                ),
+            ]
+        )
+    )
+    t_cols_sack_int = tuple(
+        dict.fromkeys(
+            split_names(
+                "is_home is_dome wind windy cold precip ol_out opp_dl_out opp_cb_out "
+                "qb_prior_starts qb_epa qb_sos_epa qb_epa_gap qb_sack qb_int qb_chg qb_rush_yards "
+                "sos_off_sr opp_sos_def_sr sos_off_pepa opp_sos_def_pepa sos_game_diff "
+                "off_sack_rate_suffered_l3 off_sack_rate_suffered_l8 off_sack_rate_suffered_season off_qb_hit_rate_l8 "
+                "off_interception_rate_thrown_l3 off_interception_rate_thrown_l8 off_interception_rate_thrown_season "
+                "off_ftn_qb_fault_sack_rate_l8 off_ftn_play_action_rate_l8 "
+                "opponent_def_sack_rate_forced_l8 opponent_def_sacks_per_game_l8 opponent_def_interceptions_per_game_l8 "
+                "opponent_def_pfr_pressure_rate_l8 opponent_def_ftn_blitz_rate_l8"
+            )
+        )
+    )
+    t_cols_dst_pa = tuple(
+        dict.fromkeys(
+            [
+                *t_common,
+                *t_qb_opp,
+                *t_sos_all,
+                *split_names(
+                    "def_points_allowed_excluding_offense_per_game_l3 def_points_allowed_excluding_offense_per_game_l8 "
+                    "def_points_allowed_excluding_offense_per_game_season "
+                    "def_epa_per_play_allowed_l3 def_epa_per_play_allowed_l8 def_epa_per_play_allowed_season "
+                    "def_pass_epa_allowed_per_dropback_l3 def_pass_epa_allowed_per_dropback_l8 "
+                    "def_pass_epa_allowed_per_dropback_season def_rush_epa_allowed_per_carry_l3 "
+                    "def_rush_epa_allowed_per_carry_l8 def_rush_epa_allowed_per_carry_season "
+                    "def_redzone_td_rate_allowed_l3 def_redzone_td_rate_allowed_l8 def_redzone_td_rate_allowed_season "
+                    "def_sacks_per_game_l8 def_takeaways_per_game_l8 def_pfr_pressure_rate_l8 "
+                    "def_pfr_missed_tackle_rate_l8 opponent_off_points_per_game_l8 opponent_off_epa_per_play_l8 "
+                    "opponent_off_pass_epa_per_dropback_l8 opponent_off_rush_epa_per_carry_l8 "
+                    "opponent_off_plays_per_game_l8 opponent_off_turnovers_per_game_l8"
+                ),
+            ]
+        )
+    )
+    t_cols_dst_sk_int = tuple(
+        dict.fromkeys(
+            split_names(
+                "is_home is_dome wind windy cold precip opp_ol_out opp_qb_chg opp_qb_epa opp_qb_sos_epa "
+                "opp_qb_sack opp_qb_int sos_def_sr opp_sos_off_sr sos_def_pepa opp_sos_off_pepa sos_game_diff "
+                "def_sacks_per_game_l3 def_sacks_per_game_l8 def_sacks_per_game_season "
+                "def_sack_rate_forced_l3 def_sack_rate_forced_l8 def_sack_rate_forced_season "
+                "def_interceptions_per_game_l3 def_interceptions_per_game_l8 def_interceptions_per_game_season "
+                "def_takeaways_per_game_l8 def_pfr_pressure_rate_l8 def_ftn_blitz_rate_l8 "
+                "opponent_off_dropbacks_per_game_l8 opponent_off_sack_rate_suffered_l8 opponent_off_qb_hit_rate_l8 "
+                "opponent_off_interception_rate_thrown_l8 opponent_off_turnovers_per_game_l8 "
+                "opponent_off_ftn_qb_fault_sack_rate_l8 opponent_off_ftn_play_action_rate_l8"
+            )
+        )
+    )
+    t_cols_dst_ints = tuple(
+        dict.fromkeys(
+            split_names(
+                "opp_qb_int opponent_off_interception_rate_thrown_l8 opponent_off_turnovers_per_game_l8 "
+                "opponent_off_dropbacks_per_game_l8 opp_qb_chg opp_qb_epa opp_qb_sos_epa "
+                "def_interceptions_per_game_l8 def_takeaways_per_game_l8 def_pfr_pressure_rate_l8 "
+                "sos_def_pepa opp_sos_off_pepa is_home is_dome wind"
+            )
+        )
+    )
+    t_cols_dst_fums = tuple(
+        dict.fromkeys(
+            split_names(
+                "def_pfr_pressure_rate_l8 opponent_off_qb_hit_rate_l8 def_sacks_per_game_l8 "
+                "opp_qb_chg sos_def_sr opp_sos_off_sr opp_qb_sack opponent_off_sack_rate_suffered_l8"
+            )
+        )
+    )
+    t_cols_dst_rare = tuple(
+        dict.fromkeys(
+            split_names(
+                "is_home is_dome wind precip opp_ol_out opp_qb_chg opp_qb_epa opp_qb_sack opp_qb_int "
+                "sos_def_epa opp_sos_off_epa sos_game_diff def_fumble_recoveries_per_game_l8 "
+                "def_fumble_recoveries_per_game_season def_takeaways_per_game_l8 def_takeaways_per_game_season "
+                "def_td_and_safety_events_per_game_l16 def_sacks_per_game_l8 def_pfr_pressure_rate_l8 "
+                "opponent_off_turnovers_per_game_l8 opponent_off_sack_rate_suffered_l8 off_turnovers_per_game_l8"
+            )
+        )
+    )
+
     t_valid_play = t_played & (y_t_plays >= 20.0)
-    t_specs: dict[
-        str,
-        tuple[
-            np.ndarray,
-            np.ndarray,
-            float,
-            tuple[float | None, float | None],
-            dict[str, tuple[np.ndarray, np.ndarray]] | None,
-        ],
-    ] = {
-        "plays": (y_t_plays, t_valid_play, 63.0, (40.0, 88.0), cf_team_all),
-        "pass_rate": (y_t_pass_rate, t_valid_play, 0.58, (0.25, 0.85), cf_team_all),
-        "sack_rate": (y_t_sack_rate, t_valid_play, 0.066, (0.01, 0.25), cf_team_all),
-        "points": (y_t_points_scored, t_played & has_opp, 22.0, (3.0, 50.0), cf_team_all),
-        "pass_epa": (
+    t_fit_configs: list[
+        tuple[str, np.ndarray, np.ndarray, float, tuple[float, float], dict | None, Sequence[str], dict[str, Any]]
+    ] = [
+        ("plays", y_t_plays, t_valid_play, 63.0, _QB_SENSITIVE_TEAM_BOUNDS["plays"], cf_team_all, t_cols_pace, {}),
+        (
+            "pass_rate",
+            y_t_pass_rate,
+            t_valid_play,
+            0.58,
+            _QB_SENSITIVE_TEAM_BOUNDS["pass_rate"],
+            cf_team_all,
+            t_cols_off,
+            {},
+        ),
+        (
+            "sack_rate",
+            y_t_sack_rate,
+            t_valid_play,
+            0.066,
+            _QB_SENSITIVE_TEAM_BOUNDS["sack_rate"],
+            cf_team_all,
+            t_cols_sack_int,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 40,
+                "reg_lambda_tree": 5.0,
+                "glm_l2_per_row": 2.0,
+            },
+        ),
+        (
+            "points",
+            y_t_points_scored,
+            t_played & has_opp,
+            22.0,
+            _QB_SENSITIVE_TEAM_BOUNDS["points"],
+            cf_team_all,
+            t_cols_off,
+            {},
+        ),
+        (
+            "pass_epa",
             np.where(np.isfinite(y_t_pass_epa), y_t_pass_epa, 0.0),
             t_valid_play & np.isfinite(y_t_pass_epa),
             0.0,
-            (-1.2, 1.2),
+            _QB_SENSITIVE_TEAM_BOUNDS["pass_epa"],
             cf_team_all,
+            t_cols_off,
+            {},
         ),
-        "rush_epa": (
+        (
+            "rush_epa",
             np.where(np.isfinite(y_t_rush_epa), y_t_rush_epa, 0.0),
             t_valid_play & np.isfinite(y_t_rush_epa),
             0.0,
-            (-1.2, 1.2),
+            _QB_SENSITIVE_TEAM_BOUNDS["rush_epa"],
             cf_team_all,
+            t_cols_off,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 45,
+                "reg_lambda_tree": 8.0,
+                "glm_l2_per_row": 3.0,
+            },
         ),
-        "int_rate": (y_t_int_rate, t_valid_play & (y_t_att >= 5.0), 0.023, (0.002, 0.12), cf_team_all),
-        "pass_ypa": (
+        (
+            "int_rate",
+            y_t_int_rate,
+            t_valid_play & (y_t_att >= 5.0),
+            0.023,
+            _QB_SENSITIVE_TEAM_BOUNDS["int_rate"],
+            cf_team_all,
+            t_cols_sack_int,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 60,
+                "reg_lambda_tree": 15.0,
+                "learning_rate": 0.04,
+                "glm_l2_per_row": 10.0,
+                "n_estimators": 35,
+            },
+        ),
+        (
+            "pass_ypa",
             y_t_pyds / np.maximum(y_t_att, 1.0),
             t_valid_play & (y_t_att >= 5.0),
             7.1,
-            (3.0, 14.0),
+            _QB_SENSITIVE_TEAM_BOUNDS["pass_ypa"],
             cf_team_all,
+            t_cols_off,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 40,
+                "reg_lambda_tree": 5.0,
+                "glm_l2_per_row": 2.0,
+            },
         ),
-        "pass_td_rate": (
+        (
+            "pass_td_rate",
             np.maximum(y_t_ptd, 0.0) / np.maximum(y_t_att, 1.0),
             t_valid_play & (y_t_att >= 5.0),
             0.044,
-            (0.002, 0.18),
+            _QB_SENSITIVE_TEAM_BOUNDS["pass_td_rate"],
             cf_team_all,
+            t_cols_off,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 50,
+                "reg_lambda_tree": 8.0,
+                "glm_l2_per_row": 4.0,
+            },
         ),
-        "rush_ypc": (
+        (
+            "rush_ypc",
             y_t_ruyds / np.maximum(y_t_car, 1.0),
             t_valid_play & (y_t_car >= 5.0),
             4.2,
-            (1.5, 9.0),
+            _QB_SENSITIVE_TEAM_BOUNDS["rush_ypc"],
             cf_team_all,
+            t_cols_off,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 50,
+                "reg_lambda_tree": 8.0,
+                "glm_l2_per_row": 4.0,
+            },
         ),
-        "rush_td_rate": (
+        (
+            "rush_td_rate",
             np.maximum(y_t_rutd, 0.0) / np.maximum(y_t_car, 1.0),
             t_valid_play & (y_t_car >= 5.0),
             0.032,
-            (0.002, 0.16),
+            _QB_SENSITIVE_TEAM_BOUNDS["rush_td_rate"],
             cf_team_all,
+            t_cols_off,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 55,
+                "reg_lambda_tree": 10.0,
+                "glm_l2_per_row": 6.0,
+            },
         ),
-        "fumble_lost_rate": (
+        (
+            "proe",
+            np.where(np.isfinite(y_t_proe), y_t_proe, 0.0),
+            t_valid_play & np.isfinite(y_t_proe),
+            0.0,
+            _QB_SENSITIVE_TEAM_BOUNDS["proe"],
+            cf_team_all,
+            t_cols_off,
+            {},
+        ),
+        (
+            "fumble_lost_rate",
             np.maximum(y_t_fum, 0.0) / np.maximum(y_t_att + y_t_car + y_t_tgt, 1.0),
             t_valid_play & ((y_t_att + y_t_car + y_t_tgt) >= 10.0),
             0.006,
             (0.0, 0.08),
             cf_team_before,
+            t_cols_dst_rare,
+            {"ridge_only": True, "glm_l2_per_row": 20.0},
         ),
-        "proe": (
-            np.where(np.isfinite(y_t_proe), y_t_proe, 0.0),
-            t_valid_play & np.isfinite(y_t_proe),
-            0.0,
-            (-0.45, 0.35),
-            cf_team_all,
-        ),
-        "seconds_per_play": (
+        (
+            "seconds_per_play",
             np.where(np.isfinite(y_t_sec), y_t_sec, 28.0),
             t_valid_play & np.isfinite(y_t_sec) & (y_t_sec >= 15.0) & (y_t_sec <= 45.0),
             28.0,
             (20.0, 38.0),
             cf_team_before,
+            t_cols_pace,
+            {},
         ),
-        "targets_per_att": (
+        (
+            "targets_per_att",
             np.clip(y_t_tgt / np.maximum(y_t_att, 1.0), 0.70, 1.08),
             t_valid_play & (y_t_att >= 5.0),
             0.94,
             (0.80, 1.05),
             cf_team_before,
+            t_cols_pace,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 45,
+                "reg_lambda_tree": 6.0,
+                "glm_l2_per_row": 3.0,
+            },
         ),
-        "dst_sacks": (y_dst_sacks, t_played, 2.3, (0.0, 8.0), cf_team_before),
-        "dst_ints": (y_dst_ints, t_played, 0.85, (0.0, 3.5), cf_team_before),
-        "dst_fums": (y_dst_fums, t_played, 0.55, (0.0, 2.5), cf_team_before),
-        "dst_tds": (y_dst_tds, t_played, 0.16, (0.0, 1.2), cf_team_before),
-        "dst_saf": (y_dst_saf, t_played, 0.01, (0.0, 0.4), cf_team_before),
-        "dst_blocked_kicks": (y_dst_blk, t_played, 0.02, (0.0, 0.5), cf_team_before),
-        "dst_two_point_returns": (y_dst_ret2, t_played, 0.002, (0.0, 0.2), cf_team_before),
-        "dst_pa": (y_dst_pa, t_played, 22.0, (3.0, 48.0), cf_team_before),
-    }
+        (
+            "dst_sacks",
+            y_dst_sacks,
+            t_played,
+            2.3,
+            (0.0, 8.0),
+            cf_team_before,
+            t_cols_dst_sk_int,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 45,
+                "reg_lambda_tree": 6.0,
+                "glm_l2_per_row": 3.0,
+            },
+        ),
+        (
+            "dst_ints",
+            y_dst_ints,
+            t_played,
+            0.85,
+            (0.0, 3.5),
+            cf_team_before,
+            t_cols_dst_ints,
+            {"ridge_only": True, "glm_l2_per_row": 1.2, "half_life_mult": 1.0},
+        ),
+        (
+            "dst_fums",
+            y_dst_fums,
+            t_played,
+            0.55,
+            (0.0, 2.5),
+            cf_team_before,
+            t_cols_dst_fums,
+            {"ridge_only": True, "glm_l2_per_row": 2.0, "half_life_mult": 2.0},
+        ),
+        (
+            "dst_tds",
+            y_dst_tds,
+            t_played,
+            0.16,
+            (0.0, 1.2),
+            cf_team_before,
+            t_cols_dst_rare,
+            {"ridge_only": True, "glm_l2_per_row": 35.0},
+        ),
+        (
+            "dst_saf",
+            y_dst_saf,
+            t_played,
+            0.01,
+            (0.0, 0.4),
+            cf_team_before,
+            t_cols_dst_rare,
+            {"ridge_only": True, "glm_l2_per_row": 40.0},
+        ),
+        (
+            "dst_blocked_kicks",
+            y_dst_blk,
+            t_played,
+            0.02,
+            (0.0, 0.5),
+            cf_team_before,
+            t_cols_dst_rare,
+            {"ridge_only": True, "glm_l2_per_row": 40.0},
+        ),
+        (
+            "dst_two_point_returns",
+            y_dst_ret2,
+            t_played,
+            0.002,
+            (0.0, 0.2),
+            cf_team_before,
+            t_cols_dst_rare,
+            {"ridge_only": True, "glm_l2_per_row": 40.0},
+        ),
+        (
+            "dst_pa",
+            y_dst_pa,
+            t_played,
+            22.0,
+            (3.0, 48.0),
+            cf_team_before,
+            t_cols_dst_pa,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 40,
+                "reg_lambda_tree": 5.0,
+                "glm_l2_per_row": 2.0,
+            },
+        ),
+    ]
 
     t_fit_specs = [
         _TargetFitSpec(
             key=k,
-            X=X_team,
+            X=_slice_cols(X_team, t_col_idx, cols),
             y=y_arr,
             ko_us=t_ko_us,
             blocks=t_blocks,
             eligible_train=mask,
             task="regression",
             row_seasons=t_season,
-            half_life_seasons=(0.75 if k.startswith("dst_") else 1.0) * cfg.recency_half_life_seasons,
-            glm_l2_per_row=2.50 if k.startswith("dst_") else 0.80,
+            half_life_seasons=float(extra.get("half_life_mult", 0.75 if k.startswith("dst_") else 1.0))
+            * cfg.recency_half_life_seasons,
+            glm_l2_per_row=float(extra.get("glm_l2_per_row", 2.50 if k.startswith("dst_") else 1.0)),
             glm_l2_scale=cfg.glm_l2_scale,
-            n_estimators=max(10, round((45 if k.startswith("dst_") else 55) * cfg.tree_complexity_scale)),
-            max_depth=3 if k.startswith("dst_") else 4,
-            num_leaves=7 if k.startswith("dst_") else 15,
+            n_estimators=max(
+                10,
+                round(int(extra.get("n_estimators", 45 if k.startswith("dst_") else 55)) * cfg.tree_complexity_scale),
+            ),
+            max_depth=int(extra.get("max_depth", 3 if k.startswith("dst_") else 4)),
+            num_leaves=int(extra.get("num_leaves", 7 if k.startswith("dst_") else 15)),
+            min_child_samples_floor=extra.get("min_child_samples_floor"),
+            reg_lambda_tree=float(extra.get("reg_lambda_tree", 2.0)),
+            learning_rate=float(extra.get("learning_rate", 0.06)),
+            ridge_only=bool(extra.get("ridge_only", False)),
             fallback_value=fb,
             clip_bounds=bounds,
-            counterfactuals=cfs,
+            counterfactuals=_slice_cf(cfs, t_col_idx, cols),
         )
-        for k, (y_arr, mask, fb, bounds, cfs) in t_specs.items()
+        for k, y_arr, mask, fb, bounds, cfs, cols, extra in t_fit_configs
     ]
     team_results = _run_targets_two_phase(t_fit_specs, max_workers)
 
-    def _blend_qb_team(key: str) -> tuple[np.ndarray, np.ndarray]:
+    def _base_team_blend(key: str) -> tuple[np.ndarray, np.ndarray]:
         proj = team_results[key].projected.copy()
         ambig = (t_qb_chg < 0.5) & (t_qb_p_act < 0.95)
         if np.any(ambig):
             w_in = np.clip(t_qb_p_act[ambig], 0.0, 1.0)
-            cf_in = team_results[key].counterfactual_projected["qb1_in"][ambig]
-            cf_out = team_results[key].counterfactual_projected["qb1_out"][ambig]
-            proj[ambig] = w_in * cf_in + (1.0 - w_in) * cf_out
+            proj[ambig] = (
+                w_in * team_results[key].counterfactual_projected["qb1_in"][ambig]
+                + (1.0 - w_in) * team_results[key].counterfactual_projected["qb1_out"][ambig]
+            )
         bef = proj.copy()
         if len(flagged_t_idx) > 0:
             bef[flagged_t_idx] = team_results[key].counterfactual_projected["before"]
@@ -2439,58 +3314,33 @@ def _run_walk_forward_frames(
                 b_pos = np.flatnonzero(ambig_b)
                 b_idx = flagged_t_idx[b_pos]
                 w_in_b = np.clip(t_qb_p_act_before[b_idx], 0.0, 1.0)
-                cf_in_b = team_results[key].counterfactual_projected["qb1_in_before"][b_pos]
-                cf_out_b = team_results[key].counterfactual_projected["qb1_out_before"][b_pos]
-                bef[b_idx] = w_in_b * cf_in_b + (1.0 - w_in_b) * cf_out_b
+                bef[b_idx] = (
+                    w_in_b * team_results[key].counterfactual_projected["qb1_in_before"][b_pos]
+                    + (1.0 - w_in_b) * team_results[key].counterfactual_projected["qb1_out_before"][b_pos]
+                )
         return proj, bef
 
-    def _before_team_only(key: str) -> tuple[np.ndarray, np.ndarray]:
-        proj = team_results[key].projected.copy()
-        bef = proj.copy()
-        if len(flagged_t_idx) > 0:
-            bef[flagged_t_idx] = team_results[key].counterfactual_projected["before"]
-        return proj, bef
-
-    t_plays, t_plays_before = _blend_qb_team("plays")
-    t_pass_rate, t_pass_rate_before = _blend_qb_team("pass_rate")
-    t_sack_rate, t_sack_rate_before = _blend_qb_team("sack_rate")
-    t_pts, t_pts_before = _blend_qb_team("points")
-    t_pass_epa, t_pass_epa_before = _blend_qb_team("pass_epa")
-    t_rush_epa, t_rush_epa_before = _blend_qb_team("rush_epa")
-    t_int_rate, t_int_rate_before = _blend_qb_team("int_rate")
-    t_pass_ypa, t_pass_ypa_before = _blend_qb_team("pass_ypa")
-    t_pass_td_rate, t_pass_td_rate_before = _blend_qb_team("pass_td_rate")
-    t_rush_ypc, t_rush_ypc_before = _blend_qb_team("rush_ypc")
-    t_rush_td_rate, t_rush_td_rate_before = _blend_qb_team("rush_td_rate")
-    t_proe, t_proe_before = _blend_qb_team("proe")
-    t_fum_rate, t_fum_rate_before = _before_team_only("fumble_lost_rate")
-    t_sec_per_play, t_sec_per_play_before = _before_team_only("seconds_per_play")
-    t_tgt_per_att, t_tgt_per_att_before = _before_team_only("targets_per_att")
-    dst_sacks, dst_sacks_before = _before_team_only("dst_sacks")
-    dst_ints, dst_ints_before = _before_team_only("dst_ints")
-    dst_fums, dst_fums_before = _before_team_only("dst_fums")
-    dst_tds, dst_tds_before = _before_team_only("dst_tds")
-    dst_saf, dst_saf_before = _before_team_only("dst_saf")
-    dst_blk, dst_blk_before = _before_team_only("dst_blocked_kicks")
-    dst_ret2, dst_ret2_before = _before_team_only("dst_two_point_returns")
-    dst_pa_raw, dst_pa_raw_before = _before_team_only("dst_pa")
-    t_opp_pts = np.where(has_opp, t_pts[opp_idx_safe], dst_pa_raw)
-    t_opp_pts_before = np.where(has_opp, t_pts_before[opp_idx_safe], dst_pa_raw_before)
+    t_plays_base, t_plays_base_b = _base_team_blend("plays")
+    t_pr_base, t_pr_base_b = _base_team_blend("pass_rate")
+    t_sr_base, t_sr_base_b = _base_team_blend("sack_rate")
+    t_pts_base, t_pts_base_b = _base_team_blend("points")
+    t_pepa_base, t_pepa_base_b = _base_team_blend("pass_epa")
+    t_repa_base, t_repa_base_b = _base_team_blend("rush_epa")
+    t_ir_base, t_ir_base_b = _base_team_blend("int_rate")
 
     prior_g8 = _col_float(pf_df, "prior_offense_games_l8", 0.0)
     prior_g3 = _col_float(pf_df, "prior_offense_games_l3", 0.0)
     prior_season_g = _col_float(pf_df, "prior_offense_games_season", 0.0)
     no_prior_p = (prior_g8 == 0.0).astype(np.float64)
-    ewma_decay_adj = np.where(
-        (prior_season_g < 8.0) & (prior_g8 > 0.0),
-        np.power(cfg.offseason_ewma_decay / 0.65, np.maximum(1.0 - prior_season_g / 8.0, 0.0)),
-        1.0,
-    )
+    draft_rd_p = _col_float(pf_df, "draft_round", 8.0)
+
     t_idx_safe = np.maximum(p_to_t, 0)
     p_wind_t = t_wind[t_idx_safe]
     p_gust_t = t_gust[t_idx_safe]
     p_temp_t = t_temp[t_idx_safe]
     p_dome_t = t_is_dome[t_idx_safe]
+    p_turf_t = t_is_turf[t_idx_safe]
+    p_precip_t = t_precip[t_idx_safe]
 
     snap_l1_raw, snap_l8_raw = _col_float(pf_df, "offense_snap_share_l1"), _col_float(pf_df, "offense_snap_share_l8")
     ay_l3_raw, ay_l8_raw = _col_float(pf_df, "air_yards_share_l3"), _col_float(pf_df, "air_yards_share_l8")
@@ -2498,9 +3348,36 @@ def _run_walk_forward_frames(
         _col_float(pf_df, "receiving_target_share_l3"),
         _col_float(pf_df, "receiving_target_share_l8"),
     )
+    off_snaps_l8_arr = _col_float(pf_df, "offense_snaps_l8", 0.0)
+    team_npr_l8 = np.clip(_col_float(pf_df, "team_off_neutral_pass_rate_l8", 0.56), 0.35, 0.75)
+    est_routes_l8 = np.maximum(off_snaps_l8_arr * team_npr_l8, 1.0)
+    tprr_proxy_l8 = np.where(off_snaps_l8_arr >= 5.0, _col_float(pf_df, "targets_l8", 0.0) / est_routes_l8, np.nan)
+    yprr_proxy_l8 = np.where(
+        off_snaps_l8_arr >= 5.0, _col_float(pf_df, "receiving_yards_l8", 0.0) / est_routes_l8, np.nan
+    )
+    carries_per_snap_l8 = np.where(
+        off_snaps_l8_arr >= 5.0, _col_float(pf_df, "carries_l8", 0.0) / np.maximum(off_snaps_l8_arr, 1.0), np.nan
+    )
 
-    def _player_matrix(
+    def _nz(col: str) -> np.ndarray:
+        return np.where(no_prior_p > 0.5, 0.0, _col_float(pf_df, col, 0.0))
+
+    def _raw_nan(col: str) -> np.ndarray:
+        return np.where(no_prior_p > 0.5, np.nan, _col_float(pf_df, col))
+
+    raw_tgt_seas = _col_float(pf_df, "receiving_target_share_season")
+    raw_tgt_ewma = _col_float(pf_df, "receiving_target_share_ewma")
+    raw_car_seas = _col_float(pf_df, "team_carry_share_season")
+    raw_car_ewma = _col_float(pf_df, "team_carry_share_ewma")
+    raw_snap_seas = _col_float(pf_df, "offense_snap_share_season")
+    raw_snap_ewma = _col_float(pf_df, "offense_snap_share_ewma")
+    raw_dk_seas = _col_float(pf_df, "draftkings_offense_points_season")
+    raw_dk_ewma = _col_float(pf_df, "draftkings_offense_points_ewma")
+
+    def _player_named_matrix(
         depth: dict[str, np.ndarray],
+        elig: np.ndarray,
+        p_act_est: np.ndarray,
         inj_drag: np.ndarray,
         t_plays_arr: np.ndarray,
         t_pr_arr: np.ndarray,
@@ -2509,223 +3386,247 @@ def _run_walk_forward_frames(
         t_pepa_arr: np.ndarray,
         t_repa_arr: np.ndarray,
         t_ir_arr: np.ndarray,
-    ) -> np.ndarray:
-        def _nz(col: str) -> np.ndarray:
-            return np.where(no_prior_p > 0.5, 0.0, _col_float(pf_df, col, 0.0))
-
-        def _nz_ewma(col: str) -> np.ndarray:
-            return _nz(col) * ewma_decay_adj
-
-        cols = [
-            is_qb_p,
-            is_rb_p,
-            is_wr_p,
-            is_te_p,
-            depth["inv_rank"],
-            depth["eff_rank"],
-            depth["is_r1"],
-            depth["is_r2"],
-            depth["is_r3"],
-            depth["is_starter"],
-            depth["is_proj_qb"],
-            depth["higher_out"],
-            _col_bool(pf_df, "is_newly_promoted_starter"),
-            _col_bool(pf_df, "is_projected_qb_change"),
-            inj_drag,
-            is_quest,
-            is_doubtful,
-            is_dnp,
-            is_lp,
-            is_rest_vet,
-            is_dnp_non_rest,
-            inj_severity,
-            played_on_inj_prev,
-            missed_prev_inj,
-            _col_float(pf_df, "games_since_last_injury_absence", 10.0),
-            missed_games,
-            prior_g8 / 8.0,
-            prior_g3 / 3.0,
-            prior_season_g / 17.0,
-            no_prior_p,
-            play_rate_l8,
-            1.0 / np.maximum(_col_float(pf_df, "draft_round", 8.0), 1.0),
-            _col_float(pf_df, "draft_pick", 260.0),
-            (_col_float(pf_df, "seasons_since_rookie", 3.0) == 0.0).astype(np.float64),
-            _col_bool(pf_df, "is_same_team_as_prior_season"),
-            _col_float(pf_df, "age_years", 26.0),
-            _col_float(pf_df, "player_weight_pounds", 210.0),
-            _col_bool(pf_df, "is_designated_home"),
-            _col_bool(pf_df, "is_neutral_site"),
-            _col_bool(pf_df, "is_division_game"),
-            _col_float(pf_df, "team_rest_days", 7.0),
-            _col_float(pf_df, "rest_days_advantage", 0.0),
-            p_dome_t,
-            p_temp_t,
-            p_wind_t,
-            p_gust_t,
-            ((p_week == 1) & (p_gtype == "REG")).astype(np.float64),
-            ((p_week >= 17) & (p_gtype == "REG")).astype(np.float64),
-            (p_gtype != "REG").astype(np.float64),
-            in_season_tc,
+    ) -> tuple[np.ndarray, dict[str, int]]:
+        priors = _depth_prior_arrays(p_pos, depth["eff_rank"], p_is_fb, draft_rd_p)
+        blend_tgt = _blend_offseason_usage(
+            raw_tgt_seas, raw_tgt_ewma, priors["tgt"], prior_season_g, prior_g8, offseason_tc, cfg.offseason_ewma_decay
+        )
+        blend_car = _blend_offseason_usage(
+            raw_car_seas, raw_car_ewma, priors["car"], prior_season_g, prior_g8, offseason_tc, cfg.offseason_ewma_decay
+        )
+        blend_snap = _blend_offseason_usage(
+            raw_snap_seas,
+            raw_snap_ewma,
+            priors["snap"],
+            prior_season_g,
+            prior_g8,
             offseason_tc,
-            np.where(np.isnan(snap_l1_raw) | np.isnan(snap_l8_raw), 0.0, snap_l1_raw - snap_l8_raw),
-            np.where(np.isnan(ay_l3_raw) | np.isnan(ay_l8_raw), 0.0, ay_l3_raw - ay_l8_raw),
-            np.where(np.isnan(tgt_l3_raw) | np.isnan(tgt_l8_raw), 0.0, tgt_l3_raw - tgt_l8_raw),
-            _nz_ewma("offense_snap_share_ewma"),
-            _nz("offense_snap_share_l1"),
-            _nz("offense_snap_share_l3"),
-            _nz("offense_snap_share_l8"),
-            _nz_ewma("offense_snaps_ewma"),
-            _nz_ewma("draftkings_offense_points_ewma"),
-            _nz("draftkings_offense_points_l3"),
-            _nz("draftkings_offense_points_l8"),
-            _nz("draftkings_offense_points_season"),
-            _nz("draftkings_offense_points_standard_deviation_l8"),
-            _nz("draftkings_offense_points_max_l8"),
-            _nz("hit_300_passing_yards_rate_l16"),
-            _nz("hit_100_rushing_yards_rate_l16"),
-            _nz("hit_100_receiving_yards_rate_l16"),
-            _nz_ewma("pbp_opportunity_points_ewma"),
-            _nz("pbp_opportunity_points_l3"),
-            _nz("pbp_opportunity_points_l8"),
-            _nz("pbp_expected_tds_l8"),
-            _nz("pbp_expected_receptions_l8"),
-            _nz("draftkings_points_over_pbp_opportunity_l8"),
-            _col_float(pf_df, "team_vacated_target_share_l4", 0.0),
-            _col_float(pf_df, "team_vacated_air_yards_share_l4", 0.0),
-            _col_float(pf_df, "team_vacated_carry_share_l4", 0.0),
-            _col_float(pf_df, "same_position_vacated_snap_share_l4", 0.0),
-            _col_float(pf_df, "same_position_returning_target_share", 0.0),
-            _col_float(pf_df, "same_position_returning_carry_share", 0.0),
-            _col_float(pf_df, "same_position_returning_snap_share", 0.0),
-            _col_float(pf_df, "renormalized_vacated_carry_share_gain", 0.0),
-            _nz_ewma("targets_ewma"),
-            _nz("targets_l8"),
-            _nz("receiving_target_share_l3"),
-            _nz_ewma("receiving_target_share_ewma"),
-            _nz("receiving_target_share_l8"),
-            _nz_ewma("receptions_ewma"),
-            _nz("receptions_l8"),
-            _nz_ewma("receiving_yards_ewma"),
-            _nz("receiving_yards_l8"),
-            _nz_ewma("receiving_tds_ewma"),
-            _nz("receiving_tds_l8"),
-            _nz("catch_rate_l8"),
-            _nz("yards_per_target_l8"),
-            _nz("receiving_epa_per_target_l8"),
-            _nz("air_yards_share_l3"),
-            _nz("air_yards_share_l8"),
-            _nz_ewma("air_yards_share_ewma"),
-            _nz("weighted_opportunity_rating_l8"),
-            _nz_ewma("weighted_opportunity_rating_ewma"),
-            _nz("redzone_targets_l8"),
-            _nz("inside_10_targets_l8"),
-            _nz("endzone_target_share_l8"),
-            _nz("average_depth_of_target_l8"),
-            _nz("team_redzone_opportunity_share_l8"),
-            _nz("ftn_first_read_target_share_l8"),
-            _nz("ftn_checkdown_target_rate_l8"),
-            _nz("ftn_screen_target_rate_l8"),
-            _nz("ftn_qb_interception_worthy_rate_l8"),
-            _nz("ftn_qb_sneaks_per_game_l8"),
-            _nz("prior_games_with_ngs_passing_l8"),
-            _nz("ngs_passing_aggressiveness_l8"),
-            _nz("prior_games_with_ngs_rushing_l8"),
-            _nz("ngs_rushing_yards_over_expected_per_carry_l8"),
-            _nz("prior_games_with_ngs_receiving_l8"),
-            _nz("ngs_receiving_separation_yards_l8"),
-            _nz("ngs_yards_after_catch_over_expected_l8"),
-            _nz("prior_games_with_pfr_passing_l8"),
-            _nz("pfr_passing_pressure_rate_l8"),
-            _nz("prior_games_with_pfr_rushing_l8"),
-            _nz("pfr_rushing_yards_after_contact_per_carry_l8"),
-            _nz("prior_games_with_pfr_receiving_l8"),
-            _nz("pfr_receiving_drop_rate_l8"),
-            _nz_ewma("carries_ewma"),
-            _nz("carries_l8"),
-            _nz("team_carry_share_l3"),
-            _nz_ewma("team_carry_share_ewma"),
-            _nz("team_carry_share_l8"),
-            _nz_ewma("rushing_yards_ewma"),
-            _nz("rushing_yards_l8"),
-            _nz_ewma("rushing_tds_ewma"),
-            _nz("rushing_tds_l8"),
-            _nz("yards_per_carry_l8"),
-            _nz("rushing_epa_per_carry_l8"),
-            _nz("redzone_carries_l8"),
-            _nz("goalline_carries_l8"),
-            _nz_ewma("pass_attempts_ewma"),
-            _nz("pass_attempts_l8"),
-            _nz_ewma("completions_ewma"),
-            _nz("completions_l8"),
-            _nz("completion_rate_l8"),
-            _nz_ewma("passing_yards_ewma"),
-            _nz("passing_yards_l8"),
-            _nz_ewma("passing_tds_ewma"),
-            _nz("passing_tds_l8"),
-            _nz_ewma("passing_interceptions_ewma"),
-            _nz("passing_interceptions_l8"),
-            _nz("redzone_pass_attempts_l8"),
-            _nz("inside_10_pass_attempts_l8"),
-            _nz("yards_per_attempt_l8"),
-            _nz("passing_epa_per_dropback_l8"),
-            _nz("completion_rate_over_expected_l8"),
-            _col_float(pf_df, "projected_qb_pass_epa_per_dropback_l8"),
-            _col_float(pf_df, "team_regular_qb_pass_epa_per_dropback_l16"),
-            _col_float(pf_df, "team_projected_qb_epa_gap"),
-            _col_float(pf_df, "ol_starters_out_or_doubtful_count", 0.0),
-            _col_float(pf_df, "opponent_edge_or_dl_starters_out_count", 0.0),
-            _col_float(pf_df, "opponent_cb_starters_out_count", 0.0),
-            _col_float(pf_df, "combined_neutral_seconds_per_play_l8"),
-            _col_float(pf_df, "team_off_plays_per_game_l8"),
-            _col_float(pf_df, "team_off_neutral_pass_rate_l8"),
-            _col_float(pf_df, "team_off_pass_rate_over_expected_l8"),
-            _col_float(pf_df, "team_off_pass_epa_per_dropback_l8"),
-            _col_float(pf_df, "team_off_goalline_plays_per_game_l8"),
-            _col_float(pf_df, "team_off_neutral_seconds_per_play_l8"),
-            _col_float(pf_df, "opponent_def_epa_per_play_allowed_l8"),
-            _col_float(pf_df, "opponent_def_pass_epa_allowed_per_dropback_l8"),
-            _col_float(pf_df, "opponent_def_rush_epa_allowed_per_carry_l8"),
-            _col_float(pf_df, "opponent_def_sack_rate_forced_l8"),
-            _col_float(pf_df, "opponent_def_pass_rate_over_expected_faced_l8"),
-            _col_float(pf_df, "opponent_def_pfr_pressure_rate_l8"),
-            _col_float(pf_df, "opponent_def_ftn_blitz_rate_l8"),
-            _col_float(pf_df, "opponent_def_ftn_box_defenders_l8"),
-            _col_float(pf_df, "opponent_def_same_position_draftkings_points_allowed_per_game_l8"),
-            _col_float(pf_df, "opponent_def_same_position_targets_allowed_per_game_l8"),
-            _col_float(pf_df, "opponent_def_rb_rushing_yards_allowed_per_game_l8"),
-            _col_float(pf_df, "opponent_def_pfr_linebacker_safety_yards_allowed_l8"),
-            np.where(valid_p_t, t_plays_arr[t_idx_safe], 63.0),
-            np.where(valid_p_t, t_pr_arr[t_idx_safe], 0.58),
-            np.where(valid_p_t, t_sr_arr[t_idx_safe], 0.066),
-            np.where(valid_p_t, t_pts_arr[t_idx_safe], 22.0),
-            np.where(valid_p_t, t_pepa_arr[t_idx_safe], 0.0),
-            np.where(valid_p_t, t_repa_arr[t_idx_safe], 0.0),
-            np.where(valid_p_t, t_ir_arr[t_idx_safe], 0.023),
+            cfg.offseason_ewma_decay,
+        )
+        blend_dk = _blend_offseason_usage(
+            raw_dk_seas, raw_dk_ewma, priors["dk"], prior_season_g, prior_g8, offseason_tc, cfg.offseason_ewma_decay
+        )
+        comp = _compute_competition_context(
+            p_game, p_team, p_pos, p_gsis, elig, p_act_est, depth["eff_rank"], blend_tgt, blend_car
+        )
+        named: list[tuple[str, np.ndarray]] = [
+            ("is_qb", is_qb_p),
+            ("is_rb", is_rb_p),
+            ("is_wr", is_wr_p),
+            ("is_te", is_te_p),
+            ("is_fb", p_is_fb),
+            ("st_share_l8", st_share_l8),
+            ("st_share_ewma", st_share_ewma),
+            ("is_st_ace", is_st_ace),
+            ("inv_rank", depth["inv_rank"]),
+            ("eff_rank", depth["eff_rank"]),
+            ("is_r1", depth["is_r1"]),
+            ("is_r2", depth["is_r2"]),
+            ("is_r3", depth["is_r3"]),
+            ("is_starter", depth["is_starter"]),
+            ("is_proj_qb", depth["is_proj_qb"]),
+            ("higher_out", depth["higher_out"]),
+            ("is_newly_promoted", _col_bool(pf_df, "is_newly_promoted_starter")),
+            ("is_proj_qb_chg", _col_bool(pf_df, "is_projected_qb_change")),
+            ("inj_drag", inj_drag),
+            ("is_quest", is_quest),
+            ("is_doubtful", is_doubtful),
+            ("is_dnp", is_dnp),
+            ("is_lp", is_lp),
+            ("is_rest_vet", is_rest_vet),
+            ("is_dnp_non_rest", is_dnp_non_rest),
+            ("inj_severity", inj_severity),
+            ("wed_code", wed_code),
+            ("thu_code", thu_code),
+            ("fri_code", fri_code),
+            ("prac_traj", prac_traj),
+            ("played_on_inj_prev", played_on_inj_prev),
+            ("missed_prev_inj", missed_prev_inj),
+            ("games_since_inj", _col_float(pf_df, "games_since_last_injury_absence", 10.0)),
+            ("missed_games", missed_games),
+            ("prior_g8_frac", prior_g8 / 8.0),
+            ("prior_g3_frac", prior_g3 / 3.0),
+            ("prior_seas_frac", prior_season_g / 17.0),
+            ("no_prior", no_prior_p),
+            ("play_rate_l8", play_rate_l8),
+            ("inv_draft_rd", 1.0 / np.maximum(draft_rd_p, 1.0)),
+            ("draft_pick", _col_float(pf_df, "draft_pick", 260.0)),
+            ("is_rookie", (_col_float(pf_df, "seasons_since_rookie", 3.0) == 0.0).astype(np.float64)),
+            ("same_team_prior_s", _col_bool(pf_df, "is_same_team_as_prior_season")),
+            ("same_hc", _col_bool(pf_df, "is_same_head_coach_as_prior_season")),
+            ("age", _col_float(pf_df, "age_years", 26.0)),
+            ("weight", _col_float(pf_df, "player_weight_pounds", 210.0)),
+            ("is_home", _col_bool(pf_df, "is_designated_home")),
+            ("is_neutral", _col_bool(pf_df, "is_neutral_site")),
+            ("is_div", _col_bool(pf_df, "is_division_game")),
+            ("rest", _col_float(pf_df, "team_rest_days", 7.0)),
+            ("rest_adv", _col_float(pf_df, "rest_days_advantage", 0.0)),
+            ("is_dome", p_dome_t),
+            ("is_turf", p_turf_t),
+            ("temp", p_temp_t),
+            ("wind", p_wind_t),
+            ("gust", p_gust_t),
+            ("precip", p_precip_t),
+            ("is_wk1", ((p_week == 1) & (p_gtype == "REG")).astype(np.float64)),
+            ("is_late_reg", ((p_week >= 17) & (p_gtype == "REG")).astype(np.float64)),
+            ("is_postseason", (p_gtype != "REG").astype(np.float64)),
+            ("in_season_tc", in_season_tc),
+            ("offseason_tc", offseason_tc),
+            ("blend_tgt", blend_tgt),
+            ("blend_car", blend_car),
+            ("blend_snap", blend_snap),
+            ("blend_dk", blend_dk),
+            ("prior_tgt_role", priors["tgt"]),
+            ("prior_car_role", priors["car"]),
+            ("team_tgt_sum", comp["team_tgt_sum"]),
+            ("team_car_sum", comp["team_car_sum"]),
+            ("pos_tgt_sum", comp["pos_tgt_sum"]),
+            ("pos_car_sum", comp["pos_car_sum"]),
+            ("rel_tgt_share", comp["rel_tgt_share"]),
+            ("rel_car_share", comp["rel_car_share"]),
+            ("pos_rel_tgt_share", comp["pos_rel_tgt_share"]),
+            ("pos_rel_car_share", comp["pos_rel_car_share"]),
+            ("team_tgt_rank", comp["team_tgt_rank"]),
+            ("pos_tgt_rank", comp["pos_tgt_rank"]),
+            ("team_car_rank", comp["team_car_rank"]),
+            ("pos_car_rank", comp["pos_car_rank"]),
+            ("tprr_proxy_l8", tprr_proxy_l8),
+            ("yprr_proxy_l8", yprr_proxy_l8),
+            ("carries_per_snap_l8", carries_per_snap_l8),
+            (
+                "snap_delta_l1_l8",
+                np.where(np.isnan(snap_l1_raw) | np.isnan(snap_l8_raw), 0.0, snap_l1_raw - snap_l8_raw),
+            ),
+            ("ay_delta_l3_l8", np.where(np.isnan(ay_l3_raw) | np.isnan(ay_l8_raw), 0.0, ay_l3_raw - ay_l8_raw)),
+            ("tgt_delta_l3_l8", np.where(np.isnan(tgt_l3_raw) | np.isnan(tgt_l8_raw), 0.0, tgt_l3_raw - tgt_l8_raw)),
+            *(
+                (c, _nz(c))
+                for c in split_names(
+                    "offense_snap_share_l1 offense_snap_share_l3 offense_snap_share_l8 offense_snap_share_season "
+                    "offense_snap_share_ewma offense_snaps_l1 offense_snaps_l3 offense_snaps_l8 offense_snaps_season "
+                    "offense_snaps_ewma draftkings_offense_points_l1 draftkings_offense_points_l3 "
+                    "draftkings_offense_points_l8 draftkings_offense_points_season draftkings_offense_points_ewma "
+                    "draftkings_offense_points_standard_deviation_l8 draftkings_offense_points_max_l8 "
+                    "hit_300_passing_yards_rate_l16 hit_100_rushing_yards_rate_l16 hit_100_receiving_yards_rate_l16 "
+                    "pbp_opportunity_points_l3 pbp_opportunity_points_l8 pbp_opportunity_points_ewma "
+                    "pbp_expected_tds_l8 pbp_expected_receptions_l8 draftkings_points_over_pbp_opportunity_l8 "
+                    "targets_l1 targets_l3 targets_l8 targets_season targets_ewma "
+                    "receiving_target_share_l1 receiving_target_share_l3 receiving_target_share_l8 "
+                    "receiving_target_share_season receiving_target_share_ewma "
+                    "receptions_l1 receptions_l3 receptions_l8 receptions_season receptions_ewma "
+                    "receiving_yards_l1 receiving_yards_l3 receiving_yards_l8 receiving_yards_season receiving_yards_ewma "
+                    "receiving_tds_l1 receiving_tds_l3 receiving_tds_l8 receiving_tds_season receiving_tds_ewma "
+                    "air_yards_share_l1 air_yards_share_l3 air_yards_share_l8 air_yards_share_season air_yards_share_ewma "
+                    "weighted_opportunity_rating_l1 weighted_opportunity_rating_l3 weighted_opportunity_rating_l8 "
+                    "weighted_opportunity_rating_season weighted_opportunity_rating_ewma "
+                    "redzone_targets_l8 inside_10_targets_l8 endzone_target_share_l8 team_redzone_opportunity_share_l8 "
+                    "carries_l1 carries_l3 carries_l8 carries_season carries_ewma "
+                    "team_carry_share_l1 team_carry_share_l3 team_carry_share_l8 team_carry_share_season team_carry_share_ewma "
+                    "rushing_yards_l1 rushing_yards_l3 rushing_yards_l8 rushing_yards_season rushing_yards_ewma "
+                    "rushing_tds_l1 rushing_tds_l3 rushing_tds_l8 rushing_tds_season rushing_tds_ewma "
+                    "redzone_carries_l8 goalline_carries_l8 "
+                    "pass_attempts_l1 pass_attempts_l3 pass_attempts_l8 pass_attempts_season pass_attempts_ewma "
+                    "completions_l1 completions_l3 completions_l8 completions_season completions_ewma "
+                    "passing_yards_l1 passing_yards_l3 passing_yards_l8 passing_yards_season passing_yards_ewma "
+                    "passing_tds_l1 passing_tds_l3 passing_tds_l8 passing_tds_season passing_tds_ewma "
+                    "passing_interceptions_l1 passing_interceptions_l3 passing_interceptions_l8 "
+                    "passing_interceptions_season passing_interceptions_ewma "
+                    "passing_air_yards_l1 passing_air_yards_l3 passing_air_yards_l8 passing_air_yards_season "
+                    "passing_air_yards_ewma redzone_pass_attempts_l8 inside_10_pass_attempts_l8"
+                )
+            ),
+            *(
+                (c, _raw_nan(c))
+                for c in split_names(
+                    "catch_rate_l8 yards_per_target_l8 receiving_epa_per_target_l8 average_depth_of_target_l8 "
+                    "yards_per_carry_l8 rushing_epa_per_carry_l8 "
+                    "completion_rate_l8 yards_per_attempt_l8 passing_epa_per_dropback_l8 completion_rate_over_expected_l8 "
+                    "ftn_first_read_target_share_l8 ftn_checkdown_target_rate_l8 ftn_screen_target_rate_l8 "
+                    "ftn_qb_interception_worthy_rate_l8 ftn_qb_sneaks_per_game_l8 ftn_catchable_target_rate_l8 "
+                    "ftn_contested_target_rate_l8 ftn_play_action_pass_rate_l8 ftn_qb_fault_sack_rate_l8 "
+                    "ngs_passing_aggressiveness_l8 ngs_passing_time_to_throw_seconds_l8 "
+                    "ngs_rushing_yards_over_expected_per_carry_l8 ngs_rushing_expected_yards_l8 "
+                    "ngs_rushing_eight_box_rate_l8 ngs_receiving_separation_yards_l8 ngs_receiving_cushion_yards_l8 "
+                    "ngs_receiving_expected_yards_after_catch_l8 ngs_yards_after_catch_over_expected_l8 "
+                    "pfr_passing_pressure_rate_l8 pfr_passing_bad_throw_rate_l8 "
+                    "pfr_rushing_yards_after_contact_per_carry_l8 pfr_rushing_yards_before_contact_per_carry_l8 "
+                    "pfr_receiving_drop_rate_l8"
+                )
+            ),
+            *(
+                (c, _col_float(pf_df, c, 0.0))
+                for c in split_names(
+                    "team_vacated_target_share_l4 team_vacated_air_yards_share_l4 team_vacated_carry_share_l4 "
+                    "same_position_vacated_snap_share_l4 same_position_returning_target_share "
+                    "same_position_returning_carry_share same_position_returning_snap_share "
+                    "renormalized_vacated_carry_share_gain ol_starters_out_or_doubtful_count "
+                    "opponent_edge_or_dl_starters_out_count opponent_cb_starters_out_count"
+                )
+            ),
+            *(
+                (c, _col_float(pf_df, c))
+                for c in split_names(
+                    "projected_qb_pass_epa_per_dropback_l8 projected_qb_schedule_adjusted_pass_epa_per_dropback_l8 "
+                    "team_regular_qb_pass_epa_per_dropback_l16 team_projected_qb_epa_gap "
+                    "combined_neutral_seconds_per_play_l8 team_off_plays_per_game_l8 team_off_neutral_pass_rate_l8 "
+                    "team_off_pass_rate_over_expected_l8 team_off_pass_epa_per_dropback_l8 "
+                    "team_off_goalline_plays_per_game_l8 team_off_neutral_seconds_per_play_l8 "
+                    "team_off_ftn_play_action_rate_l8 team_off_ftn_motion_rate_l8 team_off_ftn_no_huddle_rate_l8 "
+                    "team_schedule_adjusted_offense_epa_per_play_ewma "
+                    "team_schedule_adjusted_offense_pass_epa_per_dropback_ewma "
+                    "team_schedule_adjusted_offense_points_ewma team_schedule_adjusted_offense_pass_rate_ewma "
+                    "team_schedule_adjusted_offense_sack_rate_ewma "
+                    "opponent_def_epa_per_play_allowed_l8 opponent_def_pass_epa_allowed_per_dropback_l8 "
+                    "opponent_def_rush_epa_allowed_per_carry_l8 opponent_def_sack_rate_forced_l8 "
+                    "opponent_def_pass_rate_over_expected_faced_l8 opponent_def_pfr_pressure_rate_l8 "
+                    "opponent_def_pfr_missed_tackle_rate_l8 opponent_def_ftn_blitz_rate_l8 "
+                    "opponent_def_ftn_box_defenders_l8 "
+                    "opponent_def_same_position_draftkings_points_allowed_per_game_l8 "
+                    "opponent_def_same_position_targets_allowed_per_game_l8 "
+                    "opponent_def_rb_rushing_yards_allowed_per_game_l8 "
+                    "opponent_def_pfr_linebacker_safety_yards_allowed_l8 "
+                    "opponent_schedule_adjusted_defense_epa_per_play_allowed_ewma "
+                    "opponent_schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma "
+                    "opponent_schedule_adjusted_defense_points_allowed_ewma "
+                    "opponent_schedule_adjusted_defense_sack_rate_forced_ewma"
+                )
+            ),
+            ("t_proj_plays", np.where(valid_p_t, t_plays_arr[t_idx_safe], 63.0)),
+            ("t_proj_pass_rate", np.where(valid_p_t, t_pr_arr[t_idx_safe], 0.58)),
+            ("t_proj_sack_rate", np.where(valid_p_t, t_sr_arr[t_idx_safe], 0.066)),
+            ("t_proj_pts", np.where(valid_p_t, t_pts_arr[t_idx_safe], 22.0)),
+            ("t_proj_pass_epa", np.where(valid_p_t, t_pepa_arr[t_idx_safe], 0.0)),
+            ("t_proj_rush_epa", np.where(valid_p_t, t_repa_arr[t_idx_safe], 0.0)),
+            ("t_proj_int_rate", np.where(valid_p_t, t_ir_arr[t_idx_safe], 0.023)),
         ]
-        return np.column_stack(cols).astype(np.float64)
+        idx_map = {name: i for i, (name, _) in enumerate(named)}
+        return np.column_stack([arr for _, arr in named]).astype(np.float64), idx_map
 
-    X_player_with = _player_matrix(
+    X_player_with, p_col_idx = _player_named_matrix(
         depth_with,
+        p_eligible_with,
+        pred_p_active,
         pred_injury_drag,
-        t_plays,
-        t_pass_rate,
-        t_sack_rate,
-        t_pts,
-        t_pass_epa,
-        t_rush_epa,
-        t_int_rate,
+        t_plays_base,
+        t_pr_base,
+        t_sr_base,
+        t_pts_base,
+        t_pepa_base,
+        t_repa_base,
+        t_ir_base,
     )
-    X_player_before = _player_matrix(
+    X_player_before, _ = _player_named_matrix(
         depth_before,
+        p_eligible_before,
+        before_p_active,
         before_injury_drag,
-        t_plays_before,
-        t_pass_rate_before,
-        t_sack_rate_before,
-        t_pts_before,
-        t_pass_epa_before,
-        t_rush_epa_before,
-        t_int_rate_before,
+        t_plays_base_b,
+        t_pr_base_b,
+        t_sr_base_b,
+        t_pts_base_b,
+        t_pepa_base_b,
+        t_repa_base_b,
+        t_ir_base_b,
     )
     cf_player = {"before": (flagged_p_idx, X_player_before[flagged_p_idx])} if len(flagged_p_idx) > 0 else None
 
@@ -2733,7 +3634,6 @@ def _run_walk_forward_frames(
     p_team_car_sum = np.where(valid_p_t, y_t_car[t_idx_safe], 0.0)
     p_team_att_sum = np.where(valid_p_t, y_t_att[t_idx_safe], 0.0)
     active_snapped = p_played & p_eligible_with & (p_snapped > 0.5)
-    is_rec_elig = np.isin(p_pos, ["RB", "WR", "TE"])
 
     y_tgt_share = np.clip(real_tgt / np.maximum(p_team_tgt_sum, 1.0), 0.0, 1.0)
     y_car_share = np.clip(real_car / np.maximum(p_team_car_sum, 1.0), 0.0, 1.0)
@@ -2750,41 +3650,260 @@ def _run_walk_forward_frames(
     y_fum_rate = np.maximum(real_fum, 0.0) / np.maximum(touches_p, 1.0)
     y_zero_touch = (touches_p < 0.5).astype(np.float64)
 
+    p_cols_tgt_share = tuple(
+        dict.fromkeys(
+            split_names(
+                "is_fb st_share_l8 st_share_ewma is_st_ace inv_rank eff_rank is_r1 is_r2 is_r3 is_starter "
+                "higher_out is_newly_promoted is_proj_qb_chg inj_drag is_quest is_doubtful is_dnp is_lp "
+                "inj_severity prac_traj played_on_inj_prev missed_prev_inj missed_games prior_g8_frac prior_g3_frac "
+                "prior_seas_frac no_prior play_rate_l8 inv_draft_rd draft_pick is_rookie same_team_prior_s same_hc "
+                "age weight is_wk1 in_season_tc offseason_tc blend_tgt blend_snap blend_dk prior_tgt_role "
+                "team_tgt_sum pos_tgt_sum rel_tgt_share pos_rel_tgt_share team_tgt_rank pos_tgt_rank "
+                "tprr_proxy_l8 yprr_proxy_l8 snap_delta_l1_l8 ay_delta_l3_l8 tgt_delta_l3_l8 "
+                "offense_snap_share_l1 offense_snap_share_l3 offense_snap_share_l8 offense_snap_share_season "
+                "offense_snap_share_ewma offense_snaps_l1 offense_snaps_l8 offense_snaps_ewma "
+                "receiving_target_share_l1 receiving_target_share_l3 receiving_target_share_l8 "
+                "receiving_target_share_season receiving_target_share_ewma "
+                "targets_l1 targets_l3 targets_l8 targets_season targets_ewma "
+                "air_yards_share_l1 air_yards_share_l3 air_yards_share_l8 air_yards_share_season air_yards_share_ewma "
+                "weighted_opportunity_rating_l1 weighted_opportunity_rating_l3 weighted_opportunity_rating_l8 "
+                "weighted_opportunity_rating_season weighted_opportunity_rating_ewma "
+                "receptions_l8 receptions_ewma receiving_yards_l8 receiving_yards_ewma "
+                "draftkings_offense_points_l8 draftkings_offense_points_ewma pbp_opportunity_points_ewma "
+                "team_vacated_target_share_l4 team_vacated_air_yards_share_l4 same_position_vacated_snap_share_l4 "
+                "same_position_returning_target_share same_position_returning_snap_share "
+                "ftn_first_read_target_share_l8 ftn_checkdown_target_rate_l8 ftn_screen_target_rate_l8 "
+                "ngs_receiving_separation_yards_l8 ngs_receiving_cushion_yards_l8 "
+                "t_proj_plays t_proj_pass_rate t_proj_pts team_off_ftn_motion_rate_l8 "
+                "opponent_def_same_position_targets_allowed_per_game_l8"
+            )
+        )
+    )
+    p_cols_car_share = tuple(
+        dict.fromkeys(
+            split_names(
+                "is_qb is_rb is_wr is_te is_fb st_share_l8 st_share_ewma is_st_ace inv_rank eff_rank is_r1 is_r2 is_r3 "
+                "is_starter is_proj_qb higher_out is_newly_promoted inj_drag is_quest is_doubtful is_dnp is_lp "
+                "inj_severity prac_traj missed_prev_inj missed_games prior_g8_frac prior_g3_frac prior_seas_frac "
+                "no_prior play_rate_l8 inv_draft_rd draft_pick is_rookie same_team_prior_s same_hc age weight "
+                "is_wk1 in_season_tc offseason_tc blend_car blend_snap blend_dk prior_car_role "
+                "team_car_sum pos_car_sum rel_car_share pos_rel_car_share team_car_rank pos_car_rank "
+                "carries_per_snap_l8 snap_delta_l1_l8 "
+                "offense_snap_share_l1 offense_snap_share_l3 offense_snap_share_l8 offense_snap_share_season "
+                "offense_snap_share_ewma offense_snaps_l1 offense_snaps_l8 offense_snaps_ewma "
+                "team_carry_share_l1 team_carry_share_l3 team_carry_share_l8 team_carry_share_season team_carry_share_ewma "
+                "carries_l1 carries_l3 carries_l8 carries_season carries_ewma "
+                "rushing_yards_l3 rushing_yards_l8 rushing_yards_season rushing_yards_ewma "
+                "pass_attempts_l8 redzone_carries_l8 goalline_carries_l8 ftn_qb_sneaks_per_game_l8 "
+                "team_vacated_carry_share_l4 same_position_vacated_snap_share_l4 same_position_returning_carry_share "
+                "same_position_returning_snap_share renormalized_vacated_carry_share_gain "
+                "ngs_rushing_expected_yards_l8 ngs_rushing_eight_box_rate_l8 "
+                "draftkings_offense_points_l8 pbp_opportunity_points_ewma "
+                "t_proj_plays t_proj_pass_rate t_proj_pts t_proj_rush_epa"
+            )
+        )
+    )
+    p_cols_pass_share = tuple(
+        dict.fromkeys(
+            split_names(
+                "inv_rank eff_rank is_r1 is_r2 is_starter is_proj_qb higher_out is_newly_promoted is_proj_qb_chg "
+                "inj_drag is_quest is_doubtful is_dnp is_lp inj_severity prac_traj missed_games play_rate_l8 "
+                "prior_g8_frac prior_seas_frac no_prior offense_snap_share_l1 offense_snap_share_l3 "
+                "offense_snap_share_l8 offense_snap_share_ewma pass_attempts_l1 pass_attempts_l3 "
+                "pass_attempts_l8 pass_attempts_season pass_attempts_ewma t_proj_plays t_proj_pass_rate"
+            )
+        )
+    )
+    p_cols_rec_rate = tuple(
+        dict.fromkeys(
+            split_names(
+                "is_fb eff_rank inv_rank age weight inv_draft_rd is_dome is_turf wind temp precip is_home "
+                "catch_rate_l8 yards_per_target_l8 receiving_epa_per_target_l8 average_depth_of_target_l8 "
+                "air_yards_share_l8 receiving_target_share_ewma redzone_targets_l8 inside_10_targets_l8 "
+                "endzone_target_share_l8 team_redzone_opportunity_share_l8 yprr_proxy_l8 "
+                "receiving_tds_l8 receiving_tds_ewma pbp_expected_tds_l8 "
+                "ngs_receiving_separation_yards_l8 ngs_receiving_cushion_yards_l8 "
+                "ngs_receiving_expected_yards_after_catch_l8 ngs_yards_after_catch_over_expected_l8 "
+                "pfr_receiving_drop_rate_l8 ftn_catchable_target_rate_l8 ftn_contested_target_rate_l8 "
+                "ftn_screen_target_rate_l8 ftn_first_read_target_share_l8 "
+                "projected_qb_pass_epa_per_dropback_l8 projected_qb_schedule_adjusted_pass_epa_per_dropback_l8 "
+                "t_proj_pass_epa t_proj_pts opponent_schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma "
+                "opponent_def_pfr_missed_tackle_rate_l8 opponent_cb_starters_out_count"
+            )
+        )
+    )
+    p_cols_rb_catch = tuple(
+        dict.fromkeys(
+            split_names(
+                "catch_rate_l8 average_depth_of_target_l8 receiving_target_share_ewma "
+                "ftn_screen_target_rate_l8 pfr_receiving_drop_rate_l8 "
+                "projected_qb_pass_epa_per_dropback_l8 is_dome"
+            )
+        )
+    )
+    p_cols_rec_rate_compact = tuple(
+        dict.fromkeys(
+            split_names(
+                "is_fb eff_rank age is_dome wind catch_rate_l8 yards_per_target_l8 receiving_epa_per_target_l8 "
+                "average_depth_of_target_l8 redzone_targets_l8 inside_10_targets_l8 endzone_target_share_l8 "
+                "receiving_target_share_ewma ngs_receiving_separation_yards_l8 "
+                "ngs_receiving_expected_yards_after_catch_l8 ngs_yards_after_catch_over_expected_l8 "
+                "pfr_receiving_drop_rate_l8 ftn_catchable_target_rate_l8 ftn_screen_target_rate_l8 "
+                "t_proj_pass_epa t_proj_pts opponent_schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma "
+                "opponent_def_pfr_missed_tackle_rate_l8"
+            )
+        )
+    )
+    p_cols_rush_rate = tuple(
+        dict.fromkeys(
+            split_names(
+                "is_fb eff_rank inv_rank age weight inv_draft_rd is_dome is_turf wind is_home "
+                "yards_per_carry_l8 rushing_epa_per_carry_l8 team_carry_share_ewma carries_l8 "
+                "redzone_carries_l8 goalline_carries_l8 ftn_qb_sneaks_per_game_l8 carries_per_snap_l8 "
+                "ngs_rushing_yards_over_expected_per_carry_l8 ngs_rushing_expected_yards_l8 ngs_rushing_eight_box_rate_l8 "
+                "pfr_rushing_yards_after_contact_per_carry_l8 pfr_rushing_yards_before_contact_per_carry_l8 "
+                "ol_starters_out_or_doubtful_count opponent_edge_or_dl_starters_out_count "
+                "team_off_goalline_plays_per_game_l8 t_proj_rush_epa t_proj_pts "
+                "opponent_def_rush_epa_allowed_per_carry_l8 opponent_def_ftn_box_defenders_l8 "
+                "opponent_def_pfr_missed_tackle_rate_l8 opponent_schedule_adjusted_defense_epa_per_play_allowed_ewma"
+            )
+        )
+    )
+    p_cols_pass_rate = tuple(
+        dict.fromkeys(
+            split_names(
+                "eff_rank is_proj_qb age is_home is_dome is_turf temp wind windy precip same_hc "
+                "yards_per_attempt_l8 completion_rate_l8 completion_rate_over_expected_l8 "
+                "passing_epa_per_dropback_l8 projected_qb_schedule_adjusted_pass_epa_per_dropback_l8 "
+                "passing_tds_l8 passing_interceptions_l8 pass_attempts_l8 redzone_pass_attempts_l8 "
+                "inside_10_pass_attempts_l8 passing_air_yards_ewma "
+                "ngs_passing_aggressiveness_l8 ngs_passing_time_to_throw_seconds_l8 "
+                "pfr_passing_pressure_rate_l8 pfr_passing_bad_throw_rate_l8 "
+                "ftn_qb_interception_worthy_rate_l8 ftn_play_action_pass_rate_l8 ftn_qb_fault_sack_rate_l8 "
+                "ol_starters_out_or_doubtful_count opponent_cb_starters_out_count "
+                "t_proj_pass_epa t_proj_pts t_proj_int_rate "
+                "opponent_schedule_adjusted_defense_pass_epa_allowed_per_dropback_ewma "
+                "opponent_def_sack_rate_forced_l8 opponent_def_ftn_blitz_rate_l8"
+            )
+        )
+    )
+    p_cols_fum = tuple(
+        dict.fromkeys(
+            split_names(
+                "is_qb is_rb is_wr is_te is_dome wind precip ol_starters_out_or_doubtful_count "
+                "carries_ewma targets_ewma pass_attempts_ewma t_proj_sack_rate "
+                "opponent_def_sack_rate_forced_l8 opponent_def_pfr_pressure_rate_l8"
+            )
+        )
+    )
+    p_cols_zero_hurdle = tuple(
+        dict.fromkeys(
+            split_names(
+                "is_rb is_wr is_te is_fb st_share_l8 is_st_ace inv_rank eff_rank is_r1 is_r2 is_r3 is_starter "
+                "higher_out inj_drag is_quest missed_games play_rate_l8 prior_g8_frac no_prior "
+                "blend_tgt blend_car blend_snap rel_tgt_share rel_car_share team_tgt_rank team_car_rank "
+                "offense_snap_share_l1 offense_snap_share_l8 offense_snap_share_ewma "
+                "receiving_target_share_ewma team_carry_share_ewma targets_l8 carries_l8"
+            )
+        )
+    )
+
     share_bounds = (1e-5, 0.99)
-    p_specs: dict[
-        str,
+    p_fit_configs: list[
         tuple[
+            str,
             str,
             np.ndarray,
             np.ndarray,
             np.ndarray | None,
             int,
             float,
-            tuple[float | None, float | None],
-            dict[str, tuple[np.ndarray, np.ndarray]] | None,
-        ],
-    ] = {
-        "target_share": (
+            tuple[float, float],
+            dict | None,
+            Sequence[str],
+            dict[str, Any],
+        ]
+    ] = [
+        (
+            "target_share__WR",
             "regression",
             y_tgt_share,
-            active_snapped & is_rec_elig & (p_team_tgt_sum > 0.5),
+            active_snapped & (p_pos == "WR") & (p_team_tgt_sum > 0.5),
             None,
             75,
-            0.08,
+            0.10,
             share_bounds,
             cf_player,
+            p_cols_tgt_share,
+            {"objective": "tweedie", "tweedie_variance_power": 1.35, "max_depth": 5, "num_leaves": 23},
         ),
-        "carry_share": (
+        (
+            "target_share__TE",
+            "regression",
+            y_tgt_share,
+            active_snapped & (p_pos == "TE") & (p_team_tgt_sum > 0.5),
+            None,
+            65,
+            0.07,
+            share_bounds,
+            cf_player,
+            p_cols_tgt_share,
+            {"objective": "tweedie", "tweedie_variance_power": 1.35, "max_depth": 4, "num_leaves": 15},
+        ),
+        (
+            "target_share__RB",
+            "regression",
+            y_tgt_share,
+            active_snapped & (p_pos == "RB") & (p_team_tgt_sum > 0.5),
+            None,
+            65,
+            0.05,
+            share_bounds,
+            cf_player,
+            p_cols_tgt_share,
+            {"objective": "tweedie", "tweedie_variance_power": 1.35, "max_depth": 4, "num_leaves": 15},
+        ),
+        (
+            "carry_share__RB",
             "regression",
             y_car_share,
-            active_snapped & (p_team_car_sum > 0.5),
+            active_snapped & (p_pos == "RB") & (p_team_car_sum > 0.5),
             None,
             75,
-            0.06,
+            0.16,
             share_bounds,
             cf_player,
+            p_cols_car_share,
+            {"objective": "tweedie", "tweedie_variance_power": 1.35, "max_depth": 5, "num_leaves": 23},
         ),
-        "pass_share": (
+        (
+            "carry_share__QB",
+            "regression",
+            y_car_share,
+            active_snapped & (p_pos == "QB") & (p_team_car_sum > 0.5),
+            None,
+            60,
+            0.10,
+            share_bounds,
+            cf_player,
+            p_cols_car_share,
+            {"max_depth": 4, "num_leaves": 15},
+        ),
+        (
+            "carry_share__WR_TE",
+            "regression",
+            y_car_share,
+            active_snapped & np.isin(p_pos, ["WR", "TE"]) & (p_team_car_sum > 0.5),
+            None,
+            45,
+            0.006,
+            share_bounds,
+            cf_player,
+            p_cols_car_share,
+            {"max_depth": 3, "num_leaves": 7, "min_child_samples_floor": 45, "reg_lambda_tree": 6.0},
+        ),
+        (
+            "pass_share",
             "regression",
             y_pass_share,
             active_snapped & (p_pos == "QB") & (p_team_att_sum > 0.5),
@@ -2793,108 +3912,180 @@ def _run_walk_forward_frames(
             0.05,
             (0.0, 1.0),
             cf_player,
+            p_cols_pass_share,
+            {"max_depth": 4, "num_leaves": 15},
         ),
-        "catch_rate__RB": (
+        (
+            "catch_rate__RB",
             "regression",
             y_catch_rate,
             active_snapped & (p_pos == "RB") & (real_tgt >= 1.0),
             real_tgt,
-            60,
+            35,
             0.76,
             (0.20, 0.95),
             cf_player,
+            p_cols_rb_catch,
+            {"ridge_only": True, "glm_l2_per_row": 0.6},
         ),
-        "catch_rate__WR": (
+        (
+            "catch_rate__WR",
             "regression",
             y_catch_rate,
             active_snapped & (p_pos == "WR") & (real_tgt >= 1.0),
             real_tgt,
-            60,
+            55,
             0.63,
             (0.20, 0.92),
             cf_player,
+            p_cols_rec_rate,
+            {
+                "max_depth": 4,
+                "num_leaves": 15,
+                "min_child_samples_floor": 25,
+                "reg_lambda_tree": 2.5,
+                "glm_l2_per_row": 1.5,
+            },
         ),
-        "catch_rate__TE": (
+        (
+            "catch_rate__TE",
             "regression",
             y_catch_rate,
             active_snapped & (p_pos == "TE") & (real_tgt >= 1.0),
             real_tgt,
-            60,
+            40,
             0.69,
             (0.20, 0.94),
             cf_player,
+            p_cols_rec_rate_compact,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 50,
+                "reg_lambda_tree": 10.0,
+                "learning_rate": 0.04,
+                "glm_l2_per_row": 6.0,
+            },
         ),
-        "ypt__RB": (
+        (
+            "ypt__RB",
             "regression",
             y_ypt,
             active_snapped & (p_pos == "RB") & (real_tgt >= 1.0),
             real_tgt,
-            60,
+            35,
             5.8,
             (1.5, 22.0),
             cf_player,
+            p_cols_rec_rate_compact,
+            {"ridge_only": True, "glm_l2_per_row": 15.0},
         ),
-        "ypt__WR": (
+        (
+            "ypt__WR",
             "regression",
             y_ypt,
             active_snapped & (p_pos == "WR") & (real_tgt >= 1.0),
             real_tgt,
-            60,
+            55,
             8.1,
             (1.5, 22.0),
             cf_player,
+            p_cols_rec_rate,
+            {
+                "max_depth": 4,
+                "num_leaves": 15,
+                "min_child_samples_floor": 25,
+                "reg_lambda_tree": 2.5,
+                "glm_l2_per_row": 1.5,
+            },
         ),
-        "ypt__TE": (
+        (
+            "ypt__TE",
             "regression",
             y_ypt,
             active_snapped & (p_pos == "TE") & (real_tgt >= 1.0),
             real_tgt,
-            60,
+            40,
             7.3,
             (1.5, 22.0),
             cf_player,
+            p_cols_rec_rate_compact,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 50,
+                "reg_lambda_tree": 10.0,
+                "learning_rate": 0.04,
+                "glm_l2_per_row": 6.0,
+            },
         ),
-        "rec_td_rate__RB": (
+        (
+            "rec_td_rate__RB",
             "regression",
             y_rec_td_rate,
             active_snapped & (p_pos == "RB") & (real_tgt >= 1.0),
             real_tgt,
-            55,
+            30,
             0.025,
             (0.0, 0.35),
             cf_player,
+            p_cols_rec_rate_compact,
+            {"ridge_only": True, "glm_l2_per_row": 25.0},
         ),
-        "rec_td_rate__WR": (
+        (
+            "rec_td_rate__WR",
             "regression",
             y_rec_td_rate,
             active_snapped & (p_pos == "WR") & (real_tgt >= 1.0),
             real_tgt,
-            55,
+            45,
             0.048,
             (0.0, 0.35),
             cf_player,
+            p_cols_rec_rate,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 35,
+                "reg_lambda_tree": 6.0,
+                "learning_rate": 0.05,
+                "glm_l2_per_row": 4.0,
+            },
         ),
-        "rec_td_rate__TE": (
+        (
+            "rec_td_rate__TE",
             "regression",
             y_rec_td_rate,
             active_snapped & (p_pos == "TE") & (real_tgt >= 1.0),
             real_tgt,
-            55,
+            30,
             0.055,
             (0.0, 0.35),
             cf_player,
+            p_cols_rec_rate_compact,
+            {"ridge_only": True, "glm_l2_per_row": 20.0},
         ),
-        "ypc__RB": (
+        (
+            "ypc__RB",
             "regression",
             y_ypc,
             active_snapped & (p_pos == "RB") & (real_car >= 1.0),
             real_car,
-            60,
+            45,
             4.2,
             (1.2, 12.0),
             cf_player,
+            p_cols_rush_rate,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 50,
+                "reg_lambda_tree": 8.0,
+                "glm_l2_per_row": 5.0,
+            },
         ),
-        "ypc__QB": (
+        (
+            "ypc__QB",
             "regression",
             y_ypc,
             active_snapped & (p_pos == "QB") & (real_car >= 1.0),
@@ -2903,88 +4094,155 @@ def _run_walk_forward_frames(
             5.2,
             (1.2, 12.0),
             cf_player,
+            p_cols_rush_rate,
+            {
+                "max_depth": 4,
+                "num_leaves": 15,
+                "min_child_samples_floor": 25,
+                "reg_lambda_tree": 2.5,
+                "glm_l2_per_row": 1.5,
+            },
         ),
-        "ypc__WR_TE": (
+        (
+            "ypc__WR_TE",
             "regression",
             y_ypc,
             active_snapped & np.isin(p_pos, ["WR", "TE"]) & (real_car >= 1.0),
             real_car,
-            45,
+            30,
             4.8,
             (1.2, 12.0),
             cf_player,
+            p_cols_rush_rate,
+            {"ridge_only": True, "glm_l2_per_row": 20.0},
         ),
-        "rush_td_rate__RB": (
+        (
+            "rush_td_rate__RB",
             "regression",
             y_rush_td_rate,
             active_snapped & (p_pos == "RB") & (real_car >= 1.0),
             real_car,
-            55,
+            40,
             0.032,
             (0.0, 0.30),
             cf_player,
+            p_cols_rush_rate,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 55,
+                "reg_lambda_tree": 10.0,
+                "learning_rate": 0.04,
+                "glm_l2_per_row": 8.0,
+            },
         ),
-        "rush_td_rate__QB": (
+        (
+            "rush_td_rate__QB",
             "regression",
             y_rush_td_rate,
             active_snapped & (p_pos == "QB") & (real_car >= 1.0),
             real_car,
-            50,
+            35,
             0.040,
             (0.0, 0.30),
             cf_player,
+            p_cols_rush_rate,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 55,
+                "reg_lambda_tree": 12.0,
+                "learning_rate": 0.04,
+                "glm_l2_per_row": 10.0,
+            },
         ),
-        "rush_td_rate__WR_TE": (
+        (
+            "rush_td_rate__WR_TE",
             "regression",
             y_rush_td_rate,
             active_snapped & np.isin(p_pos, ["WR", "TE"]) & (real_car >= 1.0),
             real_car,
-            45,
+            30,
             0.025,
             (0.0, 0.30),
             cf_player,
+            p_cols_rush_rate,
+            {"ridge_only": True, "glm_l2_per_row": 25.0},
         ),
-        "ypa": (
+        (
+            "ypa",
             "regression",
             y_ypa,
             active_snapped & (p_pos == "QB") & (real_p_att >= 1.0),
             real_p_att,
-            55,
+            50,
             7.1,
             (3.0, 14.0),
             cf_player,
+            p_cols_pass_rate,
+            {
+                "max_depth": 4,
+                "num_leaves": 15,
+                "min_child_samples_floor": 35,
+                "reg_lambda_tree": 5.0,
+                "glm_l2_per_row": 2.5,
+            },
         ),
-        "pass_td_rate": (
+        (
+            "pass_td_rate",
             "regression",
             y_pass_td_rate,
             active_snapped & (p_pos == "QB") & (real_p_att >= 1.0),
             real_p_att,
-            50,
+            45,
             0.044,
             (0.002, 0.18),
             cf_player,
+            p_cols_pass_rate,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 45,
+                "reg_lambda_tree": 8.0,
+                "learning_rate": 0.04,
+                "glm_l2_per_row": 5.0,
+            },
         ),
-        "int_rate": (
+        (
+            "int_rate",
             "regression",
             y_int_rate,
             active_snapped & (p_pos == "QB") & (real_p_att >= 1.0),
             real_p_att,
-            50,
+            35,
             0.024,
             (0.002, 0.12),
             cf_player,
+            p_cols_pass_rate,
+            {
+                "max_depth": 3,
+                "num_leaves": 7,
+                "min_child_samples_floor": 60,
+                "reg_lambda_tree": 15.0,
+                "learning_rate": 0.04,
+                "glm_l2_per_row": 12.0,
+            },
         ),
-        "fum_rate": (
+        (
+            "fum_rate",
             "regression",
             y_fum_rate,
             active_snapped & (touches_p >= 1.0),
             touches_p,
-            45,
+            30,
             0.008,
             (0.0, 0.10),
             None,
+            p_cols_fum,
+            {"ridge_only": True, "glm_l2_per_row": 25.0},
         ),
-        "zero_touch_hurdle": (
+        (
+            "zero_touch_hurdle",
             "binary",
             y_zero_touch,
             active_snapped & (p_pos != "QB"),
@@ -2993,33 +4251,311 @@ def _run_walk_forward_frames(
             0.25,
             (0.01, 0.85),
             None,
+            p_cols_zero_hurdle,
+            {"max_depth": 4, "num_leaves": 15, "glm_l2_per_row": 4.0},
         ),
-    }
+    ]
 
     p_fit_specs = [
         _TargetFitSpec(
             key=k,
-            X=X_player_with,
+            X=_slice_cols(X_player_with, p_col_idx, cols),
             y=y_arr,
             ko_us=p_ko_us,
             blocks=p_blocks,
             eligible_train=mask,
             task=task_kind,
+            objective=str(extra.get("objective", "regression")),
+            tweedie_variance_power=float(extra.get("tweedie_variance_power", 1.35)),
             sample_weight=wt,
             row_seasons=p_season,
             half_life_seasons=1.25 * cfg.recency_half_life_seasons,
-            glm_l2_per_row=0.50,
+            glm_l2_per_row=float(extra.get("glm_l2_per_row", 0.50)),
             glm_l2_scale=cfg.glm_l2_scale,
             n_estimators=max(10, round(n_est * cfg.tree_complexity_scale)),
-            max_depth=5,
-            num_leaves=23,
+            max_depth=int(extra.get("max_depth", 5)),
+            num_leaves=int(extra.get("num_leaves", 23)),
+            min_child_samples_floor=extra.get("min_child_samples_floor"),
+            reg_lambda_tree=float(extra.get("reg_lambda_tree", 1.5)),
+            learning_rate=float(extra.get("learning_rate", 0.06)),
+            ridge_only=bool(extra.get("ridge_only", False)),
             fallback_value=fb,
             clip_bounds=bounds,
-            counterfactuals=cfs,
+            counterfactuals=_slice_cf(cfs, p_col_idx, cols),
         )
-        for k, (task_kind, y_arr, mask, wt, n_est, fb, bounds, cfs) in p_specs.items()
+        for k, task_kind, y_arr, mask, wt, n_est, fb, bounds, cfs, cols, extra in p_fit_configs
     ]
     player_results = _run_targets_two_phase(p_fit_specs, max_workers)
+
+    def _p_with_and_before(key: str) -> tuple[np.ndarray, np.ndarray]:
+        w_arr = player_results[key].projected.copy()
+        b_arr = w_arr.copy()
+        if len(flagged_p_idx) > 0:
+            b_arr[flagged_p_idx] = player_results[key].counterfactual_projected["before"]
+        return w_arr, b_arr
+
+    def _p_by_pos(prefix: str, groups: Sequence[tuple[str, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+        w_arr = np.zeros(n_p, dtype=np.float64)
+        b_arr = np.zeros(n_p, dtype=np.float64)
+        for sfx, mask in groups:
+            w_sub, b_sub = _p_with_and_before(f"{prefix}__{sfx}")
+            w_arr = np.where(mask, w_sub, w_arr)
+            b_arr = np.where(mask, b_sub, b_arr)
+        return w_arr, b_arr
+
+    rec_groups = (("RB", p_pos == "RB"), ("WR", p_pos == "WR"), ("TE", p_pos == "TE"))
+    rush_groups = (("RB", p_pos == "RB"), ("QB", p_pos == "QB"), ("WR_TE", np.isin(p_pos, ["WR", "TE"])))
+
+    raw_tgt_sh_w, raw_tgt_sh_b = _p_by_pos("target_share", rec_groups)
+    raw_car_sh_w, raw_car_sh_b = _p_by_pos("carry_share", rush_groups)
+    raw_pass_sh_w, raw_pass_sh_b = _p_with_and_before("pass_share")
+    catch_w, catch_b = _p_by_pos("catch_rate", rec_groups)
+    ypt_w, ypt_b = _p_by_pos("ypt", rec_groups)
+    rec_td_w, rec_td_b = _p_by_pos("rec_td_rate", rec_groups)
+    ypc_w, ypc_b = _p_by_pos("ypc", rush_groups)
+    rush_td_w, rush_td_b = _p_by_pos("rush_td_rate", rush_groups)
+    ypa_w, ypa_b = _p_with_and_before("ypa")
+    pass_td_w, pass_td_b = _p_with_and_before("pass_td_rate")
+    int_w, int_b = _p_with_and_before("int_rate")
+    fum_w = player_results["fum_rate"].projected
+    pred_zero_touch = player_results["zero_touch_hurdle"].projected
+    p_oof_ok = (
+        player_results["target_share__WR"].oof_valid
+        | player_results["target_share__TE"].oof_valid
+        | player_results["target_share__RB"].oof_valid
+        | player_results["pass_share"].oof_valid
+    )
+
+    p_team_grp_s1 = np.where(valid_p_t, t_idx_safe, -1)
+    is_qb_bool_s1 = p_pos == "QB"
+    pred_p_active_res, pass_share_w_res = _resolve_joint_qb_availability_and_pass_share(
+        p_team_grp_s1,
+        is_qb_bool_s1,
+        p_eligible_with,
+        raw_pass_sh_w,
+        pred_p_active,
+        depth_with["is_proj_qb"],
+        eff_rank=depth_with["eff_rank"],
+    )
+    before_p_active_res, pass_share_b_res = _resolve_joint_qb_availability_and_pass_share(
+        p_team_grp_s1,
+        is_qb_bool_s1,
+        p_eligible_before,
+        raw_pass_sh_b,
+        before_p_active,
+        depth_before["is_proj_qb"],
+        eff_rank=depth_before["eff_rank"],
+    )
+
+    arrays: dict[str, np.ndarray] = {
+        "p_eligible_before": p_eligible_before,
+        "p_eligible_with": p_eligible_with,
+        "p_used_roster_flags": p_used_roster_flags,
+        "t_used_roster_flags": t_used_roster_flags,
+        "depth_with_eff_rank": depth_with["eff_rank"],
+        "depth_before_eff_rank": depth_before["eff_rank"],
+        "depth_with_is_starter": depth_with["is_starter"],
+        "depth_with_is_proj_qb": depth_with["is_proj_qb"],
+        "depth_before_is_proj_qb": depth_before["is_proj_qb"],
+        "pred_p_active": pred_p_active_res,
+        "before_p_active": before_p_active_res,
+        "pass_share_w": pass_share_w_res,
+        "pass_share_b": pass_share_b_res,
+        "pred_injury_drag": pred_injury_drag,
+        "before_injury_drag": before_injury_drag,
+        "t_qb_p_act": t_qb_p_act,
+        "t_qb_p_act_before": t_qb_p_act_before,
+        "raw_tgt_sh_w": raw_tgt_sh_w,
+        "raw_tgt_sh_b": raw_tgt_sh_b,
+        "raw_car_sh_w": raw_car_sh_w,
+        "raw_car_sh_b": raw_car_sh_b,
+        "catch_w": catch_w,
+        "catch_b": catch_b,
+        "ypt_w": ypt_w,
+        "ypt_b": ypt_b,
+        "rec_td_w": rec_td_w,
+        "rec_td_b": rec_td_b,
+        "ypc_w": ypc_w,
+        "ypc_b": ypc_b,
+        "rush_td_w": rush_td_w,
+        "rush_td_b": rush_td_b,
+        "ypa_w": ypa_w,
+        "ypa_b": ypa_b,
+        "pass_td_w": pass_td_w,
+        "pass_td_b": pass_td_b,
+        "int_w": int_w,
+        "int_b": int_b,
+        "fum_w": fum_w,
+        "pred_zero_touch": pred_zero_touch,
+        "p_oof_ok": p_oof_ok,
+        "dst_pa_oof": team_results["dst_pa"].oof_projected,
+        "dst_pa_oof_ok": team_results["dst_pa"].oof_valid,
+    }
+    for k in _QB_SENSITIVE_TEAM_BOUNDS:
+        res = team_results[k]
+        arrays[f"t__{k}__proj"] = res.projected
+        arrays[f"t__{k}__qb1_in"] = res.counterfactual_projected["qb1_in"]
+        arrays[f"t__{k}__qb1_out"] = res.counterfactual_projected["qb1_out"]
+        if len(flagged_t_idx) > 0:
+            arrays[f"t__{k}__before"] = res.counterfactual_projected["before"]
+            arrays[f"t__{k}__qb1_in_before"] = res.counterfactual_projected["qb1_in_before"]
+            arrays[f"t__{k}__qb1_out_before"] = res.counterfactual_projected["qb1_out_before"]
+    for k in _NON_QB_TEAM_KEYS:
+        res = team_results[k]
+        arrays[f"t__{k}__proj"] = res.projected
+        if len(flagged_t_idx) > 0:
+            arrays[f"t__{k}__before"] = res.counterfactual_projected["before"]
+    return arrays
+
+
+def _run_stage2_assemble(
+    pf_df: pl.DataFrame,
+    tf_df: pl.DataFrame,
+    stage1: Mapping[str, np.ndarray],
+    *,
+    cfg: ProjectionResearchConfig,
+    staged_projections_dir: Path,
+    projection_run_id: str,
+    model_id: str,
+    build_as_of_dt: datetime,
+    slate_path: Path | None,
+) -> dict[str, int]:
+    staged_projections_dir.mkdir(parents=True, exist_ok=True)
+    dk_rules = load_draftkings_rules(DEFAULT_DRAFTKINGS_PATH)
+    off_rules = dk_rules.offense
+    dst_rules = dk_rules.dst
+    build_as_of_us = int((build_as_of_dt - _EPOCH_UTC) // timedelta_us(1))
+
+    n_p, n_t = len(pf_df), len(tf_df)
+    t_game = tf_df["game_id"].to_numpy()
+    t_team = tf_df["team"].to_numpy()
+    t_opp = tf_df["opponent"].to_numpy()
+    t_season = tf_df["season"].to_numpy()
+    t_week = tf_df["week"].to_numpy()
+    t_gtype = tf_df["game_type"].fill_null("REG").to_numpy()
+    t_ko_us = tf_df["kickoff_utc"].dt.epoch("us").to_numpy()
+    t_played = tf_df["is_played"].fill_null(False).to_numpy()
+    t_qb_chg = _col_bool(tf_df, "is_projected_qb_change")
+
+    p_game = pf_df["game_id"].to_numpy()
+    p_team = pf_df["team"].to_numpy()
+    p_season = pf_df["season"].to_numpy()
+    p_week = pf_df["week"].to_numpy()
+    p_gtype = pf_df["game_type"].fill_null("REG").to_numpy()
+    p_ko_us = pf_df["kickoff_utc"].dt.epoch("us").to_numpy()
+    p_played = pf_df["is_played"].fill_null(False).to_numpy()
+    p_pos = pf_df["classic_position"].to_numpy()
+    p_has_final_inj = pf_df["injury_report_has_game_statuses"].fill_null(False).to_numpy()
+    p_snapped = pf_df["realized_played_offense_snap"].fill_null(False).to_numpy().astype(np.float64)
+    p_is_fb = _col_bool(pf_df, "is_listed_fullback") > 0.5
+    prior_g8 = _col_float(pf_df, "prior_offense_games_l8", 0.0)
+
+    p_eligible_before = stage1["p_eligible_before"].astype(bool, copy=False)
+    p_eligible_with = stage1["p_eligible_with"].astype(bool, copy=False)
+    p_used_roster_flags = stage1["p_used_roster_flags"].astype(bool, copy=False)
+    t_used_roster_flags = stage1["t_used_roster_flags"].astype(bool, copy=False)
+    depth_with_eff_rank = stage1["depth_with_eff_rank"]
+    depth_before_eff_rank = stage1["depth_before_eff_rank"]
+    depth_with_is_starter = stage1["depth_with_is_starter"]
+    depth_with_is_proj_qb = stage1["depth_with_is_proj_qb"]
+    depth_before_is_proj_qb = stage1["depth_before_is_proj_qb"]
+    pred_p_active = stage1["pred_p_active"].copy()
+    before_p_active = stage1["before_p_active"].copy()
+    pass_share_w = stage1["pass_share_w"].copy()
+    pass_share_b = stage1["pass_share_b"].copy()
+    pred_injury_drag = stage1["pred_injury_drag"].copy()
+    before_injury_drag = stage1["before_injury_drag"].copy()
+    t_qb_p_act = stage1["t_qb_p_act"]
+    t_qb_p_act_before = stage1["t_qb_p_act_before"]
+
+    team_key_df = pl.DataFrame({"game_id": t_game, "team": t_team, "_t_idx": np.arange(n_t, dtype=np.int64)})
+    p_to_t = (
+        pl.DataFrame({"game_id": p_game, "team": p_team})
+        .join(team_key_df, on=["game_id", "team"], how="left")["_t_idx"]
+        .fill_null(-1)
+        .to_numpy()
+    )
+    valid_p_t = p_to_t >= 0
+    t_idx_safe = np.maximum(p_to_t, 0)
+    opp_to_t = (
+        pl.DataFrame({"game_id": t_game, "team": t_opp})
+        .join(team_key_df, on=["game_id", "team"], how="left")["_t_idx"]
+        .fill_null(-1)
+        .to_numpy()
+    )
+    opp_idx_safe = np.maximum(opp_to_t, 0)
+    has_opp = opp_to_t >= 0
+
+    p_target_mask = (p_season >= PROJECTION_MIN_SEASON) | (~p_played)
+    t_target_mask = (t_season >= PROJECTION_MIN_SEASON) | (~t_played)
+    p_blocks = _build_walk_forward_blocks(p_target_mask, p_season, p_week, p_gtype, p_played, p_ko_us)
+    t_blocks = _build_walk_forward_blocks(t_target_mask, t_season, t_week, t_gtype, t_played, t_ko_us)
+    flagged_t_idx = np.flatnonzero(t_used_roster_flags)
+    flagged_p_idx = np.flatnonzero(p_used_roster_flags)
+
+    ambig_qb = ((t_qb_p_act > 0.05) & (t_qb_p_act < 0.95)) | (t_qb_chg > 0.5)
+    ambig_qb_before = ((t_qb_p_act_before > 0.05) & (t_qb_p_act_before < 0.95)) | (t_qb_chg > 0.5)
+
+    def _blend_qb_team(key: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        bounds = _QB_SENSITIVE_TEAM_BOUNDS[key]
+        proj = stage1[f"t__{key}__proj"].copy()
+        cf_in = stage1[f"t__{key}__qb1_in"]
+        cf_out_unit = stage1[f"t__{key}__qb1_out"]
+        cf_out = _clip_with_bounds(cf_in + cfg.qb_out_epa_scale * (cf_out_unit - cf_in), bounds)
+        ambig = (t_qb_chg < 0.5) & (t_qb_p_act < 0.95)
+        if np.any(ambig):
+            w_in = np.clip(t_qb_p_act[ambig], 0.0, 1.0)
+            proj[ambig] = w_in * cf_in[ambig] + (1.0 - w_in) * cf_out[ambig]
+        delta_w = np.where(ambig_qb, cf_out - cf_in, 0.0)
+
+        bef = proj.copy()
+        delta_b = np.where(ambig_qb_before, cf_out - cf_in, 0.0)
+        if len(flagged_t_idx) > 0:
+            bef[flagged_t_idx] = stage1[f"t__{key}__before"]
+            cf_in_b = stage1[f"t__{key}__qb1_in_before"]
+            cf_out_b_unit = stage1[f"t__{key}__qb1_out_before"]
+            cf_out_b = _clip_with_bounds(cf_in_b + cfg.qb_out_epa_scale * (cf_out_b_unit - cf_in_b), bounds)
+            ambig_b = (t_qb_chg[flagged_t_idx] < 0.5) & (t_qb_p_act_before[flagged_t_idx] < 0.95)
+            if np.any(ambig_b):
+                b_pos = np.flatnonzero(ambig_b)
+                b_idx = flagged_t_idx[b_pos]
+                w_in_b = np.clip(t_qb_p_act_before[b_idx], 0.0, 1.0)
+                bef[b_idx] = w_in_b * cf_in_b[b_pos] + (1.0 - w_in_b) * cf_out_b[b_pos]
+            delta_b[flagged_t_idx] = np.where(ambig_qb_before[flagged_t_idx], cf_out_b - cf_in_b, 0.0)
+        return proj, bef, delta_w, delta_b
+
+    def _before_team_only(key: str) -> tuple[np.ndarray, np.ndarray]:
+        proj = stage1[f"t__{key}__proj"].copy()
+        bef = proj.copy()
+        if len(flagged_t_idx) > 0:
+            bef[flagged_t_idx] = stage1[f"t__{key}__before"]
+        return proj, bef
+
+    t_plays, t_plays_before, qb_delta_plays, qb_delta_plays_before = _blend_qb_team("plays")
+    t_pass_rate, t_pass_rate_before, qb_delta_pass_rate, qb_delta_pass_rate_before = _blend_qb_team("pass_rate")
+    t_sack_rate, t_sack_rate_before, qb_delta_sack_rate, qb_delta_sack_rate_before = _blend_qb_team("sack_rate")
+    t_pts, t_pts_before, qb_delta_pts, qb_delta_pts_before = _blend_qb_team("points")
+    t_pass_epa, t_pass_epa_before, qb_delta_pass_epa, qb_delta_pass_epa_before = _blend_qb_team("pass_epa")
+    t_rush_epa, t_rush_epa_before, _, _ = _blend_qb_team("rush_epa")
+    t_int_rate, t_int_rate_before, qb_delta_int_rate, qb_delta_int_rate_before = _blend_qb_team("int_rate")
+    t_pass_ypa, t_pass_ypa_before, _, _ = _blend_qb_team("pass_ypa")
+    t_pass_td_rate, t_pass_td_rate_before, _, _ = _blend_qb_team("pass_td_rate")
+    t_rush_ypc, t_rush_ypc_before, _, _ = _blend_qb_team("rush_ypc")
+    t_rush_td_rate, t_rush_td_rate_before, _, _ = _blend_qb_team("rush_td_rate")
+    t_proe, t_proe_before, _, _ = _blend_qb_team("proe")
+    t_fum_rate, t_fum_rate_before = _before_team_only("fumble_lost_rate")
+    t_sec_per_play, t_sec_per_play_before = _before_team_only("seconds_per_play")
+    t_tgt_per_att, t_tgt_per_att_before = _before_team_only("targets_per_att")
+    dst_sacks, dst_sacks_before = _before_team_only("dst_sacks")
+    dst_ints, dst_ints_before = _before_team_only("dst_ints")
+    dst_fums, dst_fums_before = _before_team_only("dst_fums")
+    dst_tds, dst_tds_before = _before_team_only("dst_tds")
+    dst_saf, dst_saf_before = _before_team_only("dst_saf")
+    dst_blk, dst_blk_before = _before_team_only("dst_blocked_kicks")
+    dst_ret2, dst_ret2_before = _before_team_only("dst_two_point_returns")
+    dst_pa_raw, dst_pa_raw_before = _before_team_only("dst_pa")
+    t_opp_pts = np.where(has_opp, t_pts[opp_idx_safe], dst_pa_raw)
+    t_opp_pts_before = np.where(has_opp, t_pts_before[opp_idx_safe], dst_pa_raw_before)
 
     t_dropbacks = t_plays * t_pass_rate
     t_pass_att = t_dropbacks * (1.0 - t_sack_rate)
@@ -3027,32 +4563,12 @@ def _run_walk_forward_frames(
     t_pass_att_before = t_plays_before * t_pass_rate_before * (1.0 - t_sack_rate_before)
     t_carries_before = t_plays_before * (1.0 - t_pass_rate_before)
 
-    ambig_qb = ((t_qb_p_act > 0.05) & (t_qb_p_act < 0.95)) | (t_qb_chg > 0.5)
-    ambig_qb_before = ((t_qb_p_act_before > 0.05) & (t_qb_p_act_before < 0.95)) | (t_qb_chg > 0.5)
-
-    def _qb_delta(key: str) -> tuple[np.ndarray, np.ndarray]:
-        diff = (
-            team_results[key].counterfactual_projected["qb1_out"] - team_results[key].counterfactual_projected["qb1_in"]
-        )
-        diff_before = diff.copy()
-        if len(flagged_t_idx) > 0:
-            diff_before[flagged_t_idx] = (
-                team_results[key].counterfactual_projected["qb1_out_before"]
-                - team_results[key].counterfactual_projected["qb1_in_before"]
-            )
-        return np.where(ambig_qb, diff, 0.0), np.where(ambig_qb_before, diff_before, 0.0)
-
-    qb_delta_plays, qb_delta_plays_before = _qb_delta("plays")
-    qb_delta_pass_rate, qb_delta_pass_rate_before = _qb_delta("pass_rate")
-    qb_delta_sack_rate, qb_delta_sack_rate_before = _qb_delta("sack_rate")
-    qb_delta_pts, qb_delta_pts_before = _qb_delta("points")
-    qb_delta_pass_epa, qb_delta_pass_epa_before = _qb_delta("pass_epa")
-    qb_delta_int_rate, qb_delta_int_rate_before = _qb_delta("int_rate")
-
+    y_dst_pa = _col_float(tf_df, "realized_points_allowed_excluding_offense", 21.0)
+    y_dst_dk = _col_float(tf_df, "realized_draftkings_dst_points", 6.5)
     dst_pa_pred = 0.5 * dst_pa_raw + 0.5 * t_opp_pts
     dst_pa_pred_before = 0.5 * dst_pa_raw_before + 0.5 * t_opp_pts_before
-    dst_pa_oof = team_results["dst_pa"].oof_projected
-    dst_pa_oof_ok = team_results["dst_pa"].oof_valid
+    dst_pa_oof = stage1["dst_pa_oof"]
+    dst_pa_oof_ok = stage1["dst_pa_oof_ok"].astype(bool, copy=False)
     def_pa_l8_col = _col_float(tf_df, "def_points_allowed_excluding_offense_per_game_l8", 22.0)
     dst_pa_sd = np.full(n_t, 9.0, dtype=np.float64)
     dst_pa_sd_before = np.full(n_t, 9.0, dtype=np.float64)
@@ -3165,66 +4681,53 @@ def _run_walk_forward_frames(
     p_t_carries_before = np.where(valid_p_t, t_carries_before[t_idx_safe], 25.0)
     p_t_tgt_per_att_before = np.where(valid_p_t, t_tgt_per_att_before[t_idx_safe], 0.94)
 
-    def _with_and_before(key: str) -> tuple[np.ndarray, np.ndarray]:
-        w_arr = player_results[key].projected.copy()
-        b_arr = w_arr.copy()
-        if len(flagged_p_idx) > 0:
-            b_arr[flagged_p_idx] = player_results[key].counterfactual_projected["before"]
-        return w_arr, b_arr
+    is_qb_bool = p_pos == "QB"
+    is_rb_bool = p_pos == "RB"
+    is_rec_elig = np.isin(p_pos, ["RB", "WR", "TE"])
 
-    def _with_and_before_by_pos(prefix: str, groups: Sequence[tuple[str, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
-        w_arr = np.zeros(n_p, dtype=np.float64)
-        b_arr = np.zeros(n_p, dtype=np.float64)
-        for sfx, mask in groups:
-            w_sub, b_sub = _with_and_before(f"{prefix}__{sfx}")
-            w_arr = np.where(mask, w_sub, w_arr)
-            b_arr = np.where(mask, b_sub, b_arr)
-        return w_arr, b_arr
+    p_qb1_out_risk_w = np.clip(1.0 - np.where(valid_p_t, t_qb_p_act[t_idx_safe], 0.98), 0.0, 1.0)
+    p_qb1_out_risk_b = np.clip(1.0 - np.where(valid_p_t, t_qb_p_act_before[t_idx_safe], 0.98), 0.0, 1.0)
+    backup_qb_w = is_qb_bool & (depth_with_is_proj_qb < 0.5)
+    backup_qb_b = is_qb_bool & (depth_before_is_proj_qb < 0.5)
 
-    rec_groups = (("RB", p_pos == "RB"), ("WR", p_pos == "WR"), ("TE", p_pos == "TE"))
-    rush_groups = (("RB", p_pos == "RB"), ("QB", p_pos == "QB"), ("WR_TE", np.isin(p_pos, ["WR", "TE"])))
+    raw_tgt_sh_w = stage1["raw_tgt_sh_w"]
+    raw_tgt_sh_b = stage1["raw_tgt_sh_b"]
+    raw_car_sh_w = np.where(
+        backup_qb_w, stage1["raw_car_sh_w"] * np.clip(p_qb1_out_risk_w + 0.18, 0.18, 1.0), stage1["raw_car_sh_w"]
+    )
+    raw_car_sh_b = np.where(
+        backup_qb_b, stage1["raw_car_sh_b"] * np.clip(p_qb1_out_risk_b + 0.18, 0.18, 1.0), stage1["raw_car_sh_b"]
+    )
 
-    raw_tgt_sh_w, raw_tgt_sh_b = _with_and_before("target_share")
-    raw_car_sh_w, raw_car_sh_b = _with_and_before("carry_share")
-    tgt_floor_w = np.where(is_rec_elig & (depth_with["eff_rank"] <= 4.0), cfg.bench_tail_share_floor, 1e-5)
-    tgt_floor_b = np.where(is_rec_elig & (depth_before["eff_rank"] <= 4.0), cfg.bench_tail_share_floor, 1e-5)
-    car_floor_w = np.where((is_rb_p > 0.5) & (depth_with["eff_rank"] <= 3.0), cfg.bench_tail_share_floor, 1e-5)
-    car_floor_b = np.where((is_rb_p > 0.5) & (depth_before["eff_rank"] <= 3.0), cfg.bench_tail_share_floor, 1e-5)
+    tgt_floor_w = np.where(is_rec_elig & (~p_is_fb) & (depth_with_eff_rank <= 4.0), cfg.bench_tail_share_floor, 1e-5)
+    tgt_floor_b = np.where(is_rec_elig & (~p_is_fb) & (depth_before_eff_rank <= 4.0), cfg.bench_tail_share_floor, 1e-5)
+    car_floor_w = np.where(is_rb_bool & (~p_is_fb) & (depth_with_eff_rank <= 3.0), cfg.bench_tail_share_floor, 1e-5)
+    car_floor_b = np.where(is_rb_bool & (~p_is_fb) & (depth_before_eff_rank <= 3.0), cfg.bench_tail_share_floor, 1e-5)
     raw_tgt_logit_w = np.log(np.clip(np.maximum(raw_tgt_sh_w, tgt_floor_w), 1e-5, 0.99))
     raw_tgt_logit_b = np.log(np.clip(np.maximum(raw_tgt_sh_b, tgt_floor_b), 1e-5, 0.99))
     raw_car_logit_w = np.log(np.clip(np.maximum(raw_car_sh_w, car_floor_w), 1e-5, 0.99))
     raw_car_logit_b = np.log(np.clip(np.maximum(raw_car_sh_b, car_floor_b), 1e-5, 0.99))
-    raw_pass_sh_w, raw_pass_sh_b = _with_and_before("pass_share")
-    catch_w, catch_b = _with_and_before_by_pos("catch_rate", rec_groups)
-    ypt_w, ypt_b = _with_and_before_by_pos("ypt", rec_groups)
-    rec_td_w, rec_td_b = _with_and_before_by_pos("rec_td_rate", rec_groups)
-    ypc_w, ypc_b = _with_and_before_by_pos("ypc", rush_groups)
-    rush_td_w, rush_td_b = _with_and_before_by_pos("rush_td_rate", rush_groups)
-    ypa_w, ypa_b = _with_and_before("ypa")
-    pass_td_w, pass_td_b = _with_and_before("pass_td_rate")
-    int_w, int_b = _with_and_before("int_rate")
-    fum_w = player_results["fum_rate"].projected
-    pred_zero_touch = player_results["zero_touch_hurdle"].projected
 
-    is_qb_bool = p_pos == "QB"
-    pred_p_active, pass_share_w = _resolve_joint_qb_availability_and_pass_share(
-        p_team_grp, is_qb_bool, p_eligible_with, raw_pass_sh_w, pred_p_active, depth_with["is_proj_qb"]
-    )
-    before_p_active, pass_share_b = _resolve_joint_qb_availability_and_pass_share(
-        p_team_grp, is_qb_bool, p_eligible_before, raw_pass_sh_b, before_p_active, depth_before["is_proj_qb"]
-    )
+    catch_w, catch_b = stage1["catch_w"], stage1["catch_b"]
+    ypt_w, ypt_b = stage1["ypt_w"], stage1["ypt_b"]
+    rec_td_w, rec_td_b = stage1["rec_td_w"], stage1["rec_td_b"]
+    ypc_w, ypc_b = stage1["ypc_w"], stage1["ypc_b"]
+    rush_td_w, rush_td_b = stage1["rush_td_w"], stage1["rush_td_b"]
+    ypa_w, ypa_b = stage1["ypa_w"], stage1["ypa_b"]
+    pass_td_w, pass_td_b = stage1["pass_td_w"], stage1["pass_td_b"]
+    int_w, int_b = stage1["int_w"], stage1["int_b"]
+    fum_w = stage1["fum_w"]
+    pred_zero_touch = stage1["pred_zero_touch"]
+    p_oof_ok = stage1["p_oof_ok"].astype(bool, copy=False)
 
     two_pt_prior = np.where(is_qb_bool, 0.04, np.where(p_pos == "TE", 0.03, 0.025))
     st_td_prior = np.where(is_qb_bool, 0.0005, np.where(p_pos == "WR", 0.0035, 0.0020))
+    adot_raw = _col_float(pf_df, "average_depth_of_target_l8")
     adot_est = np.where(
         is_qb_bool,
         0.0,
         np.clip(
-            np.where(
-                np.isfinite(_col_float(pf_df, "average_depth_of_target_l8")),
-                _col_float(pf_df, "average_depth_of_target_l8"),
-                np.where(p_pos == "WR", 10.5, np.where(p_pos == "TE", 7.2, 1.8)),
-            ),
+            np.where(np.isfinite(adot_raw), adot_raw, np.where(p_pos == "WR", 10.5, np.where(p_pos == "TE", 7.2, 1.8))),
             -2.0,
             24.0,
         ),
@@ -3239,14 +4742,71 @@ def _run_walk_forward_frames(
     adj_car_pre = np.where(
         pred_p_active > 0.0, raw_car_logit_w + np.log(np.maximum(pred_injury_drag, 0.35)), _STRUCTURAL_ZERO_LOGIT
     )
-    s_tgt_pre = _compute_bernoulli_conditional_shares(
-        p_team_grp, adj_tgt_pre, pred_p_active, is_rec_elig, temp=cfg.share_softmax_temp
-    )
-    s_car_pre = _compute_bernoulli_conditional_shares(
-        p_team_grp, adj_car_pre, pred_p_active, np.ones(n_p, dtype=bool), temp=cfg.share_softmax_temp
-    )
-    pre_cond_tgt = np.minimum(22.0, np.maximum(p_t_pass_att * p_t_tgt_per_att, 0.0) * s_tgt_pre)
-    pre_cond_car = np.minimum(38.0, np.maximum(p_t_carries, 0.0) * s_car_pre)
+    p_target_idx = np.flatnonzero(p_target_mask)
+    pre_target_idx = np.flatnonzero(~p_target_mask)
+    s_tgt_w = np.zeros(n_p, dtype=np.float64)
+    s_car_w = np.zeros(n_p, dtype=np.float64)
+    if len(pre_target_idx) > 0:
+        s_tgt_w[pre_target_idx] = _compute_availability_weighted_softmax(
+            p_team_grp[pre_target_idx],
+            adj_tgt_pre[pre_target_idx],
+            pred_p_active[pre_target_idx],
+            is_rec_elig[pre_target_idx],
+            temp=cfg.share_softmax_temp,
+        )
+        s_car_w[pre_target_idx] = _compute_availability_weighted_softmax(
+            p_team_grp[pre_target_idx],
+            adj_car_pre[pre_target_idx],
+            pred_p_active[pre_target_idx],
+            np.ones(len(pre_target_idx), dtype=bool),
+            temp=cfg.share_softmax_temp,
+        )
+    if len(p_target_idx) > 0:
+        s_tgt_w[p_target_idx] = _compute_bernoulli_conditional_shares(
+            p_team_grp[p_target_idx],
+            adj_tgt_pre[p_target_idx],
+            pred_p_active[p_target_idx],
+            is_rec_elig[p_target_idx],
+            temp=cfg.share_softmax_temp,
+        )
+        s_car_w[p_target_idx] = _compute_bernoulli_conditional_shares(
+            p_team_grp[p_target_idx],
+            adj_car_pre[p_target_idx],
+            pred_p_active[p_target_idx],
+            np.ones(len(p_target_idx), dtype=bool),
+            temp=cfg.share_softmax_temp,
+        )
+    s_tgt_b = s_tgt_w.copy()
+    s_car_b = s_car_w.copy()
+    flagged_p_target_idx = flagged_p_idx[p_target_mask[flagged_p_idx]] if len(flagged_p_idx) > 0 else flagged_p_idx
+    if len(flagged_p_target_idx) > 0:
+        adj_tgt_b_f = np.where(
+            is_rec_elig[flagged_p_target_idx] & (before_p_active[flagged_p_target_idx] > 0.0),
+            raw_tgt_logit_b[flagged_p_target_idx] + np.log(np.maximum(before_injury_drag[flagged_p_target_idx], 0.35)),
+            _STRUCTURAL_ZERO_LOGIT,
+        )
+        adj_car_b_f = np.where(
+            before_p_active[flagged_p_target_idx] > 0.0,
+            raw_car_logit_b[flagged_p_target_idx] + np.log(np.maximum(before_injury_drag[flagged_p_target_idx], 0.35)),
+            _STRUCTURAL_ZERO_LOGIT,
+        )
+        s_tgt_b[flagged_p_target_idx] = _compute_bernoulli_conditional_shares(
+            p_team_grp[flagged_p_target_idx],
+            adj_tgt_b_f,
+            before_p_active[flagged_p_target_idx],
+            is_rec_elig[flagged_p_target_idx],
+            temp=cfg.share_softmax_temp,
+        )
+        s_car_b[flagged_p_target_idx] = _compute_bernoulli_conditional_shares(
+            p_team_grp[flagged_p_target_idx],
+            adj_car_b_f,
+            before_p_active[flagged_p_target_idx],
+            np.ones(len(flagged_p_target_idx), dtype=bool),
+            temp=cfg.share_softmax_temp,
+        )
+
+    pre_cond_tgt = np.minimum(22.0, np.maximum(p_t_pass_att * p_t_tgt_per_att, 0.0) * s_tgt_w)
+    pre_cond_car = np.minimum(38.0, np.maximum(p_t_carries, 0.0) * s_car_w)
     pre_cond_att = np.where(
         (is_qb_bool | (pass_share_w > 1e-6)) & (pred_p_active > 0.0),
         np.minimum(65.0, np.maximum(p_t_pass_att, 0.0) * pass_share_w),
@@ -3258,6 +4818,14 @@ def _run_walk_forward_frames(
     base_v_pass = np.where(pre_pass_yds > 1e-4, 0.14 * (pre_pass_yds**2) + 12.0 * pre_pass_yds, 0.0)
     base_v_rush = np.where(pre_rush_yds > 1e-4, 0.36 * (pre_rush_yds**2) + 8.0 * pre_rush_yds, 0.0)
     base_v_rec = np.where(pre_rec_yds > 1e-4, 0.42 * (pre_rec_yds**2) + 9.0 * pre_rec_yds, 0.0)
+
+    real_p_att = _col_float(pf_df, "realized_pass_attempts", 0.0)
+    real_p_yds = _col_float(pf_df, "realized_passing_yards", 0.0)
+    real_car = _col_float(pf_df, "realized_carries", 0.0)
+    real_ru_yds = _col_float(pf_df, "realized_rushing_yards", 0.0)
+    real_tgt = _col_float(pf_df, "realized_targets", 0.0)
+    real_re_yds = _col_float(pf_df, "realized_receiving_yards", 0.0)
+    real_p_dk = _col_float(pf_df, "realized_draftkings_offense_points", 0.0)
 
     def _causal_yds_var_scale(
         real_y: np.ndarray, pred_y: np.ndarray, base_v: np.ndarray, mask: np.ndarray
@@ -3273,7 +4841,6 @@ def _run_walk_forward_frames(
                 scales[blk.eval_idx] = ratio * ratio
         return scales
 
-    p_oof_ok = player_results["target_share"].oof_valid
     var_scale_pass = _causal_yds_var_scale(
         real_p_yds, pre_pass_yds, base_v_pass, p_oof_ok & p_played & (p_snapped > 0.5) & (real_p_att >= 5.0)
     )
@@ -3312,6 +4879,8 @@ def _run_walk_forward_frames(
         var_scale_pass=var_scale_pass,
         var_scale_rush=var_scale_rush,
         var_scale_rec=var_scale_rec,
+        precomputed_s_tgt_cond=s_tgt_w,
+        precomputed_s_car_cond=s_car_w,
     )
     asm_b = _assemble_skill_dk_moments(
         p_active=before_p_active,
@@ -3341,6 +4910,8 @@ def _run_walk_forward_frames(
         var_scale_pass=var_scale_pass,
         var_scale_rush=var_scale_rush,
         var_scale_rec=var_scale_rec,
+        precomputed_s_tgt_cond=s_tgt_b,
+        precomputed_s_car_cond=s_car_b,
     )
 
     raw_ay_logit = np.where(
@@ -3369,7 +4940,7 @@ def _run_walk_forward_frames(
     gl_car_prior = np.log(np.maximum(_col_float(pf_df, "goalline_carries_l8", 0.15), 0.08))
     raw_gl_logit = np.where(
         pred_p_active > 0.0,
-        0.55 * asm_w["adj_car_logit"] + 0.45 * gl_car_prior + np.where(p_pos == "RB", 0.6, 0.0),
+        0.55 * asm_w["adj_car_logit"] + 0.45 * gl_car_prior + np.where(is_rb_bool, 0.6, 0.0),
         _STRUCTURAL_ZERO_LOGIT,
     )
     gl_share = np.clip(
@@ -3777,8 +5348,8 @@ def _run_walk_forward_frames(
         ),
         sort_cols=("game_id", "gsis_id"),
         bool_cols=(
-            ("is_listed_starter", depth_with["is_starter"][p_out_idx] > 0.5),
-            ("is_projected_starting_qb", depth_with["is_proj_qb"][p_out_idx] > 0.5),
+            ("is_listed_starter", depth_with_is_starter[p_out_idx] > 0.5),
+            ("is_projected_starting_qb", depth_with_is_proj_qb[p_out_idx] > 0.5),
         ),
     )
     lead_cols = split_names(
@@ -3789,9 +5360,60 @@ def _run_walk_forward_frames(
     rest_cols = [c for c in player_out.columns if c not in lead_cols]
     player_out = player_out.select([*lead_cols, *rest_cols])
 
-    team_out.write_parquet(staged_projections_dir / "team_game_projections.parquet")
-    player_out.write_parquet(staged_projections_dir / "player_game_projections.parquet")
+    tmp_suffix = f".tmp.{uuid.uuid4().hex[:8]}"
+    team_dst = staged_projections_dir / "team_game_projections.parquet"
+    player_dst = staged_projections_dir / "player_game_projections.parquet"
+    team_tmp = staged_projections_dir / f"team_game_projections.parquet{tmp_suffix}"
+    player_tmp = staged_projections_dir / f"player_game_projections.parquet{tmp_suffix}"
+    try:
+        team_out.write_parquet(team_tmp)
+        player_out.write_parquet(player_tmp)
+        replace_with_retry(team_tmp, team_dst)
+        replace_with_retry(player_tmp, player_dst)
+    except BaseException:
+        team_tmp.unlink(missing_ok=True)
+        player_tmp.unlink(missing_ok=True)
+        raise
     return {"team_game_projections": len(team_out), "player_game_projections": len(player_out)}
+
+
+def _run_walk_forward_frames(
+    pf_df: pl.DataFrame,
+    tf_df: pl.DataFrame,
+    staged_projections_dir: Path,
+    projection_run_id: str,
+    model_id: str = MODEL_ID,
+    *,
+    live_as_of_utc: datetime | None = None,
+    pregame_roster_path: Path | None = None,
+    slate_path: Path | None = None,
+    gameday_inactives_dir: Path | None = None,
+    budget: ExecutionBudget | None = None,
+    config: ProjectionResearchConfig | None = None,
+) -> dict[str, int]:
+    cfg = ProjectionResearchConfig() if config is None else config
+    max_workers = resolve_max_threads(8, budget)
+    build_as_of_dt = ensure_utc(live_as_of_utc) if live_as_of_utc is not None else utc_now()
+    stage1 = _run_stage1_fit(
+        pf_df,
+        tf_df,
+        cfg=cfg,
+        build_as_of_dt=build_as_of_dt,
+        pregame_roster_path=pregame_roster_path,
+        gameday_inactives_dir=gameday_inactives_dir,
+        max_workers=max_workers,
+    )
+    return _run_stage2_assemble(
+        pf_df,
+        tf_df,
+        stage1,
+        cfg=cfg,
+        staged_projections_dir=staged_projections_dir,
+        projection_run_id=projection_run_id,
+        model_id=model_id,
+        build_as_of_dt=build_as_of_dt,
+        slate_path=slate_path,
+    )
 
 
 def run_walk_forward_projection_model(
@@ -3838,6 +5460,210 @@ def run_walk_forward_projection_model(
         budget=budget,
         config=config,
     )
+
+
+def _hash_features_inputs_read_only(lake: LakeStore) -> dict[str, str]:
+    return {
+        lake.relative_posix_path(p): compute_file_sha256(p, lake_root=lake.root_dir, bypass_cache=True, read_only=True)
+        for name in _FEATURES_TABLES_READ
+        for p in (lake.gold_features_dir / f"{name}.parquet",)
+    }
+
+
+def _collect_projections_extra_inputs_read_only(lake: LakeStore) -> dict[str, str]:
+    paths: list[Path] = []
+    for filename in ("dfs_pregame_roster.parquet", "dfs_slate.parquet"):
+        p = lake.silver_dfs_dir / filename
+        if p.is_file():
+            paths.append(p)
+    inactives_dir = lake.bronze_dir / "intake" / "gameday_inactives"
+    if inactives_dir.is_dir():
+        paths.extend(p for p in sorted(inactives_dir.rglob("*.parquet")) if p.is_file())
+    if not paths:
+        return {}
+    digests = hash_files_sha256(paths, lake_root=lake.root_dir, bypass_cache=True, read_only=True)
+    return {lake.relative_posix_path(p): digests[p] for p in paths}
+
+
+def _research_fit_cache_key(
+    cfg: ProjectionResearchConfig,
+    *,
+    features_inputs: Mapping[str, str],
+    extra_inputs: Mapping[str, str],
+    draftkings_sha256: str,
+    code_sha256: str,
+    max_season: int,
+    max_week: int | None,
+) -> str:
+    payload = {
+        "fit_knobs": {
+            "recency_half_life_seasons": cfg.recency_half_life_seasons,
+            "offseason_ewma_decay": cfg.offseason_ewma_decay,
+            "tree_complexity_scale": cfg.tree_complexity_scale,
+            "glm_l2_scale": cfg.glm_l2_scale,
+        },
+        "features_inputs": dict(sorted(features_inputs.items())),
+        "extra_inputs": dict(sorted(extra_inputs.items())),
+        "draftkings_sha256": draftkings_sha256,
+        "code_sha256": code_sha256,
+        "max_season": int(max_season),
+        "max_week": None if max_week is None else int(max_week),
+        "numpy_version": np.__version__,
+        "lightgbm_version": lightgbm.__version__,
+        "xgboost_version": xgboost.__version__,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def build_research_projections(
+    lake: LakeStore | Path,
+    *,
+    config: ProjectionResearchConfig,
+    output_dir: Path,
+    max_season: int = 2026,
+    max_week: int | None = 12,
+    fit_cache_dir: Path | None = None,
+    max_workers: int | None = None,
+) -> dict[str, Any]:
+    """Read-only two-stage projection builder writing strictly to `output_dir` (no lake locks or `_writer.json` checks).
+
+    Filters `gold/features` in-memory to `(season < max_season) OR (season == max_season AND week <= max_week)` and
+    refuses `2026` week `13+` when `DFS_ENGINE_FORBID_HOLDOUT=1`. Caches base-learner fit arrays in
+    `fit_cache_dir` keyed on the four fit-time knobs so sweeping post-fit knobs (`share_softmax_temp`,
+    `bench_tail_share_floor`, `qb_out_epa_scale`) reassembles identical parquets in under two seconds.
+    """
+    forbid_holdout = os.getenv("DFS_ENGINE_FORBID_HOLDOUT", "").strip().lower() in {"1", "true", "yes"}
+    if forbid_holdout and (
+        max_season > DEFAULT_HOLDOUT_START_SEASON
+        or (max_season == DEFAULT_HOLDOUT_START_SEASON and (max_week is None or max_week >= DEFAULT_HOLDOUT_START_WEEK))
+    ):
+        raise ValueError(f"DFS_ENGINE_FORBID_HOLDOUT=1 forbids projecting season={max_season} week={max_week}")
+
+    t_total_start = time.monotonic()
+    ro_lake = LakeStore(lake.root_dir if isinstance(lake, LakeStore) else lake, read_only=True)
+    resolved_out = Path(output_dir)
+    resolved_out.mkdir(parents=True, exist_ok=True)
+    for name in _FEATURES_TABLES_READ:
+        req = ro_lake.gold_features_dir / f"{name}.parquet"
+        if not req.is_file():
+            raise FileNotFoundError(f"required Gold feature table not found: {req}")
+
+    features_inputs = _hash_features_inputs_read_only(ro_lake)
+    extra_inputs = _collect_projections_extra_inputs_read_only(ro_lake)
+    dk_sha = compute_file_sha256(DEFAULT_DRAFTKINGS_PATH, bypass_cache=True, read_only=True)
+    code_sha = hash_projections_code()
+    config_sha = config.sha256()
+    lgb_ver, xgb_ver = lightgbm.__version__, xgboost.__version__
+    fit_cache_key = _research_fit_cache_key(
+        config,
+        features_inputs=features_inputs,
+        extra_inputs=extra_inputs,
+        draftkings_sha256=dk_sha,
+        code_sha256=code_sha,
+        max_season=max_season,
+        max_week=max_week,
+    )
+    window_tag = f"s{int(max_season)}_w{'all' if max_week is None else int(max_week)}"
+    projection_run_id = _deterministic_projection_run_id(
+        MODEL_ID,
+        features_inputs,
+        dk_sha,
+        code_sha,
+        {**extra_inputs, "_window": window_tag},
+        config_sha256=config_sha,
+        lightgbm_version=lgb_ver,
+        xgboost_version=xgb_ver,
+    )
+
+    features_state = ro_lake.load_layer_state("features")
+    build_as_of_dt = (
+        parse_strict_utc(features_state.built_at)
+        if features_state is not None
+        else datetime(int(max_season) + 1, 3, 1, tzinfo=UTC)
+    )
+    resolved_roster = ro_lake.silver_dfs_dir / "dfs_pregame_roster.parquet"
+    resolved_slate = ro_lake.silver_dfs_dir / "dfs_slate.parquet"
+    resolved_intake = ro_lake.bronze_dir / "intake" / "gameday_inactives"
+    resolved_workers = resolve_max_threads(8 if max_workers is None else int(max_workers))
+
+    cache_path = Path(fit_cache_dir) / f"fit_{fit_cache_key}.npz" if fit_cache_dir is not None else None
+    fit_cache_hit = False
+    t_s1_start = time.monotonic()
+    if cache_path is not None and cache_path.is_file():
+        with np.load(cache_path, allow_pickle=False) as loaded:
+            stage1 = {k: loaded[k] for k in loaded.files}
+        fit_cache_hit = True
+        stage1_seconds = time.monotonic() - t_s1_start
+        t_s2_start = time.monotonic()
+        pf_df, tf_df = _read_sorted_feature_frames(
+            ro_lake.gold_features_dir, stage2_only=True, max_season=max_season, max_week=max_week
+        )
+    else:
+        pf_df, tf_df = _read_sorted_feature_frames(
+            ro_lake.gold_features_dir, stage2_only=False, max_season=max_season, max_week=max_week
+        )
+        stage1 = _run_stage1_fit(
+            pf_df,
+            tf_df,
+            cfg=config,
+            build_as_of_dt=build_as_of_dt,
+            pregame_roster_path=resolved_roster if resolved_roster.is_file() else None,
+            gameday_inactives_dir=resolved_intake if resolved_intake.is_dir() else None,
+            max_workers=resolved_workers,
+        )
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_npz = cache_path.parent / f"fit_{fit_cache_key}.{uuid.uuid4().hex[:8]}.tmp.npz"
+            try:
+                np.savez(tmp_npz, **stage1)
+                replace_with_retry(tmp_npz, cache_path)
+            except BaseException:
+                tmp_npz.unlink(missing_ok=True)
+                raise
+        stage1_seconds = time.monotonic() - t_s1_start
+        t_s2_start = time.monotonic()
+
+    row_counts = _run_stage2_assemble(
+        pf_df,
+        tf_df,
+        stage1,
+        cfg=config,
+        staged_projections_dir=resolved_out,
+        projection_run_id=projection_run_id,
+        model_id=MODEL_ID,
+        build_as_of_dt=build_as_of_dt,
+        slate_path=resolved_slate if resolved_slate.is_file() else None,
+    )
+    stage2_seconds = time.monotonic() - t_s2_start
+    elapsed_seconds = time.monotonic() - t_total_start
+
+    meta: dict[str, Any] = {
+        "projection_run_id": projection_run_id,
+        "model_id": MODEL_ID,
+        "config": config.model_dump(mode="json"),
+        "config_sha256": config_sha,
+        "fit_cache_key": fit_cache_key,
+        "fit_cache_hit": fit_cache_hit,
+        "max_season": int(max_season),
+        "max_week": None if max_week is None else int(max_week),
+        "features_inputs": features_inputs,
+        "projections_code_sha256": code_sha,
+        "output_dir": str(resolved_out),
+        "rows": row_counts,
+        "stage1_seconds": round(stage1_seconds, 4),
+        "stage2_seconds": round(stage2_seconds, 4),
+        "elapsed_seconds": round(elapsed_seconds, 4),
+    }
+    meta_dst = resolved_out / "research_meta.json"
+    meta_tmp = resolved_out / f"research_meta.json.tmp.{uuid.uuid4().hex[:8]}"
+    try:
+        meta_tmp.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        replace_with_retry(meta_tmp, meta_dst)
+    except BaseException:
+        meta_tmp.unlink(missing_ok=True)
+        raise
+    return meta
 
 
 def _table_spec_builder(connection: duckdb.DuckDBPyConnection, source_dir: Path, staged_dir: Path) -> int:
